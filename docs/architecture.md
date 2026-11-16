@@ -13,7 +13,8 @@ src/
 ├── system.md       # system prompt cố định
 ├── ui.ts           # terminal UI (readline + styleText)
 └── tools/
-    ├── index.ts    # registry (một mảng), resolveIn(), clip()
+    ├── index.ts    # registry (một mảng)
+    ├── guard.ts    # kiểu Tool, resolveIn(), clip(), str(): module lá, không import tool nào
     ├── read.ts
     ├── write.ts
     ├── shell.ts    # Bun Shell qua `bun exec`
@@ -129,10 +130,12 @@ type Tool = {
 |---|---|---|
 | `read` | `Bun.file(path).text()` | Chặn đường dẫn ngoài `cwd` |
 | `write` | `Bun.write(path, content)` | `dangerous`; chặn ngoài `cwd`; UI hiện diff |
-| `shell` | `Bun.spawn(["bun", "exec", command])` | `dangerous`; Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal` |
-| `search` | `git grep --no-index --exclude-standard -n -I -E -e <pattern>` | Chạy cả ngoài repo, vẫn tôn trọng `.gitignore` |
+| `shell` | `Bun.spawn([process.execPath, "exec", command])` | `dangerous`; Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal`; kill cả cây tiến trình (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`) |
+| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Chạy cả ngoài repo, vẫn tôn trọng `.gitignore`; `-z` để tên file không bị quote; trên Windows git đi xuyên junction nên kết quả có realpath nằm ngoài `cwd` bị loại |
 
-`resolveIn(cwd, p)`: `path.resolve` rồi kiểm tra `path.relative` không bắt đầu bằng `..` và không phải đường dẫn tuyệt đối.
+`resolveIn(cwd, p)`: `path.resolve`, kiểm tra từng segment qua `path.relative` (không phải `..`, không tuyệt đối), rồi kiểm tra lại realpath của tổ tiên gần nhất còn tồn tại (đích của `write` có thể chưa có) nằm trong realpath của `cwd`. Symlink/junction trỏ ra ngoài và symlink treo bị từ chối.
+
+Tham số bắt buộc phải là string (`str()`); sai kiểu thì tool ném lỗi nêu tên tham số, không bao giờ ghi đè file bằng giá trị ép kiểu.
 
 ---
 
@@ -222,5 +225,4 @@ Ink/OpenTUI chỉ cân nhắc khi cần spinner động hoặc thanh trạng th�
 
 - Router fallback sang model không hỗ trợ tool calling, hoặc trả `tool_calls` sai định dạng.
 - Router không trả `usage` khi stream → đếm token chỉ là ước lượng, compact có thể chạy muộn.
-- `bun exec` + `timeout` kill tiến trình trên Windows: cần kiểm chứng khi build.
-- `resolveIn()` chưa xử lý symlink trỏ ra ngoài `cwd`.
+- Kill cây tiến trình của `shell` đã kiểm chứng trên Windows (`taskkill /T`) và Linux (process group). Tiến trình nền (`cmd &`, dev server) giữ pipe nên `run()` đợi đến khi hết `timeout`.

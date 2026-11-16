@@ -1,0 +1,51 @@
+// Leaf module (imports no tool): the Tool type, path guard, arg check and output clip. See docs/architecture.md §3.
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+
+export type Tool = {
+  name: string;
+  description: string;
+  parameters: object; // JSON Schema
+  dangerous?: boolean; // needs approve() before it runs
+  run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
+};
+
+// Model-supplied arguments are untrusted: `content: 123` must not become a silent overwrite.
+export const str = (args: any, key: string): string => {
+  const v = args?.[key];
+  if (typeof v !== "string") throw new Error(`argument "${key}" is required and must be a string`);
+  return v;
+};
+
+// Per path segment, so "..foo" is fine but ".." and "../x" are not.
+export const isInside = (base: string, target: string) => {
+  const rel = relative(base, target);
+  return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+};
+
+// Realpath of the nearest existing ancestor: write targets may not exist yet.
+// A dangling link counts as existing (lstat) and is refused, since writing would follow it.
+const realOfNearest = (p: string): string => {
+  for (let q = p; ; q = dirname(q)) {
+    try {
+      return realpathSync.native(q);
+    } catch {
+      try { lstatSync(q); } catch { if (dirname(q) !== q) continue; throw new Error(`cannot resolve ${p}`); }
+      throw new Error(`${p}: unresolvable link (outside working directory?)`);
+    }
+  }
+};
+
+export function resolveIn(cwd: string, p: string): string {
+  const abs = resolve(cwd, p);
+  if (!isInside(cwd, abs) || !isInside(realpathSync.native(cwd), realOfNearest(abs)))
+    throw new Error(`path is outside the working directory: ${p}`);
+  return abs;
+}
+
+export function clip(s: string, max = 30_000) {
+  if (s.length <= max) return s;
+  const c = s.charCodeAt(max - 1);
+  const end = c >= 0xd800 && c <= 0xdbff ? max - 1 : max; // never cut a surrogate pair in half
+  return s.slice(0, end) + `\n… [clipped ${s.length - end} chars]`;
+}

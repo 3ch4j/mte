@@ -1,4 +1,4 @@
-import { resolveIn, type Tool } from "./index.ts";
+import { resolveIn, str, type Tool } from "./guard.ts";
 
 export const write: Tool = {
   name: "write",
@@ -12,7 +12,9 @@ export const write: Tool = {
     },
     required: ["path", "content"],
   },
-  async run({ path, content }, { cwd }) {
+  async run(args, { cwd }) {
+    const path = str(args, "path");
+    const content = str(args, "content");
     const n = await Bun.write(resolveIn(cwd, path), content); // creates parent dirs
     return `wrote ${n} bytes to ${path}`;
   },
