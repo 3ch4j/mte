@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Design stage. The repo holds design docs (`docs/architecture.md`, `docs/roadmap.md`, both in Vietnamese) and the agent's system prompt (`src/system.md`). Root `index.ts` is the Bun init placeholder; the real entry point is planned at `src/index.ts`. Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
+Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in Vietnamese). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. Root `index.ts` is the Bun init placeholder; the real entry point is planned at `src/index.ts`. Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
 
 ## What this is
 

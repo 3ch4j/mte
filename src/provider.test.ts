@@ -130,12 +130,12 @@ test("finalizes the message when the stream ends without [DONE] but with a finis
 
 test("throws when the stream ends with neither [DONE] nor a finish_reason (truncated)", async () => {
   const url = serveRaw([chunk({ tool_calls: [{ index: 0, id: "t", type: "function", function: { name: "read", arguments: '{"path":' } }] })]);
-  await expect(run(url)).rejects.toThrow();
+  await expect(run(url)).rejects.toThrow(/cut off/i);
 });
 
 test("throws on a 200 response whose body is not SSE", async () => {
   const url = serveRaw([JSON.stringify({ error: { message: "model not found" } })]);
-  await expect(run(url)).rejects.toThrow();
+  await expect(run(url)).rejects.toThrow(/model not found/);
 });
 
 test("skips empty data: lines", async () => {
@@ -174,6 +174,20 @@ test("filled-in ids never collide with real ids or repeat across turns", async (
   expect(turn1[0]).toBe("call_1");
   expect(new Set(turn1).size).toBe(2);
   expect(turn2[1]).not.toBe(turn1[1]);
+  // OpenAI/Azure reject tool_call ids longer than 40 chars
+  for (const id of [...turn1, ...turn2]) expect(id.length).toBeLessThanOrEqual(40);
+});
+
+test("a non-SSE body after keep-alive comments reports the body, not the comments", async () => {
+  const url = serveRaw([": keep-alive\n\n", JSON.stringify({ error: { message: "model not found" } })]);
+  const err = await run(url).then(() => undefined, (e: Error) => e);
+  expect(err?.message).toMatch(/model not found/);
+  expect(err?.message).not.toMatch(/keep-alive/);
+});
+
+test("a body with only SSE field lines (event:, id:, retry:) says no data arrived", async () => {
+  const url = serveRaw(["event: ping\nid: 1\nretry: 1000\n\n"]);
+  await expect(run(url)).rejects.toThrow(/no data/i);
 });
 
 test("a body with only SSE comments says no data arrived, not that it isn't SSE", async () => {
@@ -183,7 +197,7 @@ test("a body with only SSE comments says no data arrived, not that it isn't SSE"
 
 test("throws on an error chunk", async () => {
   const url = serveRaw([chunk({ content: "partial" }), data({ error: { message: "rate limited" } })]);
-  await expect(run(url)).rejects.toThrow();
+  await expect(run(url)).rejects.toThrow(/rate limited/);
 });
 
 test("throws on a non-2xx response, mentioning the status", async () => {
@@ -193,7 +207,7 @@ test("throws on a non-2xx response, mentioning the status", async () => {
 
 test("throws on malformed JSON in a data line", async () => {
   const url = serveRaw(["data: {not json\n\n", DONE]);
-  await expect(run(url)).rejects.toThrow();
+  await expect(run(url)).rejects.toThrow(/not json/);
 });
 
 test("abort stops a stream that is still open", async () => {
