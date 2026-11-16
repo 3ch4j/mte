@@ -122,10 +122,44 @@ test("parses lines split across network chunks, CRLF endings, comments and no sp
   expect(done.content).toBe("split ok");
 });
 
-test("finalizes the message when the stream ends without [DONE]", async () => {
-  const url = serveRaw([chunk({ content: "no done marker" })]);
+test("finalizes the message when the stream ends without [DONE] but with a finish_reason", async () => {
+  const url = serveRaw([chunk({ content: "no done marker" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })]);
   const { done } = await run(url);
   expect(done.content).toBe("no done marker");
+});
+
+test("throws when the stream ends with neither [DONE] nor a finish_reason (truncated)", async () => {
+  const url = serveRaw([chunk({ tool_calls: [{ index: 0, id: "t", type: "function", function: { name: "read", arguments: '{"path":' } }] })]);
+  await expect(run(url)).rejects.toThrow();
+});
+
+test("throws on a 200 response whose body is not SSE", async () => {
+  const url = serveRaw([JSON.stringify({ error: { message: "model not found" } })]);
+  await expect(run(url)).rejects.toThrow();
+});
+
+test("skips empty data: lines", async () => {
+  const url = serveRaw(["data:\n\n", chunk({ content: "ok" }), DONE]);
+  const { done } = await run(url);
+  expect(done.content).toBe("ok");
+});
+
+test("normalizes a trailing slash on baseUrl", async () => {
+  const url = serveRaw([DONE]);
+  await run(url + "/");
+  expect(captured!.path).toBe("/v1/chat/completions");
+});
+
+test("fills in a unique id when the router sends tool calls without one", async () => {
+  const url = serveRaw([
+    chunk({ tool_calls: [{ index: 0, type: "function", function: { name: "read", arguments: "{}" } }] }),
+    chunk({ tool_calls: [{ index: 1, type: "function", function: { name: "search", arguments: "{}" } }] }),
+    DONE,
+  ]);
+  const { done } = await run(url);
+  const ids = done.tool_calls.map((c: any) => c.id);
+  expect(ids.every((id: unknown) => typeof id === "string" && id.length > 0)).toBe(true);
+  expect(new Set(ids).size).toBe(2);
 });
 
 test("throws on an error chunk", async () => {

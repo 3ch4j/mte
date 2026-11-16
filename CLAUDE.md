@@ -21,14 +21,15 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 
 ## Feature workflow (owner's standing rules)
 
-**Roles.** Two Claude sessions work together:
-- **Coordinator / reviewer**: plans each PR, hands the plan to the implementer, writes the unit tests, runs `/code-review`, and gives feedback as a senior dev. It listens to the implementer's pushback and solves problems together with them, rather than only issuing orders.
-- **Implementer** (a session in herdr): writes the code on the feature branch, runs `/simplify`, opens the PR, and fixes review findings. If a plan, a test or a finding looks wrong, it says so to the coordinator instead of following it silently.
+**Roles.** The owner and two Claude sessions work together:
+- **Owner**: runs `/simplify` and `/code-review` personally. Claude sessions never run them.
+- **Coordinator**: plans each PR, hands the plan to the implementer, writes the unit tests, triages the owner's review findings (valid vs. conflicting with a design decision, grouped by type), and gives feedback as a senior dev. It listens to the implementer's pushback and solves problems together with them, rather than only issuing orders.
+- **Implementer** (a session in herdr): writes the code on the feature branch, opens the PR, and fixes review findings. If a plan, a test or a finding looks wrong, it says so to the coordinator instead of following it silently.
 - **Independent tests**: the coordinator writes each PR's unit tests black-box, from the plan's contract, without reading the implementation. The implementer makes them pass and never edits or deletes a coordinator test on their own. A test either side thinks is wrong gets discussed and changed by agreement.
 - Disagreements neither side can settle go to the owner.
 
 1. **Branch**: every new feature starts on its own branch off `main`.
-2. **After implementing**: the implementer runs `/simplify`, then the coordinator runs `/code-review` under the review rules below.
+2. **After implementing**: the implementer tells the coordinator the PR is ready; the owner runs `/simplify`, then `/code-review` under the review rules below.
 3. **Review rounds**: at most 3 review rounds per PR; round 1 is the PR's first review. If bugs remain after round 3, stop and report to the owner to discuss a fix together. Do not start a round 4.
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
