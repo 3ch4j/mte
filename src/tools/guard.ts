@@ -44,14 +44,19 @@ export function resolveIn(cwd: string, p: string): string {
 }
 
 // Long output keeps its head (about 2/3) and its tail (1/3): the end holds the exit code, the error, where it hung.
-// Neither cut may land inside a surrogate pair, so no router ever sees a lone half.
+// The result is at most `max` chars, marker included. Both cuts prefer a line boundary (no fragment after the marker
+// passes for a real line, e.g. a search hit with its path cut off) and never split a surrogate pair.
+const MARKER_ROOM = 40; // the "[clipped N chars]" marker counts toward max
 export function clip(s: string, max = 30_000) {
   if (s.length <= max) return s;
-  const head = Math.floor((max * 2) / 3);
-  let end = head;
-  if (isHigh(s.charCodeAt(end - 1))) end--;
-  let start = s.length - (max - head);
-  if (isLow(s.charCodeAt(start))) start++;
+  const room = max - MARKER_ROOM;
+  const head = Math.floor((room * 2) / 3);
+  const from = s.length - (room - head); // start of the tail window
+  // a line cut is used only if it keeps at least half of its window; otherwise cut on characters
+  let end = s.lastIndexOf("\n", head - 1);
+  if (end < head / 2) end = isHigh(s.charCodeAt(head - 1)) ? head - 1 : head;
+  let start = s.indexOf("\n", from) + 1;
+  if (start === 0 || start - from > (s.length - from) / 2) start = isLow(s.charCodeAt(from)) ? from + 1 : from;
   return s.slice(0, end) + `\n… [clipped ${start - end} chars] …\n` + s.slice(start);
 }
 const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;

@@ -115,7 +115,7 @@ type AgentEvent =
 | Ý nghĩa | "Dừng, làm khác đi" | "Xong việc này rồi làm tiếp việc kia" |
 | Chèn khi nào | Ngay sau tool đang chạy | Khi agent sắp dừng |
 | Tool còn lại trong lượt | Bỏ qua, trả `skipped: user sent a new message` | Chạy hết |
-| Nhiều tin đang chờ | Chèn tất cả một lần (gộp thành một user turn, xem quy tắc ghép user turn bên dưới) | Lần lượt từng tin |
+| Nhiều tin đang chờ | Chèn tất cả một lần (gộp thành một user turn, xem quy tắc ghép user turn bên trên) | Lần lượt từng tin |
 
 Trong UI: gõ khi agent đang chạy mặc định là **steering**; follow-up dùng tiền tố `>>` hoặc Alt+Enter.
 
@@ -144,7 +144,7 @@ type Tool = {
 - `tool_end.error` là `true` với mọi thứ không chạy bình thường (bị từ chối, bỏ qua, abort, arguments sai, tool không tồn tại, tool ném lỗi) và `false` chỉ khi có result bình thường. `tool_start` chỉ phát khi tool thật sự bắt đầu chạy.
 - Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
-- Output dài được `clip()` giữ **đầu (~2/3) và đuôi (~1/3)**, tổng tối đa ~30KB, marker `clipped` nằm giữa: phần cuối chứa exit code, lỗi, chỗ bị treo. Không bao giờ cắt giữa một cặp surrogate (không để nửa emoji cho router).
+- Output dài được `clip()` giữ **đầu (~2/3) và đuôi (~1/3)**, marker `clipped` nằm giữa: phần cuối chứa exit code, lỗi, chỗ bị treo. Kết quả **tối đa `max` (30KB), tính cả marker**. Hai chỗ cắt ưu tiên ranh giới dòng (không để một mảnh dòng sau marker trông như dòng thật, ví dụ một hit của `search` mất đường dẫn); không có newline dùng được thì cắt theo ký tự, vẫn giữ nguyên phần cuối. Không bao giờ cắt giữa một cặp surrogate (không để nửa emoji cho router).
 - **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
 
 ### 4 tools
