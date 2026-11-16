@@ -5,7 +5,8 @@ const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
-// `budget` is shared by both pipes; `over` fires once when the command has written more than we want to keep.
+// `budget` is shared by both pipes; `over` fires once per pipe when the command has written more than we want to keep.
+// Past the cap the extra chars are dropped, not buffered: the kill takes a moment and a flood writes hundreds of MB in it.
 function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, over: () => void) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -14,14 +15,17 @@ function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, 
   const done = (async () => {
     for (let r = await reader.read(); !r.done; r = await reader.read()) {
       const s = decoder.decode(r.value, { stream: true });
-      text += s;
+      const room = Math.max(0, MAX_OUT - budget.chars);
+      if (s.length <= room) text += s;
+      else if (!hit) text += s.slice(0, room); // keep the start, drop the flood
       budget.chars += s.length;
-      if (!hit && budget.chars > MAX_OUT) {
+      if (!hit && room < s.length) {
         hit = true;
         over();
       }
     }
-    text += decoder.decode();
+    const tail = decoder.decode();
+    if (!hit) text += tail;
   })();
   return { done, get text() { return text; }, cancel: () => reader.cancel().catch(() => {}) };
 }
