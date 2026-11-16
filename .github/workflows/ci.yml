@@ -14,5 +14,5 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      # shortcut: --pass-with-no-tests keeps CI green until the first test lands (roadmap step 1); drop it then
-      - run: bun test --pass-with-no-tests
+      - run: bun run typecheck
+      - run: bun test

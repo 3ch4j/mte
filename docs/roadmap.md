@@ -4,7 +4,7 @@ Build theo thứ tự, mỗi bước chạy được và test tay được trư�
 
 ## Bước 1: Lõi chạy được
 
-- [ ] `provider.ts`: streaming `/v1/chat/completions`, gom tool_calls theo mảnh
+- [x] `provider.ts`: streaming `/v1/chat/completions`, gom tool_calls theo mảnh
 - [ ] `agent.ts`: loop, tool execution, steering, follow-up, abort
 - [ ] `tools/`: `read`, `write`, `shell`, `search`
 - [ ] `index.ts` + `ui.ts`: REPL tối thiểu, kiểm tra git khi khởi động, xác nhận `[y/n/a]`
