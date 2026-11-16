@@ -6,7 +6,7 @@ const MAX_OUT = 1_000_000; // chars collected from both pipes together before th
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
 // `budget` is shared by both pipes; `over` fires once per pipe when the command has written more than we want to keep.
-// Past the cap the extra chars are dropped, not buffered: the kill takes a moment and a flood writes hundreds of MB in it.
+// At the cap the reader is cancelled and the pipe left unread: the kill takes a moment, and a flood writes hundreds of MB in it.
 function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, over: () => void) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -16,16 +16,16 @@ function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, 
     for (let r = await reader.read(); !r.done; r = await reader.read()) {
       const s = decoder.decode(r.value, { stream: true });
       const room = Math.max(0, MAX_OUT - budget.chars);
-      if (s.length <= room) text += s;
-      else if (!hit) text += s.slice(0, room); // keep the start, drop the flood
+      text += s.slice(0, room); // keep the start, drop the flood
       budget.chars += s.length;
       if (!hit && room < s.length) {
         hit = true;
         over();
+        await reader.cancel().catch(() => {});
+        break;
       }
     }
-    const tail = decoder.decode();
-    if (!hit) text += tail;
+    if (!hit) text += decoder.decode(); // a multi-byte char split across the last chunks
   })();
   return { done, get text() { return text; }, cancel: () => reader.cancel().catch(() => {}) };
 }
@@ -67,6 +67,7 @@ export const shell: Tool = {
     let stopped!: () => void;
     const stopP = new Promise<void>((r) => (stopped = r));
     const stop = (reason: string) => {
+      if (why) return; // a second stop (the other pipe's cap, a late abort) must not kill again
       if (proc.exitCode !== null) return; // already finished: a late timer or abort must not turn a success into a failure
       why ||= reason;
       kill();

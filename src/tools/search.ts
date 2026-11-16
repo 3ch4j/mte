@@ -64,12 +64,12 @@ export const search: Tool = {
     const decoder = new TextDecoder();
     let tail = ""; // a record still waiting for its newline
     try {
-      read: for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      chunks: for (let r = await reader.read(); !r.done; r = await reader.read()) {
         const parts = (tail + decoder.decode(r.value, { stream: true })).split("\n"); // one copy per chunk, not per record
         tail = parts.pop()!;
         for (const rec of parts) {
           add(rec);
-          if (cut) break read;
+          if (cut) break chunks;
         }
       }
       if (!cut) add(tail + decoder.decode()); // git ends every record with a newline; be safe if it did not
@@ -86,8 +86,7 @@ export const search: Tool = {
     if (!cut && code > 1) throw new Error(`search failed: ${err.trim() || `git grep exit ${code}`}`);
     // Say that hits were dropped (never which paths), so a link-only result is not read as "nothing there".
     const note = skipped ? `(${skipped} hits skipped: reached through a link)` : "";
-    const lines = [...hits, note];
-    if (cut) lines.push(`… [truncated: output cut at the ${MAX_OUT}-char limit; narrow the path or pattern]`);
-    return lines.filter(Boolean).join("\n") || "No matches";
+    const cutNote = cut ? `… [truncated: output cut at the ${MAX_OUT}-char limit; narrow the path or pattern]` : "";
+    return [...hits, note, cutNote].filter(Boolean).join("\n") || "No matches";
   },
 };

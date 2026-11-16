@@ -123,6 +123,7 @@ type Tool = {
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
 - Output cắt còn tối đa 30KB (`clip()`); riêng `shell` và `search` giữ tối đa ~1.000.000 ký tự, `read` cắt theo 30000 ký tự và ranh giới dòng — tính cả dòng trailer, vì `clip()` cắt phần dư và lời nhắc "Use offset=" sẽ mất. `search` đọc output theo từng chunk (stream) và dừng git khi chạm hạn mức.
 - **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
+- `read` đọc cả file vào bộ nhớ (`Bun.file().text()`) trước khi cắt: hạn mức chấp nhận được, vì file cực lớn là hiếm.
 
 ### 4 tools
 

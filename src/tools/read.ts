@@ -24,7 +24,7 @@ export const read: Tool = {
     const limit = int(args, "limit", MAX_LINES);
     const text = await Bun.file(resolveIn(cwd, str(args, "path"))).text();
     const all = splitLines(text);
-    if (offset === 1 && !all.length) return "";
+    if (offset === 1 && !all.length) return ""; // before the offset check: 1 > 0 would otherwise read as past the end
     if (offset > all.length) throw new Error(`offset ${offset} is past the end: the file has ${all.length} lines`);
     // The whole file was asked for and it fits: return it exactly, with nothing appended.
     if (offset === 1 && limit >= all.length && text.length <= MAX_CHARS) return text;
