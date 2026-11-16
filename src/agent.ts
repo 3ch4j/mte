@@ -50,8 +50,21 @@ export function createAgent(o: {
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
     if (tool.dangerous && !always.has(tool.name)) {
       // Ctrl+C at the prompt: the UI may never answer, so the wait must end with the run.
-      const aborted = new Promise<"no">((r) => (signal.aborted ? r("no") : signal.addEventListener("abort", () => r("no"), { once: true })));
-      const answer = await Promise.race([o.approve(c, tool), aborted]);
+      // shortcut: only the loop stops waiting; the UI's pending prompt is not told to stop. Upgrade by passing the signal to approve() so ui.ts can cancel it.
+      let onAbort!: () => void;
+      const aborted = new Promise<"no">((r) => {
+        onAbort = () => r("no");
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      });
+      let answer: "yes" | "no" | "always";
+      try {
+        answer = await Promise.race([o.approve(c, tool), aborted]);
+      } catch (e) {
+        return [`Error: could not ask for approval: ${errText(e)}`, true]; // UI closed, stdin EOF...
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
       if (signal.aborted) return ["aborted", true];
       if (answer === "always") always.add(tool.name);
       else if (answer !== "yes") return ["Error: denied: the user declined to run this tool", true];
@@ -81,11 +94,9 @@ export function createAgent(o: {
       const calls = reply.tool_calls ?? [];
       const cutOff = finishReason === "length" || finishReason === "content_filter";
       if (cutOff) error(new Error(`reply ended early: finish_reason "${finishReason}" (length limit or content filter)`));
-      if (!reply.content && !calls.length) {
-        if (!cutOff) error(new Error("empty reply from the model"));
-        return;
-      }
-      messages.push(reply);
+      const empty = !reply.content && !calls.length;
+      if (empty && !cutOff) error(new Error("empty reply from the model"));
+      if (!empty) messages.push(reply); // never store an empty assistant message
 
       // Exactly one result per call, in order, before anything else is appended.
       for (const c of calls) {
@@ -133,8 +144,7 @@ export function createAgent(o: {
       if (running) followUps.push(text);
     },
     abort() {
-      steers.length = followUps.length = 0;
-      running?.abort();
+      running?.abort(); // the run's finally drops the queued steers and follow-ups
     },
   };
 }

@@ -22,16 +22,19 @@ export type Provider = (
 
 const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
-// Yields complete lines across network chunks; flushes the unterminated tail at EOF.
-// onIdle fires if no bytes arrive for idleMs (the timer runs only while waiting on the network, not while the consumer works).
-async function* lines(body: ReadableStream<Uint8Array>, idleMs: number, onIdle: () => void) {
+// Yields complete lines across network chunks; flushes the unterminated tail at EOF (not after an idle stall: that tail is cut off).
+// If no bytes arrive for idleMs it aborts `idle` and the stream just ends (the timer runs only while waiting on the network).
+async function* lines(body: ReadableStream<Uint8Array>, idleMs: number, idle: AbortController) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
   try {
     for (;;) {
-      const t = setTimeout(onIdle, idleMs);
-      const r = await reader.read().finally(() => clearTimeout(t));
+      const t = setTimeout(() => idle.abort(), idleMs);
+      const r = await reader.read().catch((e) => {
+        if (idle.signal.aborted) return { done: true as const, value: undefined };
+        throw e;
+      }).finally(() => clearTimeout(t));
       if (r.done) break;
       buf += decoder.decode(r.value, { stream: true });
       const parts = buf.split(/\r?\n/);
@@ -42,7 +45,7 @@ async function* lines(body: ReadableStream<Uint8Array>, idleMs: number, onIdle: 
     reader.cancel().catch(() => {}); // stop reading on [DONE] / early exit, like `for await` + break did
   }
   buf += decoder.decode();
-  if (buf) yield buf;
+  if (buf && !idle.signal.aborted) yield buf;
 }
 
 export function createProvider(cfg: { baseUrl: string; apiKey: string; model: string; idleTimeoutMs?: number }): Provider {
@@ -58,20 +61,23 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
       stream_options: { include_usage: true },
     };
     // Stalled network: abort our own fetch. A user abort still comes through `signal`.
-    let idled = false;
     const idle = new AbortController();
-    const onIdle = () => ((idled = true), idle.abort());
     const idleError = () => new Error(`Stream idle: no data for ${idleMs}ms (stalled, timed out)`);
-    const connect = setTimeout(onIdle, idleMs);
+    const connect = setTimeout(() => idle.abort(), idleMs);
     const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal: AbortSignal.any([signal, idle.signal]),
     }).catch((e) => {
-      throw idled ? idleError() : e;
+      throw idle.signal.aborted ? idleError() : e;
     }).finally(() => clearTimeout(connect));
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${clip(await res.text())}`);
+    if (!res.ok) {
+      const t = setTimeout(() => idle.abort(), idleMs); // an error body that never ends must not hang the run either
+      const text = await res.text().catch(() => "(error body stalled or unreadable)").finally(() => clearTimeout(t));
+      throw new Error(`HTTP ${res.status}: ${clip(text)}`);
+    }
+    if (!res.body) throw new Error("Stream closed with no data");
 
     let content = "";
     const calls: ToolCall[] = []; // indexed by delta index; may be sparse
@@ -79,8 +85,7 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
     let sawData = false;
     let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
-    try {
-    for await (const line of lines(res.body!, idleMs, onIdle)) {
+    for await (const line of lines(res.body, idleMs, idle)) {
       if (!line.startsWith("data:")) {
         // comments (`:`) and other SSE fields are framing, not a sign the body isn't SSE
         if (!sawData && !/^(:|event:|id:|retry:)/.test(line) && raw.length < 200) raw += line + "\n";
@@ -121,13 +126,10 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
         if (t.function?.arguments) call.function.arguments += t.function.arguments;
       }
     }
-    } catch (e) {
-      // Some routers never send [DONE] or close after the finish_reason: that silence is a normal end.
-      if (!idled) throw e;
-      if (!ended) throw idleError();
-    }
 
+    // A stall after the finish_reason is a normal end (some routers never send [DONE] or close); before it, an error.
     if (!ended) {
+      if (idle.signal.aborted) throw idleError();
       if (sawData) throw new Error("Stream ended before [DONE] or a finish_reason (cut off)");
       const text = raw.trim();
       throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
