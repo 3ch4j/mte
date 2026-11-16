@@ -65,10 +65,10 @@ export const search: Tool = {
     let tail = ""; // a record still waiting for its newline
     try {
       read: for (let r = await reader.read(); !r.done; r = await reader.read()) {
-        tail += decoder.decode(r.value, { stream: true });
-        for (let nl = tail.indexOf("\n"); nl >= 0; nl = tail.indexOf("\n")) {
-          add(tail.slice(0, nl));
-          tail = tail.slice(nl + 1);
+        const parts = (tail + decoder.decode(r.value, { stream: true })).split("\n"); // one copy per chunk, not per record
+        tail = parts.pop()!;
+        for (const rec of parts) {
+          add(rec);
           if (cut) break read;
         }
       }

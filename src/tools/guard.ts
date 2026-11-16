@@ -20,7 +20,7 @@ export const str = (args: any, key: string): string => {
 // Optional positive integer (1-based lines, caps): 0, -1, 1.5 and "2" are all rejected.
 export const int = (args: any, key: string, def: number): number => {
   const v = args?.[key];
-  if (v === undefined) return def;
+  if (v == null) return def; // models send null for an optional they mean to omit
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1) throw new Error(`argument "${key}" must be a positive integer`);
   return v;
 };
