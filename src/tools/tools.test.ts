@@ -277,11 +277,71 @@ describe("L4 real-world edges", () => {
   });
 
   test("tools reject missing or non-string required arguments with a clear message", async () => {
-    for (const [name, args] of [["read", {}], ["read", { path: 5 }], ["shell", { command: 5 }], ["search", { pattern: {} }], ["write", { content: "x" }]] as const) {
+    // the message must name the argument as a word: Node's own TypeError says "paths[1]", which must not count
+    const cases = [["read", {}, "path"], ["read", { path: 5 }, "path"], ["shell", { command: 5 }, "command"], ["search", { pattern: {} }, "pattern"], ["write", { content: "x" }, "path"], ["write", { path: "a.txt", content: 1 }, "content"]] as const;
+    for (const [name, args, key] of cases) {
       const e = await fail(run(name, args));
-      expect(e.message).toMatch(/path|command|pattern|string|required/i);
+      expect(e.message).toMatch(new RegExp(`\\b${key}\\b(?!s\\[)`));
+      expect(e.message).not.toMatch(/paths\[\d\]/);
     }
   });
+
+  test("shell refuses an empty or blank command instead of reporting bun's usage text as success", async () => {
+    for (const command of ["", "   "]) {
+      const r = await run("shell", { command }).then((o) => o, (e: Error) => "rejected: " + e.message);
+      expect(r).not.toMatch(/usage: bun exec/i);
+      expect(r).toMatch(/^rejected: /);
+    }
+  });
+
+  test("shell runs a dash-leading command as a command, never as a bun exec flag", async () => {
+    const r = await run("shell", { command: "--version" }).then((o) => o, (e: Error) => "rejected: " + e.message);
+    expect(r).not.toMatch(/usage: bun exec/i);
+    expect(r).not.toMatch(/^\d+\.\d+\.\d+\s*$/); // bun's own version string
+  });
+
+  test("a dangling link inside cwd is refused for write (writing would follow it outside)", async () => {
+    symlinkSync(join(outside, "not-yet"), join(cwd, "dangling"), "junction");
+    const e = await fail(run("write", { path: "dangling/x.txt", content: "x" }));
+    expect(e.message).toMatch(/outside|link|resolve/i);
+    expect(existsSync(join(outside, "not-yet"))).toBe(false);
+  });
+
+  test("search through a junction that points back inside cwd reports each file once (no duplicates, no loop blow-up)", async () => {
+    put("real/b.txt", "needle-b\n");
+    put("a.txt", "needle-a\n");
+    symlinkSync(join(cwd, "real"), join(cwd, "alias"), "junction"); // pnpm/yarn-style link
+    symlinkSync(cwd, join(cwd, "loop"), "junction"); // loop back to cwd
+    const out = await run("search", { pattern: "needle" });
+    const lines = out.split("\n").filter(Boolean);
+    expect(lines.filter((l) => l.endsWith("needle-b"))).toHaveLength(1);
+    expect(lines.filter((l) => l.endsWith("needle-a"))).toHaveLength(1);
+  }, 15_000);
+
+  test.skipIf(process.platform === "linux")("search path is matched case-insensitively where the filesystem is", async () => {
+    put("src/a.ts", "needle\n");
+    expect(await run("search", { pattern: "needle", path: "SRC" })).toContain("a.ts:1:needle");
+  });
+
+  test("shell timeout is a hard stop even when an escaped descendant keeps the pipes open", async () => {
+    // parent exits at once; its detached child inherits stdout/stderr and ticks forever (like `start /b`, `setsid`, daemons)
+    writeFileSync(join(cwd, "tick.js"), "setInterval(() => require('fs').appendFileSync('orphan.txt', 'x'), 50)");
+    writeFileSync(join(cwd, "parent.js"),
+      "const c = require('child_process').spawn(process.execPath, ['tick.js'], { detached: true, stdio: 'inherit' }); require('fs').writeFileSync('orphan.pid', String(c.pid)); c.unref(); console.log('parent-exits');");
+    try {
+      const t0 = Date.now();
+      const r = await Promise.race([
+        run("shell", { command: "bun parent.js", timeout: 2 }).then((o) => "resolved: " + o, (e: Error) => "rejected: " + e.message),
+        sleep(10_000).then(() => "hung"),
+      ]);
+      expect(r).not.toBe("hung");
+      expect(Date.now() - t0).toBeLessThan(7_000);
+      expect(r).toMatch(/timed out/i);
+      expect(r).toContain("parent-exits"); // output printed before the stop is kept
+    } finally {
+      try { process.kill(Number(readFileSync(join(cwd, "orphan.pid"), "utf8"))); } catch {} // the escaped child is out of the tool's reach by design
+    }
+  }, 20_000);
 
   test("shell with a huge timeout still runs the command (no setTimeout overflow)", async () => {
     for (const timeout of [1e10, 3_000_000, Number.MAX_SAFE_INTEGER]) {
@@ -330,7 +390,7 @@ describe("L4 real-world edges", () => {
     await sleep(700);
     const after = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
     expect(after).toBe(size); // a surviving grandchild would keep appending
-  });
+  }, 15_000); // floor is ~4s (3s timeout + sleeps); bun's 5s default leaves no slack on slow CI
 
   test("shell timeout also kills a nested tree (child spawns its own ticking child)", async () => {
     // depth 2 below `bun exec` through a native shell: covers `cmd /c ...`, `npm test`, scripts that spawn workers
@@ -365,7 +425,7 @@ describe("L4 real-world edges", () => {
     await sleep(700);
     const after = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
     expect(after).toBe(size);
-  });
+  }, 15_000);
 
   test("shell does not deadlock on large stdout and stderr together", async () => {
     const out = await Promise.race([
