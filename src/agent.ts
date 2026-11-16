@@ -139,7 +139,11 @@ export function createAgent(o: {
       if (signal.aborted) return;
 
       if (steers.length) {
-        for (const s of steers.splice(0)) addUser(s, "steer"); // all queued steers at once, in order
+        // All queued steers at once, in order, as ONE user turn (two in a row break strict chat templates);
+        // the UI still gets one event per steer.
+        const queued = steers.splice(0);
+        messages.push({ role: "user", content: queued.join("\n\n") });
+        for (const text of queued) emit({ type: "user", text, via: "steer" });
       } else if (!calls.length) {
         const next = followUps.shift(); // only when the agent would stop, one at a time
         if (next === undefined) return;

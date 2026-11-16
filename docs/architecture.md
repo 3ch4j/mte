@@ -115,7 +115,7 @@ type AgentEvent =
 | Ý nghĩa | "Dừng, làm khác đi" | "Xong việc này rồi làm tiếp việc kia" |
 | Chèn khi nào | Ngay sau tool đang chạy | Khi agent sắp dừng |
 | Tool còn lại trong lượt | Bỏ qua, trả `skipped: user sent a new message` | Chạy hết |
-| Nhiều tin đang chờ | Chèn tất cả một lần | Lần lượt từng tin |
+| Nhiều tin đang chờ | Chèn tất cả một lần, gộp thành **một** user turn (nối bằng `"\n\n"`, vì hai user turn liền kề làm chat template chặt từ chối); UI vẫn nhận một sự kiện `user` cho mỗi tin | Lần lượt từng tin |
 
 Trong UI: gõ khi agent đang chạy mặc định là **steering**; follow-up dùng tiền tố `>>` hoặc Alt+Enter.
 
