@@ -389,6 +389,21 @@ describe("L4 real-world edges", () => {
     expectValidHistory(s.agent.messages);
   });
 
+  test("abort() while waiting for approval ends the run even if approve() never answers", async () => {
+    // Ctrl+C at the [y/n/a] prompt: the UI may never resolve the pending approval
+    const s = setup([use([call("danger"), call("echo")]), say("never")], { approve: () => new Promise(() => {}) });
+    const p = s.agent.prompt("go");
+    await waitFor(() => s.asked.length === 1);
+    s.agent.abort();
+    expect(await Promise.race([p.then(() => "settled"), sleep(2_000).then(() => "hung")])).toBe("settled");
+    expect(s.ran).toHaveLength(0);
+    const results = toolMsgs(s.agent.messages);
+    expect(results).toHaveLength(2);
+    for (const r of results) expect(r.content).toMatch(/aborted/i);
+    expect(s.calls).toHaveLength(1);
+    expectValidHistory(s.agent.messages);
+  });
+
   test("abort() drops queued steers and follow-ups", async () => {
     const s = setup([use([call("slow")]), say("next run")]);
     const p = s.agent.prompt("go");
