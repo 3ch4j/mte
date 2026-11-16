@@ -635,11 +635,51 @@ describe("L3 errors and boundaries (3b)", () => {
   });
 
   test("cutting a long line never splits an emoji (no lone surrogate half)", async () => {
-    put("emoji.txt", "x".repeat(29_999) + "🙂" + "x".repeat(10_000));
-    const out = await run("read", { path: "emoji.txt" });
-    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(out)).toBe(false);
-    expect(out.startsWith("x".repeat(29_000))).toBe(true); // near the cap, leaving room for the note
+    // emojis all along the line, so wherever the cut lands (the note's length moves it) one of the two pads hits mid-pair
+    for (const pad of [0, 1]) {
+      put("emoji.txt", "x".repeat(pad) + "🙂".repeat(20_000) + "\nnext\n");
+      const out = await run("read", { path: "emoji.txt" });
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(out)).toBe(false);
+      expect(out).toMatch(/truncat/i);
+      expect(out.length).toBeLessThanOrEqual(30_000);
+    }
   });
+
+  test("a line just over the body budget is never reported as truncated when it was returned whole", async () => {
+    for (const len of [29_881, 29_900, 29_929, 29_950]) {
+      put("near.txt", "first\n" + "q".repeat(len) + "\nthird\n");
+      const out = await run("read", { path: "near.txt", offset: 2 });
+      expect(out.length).toBeLessThanOrEqual(30_000);
+      const m = out.match(/truncated at (\d+) of (\d+)/);
+      if (m) {
+        expect(Number(m[1])).toBeLessThan(Number(m[2])); // a note that says "truncated" must mean something was cut
+        expect(out.startsWith("q".repeat(Number(m[1])) + "\n")).toBe(true);
+      } else expect(out).toContain("q".repeat(len));
+      expect(out).toMatch(/offset\D{0,3}3\b/); // line 3 follows: say how to get there
+    }
+  });
+
+  test("shell's output cap never leaves half an emoji (the agent's clip keeps the end now)", async () => {
+    let text = "";
+    try {
+      text = await run("shell", { command: `bun -e "process.stdout.write('a' + String.fromCodePoint(0x1F642).repeat(700000))"` });
+    } catch (e) {
+      text = (e as Error).message;
+    }
+    expect(text).toMatch(/limit/i);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)).toBe(false);
+  }, 30_000);
+
+  test("one huge matching line (a minified bundle) is cut fast and still gives a hit with its path", async () => {
+    put("bundle.min.js", "needle" + "x".repeat(40_000_000) + "\n");
+    const t0 = Date.now();
+    const out = await run("search", { pattern: "needle" });
+    const ms = Date.now() - t0;
+    expect(out).toMatch(/^bundle\.min\.js:1:needle/); // the model learns where it is, not just "narrow the pattern"
+    expect(out.length).toBeLessThanOrEqual(1_000_200);
+    expect(out).toMatch(/truncat/i);
+    expect(ms).toBeLessThan(4_000); // whole-record buffering took ~6 s at 40 MB and grows ~5x per doubling
+  }, 30_000);
 
   test("the whole read result, trailer included, fits in 30000 chars (the agent clips anything longer)", async () => {
     put("big.txt", Array.from({ length: 1_000 }, (_, i) => String(i + 1).padStart(4, "0") + ":" + "b".repeat(95)).join("\n") + "\n");
