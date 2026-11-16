@@ -25,8 +25,13 @@ export const read: Tool = {
     const all = splitLines(text);
     if (offset === 1 && !all.length) return ""; // before the offset check: 1 > 0 would otherwise read as past the end
     if (offset > all.length) throw new Error(`offset ${offset} is past the end: the file has ${all.length} lines`);
-    // The whole file was asked for and it fits: return it exactly, with nothing appended.
-    if (offset === 1 && limit >= all.length && text.length <= MAX_RESULT) return text;
+    // The requested range is the whole rest of the file and it fits: return it exactly, with nothing appended.
+    // Measured before joining, so a huge rest is never copied just to find out it is too big.
+    if (limit >= all.length - offset + 1) {
+      let whole = 0;
+      for (let i = offset - 1; i < all.length && whole <= MAX_RESULT; i++) whole += all[i]!.length;
+      if (whole <= MAX_RESULT) return offset === 1 ? text : all.slice(offset - 1).join("");
+    }
     const shown: string[] = [];
     let size = 0;
     for (let i = offset - 1; i < all.length && shown.length < limit; i++) {

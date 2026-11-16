@@ -80,13 +80,15 @@ export const search: Tool = {
           break chunks;
         }
       }
-      eof = true;
-      add(tail + decoder.decode()); // git ends every record with a newline; be safe if it did not
+      if (!cut) {
+        eof = true; // the loop ran to r.done: the pipe really closed
+        add(tail + decoder.decode()); // git ends every record with a newline; be safe if it did not
+      }
     } catch (e) {
       if (!signal.aborted) throw e; // an abort kills git and can end the pipe with an error; that is not a search failure
     } finally {
+      if (!eof && proc.exitCode === null) proc.kill(); // kill first: cancelling the reader can end git and hide the stop
       if (cut) await reader.cancel().catch(() => {}); // stop the flood now
-      if (!eof && proc.exitCode === null) proc.kill(); // never leave git running on an early exit
     }
     const [err, code] = await Promise.all([errP, proc.exited]);
     if (signal.aborted) throw new Error("search aborted");

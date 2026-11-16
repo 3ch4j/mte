@@ -66,10 +66,11 @@ export const shell: Tool = {
     let why = "";
     let stopped!: () => void;
     const stopP = new Promise<void>((r) => (stopped = r));
-    const stop = (reason: string) => {
+    const stop = (reason: string, evenIfExited = false) => {
       if (why) return; // a second stop (the other pipe's cap, a late abort) must not kill again
-      if (proc.exitCode !== null) return; // already finished: a late timer or abort must not turn a success into a failure
-      why ||= reason;
+      if (proc.exitCode !== null && !evenIfExited) return; // finished: a late timer or abort must not turn a success into a failure
+      why = reason;
+      if (proc.exitCode !== null) return; // a cut output still has to be reported, but there is nothing left to kill
       kill();
       stopped();
     };
@@ -77,7 +78,7 @@ export const shell: Tool = {
     const onAbort = () => stop("aborted");
     signal.addEventListener("abort", onAbort, { once: true });
     const budget = { chars: 0 };
-    const over = () => stop(`output limit reached (${MAX_OUT} chars)`);
+    const over = () => stop(`output limit reached (${MAX_OUT} chars)`, true); // the text is cut: never silent
     const out = collect(proc.stdout, budget, over);
     const err = collect(proc.stderr, budget, over);
     try {
