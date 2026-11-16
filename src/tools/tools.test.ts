@@ -1,0 +1,325 @@
+// Coordinator-owned black-box tests for the tools contract (docs/architecture.md §3, PR 2 plan).
+// Implementer: don't edit or delete these on your own; raise disagreements with the coordinator.
+// Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { clip, resolveIn, tools } from "./index.ts";
+
+let cwd: string; // fresh real (symlink-free) temp dir per test, not inside any git repo
+let outside: string; // sibling temp dir the tools must never touch
+beforeEach(() => {
+  cwd = realpathSync(mkdtempSync(join(tmpdir(), "tools-cwd-")));
+  outside = realpathSync(mkdtempSync(join(tmpdir(), "tools-out-")));
+});
+afterEach(() => {
+  for (const d of [cwd, outside]) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+const tool = (name: string) => {
+  const t = tools.find((t) => t.name === name);
+  if (!t) throw new Error(`tool ${name} not registered`);
+  return t;
+};
+const run = (name: string, args: any, signal = new AbortController().signal) => tool(name).run(args, { cwd, signal });
+const fail = (p: Promise<unknown>) => p.then(() => { throw new Error("expected rejection"); }, (e: Error) => e);
+const put = (rel: string, body: string | Uint8Array) => {
+  const p = join(cwd, rel);
+  mkdirSync(join(p, ".."), { recursive: true });
+  writeFileSync(p, body);
+  return p;
+};
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("L1 contract basics", () => {
+  test("registers exactly read, write, shell, search with OpenAI-ready schemas", () => {
+    expect(tools.map((t) => t.name).sort()).toEqual(["read", "search", "shell", "write"]);
+    for (const t of tools) {
+      expect(t.description.length).toBeGreaterThan(10);
+      expect((t.parameters as any).type).toBe("object");
+      expect(Array.isArray((t.parameters as any).required)).toBe(true);
+      expect(typeof t.run).toBe("function");
+    }
+    expect((tool("read").parameters as any).required).toEqual(["path"]);
+    expect([...(tool("write").parameters as any).required].sort()).toEqual(["content", "path"]);
+    expect((tool("shell").parameters as any).required).toEqual(["command"]);
+    expect((tool("search").parameters as any).required).toEqual(["pattern"]);
+  });
+
+  test("write and shell are dangerous; read and search are not", () => {
+    expect(tool("write").dangerous).toBe(true);
+    expect(tool("shell").dangerous).toBe(true);
+    expect(tool("read").dangerous).toBeFalsy();
+    expect(tool("search").dangerous).toBeFalsy();
+  });
+
+  test("read returns the file's text", async () => {
+    put("a.txt", "hello\nworld\n");
+    expect(await run("read", { path: "a.txt" })).toBe("hello\nworld\n");
+  });
+
+  test("write creates the file with the exact content and mentions the path", async () => {
+    const out = await run("write", { path: "b.txt", content: "x = 1\n" });
+    expect(readFileSync(join(cwd, "b.txt"), "utf8")).toBe("x = 1\n");
+    expect(out).toContain("b.txt");
+  });
+
+  test("shell runs a command in cwd and returns its stdout", async () => {
+    const out = await run("shell", { command: "echo hello-shell" });
+    expect(out).toContain("hello-shell");
+  });
+
+  test("search finds a pattern and reports file:line:text", async () => {
+    put("src/a.ts", "const a = 1;\nconst needle = 2;\n");
+    const out = await run("search", { pattern: "needle" });
+    expect(out).toMatch(/src\/a\.ts:2:const needle = 2;/);
+  });
+
+  test("resolveIn returns the absolute path for paths inside cwd", () => {
+    expect(resolveIn(cwd, "a/b.txt")).toBe(join(cwd, "a", "b.txt"));
+    expect(resolveIn(cwd, join(cwd, "x.txt"))).toBe(join(cwd, "x.txt"));
+    expect(resolveIn(cwd, ".")).toBe(cwd);
+  });
+
+  test("clip leaves short output alone and cuts long output with a marker", () => {
+    expect(clip("short")).toBe("short");
+    const long = "x".repeat(40_000);
+    const c = clip(long);
+    expect(c.length).toBeLessThan(30_200);
+    expect(c.startsWith("x".repeat(30_000))).toBe(true);
+    expect(c).toMatch(/clipped/i);
+  });
+});
+
+describe("L2 format and encoding", () => {
+  test("write then read round-trips Vietnamese, emoji, CRLF and no trailing newline", async () => {
+    const body = "Tiếng Việt: lệnh ệ 🙂\r\nline2\r\nno-newline-end";
+    await run("write", { path: "vi.txt", content: body });
+    expect(readFileSync(join(cwd, "vi.txt"), "utf8")).toBe(body);
+    expect(await run("read", { path: "vi.txt" })).toBe(body);
+  });
+
+  test("write creates missing parent directories", async () => {
+    await run("write", { path: "deep/er/new.txt", content: "ok" });
+    expect(readFileSync(join(cwd, "deep", "er", "new.txt"), "utf8")).toBe("ok");
+  });
+
+  test("write overwrites an existing file completely", async () => {
+    put("o.txt", "a much longer original body");
+    await run("write", { path: "o.txt", content: "short" });
+    expect(readFileSync(join(cwd, "o.txt"), "utf8")).toBe("short");
+  });
+
+  test("read of an empty file returns an empty string", async () => {
+    put("empty.txt", "");
+    expect(await run("read", { path: "empty.txt" })).toBe("");
+  });
+
+  test("shell captures stderr as well as stdout", async () => {
+    const out = await run("shell", { command: `bun -e "console.log('to-out'); console.error('to-err')"` });
+    expect(out).toContain("to-out");
+    expect(out).toContain("to-err");
+  });
+
+  test("shell runs in ctx.cwd, not the process cwd", async () => {
+    const out = await run("shell", { command: `bun -e "console.log(process.cwd())"` });
+    expect(out.toLowerCase()).toContain(cwd.toLowerCase());
+  });
+
+  test("shell supports bash syntax (pipes, &&, env vars) on every OS", async () => {
+    const out = await run("shell", { command: "export V=vee; echo one && echo two-$V | bun -e \"process.stdin.pipe(process.stdout)\"" });
+    expect(out).toContain("one");
+    expect(out).toContain("two-vee");
+  });
+
+  test("search respects .gitignore even outside a git repo", async () => {
+    put(".gitignore", "ignored.txt\nbuild/\n");
+    put("kept.txt", "needle here\n");
+    put("ignored.txt", "needle here\n");
+    put("build/out.txt", "needle here\n");
+    const out = await run("search", { pattern: "needle" });
+    expect(out).toContain("kept.txt");
+    expect(out).not.toContain("ignored.txt");
+    expect(out).not.toContain("build/");
+  });
+
+  test("search skips binary files", async () => {
+    put("text.txt", "needle\n");
+    put("blob.bin", new Uint8Array([0, 1, 2, ...new TextEncoder().encode("needle"), 0, 0]));
+    const out = await run("search", { pattern: "needle" });
+    expect(out).toContain("text.txt");
+    expect(out).not.toContain("blob.bin"); // also no "Binary file blob.bin matches"
+  });
+
+  test("search treats the pattern as an extended regex", async () => {
+    put("r.txt", "foo123\nfoo\nbar456\n");
+    const out = await run("search", { pattern: "(foo|bar)[0-9]+" });
+    expect(out).toContain("r.txt:1:foo123");
+    expect(out).toContain("r.txt:3:bar456");
+    expect(out).not.toContain("r.txt:2:");
+  });
+
+  test("search finds Vietnamese text", async () => {
+    put("vi.md", "xin chào\nlệnh đặc biệt\n");
+    expect(await run("search", { pattern: "lệnh" })).toContain("vi.md:2:lệnh đặc biệt");
+  });
+
+  test("search can be limited to a sub-path", async () => {
+    put("a/x.txt", "needle\n");
+    put("b/y.txt", "needle\n");
+    const out = await run("search", { pattern: "needle", path: "a" });
+    expect(out).toContain("x.txt");
+    expect(out).not.toContain("y.txt");
+  });
+
+  test("clip keeps output of exactly the limit untouched", () => {
+    const s = "y".repeat(30_000);
+    expect(clip(s)).toBe(s);
+    expect(clip("z".repeat(30_001))).not.toBe("z".repeat(30_001));
+  });
+});
+
+describe("L3 errors and boundaries", () => {
+  test("resolveIn rejects paths that escape cwd", () => {
+    for (const p of ["../x", "a/../../x", "..", join(outside, "x.txt")]) {
+      expect(() => resolveIn(cwd, p)).toThrow(/outside/i);
+    }
+  });
+
+  test("resolveIn allows names that merely start with dots", () => {
+    expect(resolveIn(cwd, "..foo")).toBe(join(cwd, "..foo"));
+    expect(resolveIn(cwd, "a/../b")).toBe(join(cwd, "b"));
+    expect(resolveIn(cwd, ".env")).toBe(join(cwd, ".env"));
+  });
+
+  test("read of a missing file rejects and names the path", async () => {
+    const e = await fail(run("read", { path: "nope.txt" }));
+    expect(e.message).toContain("nope.txt");
+  });
+
+  test("read outside cwd is rejected", async () => {
+    writeFileSync(join(outside, "secret.txt"), "s3cret");
+    const e = await fail(run("read", { path: join(outside, "secret.txt") }));
+    expect(e.message).toMatch(/outside/i);
+    expect(e.message).not.toContain("s3cret");
+  });
+
+  test("write outside cwd is rejected and creates nothing", async () => {
+    const e = await fail(run("write", { path: "../x.txt", content: "x" }));
+    expect(e.message).toMatch(/outside/i);
+    const e2 = await fail(run("write", { path: join(outside, "y.txt"), content: "y" }));
+    expect(e2.message).toMatch(/outside/i);
+    expect(existsSync(join(outside, "y.txt"))).toBe(false);
+  });
+
+  test("shell reports a non-zero exit code without throwing, keeping the output", async () => {
+    const out = await run("shell", { command: `bun -e "console.log('before-fail'); process.exit(3)"` });
+    expect(out).toContain("before-fail");
+    expect(out).toMatch(/exit code:? 3/i);
+  });
+
+  test("shell with an unknown command reports failure instead of hanging", async () => {
+    const out = await Promise.race([
+      run("shell", { command: "definitely-not-a-command-xyz" }).catch((e: Error) => "rejected: " + e.message),
+      sleep(10_000).then(() => "hung"),
+    ]);
+    expect(out).not.toBe("hung");
+    expect(out).toMatch(/not found|exit code|rejected/i);
+  });
+
+  test("search with no matches returns a no-match message, not an error", async () => {
+    put("a.txt", "nothing\n");
+    expect(await run("search", { pattern: "zzz-not-here" })).toMatch(/no match/i);
+  });
+
+  test("search with an invalid regex rejects", async () => {
+    put("a.txt", "x\n");
+    await expect(run("search", { pattern: "(unclosed" })).rejects.toThrow();
+  });
+
+  test("search with a path outside cwd is rejected", async () => {
+    writeFileSync(join(outside, "s.txt"), "needle\n");
+    const e = await fail(run("search", { pattern: "needle", path: outside }));
+    expect(e.message).toMatch(/outside/i);
+  });
+});
+
+describe("L4 real-world edges", () => {
+  test("a symlink/junction inside cwd that points outside cannot be used to read or write", async () => {
+    writeFileSync(join(outside, "secret.txt"), "s3cret");
+    symlinkSync(outside, join(cwd, "link"), "junction"); // junction: no admin rights needed on Windows; plain dir symlink elsewhere
+    const r = await fail(run("read", { path: "link/secret.txt" }));
+    expect(r.message).toMatch(/outside/i);
+    const w = await fail(run("write", { path: "link/new.txt", content: "x" }));
+    expect(w.message).toMatch(/outside/i);
+    expect(existsSync(join(outside, "new.txt"))).toBe(false);
+  });
+
+  test("search never returns content from outside cwd through a symlink/junction", async () => {
+    // git grep --no-index walks into Windows junctions; search needs no approval, so this would leak files outside cwd
+    writeFileSync(join(outside, "secret.txt"), "s3cret-value\n");
+    put("inside.txt", "s3cret-value\n");
+    symlinkSync(outside, join(cwd, "link"), "junction");
+    const all = await run("search", { pattern: "s3cret" });
+    expect(all).toContain("inside.txt");
+    expect(all).not.toContain("link/secret.txt");
+    const viaLink = await run("search", { pattern: "s3cret", path: "link" }).then((o) => o, (e: Error) => e.message);
+    expect(viaLink).not.toContain("link/secret.txt");
+  });
+
+  test("search pattern starting with a dash is a pattern, not a git option", async () => {
+    put("f.txt", "use -v for verbose\n");
+    expect(await run("search", { pattern: "-v" })).toContain("f.txt:1:");
+  });
+
+  test("shell timeout kills the process tree (no more side effects after it fires)", async () => {
+    const t0 = Date.now();
+    const res = await run("shell", {
+      command: `bun -e "setInterval(() => require('fs').appendFileSync('tick.txt', 'x'), 50)"`,
+      timeout: 1,
+    }).then((o) => "resolved: " + o, (e: Error) => "rejected: " + e.message);
+    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(res).toMatch(/timed out/i);
+    await sleep(300);
+    const size = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
+    expect(size).toBeGreaterThan(0); // the command really ran; otherwise "no growth" proves nothing
+    await sleep(700);
+    const after = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
+    expect(after).toBe(size); // a surviving grandchild would keep appending
+  });
+
+  test("aborting the signal stops a running shell and kills its children", async () => {
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const p = run("shell", { command: `bun -e "setInterval(() => require('fs').appendFileSync('tick.txt', 'x'), 50)"` }, ac.signal)
+      .then(() => "settled", () => "settled");
+    await sleep(800);
+    ac.abort();
+    expect(await Promise.race([p, sleep(5_000).then(() => "hung")])).toBe("settled");
+    expect(Date.now() - t0).toBeLessThan(6_000);
+    await sleep(300);
+    const size = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
+    expect(size).toBeGreaterThan(0); // the command really ran; otherwise "no growth" proves nothing
+    await sleep(700);
+    const after = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
+    expect(after).toBe(size);
+  });
+
+  test("shell does not deadlock on large stdout and stderr together", async () => {
+    const out = await Promise.race([
+      run("shell", { command: `bun -e "process.stdout.write('o'.repeat(300000)); process.stderr.write('e'.repeat(300000))"` }),
+      sleep(15_000).then(() => "hung"),
+    ]);
+    expect(out).not.toBe("hung");
+    expect(out).toContain("o".repeat(1000));
+    expect(out).toContain("e".repeat(1000));
+  }, 20_000);
+
+  test("search output paths are relative to cwd with forward slashes", async () => {
+    put("deep/dir/file.ts", "needle\n");
+    const out = await run("search", { pattern: "needle" });
+    expect(out).toContain("deep/dir/file.ts:1:needle");
+    expect(out).not.toContain(cwd);
+  });
+});
