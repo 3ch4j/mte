@@ -268,6 +268,49 @@ describe("L4 real-world edges", () => {
     expect(viaLink).not.toContain("link/secret.txt");
   });
 
+  test("write refuses non-string content and leaves the existing file intact", async () => {
+    put("keep.txt", "precious");
+    for (const content of [123, { a: 1 }, ["x"], null, undefined]) {
+      await expect(run("write", { path: "keep.txt", content })).rejects.toThrow();
+    }
+    expect(readFileSync(join(cwd, "keep.txt"), "utf8")).toBe("precious");
+  });
+
+  test("tools reject missing or non-string required arguments with a clear message", async () => {
+    for (const [name, args] of [["read", {}], ["read", { path: 5 }], ["shell", { command: 5 }], ["search", { pattern: {} }], ["write", { content: "x" }]] as const) {
+      const e = await fail(run(name, args));
+      expect(e.message).toMatch(/path|command|pattern|string|required/i);
+    }
+  });
+
+  test("shell with a huge timeout still runs the command (no setTimeout overflow)", async () => {
+    for (const timeout of [1e10, 3_000_000, Number.MAX_SAFE_INTEGER]) {
+      expect(await run("shell", { command: "echo big-timeout", timeout })).toContain("big-timeout");
+    }
+  });
+
+  test("shell with an already-aborted signal never starts the command", async () => {
+    const ac = new AbortController();
+    ac.abort();
+    await run("shell", { command: `bun -e "require('fs').writeFileSync('ran.txt', 'x')"` }, ac.signal).catch(() => {});
+    await sleep(1_000);
+    expect(existsSync(join(cwd, "ran.txt"))).toBe(false);
+  });
+
+  test("clip never splits a surrogate pair (no lone half-emoji for routers to choke on)", () => {
+    const c = clip("x".repeat(29_999) + "🙂".repeat(10));
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(c)).toBe(false);
+    expect(c).toMatch(/clipped/i);
+  });
+
+  test("search path is literal: glob characters in a file name only match that file", async () => {
+    put("[id].txt", "needle\n");
+    put("i.txt", "needle\n");
+    const out = await run("search", { pattern: "needle", path: "[id].txt" });
+    expect(out).toContain("[id].txt:1:needle");
+    expect(out).not.toContain("i.txt:1");
+  });
+
   test("search pattern starting with a dash is a pattern, not a git option", async () => {
     put("f.txt", "use -v for verbose\n");
     expect(await run("search", { pattern: "-v" })).toContain("f.txt:1:");
@@ -277,9 +320,9 @@ describe("L4 real-world edges", () => {
     const t0 = Date.now();
     const res = await run("shell", {
       command: `bun -e "setInterval(() => require('fs').appendFileSync('tick.txt', 'x'), 50)"`,
-      timeout: 1,
+      timeout: 3, // generous: a slow CI runner must get the first tick in before the kill
     }).then((o) => "resolved: " + o, (e: Error) => "rejected: " + e.message);
-    expect(Date.now() - t0).toBeLessThan(5_000);
+    expect(Date.now() - t0).toBeLessThan(7_000);
     expect(res).toMatch(/timed out/i);
     await sleep(300);
     const size = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
@@ -289,15 +332,33 @@ describe("L4 real-world edges", () => {
     expect(after).toBe(size); // a surviving grandchild would keep appending
   });
 
+  test("shell timeout also kills a nested tree (child spawns its own ticking child)", async () => {
+    // depth 2 below `bun exec` through a native shell: covers `cmd /c ...`, `npm test`, scripts that spawn workers
+    writeFileSync(join(cwd, "tick.js"), "setInterval(() => require('fs').appendFileSync('deep.txt', 'x'), 50)");
+    const nested = process.platform === "win32" ? "cmd /c bun tick.js" : "sh -c \"bun tick.js\"";
+    const t0 = Date.now();
+    const res = await run("shell", { command: nested, timeout: 3 }).then(() => "resolved", (e: Error) => e.message);
+    expect(res).toMatch(/timed out/i);
+    expect(Date.now() - t0).toBeLessThan(7_000); // must not wait for the grandchild to exit on its own
+    await sleep(300);
+    const size = existsSync(join(cwd, "deep.txt")) ? statSync(join(cwd, "deep.txt")).size : 0;
+    expect(size).toBeGreaterThan(0); // the grandchild really ran
+    await sleep(700);
+    const after = existsSync(join(cwd, "deep.txt")) ? statSync(join(cwd, "deep.txt")).size : 0;
+    expect(after).toBe(size);
+  }, 15_000);
+
   test("aborting the signal stops a running shell and kills its children", async () => {
     const ac = new AbortController();
     const t0 = Date.now();
     const p = run("shell", { command: `bun -e "setInterval(() => require('fs').appendFileSync('tick.txt', 'x'), 50)"` }, ac.signal)
       .then(() => "settled", () => "settled");
-    await sleep(800);
+    for (let i = 0; i < 100 && !existsSync(join(cwd, "tick.txt")); i++) await sleep(50); // abort only once it really runs
     ac.abort();
+    const t1 = Date.now();
     expect(await Promise.race([p, sleep(5_000).then(() => "hung")])).toBe("settled");
-    expect(Date.now() - t0).toBeLessThan(6_000);
+    expect(Date.now() - t1).toBeLessThan(3_000);
+    expect(Date.now() - t0).toBeLessThan(10_000);
     await sleep(300);
     const size = existsSync(join(cwd, "tick.txt")) ? statSync(join(cwd, "tick.txt")).size : 0;
     expect(size).toBeGreaterThan(0); // the command really ran; otherwise "no growth" proves nothing
