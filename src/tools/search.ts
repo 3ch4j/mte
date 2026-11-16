@@ -21,6 +21,7 @@ export const search: Tool = {
       cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
     });
     const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    if (signal.aborted) throw new Error("search aborted");
     if (code > 1) throw new Error(`search failed: ${err.trim() || `git grep exit ${code}`}`);
     // On Windows git grep walks into junctions, so drop hits whose real path leaves cwd.
     const root = realpathSync.native(cwd);
@@ -29,7 +30,7 @@ export const search: Tool = {
       if (!ok.has(f)) ok.set(f, (() => { try { return isInside(root, realpathSync.native(join(cwd, f))); } catch { return false; } })());
       return ok.get(f)!;
     };
-    const hits = out.split("\n").filter(Boolean).map((l) => l.split("\0") as [string, string, string]).filter(([f]) => inside(f)).map((p) => p.join(":"));
+    const hits = out.split("\n").filter(Boolean).map((l) => l.replace(/\r$/, "").split("\0") as [string, string, string]).filter(([f]) => inside(f)).map((p) => p.join(":"));
     return hits.length ? hits.join("\n") : "No matches";
   },
 };

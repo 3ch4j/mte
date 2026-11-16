@@ -12,7 +12,10 @@ export const shell: Tool = {
     },
     required: ["command"],
   },
-  async run({ command, timeout = 120 }, { cwd, signal }) {
+  async run({ command, timeout }, { cwd, signal }) {
+    // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
+    const secs = typeof timeout === "number" && timeout > 0 ? timeout : 120;
+    // shortcut: a background child (`cmd &`, a dev server) inherits the pipes, so run() waits for it until the timeout; upgrade by reading output only until the main process exits.
     // POSIX: own process group so one kill reaches grandchildren. Windows: `bun exec` already takes its children down.
     const posix = process.platform !== "win32";
     const proc = Bun.spawn(["bun", "exec", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
@@ -21,13 +24,14 @@ export const shell: Tool = {
       why ||= reason;
       try { posix ? process.kill(-proc.pid, "SIGKILL") : proc.kill(); } catch {}
     };
-    const timer = setTimeout(() => stop(`timed out after ${timeout}s`), timeout * 1000);
+    const timer = setTimeout(() => stop(`timed out after ${secs}s`), secs * 1000);
     const onAbort = () => stop("aborted");
     signal.aborted ? onAbort() : signal.addEventListener("abort", onAbort, { once: true });
     try {
       // Drain both pipes while waiting, or 64 KB of output on one of them deadlocks the child.
       const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-      if (why) throw new Error(`command ${why}: ${command}`);
+      // Keep what was printed before the kill: it shows the model where the command hung.
+      if (why) throw new Error(`command ${why}: ${command}\n${out}${err}`);
       return out + err + (code ? `\nexit code: ${code}` : "");
     } finally {
       clearTimeout(timer);

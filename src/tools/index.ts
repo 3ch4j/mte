@@ -1,6 +1,7 @@
 // Tool registry + path guard + output clip. See docs/architecture.md §3.
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+// Tool files import this module back: always import the tools through index.ts (a tool file first hits a TDZ error).
 import { read } from "./read.ts";
 import { search } from "./search.ts";
 import { shell } from "./shell.ts";
