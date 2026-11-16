@@ -298,4 +298,54 @@ describe("L4 real-world edges", () => {
     const hung = new Promise((r) => setTimeout(() => r("hung"), 2000));
     expect(await Promise.race([settled, hung])).toBe("settled");
   });
+
+  // ---- PR 3: finishReason on "done", idle timeout ----
+  const finish = async (url: string, idleTimeoutMs?: number) => {
+    const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model", ...(idleTimeoutMs && { idleTimeoutMs }) });
+    let last: any;
+    for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
+    return last;
+  };
+
+  test("the done event carries the finish_reason (stop, length, tool_calls)", async () => {
+    for (const reason of ["stop", "length", "tool_calls"]) {
+      const d = await finish(serveRaw([chunk({ content: "x" }), data({ choices: [{ index: 0, delta: {}, finish_reason: reason }] }), DONE]));
+      expect(d.finishReason).toBe(reason);
+      server!.stop(true);
+    }
+  });
+
+  test("the done event has finishReason null when the router only sends [DONE]", async () => {
+    const d = await finish(serveRaw([chunk({ content: "x" }), DONE]));
+    expect(d.finishReason).toBeNull();
+    expect(d.message.content).toBe("x");
+  });
+
+  test("a stream that goes silent mid-answer fails after idleTimeoutMs instead of hanging", async () => {
+    const url = serveRaw([chunk({ content: "half" })], { close: false });
+    const t0 = Date.now();
+    const r = await Promise.race([
+      finish(url, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message),
+      new Promise((r) => setTimeout(() => r("hung"), 3000)),
+    ]);
+    expect(r).toMatch(/^rejected: .*(idle|stall|timed out|no data)/i);
+    expect(Date.now() - t0).toBeLessThan(2500);
+  });
+
+  test("a stream that goes silent AFTER finish_reason completes normally (some routers never send [DONE] or close)", async () => {
+    const url = serveRaw([chunk({ content: "complete answer" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })], { close: false });
+    const t0 = Date.now();
+    const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3000))]);
+    expect(d).not.toBe("hung");
+    expect((d as any).message.content).toBe("complete answer");
+    expect((d as any).finishReason).toBe("stop");
+    expect(Date.now() - t0).toBeLessThan(2500);
+  });
+
+  test("a slow but alive stream is not cut by the idle timeout", async () => {
+    const pieces = Array.from({ length: 8 }, (_, i) => chunk({ content: String(i) }));
+    const url = serveRaw([...pieces, DONE]); // ~5ms apart, total well beyond nothing but each gap far below the limit
+    const d = await finish(url, 300);
+    expect(d.message.content).toBe("01234567");
+  });
 });
