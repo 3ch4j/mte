@@ -512,7 +512,13 @@ describe("L4 real-world edges", () => {
     s.gates.slow!();
     await p;
     expect(s.calls).toHaveLength(2);
-    expect(s.calls[1]!.messages.slice(-2)).toEqual([{ role: "user", content: "first" }, { role: "user", content: "second" }]);
+    // one user turn holding both, in order: two user turns in a row break strict chat templates
+    const last = s.calls[1]!.messages.at(-1)!;
+    expect(last.role).toBe("user");
+    expect((last.content as string).indexOf("first")).toBeGreaterThanOrEqual(0);
+    expect((last.content as string).indexOf("second")).toBeGreaterThan((last.content as string).indexOf("first"));
+    expect(s.calls[1]!.messages.at(-2)!.role).not.toBe("user");
+    expect(s.events.filter((e) => e.type === "user" && (e as any).via === "steer").map((e: any) => e.text)).toEqual(["first", "second"]); // the UI still sees each one
   });
 
   test("a steer that arrives while the model is streaming text continues the run instead of ending it", async () => {
