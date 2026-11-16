@@ -320,6 +320,29 @@ describe("L3 errors and recovery", () => {
     expectValidHistory(s.agent.messages);
   });
 
+  test("a UI onEvent that throws mid tool round never leaves tool_calls without results", async () => {
+    const { provider, calls } = script(use([call("echo"), call("echo")]), say("ok"), say("again"));
+    let thrown = false;
+    const agent = createAgent({
+      provider, tools: fakeTools().tools, cwd: "/fake/cwd", approve: async () => "yes",
+      onEvent: (e) => { if (e.type === "tool_start" && !thrown) { thrown = true; throw new Error("ui crashed"); } },
+    });
+    await agent.prompt("go");
+    expectValidHistory(agent.messages);
+    await agent.prompt("next"); // the session is still usable
+    expectValidHistory(calls.at(-1)!.messages);
+    expect(agent.messages.at(-1)).toMatchObject({ role: "assistant" });
+  });
+
+  test("a tool that returns a non-string still yields exactly one result", async () => {
+    const weird: Tool = { name: "weird", description: "returns undefined", parameters: { type: "object", properties: {}, required: [] }, run: async () => undefined as any };
+    const { provider } = script(use([call("weird")]), say("ok"));
+    const agent = createAgent({ provider, tools: [weird], cwd: "/x", approve: async () => "yes", onEvent: () => {} });
+    await agent.prompt("go");
+    expectValidHistory(agent.messages);
+    expect(agent.messages.at(-1)).toEqual({ role: "assistant", content: "ok" });
+  });
+
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
     const failing: Turn = async function* () { yield { type: "text", delta: "par" }; throw new Error("HTTP 500: router down"); };
     const s = setup([failing, say("recovered")]);
@@ -479,6 +502,49 @@ describe("L4 real-world edges", () => {
     for (const r of results) expect(r.content).toMatch(/aborted/i);
     expect(s.calls).toHaveLength(1);
     expectValidHistory(s.agent.messages);
+  });
+
+  test("abort() ends the run even when the running tool ignores the signal", async () => {
+    const stuck: Tool = { name: "stuck", description: "never settles, ignores signal", parameters: { type: "object", properties: {}, required: [] }, run: () => new Promise(() => {}) };
+    let started = false;
+    const { provider, calls } = script(use([call("stuck"), call("stuck")]), say("after")); // the aborted run makes no 2nd call
+    const agent = createAgent({ provider, tools: [stuck], cwd: "/x", approve: async () => "yes", onEvent: (e) => { if (e.type === "tool_start") started = true; } });
+    const p = agent.prompt("go");
+    await waitFor(() => started);
+    agent.abort();
+    expect(await Promise.race([p.then(() => "settled"), sleep(2_000).then(() => "hung")])).toBe("settled");
+    expect(toolMsgs(agent.messages).map((m) => m.content)).toEqual(["aborted", "aborted"]);
+    expect(calls).toHaveLength(1);
+    await agent.prompt("next"); // not stuck "busy"
+    expect(agent.messages.at(-1)).toEqual({ role: "assistant", content: "after" });
+  });
+
+  test("approve() gets the run's signal so the UI can cancel its prompt on Ctrl+C", async () => {
+    let seen: AbortSignal | undefined;
+    const { provider } = script(use([call("danger")]), say("never"));
+    const agent = createAgent({
+      provider, tools: fakeTools().tools, cwd: "/x", onEvent: () => {},
+      approve: ((_c: ToolCall, _t: Tool, signal: AbortSignal) => { seen = signal; return new Promise(() => {}); }) as any,
+    });
+    const p = agent.prompt("go");
+    await waitFor(() => !!seen);
+    expect(seen!.aborted).toBe(false);
+    agent.abort();
+    await p;
+    expect(seen!.aborted).toBe(true);
+  });
+
+  test("approve() rejecting because of the abort is reported as 'aborted', not as an approval failure", async () => {
+    // a raw (non-async) approve, so its rejection is not delayed behind the abort by an extra wrapper
+    let cancel!: (e: Error) => void;
+    const { provider } = script(use([call("danger"), call("echo")]), say("never"));
+    const agent = createAgent({ provider, tools: fakeTools().tools, cwd: "/x", onEvent: () => {}, approve: () => new Promise((_, rej) => (cancel = rej)) });
+    const p = agent.prompt("go");
+    await waitFor(() => !!cancel);
+    cancel(new Error("prompt cancelled")); // Ctrl+C: the UI tears its prompt down first...
+    agent.abort(); // ...and the abort lands in the same tick
+    await p;
+    expect(toolMsgs(agent.messages).map((m) => m.content)).toEqual(["aborted", "aborted"]);
   });
 
   test("abort() drops queued steers and follow-ups", async () => {

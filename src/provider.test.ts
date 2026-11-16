@@ -365,6 +365,50 @@ describe("L4 real-world edges", () => {
     expect(d.finishReason).toBeNull(); // only empty ones: null
   });
 
+  test("an open connection after finish_reason ends within a short drain, not the full idle timeout", async () => {
+    const url = serveRaw([chunk({ content: "answer" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }), data({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })], { close: false });
+    const t0 = Date.now();
+    const d = await Promise.race([finish(url, 20_000), new Promise((r) => setTimeout(() => r("hung"), 8_000))]);
+    expect(d).not.toBe("hung");
+    expect((d as any).message.content).toBe("answer");
+    expect(Date.now() - t0).toBeLessThan(5_000); // a few seconds at most, never the 20s idle window
+  }, 15_000);
+
+  test("a complete final line sent without a trailing newline is still used when the stream then stalls", async () => {
+    const last = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}`; // no 
+
+
+    const url = serveRaw([last], { close: false });
+    const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3_000))]).catch((e: Error) => "rejected: " + e.message);
+    expect(d).not.toBe("hung");
+    expect((d as any).message?.content).toBe("done");
+  });
+
+  test("idleTimeoutMs 0, Infinity or above 2^31 does not make every request fail at once", async () => {
+    for (const idleTimeoutMs of [0, Infinity, 2 ** 31]) {
+      const url = serveRaw([chunk({ content: "a" }), chunk({ content: "b" }), DONE]);
+      const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model", idleTimeoutMs });
+      let last: any;
+      for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
+      expect(last.message.content).toBe("ab");
+      server!.stop(true);
+    }
+  });
+
+  test("connectTimeoutMs bounds the wait for headers separately from the idle gap", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        await new Promise((r) => setTimeout(r, 600)); // slow prefill: no headers for 600ms
+        return new Response(chunk({ content: "late but fine" }) + DONE, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "sk-test", model: "test-model", idleTimeoutMs: 200, connectTimeoutMs: 3_000 } as any);
+    let last: any;
+    for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
+    expect(last.message.content).toBe("late but fine");
+  });
+
   test("a stall in the middle of an SSE line is reported as idle, not as bad JSON", async () => {
     const url = serveRaw(['data: {"choices":[{"index":0,"delta":{"content":"Hel'], { close: false });
     const r = await finish(url, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message);
