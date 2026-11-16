@@ -77,6 +77,18 @@ prompt(text)
 | `abort()` | Dừng lượt hiện tại (Ctrl+C) |
 | `onEvent(e)` | Sự kiện cho UI |
 
+```ts
+createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, approve, onEvent })
+  // => { messages, prompt, steer, followUp, abort }
+```
+
+- `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
+- `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
+- `steer()` và `followUp()` khi đang rảnh: không làm gì.
+- `finish_reason` là `length` hoặc `content_filter`: phát sự kiện `error`, nhưng reply vẫn được xử lý (tool_call bị cắt vẫn nhận đúng một result).
+- Reply rỗng (không text, không tool_call): phát sự kiện `error`, không bao giờ lưu message rỗng.
+- Provider lỗi hoặc đủ `maxTurns`: sự kiện `error` rồi `end`; không lưu gì dở dang, lượt sau vẫn chạy được. Hàng đợi steering/follow-up bị bỏ khi lượt chạy kết thúc.
+
 **Sự kiện** (UI chỉ lắng nghe những sự kiện này, loop không gọi `console.log`):
 
 ```ts
@@ -120,7 +132,9 @@ type Tool = {
 
 **Quy tắc**
 
-- `JSON.parse(arguments)` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa.
+- `arguments` rỗng hoặc chỉ có khoảng trắng được coi là `{}` trước khi parse. Các trường hợp khác: `JSON.parse` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa (tool không chạy). `arguments` phải parse ra một **object** JSON, mảng/`null`/số là lỗi.
+- Các tool trong một lượt chạy **lần lượt, từng cái một, theo thứ tự call**.
+- `tool_end.error` là `true` với mọi thứ không chạy bình thường (bị từ chối, bỏ qua, abort, arguments sai, tool không tồn tại, tool ném lỗi) và `false` chỉ khi có result bình thường. `tool_start` chỉ phát khi tool thật sự bắt đầu chạy.
 - Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
 - Output cắt còn tối đa 30KB (`clip()`).
