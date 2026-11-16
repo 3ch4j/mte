@@ -41,4 +41,5 @@ jobs:
         run: |
           out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
           echo "$out"
-          echo "$out" | grep -q "matched 0 tests"
+          # anchored to bun's own error line (a test printing the phrase can't fake it); here-string, so no SIGPIPE under pipefail
+          grep -qE '^error: regex .* matched 0 tests' <<<"$out"

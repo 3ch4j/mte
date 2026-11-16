@@ -515,8 +515,7 @@ describe("L4 real-world edges", () => {
     // one user turn holding both, in order: two user turns in a row break strict chat templates
     const last = s.calls[1]!.messages.at(-1)!;
     expect(last.role).toBe("user");
-    expect((last.content as string).indexOf("first")).toBeGreaterThanOrEqual(0);
-    expect((last.content as string).indexOf("second")).toBeGreaterThan((last.content as string).indexOf("first"));
+    expect(last.content).toBe("first\n\nsecond"); // joined by a blank line, as docs §2 says
     expect(s.calls[1]!.messages.at(-2)!.role).not.toBe("user");
     expect(s.events.filter((e) => e.type === "user" && (e as any).via === "steer").map((e: any) => e.text)).toEqual(["first", "second"]); // the UI still sees each one
   });
@@ -748,9 +747,7 @@ describe("L4 real-world edges", () => {
       // the empty reply was not stored, so "go" is still unanswered: the queued text joins that turn, never a 2nd user turn
       const sent = s.calls[1]!.messages;
       expect(sent.map((m) => m.role)).toEqual(["user"]);
-      expect(sent[0]!.content).toContain("go");
-      expect(sent[0]!.content).toContain("please do X");
-      expect((sent[0]!.content as string).indexOf("go")).toBeLessThan((sent[0]!.content as string).indexOf("please do X"));
+      expect(sent[0]!.content).toBe("go\n\nplease do X");
       expectValidHistory(s.agent.messages);
     }
   });

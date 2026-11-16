@@ -88,7 +88,7 @@ describe("L1 contract basics", () => {
     // head + tail: the end of an output (exit code, the error, where it hung) matters as much as the start
     const long = "H".repeat(20_000) + "m".repeat(20_000) + "T".repeat(10_000);
     const c = clip(long);
-    expect(c.length).toBeLessThan(30_200);
+    expect(c.length).toBeLessThanOrEqual(30_000); // the marker counts toward the limit
     expect(c.startsWith("H".repeat(15_000))).toBe(true);
     expect(c.endsWith("T".repeat(5_000))).toBe(true);
     expect(c).toMatch(/clipped/i);
@@ -419,11 +419,42 @@ describe("L4 real-world edges", () => {
 
   test("clip never splits a surrogate pair (no lone half-emoji for routers to choke on)", () => {
     // emojis everywhere, so whatever the head/tail split points are, each one lands inside a pair
-    for (const pad of [0, 1, 2, 3]) {
-      const c = clip("x".repeat(pad) + "🙂".repeat(25_000));
+    // pad moves the head cut, the trailing "y" moves the tail cut: together every cut lands on both halves of a pair
+    for (const pad of [0, 1, 2, 3]) for (const end of ["", "y"]) {
+      const c = clip("x".repeat(pad) + "🙂".repeat(25_000) + end);
       expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(c)).toBe(false); // no high half without its low half, and no orphan low half
       expect(c).toMatch(/clipped/i);
+      expect(c.endsWith("🙂" + end)).toBe(true);
     }
+  });
+
+  test("clip cuts on line boundaries, so no fragment after the marker passes for a real line", () => {
+    const lines = Array.from({ length: 3_000 }, (_, i) => `src/file${i}.ts:${i}:const match = ${i};`);
+    const c = clip(lines.join("\n"));
+    expect(c.length).toBeLessThanOrEqual(30_000);
+    const out = c.split("\n");
+    const marker = out.findIndex((l) => /clipped/i.test(l));
+    expect(marker).toBeGreaterThan(0);
+    const known = new Set(lines);
+    for (const [i, l] of out.entries()) if (i !== marker) expect(known.has(l)).toBe(true); // whole lines only
+    expect(out[0]).toBe(lines[0]!);
+    expect(out.at(-1)).toBe(lines.at(-1)!);
+  });
+
+  test("clip still keeps the end when the tail has no newline to cut at", () => {
+    const c = clip("first\n" + "y".repeat(40_000) + "exit code: 3");
+    expect(c.length).toBeLessThanOrEqual(30_000);
+    expect(c.endsWith("exit code: 3")).toBe(true);
+    expect(c.startsWith("first")).toBe(true);
+  });
+
+  test("clip never returns more than max chars, even just over the limit", () => {
+    for (const n of [30_001, 30_010, 30_050, 40_000, 1_000_000]) {
+      const c = clip("z".repeat(n));
+      expect(c.length).toBeLessThanOrEqual(30_000);
+      expect(c).toMatch(/clipped/i);
+    }
+    expect(clip("ab\n".repeat(1_000), 100).length).toBeLessThanOrEqual(100); // a custom max too
   });
 
   test("search path is literal: glob characters in a file name only match that file", async () => {
