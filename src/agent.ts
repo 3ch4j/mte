@@ -49,11 +49,13 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
     if (tool.dangerous && !always.has(tool.name)) {
-      const answer = await o.approve(c, tool);
+      // Ctrl+C at the prompt: the UI may never answer, so the wait must end with the run.
+      const aborted = new Promise<"no">((r) => (signal.aborted ? r("no") : signal.addEventListener("abort", () => r("no"), { once: true })));
+      const answer = await Promise.race([o.approve(c, tool), aborted]);
+      if (signal.aborted) return ["aborted", true];
       if (answer === "always") always.add(tool.name);
       else if (answer !== "yes") return ["Error: denied: the user declined to run this tool", true];
     }
-    if (signal.aborted) return ["aborted", true]; // aborted while waiting for approval
     o.onEvent({ type: "tool_start", call: c });
     try {
       return [await tool.run(args, { cwd: o.cwd, signal }), false];
