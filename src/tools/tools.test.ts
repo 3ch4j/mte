@@ -441,6 +441,25 @@ describe("L4 real-world edges", () => {
     expect(out.at(-1)).toBe(lines.at(-1)!);
   });
 
+  test("clip's tail never drops a whole line it had room for (e.g. the error line right before the end)", () => {
+    // sweep the tail length so the tail window starts at every position around the error line, including exactly at it
+    const tails: { s: string; t: string }[] = [];
+    for (let L = 9_500; L <= 10_500; L++) {
+      const s = "p".repeat(25_000) + "\nFATAL: build failed\n" + "x".repeat(L);
+      const c = clip(s);
+      const m = c.search(/\[clipped/);
+      tails.push({ s, t: c.slice(c.indexOf("\n", m) + 1) });
+    }
+    const budget = Math.max(...tails.map((x) => x.t.length)); // the longest tail clip ever kept
+    for (const { s, t } of tails) {
+      const pos = s.length - t.length;
+      expect(s.endsWith(t)).toBe(true);
+      if (s[pos - 1] !== "\n") continue; // a char cut (no usable newline): nothing to compare
+      const prev = pos - (s.lastIndexOf("\n", pos - 2) + 1); // the whole line just before the kept tail
+      expect(t.length + prev).toBeGreaterThan(budget); // it was dropped only because it did not fit
+    }
+  });
+
   test("clip still keeps the end when the tail has no newline to cut at", () => {
     const c = clip("first\n" + "y".repeat(40_000) + "exit code: 3");
     expect(c.length).toBeLessThanOrEqual(30_000);

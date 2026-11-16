@@ -469,6 +469,35 @@ describe("L3 errors and recovery", () => {
     expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "next" }); // no cancelled text rides along
   });
 
+  test("a retracted steer leaves no tool result that cites it: the skipped calls say the run was cancelled", async () => {
+    const s = setup([use([call("slow"), call("echo", { x: 1 })]), hang("thin"), say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.steer("stop, do X");
+    s.gates.slow!();
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    const tools = s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+    expect(tools).toHaveLength(2);
+    expect(tools.some((t) => /new message/i.test(t))).toBe(false); // that message was retracted
+    expect(tools[1]).toMatch(/cancel/i);
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("stop, do X"))).toBe(false);
+    expectValidHistory(s.agent.messages);
+    await s.agent.prompt("next");
+    expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "next" });
+  });
+
+  test("a steer that WAS answered keeps its 'user sent a new message' skips", async () => {
+    const s = setup([use([call("slow"), call("echo", { x: 1 })]), say("ok, doing X")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.steer("stop, do X");
+    s.gates.slow!();
+    await p;
+    expect(s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content))[1]).toMatch(/new message/i);
+  });
+
   test("a follow-up that started a new model call but failed is retracted, the answered part stays", async () => {
     const failing: Turn = async function* () { throw new Error("HTTP 500"); };
     const s = setup([use([call("slow")]), say("first done"), failing, say("ok")]);
