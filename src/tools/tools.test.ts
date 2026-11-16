@@ -14,7 +14,8 @@ beforeEach(() => {
   outside = realpathSync(mkdtempSync(join(tmpdir(), "tools-out-")));
 });
 afterEach(() => {
-  for (const d of [cwd, outside]) rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  // Windows can keep a dir locked briefly after a killed child exits (EBUSY); a leftover temp dir must not fail a test
+  for (const d of [cwd, outside]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 
 const tool = (name: string) => {
