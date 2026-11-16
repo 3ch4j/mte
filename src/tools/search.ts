@@ -31,9 +31,6 @@ export const search: Tool = {
     const proc = Bun.spawn(["git", "grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E", "-e", pattern, "--", where === "." ? "." : `:(literal)${where}`], {
       cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
     });
-    const [out, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    if (signal.aborted) throw new Error("search aborted");
-    if (code > 1) throw new Error(`search failed: ${err.trim() || `git grep exit ${code}`}`);
     // git grep walks into links (Windows junctions, loops): keep only hits whose real path is their plain path, so no link was crossed.
     // That drops escapes outside cwd and duplicate aliases alike. Case-insensitive where the filesystem is.
     const ok = new Map<string, boolean>(); // a file repeats on every hit line
@@ -48,19 +45,49 @@ export const search: Tool = {
     };
     const hits: string[] = [];
     let skipped = 0;
-    for (const rec of out.split("\n")) {
+    let size = 0; // chars kept, counting the newline each hit adds
+    let cut = false; // stopped at the cap: git was killed by us, so its exit code says nothing
+    const add = (rec: string) => {
       const i = rec.indexOf("\0"); // end of the file name
-      if (i < 0) continue;
-      if (direct(rec.slice(0, i))) hits.push(rec.replace(/\r$/, "").replaceAll("\0", ":"));
-      else skipped++;
+      if (i < 0) return;
+      if (!direct(rec.slice(0, i))) { skipped++; return; }
+      const hit = rec.replace(/\r$/, "").replaceAll("\0", ":");
+      if (size + hit.length + 1 > MAX_OUT) cut = true; // one broad pattern can match hundreds of MB; never buffer it all
+      else {
+        hits.push(hit);
+        size += hit.length + 1;
+      }
+    };
+    // Streamed like shell's collect(): records arrive split across chunks, so keep the tail until its newline.
+    const errP = new Response(proc.stderr).text().catch(() => ""); // drained while we read, or a full pipe would block git
+    const reader = proc.stdout.getReader();
+    const decoder = new TextDecoder();
+    let tail = ""; // a record still waiting for its newline
+    try {
+      read: for (let r = await reader.read(); !r.done; r = await reader.read()) {
+        tail += decoder.decode(r.value, { stream: true });
+        for (let nl = tail.indexOf("\n"); nl >= 0; nl = tail.indexOf("\n")) {
+          add(tail.slice(0, nl));
+          tail = tail.slice(nl + 1);
+          if (cut) break read;
+        }
+      }
+      if (!cut) add(tail + decoder.decode()); // git ends every record with a newline; be safe if it did not
+    } catch (e) {
+      if (!signal.aborted) throw e; // an abort kills git and can end the pipe with an error; that is not a search failure
+    } finally {
+      if (cut) {
+        await reader.cancel().catch(() => {}); // stop the flood now; the kill then frees the pipe
+        proc.kill();
+      }
     }
+    const [err, code] = await Promise.all([errP, proc.exited]);
+    if (signal.aborted) throw new Error("search aborted");
+    if (!cut && code > 1) throw new Error(`search failed: ${err.trim() || `git grep exit ${code}`}`);
     // Say that hits were dropped (never which paths), so a link-only result is not read as "nothing there".
     const note = skipped ? `(${skipped} hits skipped: reached through a link)` : "";
-    // A broad pattern can match a whole tree; stop adding hits at the cap, on a whole line.
-    let kept = 0;
-    for (let size = 0; kept < hits.length && (size += hits[kept]!.length + 1) <= MAX_OUT; kept++);
-    const lines = [...hits.slice(0, kept), note];
-    if (kept < hits.length) lines.push(`… [truncated: showing ${kept} of ${hits.length} hits; narrow the path or pattern]`);
+    const lines = [...hits, note];
+    if (cut) lines.push(`… [truncated: output cut at the ${MAX_OUT}-char limit; narrow the path or pattern]`);
     return lines.filter(Boolean).join("\n") || "No matches";
   },
 };
