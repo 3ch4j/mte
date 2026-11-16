@@ -59,8 +59,12 @@ export function createAgent(o: {
     } catch {}
   };
   const error = (e: unknown) => emit({ type: "error", error: e });
+  // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
+  // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
-    messages.push({ role: "user", content: text });
+    const last = messages.at(-1);
+    if (last?.role === "user") last.content += `\n\n${text}`;
+    else messages.push({ role: "user", content: text });
     emit({ type: "user", text, via });
   };
 
@@ -139,11 +143,7 @@ export function createAgent(o: {
       if (signal.aborted) return;
 
       if (steers.length) {
-        // All queued steers at once, in order, as ONE user turn (two in a row break strict chat templates);
-        // the UI still gets one event per steer.
-        const queued = steers.splice(0);
-        messages.push({ role: "user", content: queued.join("\n\n") });
-        for (const text of queued) emit({ type: "user", text, via: "steer" });
+        for (const q of steers.splice(0)) addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
       } else if (!calls.length) {
         const next = followUps.shift(); // only when the agent would stop, one at a time
         if (next === undefined) return;
@@ -158,13 +158,7 @@ export function createAgent(o: {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
       try {
-        // A run that failed or was aborted before any reply leaves its user turn unanswered. Strict chat templates
-        // (Mistral/Gemma on vLLM, llama.cpp) reject two user turns in a row, so the new text joins that turn.
-        const last = messages.at(-1);
-        if (last?.role === "user") {
-          last.content += `\n\n${text}`;
-          emit({ type: "user", text, via: "prompt" });
-        } else addUser(text, "prompt");
+        addUser(text, "prompt");
         await loop(ctl.signal);
       } catch (e) {
         backfill();

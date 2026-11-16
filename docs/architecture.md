@@ -86,7 +86,7 @@ createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, a
 - `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
 - `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
 - `steer()` và `followUp()` khi đang rảnh: không làm gì.
-- Lượt chạy lỗi hoặc bị abort trước khi có reply để lại một user turn chưa được trả lời. `prompt()` tiếp theo **nối** text mới vào user turn đó (`"\n\n"`) thay vì thêm user turn thứ hai liền kề, vì chat template chặt (Mistral/Gemma trên vLLM, llama.cpp) từ chối hai user turn liên tiếp. Sự kiện `user` vẫn được phát, và không mất chữ nào người dùng đã gõ.
+- **Quy tắc ghép user turn** (một chỗ duy nhất: `addUser`, dùng cho `prompt`, steering và follow-up): nếu message cuối của lịch sử đã là một user turn chưa được trả lời (lượt chạy trước lỗi/abort, reply rỗng, hoặc nhiều steering đang chờ), text mới được **nối** vào đó bằng `"\n\n"` thay vì thêm user turn thứ hai liền kề, vì chat template chặt (Mistral/Gemma trên vLLM, llama.cpp) từ chối hai user turn liên tiếp. Sự kiện `user` vẫn được phát cho từng text, và không mất chữ nào người dùng đã gõ.
 - `onEvent` ném lỗi (lỗi UI) không bao giờ làm hỏng loop: mọi sự kiện đi qua một `emit` nuốt exception, nên `prompt()` không reject kể cả khi `onEvent` ném ở `end` hay `error`.
 - Khi `abort()`, tool chạy dở được chờ tối đa ~1s để tự dọn dẹp (ví dụ kill cây tiến trình) trước khi lượt chạy kết thúc, để lượt sau không chồng lên phần dọn dẹp; tool kẹt hẳn thì bị bỏ lại chạy ngầm.
 - Text chỉ gồm khoảng trắng coi như rỗng: reply không có tool_call thì lỗi `empty` và không lưu; có tool_call thì lưu với `content: null`.
@@ -115,7 +115,7 @@ type AgentEvent =
 | Ý nghĩa | "Dừng, làm khác đi" | "Xong việc này rồi làm tiếp việc kia" |
 | Chèn khi nào | Ngay sau tool đang chạy | Khi agent sắp dừng |
 | Tool còn lại trong lượt | Bỏ qua, trả `skipped: user sent a new message` | Chạy hết |
-| Nhiều tin đang chờ | Chèn tất cả một lần, gộp thành **một** user turn (nối bằng `"\n\n"`, vì hai user turn liền kề làm chat template chặt từ chối); UI vẫn nhận một sự kiện `user` cho mỗi tin | Lần lượt từng tin |
+| Nhiều tin đang chờ | Chèn tất cả một lần (gộp thành một user turn, xem quy tắc ghép user turn bên dưới) | Lần lượt từng tin |
 
 Trong UI: gõ khi agent đang chạy mặc định là **steering**; follow-up dùng tiền tố `>>` hoặc Alt+Enter.
 
