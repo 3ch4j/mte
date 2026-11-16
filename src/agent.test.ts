@@ -197,6 +197,18 @@ describe("L2 format and history", () => {
     expect(s.agent.messages[1]).toMatchObject({ role: "assistant", content: "Let me check." });
   });
 
+  test("a long tool result keeps its END for the model (exit code, error, where it hung)", async () => {
+    const loud: Tool = { name: "loud", description: "long log then a failure line", parameters: { type: "object", properties: {}, required: [] }, run: async () => "log line\n".repeat(5_000) + "FATAL: build failed\nexit code: 3" };
+    const { provider } = script(use([call("loud")]), say("ok"));
+    const agent = createAgent({ provider, tools: [loud], cwd: "/x", approve: async () => "yes", onEvent: () => {} });
+    await agent.prompt("go");
+    const content = toolMsgs(agent.messages)[0]!.content;
+    expect(content.length).toBeLessThan(30_200);
+    expect(content).toContain("exit code: 3");
+    expect(content).toContain("FATAL: build failed");
+    expect(content.startsWith("log line\n")).toBe(true);
+  });
+
   test("a huge tool result is clipped before it goes into history", async () => {
     const s = setup([use([call("big")]), say("ok")]);
     await s.agent.prompt("go");
@@ -390,6 +402,33 @@ describe("L3 errors and recovery", () => {
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "partial answer" });
   });
 
+  test("a run that fails before any reply never leaves two user turns in a row", async () => {
+    // strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject consecutive user messages
+    const failing: Turn = async function* () { throw new Error("HTTP 503: overloaded"); };
+    const s = setup([failing, failing, say("finally")]);
+    await s.agent.prompt("first question");
+    await s.agent.prompt("second question");
+    await s.agent.prompt("third question");
+    for (const c of s.calls) {
+      const roles = c.messages.map((m) => m.role);
+      for (let i = 1; i < roles.length; i++) expect(roles[i] === "user" && roles[i - 1] === "user").toBe(false);
+    }
+    const lastSent = s.calls.at(-1)!.messages.filter((m) => m.role === "user").map((m) => m.content).join("\n");
+    for (const q of ["first question", "second question", "third question"]) expect(lastSent).toContain(q); // nothing the user typed is lost
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "finally" });
+  });
+
+  test("an aborted first call does not leave an orphan user turn either", async () => {
+    const s = setup([hang("thinking"), say("ok")]);
+    const p = s.agent.prompt("one");
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    await s.agent.prompt("two");
+    const roles = s.calls[1]!.messages.map((m) => m.role);
+    for (let i = 1; i < roles.length; i++) expect(roles[i] === "user" && roles[i - 1] === "user").toBe(false);
+  });
+
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
     const failing: Turn = async function* () { yield { type: "text", delta: "par" }; throw new Error("HTTP 500: router down"); };
     const s = setup([failing, say("recovered")]);
@@ -399,7 +438,11 @@ describe("L3 errors and recovery", () => {
     expectValidHistory(s.agent.messages);
     await s.agent.prompt("two");
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "recovered" });
-    expect(s.calls[1]!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["one", "two"]);
+    // the unanswered "one" and the new "two" travel together: nothing lost, never two user turns in a row
+    const users = s.calls[1]!.messages.filter((m) => m.role === "user").map((m) => m.content as string);
+    expect(users.join(" ")).toContain("one");
+    expect(users.join(" ")).toContain("two");
+    expect(s.calls[1]!.messages.map((m) => m.role)).toEqual(["user"]);
   });
 
   test("the loop stops after maxTurns model calls with an error", async () => {

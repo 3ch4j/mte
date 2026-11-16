@@ -85,11 +85,14 @@ describe("L1 contract basics", () => {
 
   test("clip leaves short output alone and cuts long output with a marker", () => {
     expect(clip("short")).toBe("short");
-    const long = "x".repeat(40_000);
+    // head + tail: the end of an output (exit code, the error, where it hung) matters as much as the start
+    const long = "H".repeat(20_000) + "m".repeat(20_000) + "T".repeat(10_000);
     const c = clip(long);
     expect(c.length).toBeLessThan(30_200);
-    expect(c.startsWith("x".repeat(30_000))).toBe(true);
+    expect(c.startsWith("H".repeat(15_000))).toBe(true);
+    expect(c.endsWith("T".repeat(5_000))).toBe(true);
     expect(c).toMatch(/clipped/i);
+    expect(c.indexOf("clipped")).toBeGreaterThan(15_000); // the marker sits between head and tail
   });
 });
 
@@ -415,9 +418,12 @@ describe("L4 real-world edges", () => {
   });
 
   test("clip never splits a surrogate pair (no lone half-emoji for routers to choke on)", () => {
-    const c = clip("x".repeat(29_999) + "🙂".repeat(10));
-    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(c)).toBe(false);
-    expect(c).toMatch(/clipped/i);
+    // emojis everywhere, so whatever the head/tail split points are, each one lands inside a pair
+    for (const pad of [0, 1, 2, 3]) {
+      const c = clip("x".repeat(pad) + "🙂".repeat(25_000));
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(c)).toBe(false); // no high half without its low half, and no orphan low half
+      expect(c).toMatch(/clipped/i);
+    }
   });
 
   test("search path is literal: glob characters in a file name only match that file", async () => {

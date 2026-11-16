@@ -36,5 +36,9 @@ jobs:
       - name: "Every test belongs to a level"
         if: ${{ !cancelled() }}
         shell: bash
-        # bun exits non-zero when the filter matches nothing; that is the passing case here
-        run: "! bun test -t '^(?!L[1-4] )'"
+        # Pass ONLY on bun's "matched 0 tests" message. Inverting the exit code was wrong: a failing
+        # unleveled test also exits non-zero, which the inversion turned into a green step.
+        run: |
+          out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q "matched 0 tests"
