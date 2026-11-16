@@ -225,4 +225,4 @@ Ink/OpenTUI chỉ cân nhắc khi cần spinner động hoặc thanh trạng th�
 
 - Router fallback sang model không hỗ trợ tool calling, hoặc trả `tool_calls` sai định dạng.
 - Router không trả `usage` khi stream → đếm token chỉ là ước lượng, compact có thể chạy muộn.
-- Kill cây tiến trình của `shell` đã kiểm chứng trên Windows (`taskkill /T`) và Linux (process group). Descendant thoát khỏi cây (`start /b`, `setsid`) vẫn chạy tiếp và giữ pipe: sau khi dừng (timeout/abort) `run()` chỉ đợi thêm ~1s rồi trả phần output đã có. Cách nâng cấp: job object / cgroup.
+- Kill cây tiến trình của `shell` đã kiểm chứng trên Windows (`taskkill /T`) và Linux (process group). Descendant thoát khỏi cây (`start /b`, `server &`, `setsid`) vẫn chạy tiếp và có thể giữ pipe: sau khi lệnh thoát hoặc bị dừng (timeout/abort), `run()` chỉ đợi thêm ~1s rồi trả output đã có (thành công nếu lệnh tự thoát, lỗi `timed out` nếu bị timeout). Cách nâng cấp: job object / cgroup.

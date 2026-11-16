@@ -33,23 +33,26 @@ export const shell: Tool = {
     // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
     const secs = typeof args.timeout === "number" && args.timeout > 0 ? Math.min(args.timeout, MAX_SECS) : 120;
     signal.throwIfAborted(); // a pre-aborted signal must never start the command
-    // shortcut: a descendant that escapes the tree (`start /b`, setsid) keeps running; a stop only waits GRACE_MS for the pipes, then returns what it has. Upgrade by tracking such children (job object / cgroup).
+    // shortcut: a descendant that escapes the tree (`start /b`, `server &`, setsid) keeps running and may hold the pipes; run() then waits GRACE_MS and returns what it has (a success if the command itself exited). Upgrade by tracking such children (job object / cgroup).
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     // `--` so a command starting with "-" is a command, not a bun flag.
     const posix = process.platform !== "win32";
     const proc = Bun.spawn([process.execPath, "exec", "--", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
     let killed: Promise<unknown> = Promise.resolve();
     const kill = () => {
+      if (proc.exitCode !== null) return; // its PID may belong to someone else by now, and the tree is orphaned anyway
       try {
         if (posix) process.kill(-proc.pid, "SIGKILL");
-        // once the main process has exited its PID may belong to someone else, and the tree is orphaned anyway
-        else if (proc.exitCode === null) killed = Bun.spawn(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" }).exited;
-      } catch {}
+        else killed = Bun.spawn(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" }).exited.then((c) => { if (c && proc.exitCode === null) proc.kill(); });
+      } catch {
+        proc.kill("SIGKILL"); // group kill or taskkill unavailable: at least take down the main process
+      }
     };
     let why = "";
     let stopped!: () => void;
     const stopP = new Promise<void>((r) => (stopped = r));
     const stop = (reason: string) => {
+      if (proc.exitCode !== null) return; // already finished: a late timer or abort must not turn a success into a failure
       why ||= reason;
       kill();
       stopped();
@@ -61,18 +64,24 @@ export const shell: Tool = {
     const err = collect(proc.stderr);
     try {
       // Drain both pipes while waiting, or 64 KB of output on one of them deadlocks the child.
-      const code = await Promise.race([
-        Promise.all([out.done, err.done, proc.exited]).then(([, , c]) => c),
-        stopP.then(() => Bun.sleep(GRACE_MS)).then(() => null), // escaped descendants may hold the pipes open forever
-      ]);
-      await killed;
-      if (code === null) await Promise.all([out.cancel(), err.cancel()]);
+      // An escaped descendant can hold them open forever, so after an exit or a stop wait only GRACE_MS more.
+      await Promise.race([
+        Promise.all([out.done, err.done, proc.exited]),
+        proc.exited.then(() => Bun.sleep(GRACE_MS)),
+        stopP.then(() => Bun.sleep(GRACE_MS)),
+      ]).catch((e) => {
+        kill(); // never leave the child running if reading failed
+        throw e;
+      });
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      await Promise.race([killed, Bun.sleep(GRACE_MS)]);
+      await Promise.all([out.cancel(), err.cancel()]); // no-op on a closed pipe; frees one an escaped descendant holds
       // Keep what was printed before the kill: it shows the model where the command hung.
-      if (why) throw new Error(`command ${why}: ${command}\n${out.text}${err.text}`);
-      return out.text + err.text + (code ? `\nexit code: ${code}` : "");
-    } catch (e) {
-      kill(); // never leave the child running if reading failed
-      throw e;
+      if (why) throw new Error(`command ${why}: ${command}
+${out.text}${err.text}`);
+      return out.text + err.text + (proc.exitCode ? `
+exit code: ${proc.exitCode}` : "");
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
