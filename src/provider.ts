@@ -47,7 +47,7 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
       stream: true,
       stream_options: { include_usage: true },
     };
-    const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -57,10 +57,21 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
 
     let content = "";
     const calls: ToolCall[] = []; // indexed by delta index; may be sparse
+    let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
+    let sawData = false;
+    let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
     for await (const line of lines(res.body!)) {
-      if (!line.startsWith("data:")) continue; // blank lines and `:` comments
+      if (!line.startsWith("data:")) {
+        if (!sawData && raw.length < 200) raw += line + "\n"; // blank lines and `:` comments are skipped
+        continue;
+      }
       const data = line.slice(5).trim();
-      if (data === "[DONE]") break;
+      if (!data) continue;
+      sawData = true;
+      if (data === "[DONE]") {
+        ended = true;
+        break;
+      }
 
       let chunk: any;
       try {
@@ -68,9 +79,11 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
       } catch {
         throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
       }
-      if (chunk.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
+      if (chunk?.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
 
-      const delta = chunk.choices?.[0]?.delta; // usage-only chunks have no choices
+      const choice = chunk?.choices?.[0]; // usage-only chunks have no choices
+      if (choice?.finish_reason) ended = true;
+      const delta = choice?.delta;
       if (!delta) continue;
       if (delta.content) {
         content += delta.content;
@@ -85,7 +98,17 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
       }
     }
 
+    if (!ended) {
+      throw new Error(
+        sawData
+          ? "Stream ended before [DONE] or a finish_reason (cut off)"
+          : `Response is not an SSE stream: ${clip(raw.trim(), 200)}`,
+      );
+    }
+
     const tool_calls = calls.filter(Boolean);
+    // an empty tool_call_id makes the next request get rejected
+    tool_calls.forEach((c, i) => (c.id ||= `call_${i}`));
     yield {
       type: "done",
       message: {
