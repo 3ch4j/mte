@@ -460,6 +460,16 @@ describe("L4 real-world edges", () => {
     }
   });
 
+  test("a stray newline right at the start of a cut window does not shrink that end to a few chars", () => {
+    // a line cut is only worth it if it keeps most of its window; otherwise cut on characters and use the budget
+    const early = clip("a\n" + "y".repeat(50_000) + "\nEND");
+    expect(early.length).toBeGreaterThan(27_000);
+    expect(early.startsWith("a\n" + "y".repeat(10_000))).toBe(true); // the head was not cut back to "a"
+    const late = clip("START" + "y".repeat(50_000) + "\nx\n");
+    expect(late.length).toBeGreaterThan(27_000);
+    expect(late.endsWith("y".repeat(5_000) + "\nx\n")).toBe(true); // the tail was not cut down to "x"
+  });
+
   test("clip still keeps the end when the tail has no newline to cut at", () => {
     const c = clip("first\n" + "y".repeat(40_000) + "exit code: 3");
     expect(c.length).toBeLessThanOrEqual(30_000);

@@ -498,6 +498,45 @@ describe("L3 errors and recovery", () => {
     expect(s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content))[1]).toMatch(/new message/i);
   });
 
+  test("merging into a user turn never changes a message array the provider already received", async () => {
+    let first: Message[] | undefined;
+    let release!: () => void;
+    const emptyLater: Turn = async function* (messages) {
+      first = messages; // the raw array, as a real provider (or a UI) might keep it
+      await new Promise<void>((r) => (release = r));
+      yield { type: "done", message: { role: "assistant", content: "" }, finishReason: "stop" };
+    };
+    const s = setup([emptyLater, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!release);
+    s.agent.steer("and X");
+    release();
+    await p;
+    expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "go\n\nand X" });
+    expect(first!.find((m) => m.role === "user")).toEqual({ role: "user", content: "go" }); // untouched
+  });
+
+  test("in one run, an answered steer keeps its skips while a later retracted steer's skips say cancelled", async () => {
+    const s = setup([use([call("slow"), call("echo", { n: 1 })]), use([call("slow"), call("echo", { n: 2 })]), hang("thin"), say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    const g1 = s.gates.slow!;
+    s.agent.steer("s1"); // answered: the model replies to it with the second tool round
+    g1();
+    await waitFor(() => !!s.gates.slow && s.gates.slow !== g1);
+    s.agent.steer("s2"); // never answered: Ctrl+C during the next model call
+    s.gates.slow!();
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    const tools = s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+    expect(tools).toHaveLength(4);
+    expect(tools[1]).toMatch(/new message/i); // s1 is still in history, so its skip may cite it
+    expect(tools[3]).toMatch(/cancel/i); // s2 was retracted
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("s1"))).toBe(true);
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("s2"))).toBe(false);
+  });
+
   test("a follow-up that started a new model call but failed is retracted, the answered part stays", async () => {
     const failing: Turn = async function* () { throw new Error("HTTP 500"); };
     const s = setup([use([call("slow")]), say("first done"), failing, say("ok")]);
