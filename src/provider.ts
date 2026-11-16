@@ -62,7 +62,7 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
     for await (const line of lines(res.body!)) {
       if (!line.startsWith("data:")) {
-        if (!sawData && raw.length < 200) raw += line + "\n"; // blank lines and `:` comments are skipped
+        if (!sawData && !line.startsWith(":") && raw.length < 200) raw += line + "\n"; // `:` comments are keep-alives
         continue;
       }
       const data = line.slice(5).trim();
@@ -99,18 +99,13 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     }
 
     if (!ended) {
-      const body = raw.replace(/^:.*$/gm, "").trim(); // drop SSE comments (keep-alives)
-      throw new Error(
-        sawData
-          ? "Stream ended before [DONE] or a finish_reason (cut off)"
-          : body
-            ? `Response is not an SSE stream: ${clip(body, 200)}`
-            : "Stream closed with no data",
-      );
+      if (sawData) throw new Error("Stream ended before [DONE] or a finish_reason (cut off)");
+      const text = raw.trim();
+      throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
     }
 
     const tool_calls = calls.filter(Boolean);
-    // an empty tool_call_id makes the next request get rejected; unique so ids never repeat across turns
+    // an empty tool_call_id makes the next request get rejected; only empty ids are replaced, with unique ones
     for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID()}`;
     yield {
       type: "done",
