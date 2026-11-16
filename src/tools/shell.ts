@@ -1,15 +1,26 @@
-import { str, type Tool } from "./guard.ts";
+import { clip, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
+const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
-function collect(stream: ReadableStream<Uint8Array>) {
+// `budget` is shared by both pipes; `over` fires once when the command has written more than we want to keep.
+function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, over: () => void) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let text = "";
+  let hit = false;
   const done = (async () => {
-    for (let r = await reader.read(); !r.done; r = await reader.read()) text += decoder.decode(r.value, { stream: true });
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      const s = decoder.decode(r.value, { stream: true });
+      text += s;
+      budget.chars += s.length;
+      if (!hit && budget.chars > MAX_OUT) {
+        hit = true;
+        over();
+      }
+    }
     text += decoder.decode();
   })();
   return { done, get text() { return text; }, cancel: () => reader.cancel().catch(() => {}) };
@@ -60,8 +71,9 @@ export const shell: Tool = {
     const timer = setTimeout(() => stop(`timed out after ${secs}s`), secs * 1000);
     const onAbort = () => stop("aborted");
     signal.addEventListener("abort", onAbort, { once: true });
-    const out = collect(proc.stdout);
-    const err = collect(proc.stderr);
+    const budget = { chars: 0 };
+    const out = collect(proc.stdout, budget, () => stop(`output limit reached (${MAX_OUT} chars)`));
+    const err = collect(proc.stderr, budget, () => stop(`output limit reached (${MAX_OUT} chars)`));
     try {
       // Drain both pipes while waiting, or 64 KB of output on one of them deadlocks the child.
       // An escaped descendant can hold them open forever, so after an exit or a stop wait only GRACE_MS more.
@@ -79,8 +91,8 @@ export const shell: Tool = {
       await Promise.all([out.cancel(), err.cancel()]); // no-op on a closed pipe; frees one an escaped descendant holds
       // Keep what was printed before the kill: it shows the model where the command hung.
       if (why) throw new Error(`command ${why}: ${command}
-${out.text}${err.text}`);
-      return out.text + err.text + (proc.exitCode ? `
+${clip(out.text + err.text, MAX_OUT)}`);
+      return clip(out.text + err.text, MAX_OUT) + (proc.exitCode ? `
 exit code: ${proc.exitCode}` : "");
     } finally {
       clearTimeout(timer);

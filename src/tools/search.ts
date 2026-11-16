@@ -2,6 +2,8 @@ import { realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { resolveIn, str, type Tool } from "./guard.ts";
 
+const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
+
 // Real path (so the pathspec carries the filesystem's own case); a missing path is left as given.
 const real = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
 
@@ -54,6 +56,16 @@ export const search: Tool = {
     }
     // Say that hits were dropped (never which paths), so a link-only result is not read as "nothing there".
     const note = skipped ? `(${skipped} hits skipped: reached through a link)` : "";
-    return hits.length ? [...hits, note].filter(Boolean).join("\n") : note || "No matches";
+    // A broad pattern can match a whole tree; stop adding hits at the cap, on a whole line.
+    let size = 0;
+    let kept = 0;
+    for (; kept < hits.length; kept++) {
+      const hit = hits[kept]!;
+      if (size + hit.length + 1 > MAX_OUT) break;
+      size += hit.length + 1;
+    }
+    const lines = [...hits.slice(0, kept), note];
+    if (kept < hits.length) lines.push(`… [truncated: showing ${kept} of ${hits.length} hits; narrow the path or pattern]`);
+    return lines.filter(Boolean).join("\n") || "No matches";
   },
 };

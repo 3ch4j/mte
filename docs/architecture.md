@@ -121,17 +121,17 @@ type Tool = {
 - `JSON.parse(arguments)` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa.
 - Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
-- Output cắt còn tối đa 30KB (`clip()`).
+- Output cắt còn tối đa 30KB (`clip()`); riêng `shell` và `search` giữ tối đa ~1.000.000 ký tự, `read` cắt theo 30000 ký tự và ranh giới dòng.
 - **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
 
 ### 4 tools
 
 | Tool | Cách làm | Ghi chú |
 |---|---|---|
-| `read` | `Bun.file(path).text()` | Chặn đường dẫn ngoài `cwd` |
+| `read` | `Bun.file(path).text()` + cắt theo dòng | Chặn đường dẫn ngoài `cwd`; `offset` (dòng đầu, 1-based, mặc định 1) và `limit` (số dòng, mặc định 2000), cả hai phải là số nguyên dương; file nhỏ (≤ 2000 dòng và ≤ 30000 ký tự) trả nguyên văn, không thêm gì; nếu không thì trả đúng các dòng đã chọn (giữ CRLF), cắt ở ranh giới dòng sao cho ≤ 30000 ký tự, rồi thêm dòng `[showing lines A-B of N. Use offset=B+1 to read more.]` khi còn dòng sau B; một dòng dài hơn 30000 ký tự thì trả 30000 ký tự đầu kèm ghi chú "truncated" (không phải lỗi); `offset` vượt quá cuối file là lỗi, thông báo nêu số dòng của file |
 | `write` | `Bun.write(path, content)` | `dangerous`; chặn ngoài `cwd`; UI hiện diff |
-| `shell` | `Bun.spawn([process.execPath, "exec", "--", command])` | `dangerous`; Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal`; kill cả cây tiến trình (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); lệnh bắt đầu bằng `-` vẫn là lệnh (`bun exec -- <command>`) |
-| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Chạy cả ngoài repo, vẫn tôn trọng `.gitignore`; `-z` để tên file không bị quote; git đi xuyên link/junction, nên chỉ giữ kết quả có realpath trùng đường dẫn thường (không đi qua link: loại cả đường ra ngoài `cwd` lẫn bản trùng); pathspec lấy từ realpath nên đúng chữ hoa/thường |
+| `shell` | `Bun.spawn([process.execPath, "exec", "--", command])` | `dangerous`; Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal`; kill cả cây tiến trình (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); lệnh bắt đầu bằng `-` vẫn là lệnh (`bun exec -- <command>`); gom output tối đa ~1.000.000 ký tự, vượt thì dừng lệnh (kill như timeout) và báo `output limit reached` kèm phần đầu output |
+| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Chạy cả ngoài repo, vẫn tôn trọng `.gitignore`; `-z` để tên file không bị quote; git đi xuyên link/junction, nên chỉ giữ kết quả có realpath trùng đường dẫn thường (không đi qua link: loại cả đường ra ngoài `cwd` lẫn bản trùng); pathspec lấy từ realpath nên đúng chữ hoa/thường; text trả về tối đa ~1.000.000 ký tự, cắt ở ranh giới dòng hit kèm ghi chú `truncated` |
 
 `resolveIn(cwd, p)`: `path.resolve`, kiểm tra từng segment qua `path.relative` (không phải `..`, không tuyệt đối), rồi kiểm tra lại realpath của tổ tiên gần nhất còn tồn tại (đích của `write` có thể chưa có) nằm trong realpath của `cwd`. Symlink/junction trỏ ra ngoài và symlink treo bị từ chối.
 
