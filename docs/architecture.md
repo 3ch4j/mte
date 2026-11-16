@@ -33,7 +33,7 @@ Chỉ hỗ trợ **OpenAI `POST {OPENAI_BASE_URL}/chat/completions`** với `str
 
 ```ts
 type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
-  => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage }>;
+  => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
 ```
 
 **Hỗ trợ**
@@ -45,6 +45,8 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - `delta.tool_calls` đến theo mảnh, gom theo `index`: `arguments` **nối thêm**, `name` **gán đè** (một số router gửi lặp tên)
 - Chunk có `{ error }` → ném lỗi
 - `AbortSignal` để Ctrl+C dừng được
+- `finishReason` của sự kiện `done` là `finish_reason` cuối cùng khác rỗng (`null` nếu router chỉ gửi `[DONE]`)
+- `idleTimeoutMs` (mặc định 120s): không có byte nào trong chừng đó thời gian thì ném lỗi `idle`; nhưng nếu đã có `finish_reason` thì coi như kết thúc bình thường (một số router không gửi `[DONE]` và không đóng kết nối)
 
 **Không hỗ trợ (để sau)**: Responses API, API riêng Anthropic/Gemini, chế độ không stream, retry/backoff, hiển thị `reasoning_content`, input ảnh.
 
