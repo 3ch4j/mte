@@ -365,6 +365,42 @@ describe("L4 real-world edges", () => {
     expect(d.finishReason).toBeNull(); // only empty ones: null
   });
 
+  test("a stall in the middle of an SSE line is reported as idle, not as bad JSON", async () => {
+    const url = serveRaw(['data: {"choices":[{"index":0,"delta":{"content":"Hel'], { close: false });
+    const r = await finish(url, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/idle|stall|timed out/i);
+    expect(r).not.toMatch(/bad json/i);
+  });
+
+  test("a stall mid-line AFTER the finish_reason still returns the finished answer", async () => {
+    const url = serveRaw([chunk({ content: "complete answer" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }), 'data: {"usage":{"prompt_to'], { close: false });
+    const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3000))]).catch((e: Error) => "rejected: " + e.message);
+    expect(d).not.toBe("hung");
+    expect((d as any).message?.content).toBe("complete answer");
+  });
+
+  test("an HTTP error whose body never finishes still fails within the idle timeout", async () => {
+    server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"error":"partial')); } }), { status: 500 }),
+    });
+    const t0 = Date.now();
+    const r = await Promise.race([
+      finish(`http://localhost:${server.port}/v1`, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message),
+      new Promise((r) => setTimeout(() => r("hung"), 3000)),
+    ]);
+    expect(r).toMatch(/^rejected: .*(500|idle|stall|timed out)/i);
+    expect(Date.now() - t0).toBeLessThan(2_500);
+  });
+
+  test("a 2xx response with no body at all is a clear provider error, not an engine TypeError", async () => {
+    server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 204 }) });
+    const r = await finish(`http://localhost:${server.port}/v1`).then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/^rejected: /);
+    expect(r).toMatch(/no data|empty|no body/i);
+    expect(r).not.toMatch(/null is not an object|cannot read|getReader/i);
+  });
+
   test("a router that stalls before sending any response headers also hits the idle timeout", async () => {
     server = Bun.serve({ port: 0, async fetch() { await new Promise((r) => setTimeout(r, 3_000)); return new Response(DONE, { headers: { "content-type": "text/event-stream" } }); } });
     const t0 = Date.now();

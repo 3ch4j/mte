@@ -309,6 +309,17 @@ describe("L3 errors and recovery", () => {
     expect(s.asked).toEqual(["danger", "danger2"]);
   });
 
+  test("approve() throwing (UI closed, stdin EOF) becomes an error result; the history stays valid", async () => {
+    const s = setup([use([call("danger"), call("echo")]), say("ok")], { approve: async () => { throw new Error("stdin closed"); } });
+    await s.agent.prompt("go");
+    expect(s.ran.map((r) => r.name)).toEqual(["echo"]);
+    const [first, second] = toolMsgs(s.agent.messages);
+    expect(first!.content).toContain("stdin closed");
+    expect(second!.content).toMatch(/^echo:/);
+    expect(s.calls).toHaveLength(2);
+    expectValidHistory(s.agent.messages);
+  });
+
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
     const failing: Turn = async function* () { yield { type: "text", delta: "par" }; throw new Error("HTTP 500: router down"); };
     const s = setup([failing, say("recovered")]);
@@ -520,6 +531,26 @@ describe("L4 real-world edges", () => {
     expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/length|cut off|truncat/i); // length is always reported
     expect(s.calls).toHaveLength(2); // the model gets the error result and can retry
     expectValidHistory(s.agent.messages);
+  });
+
+  test("a steer or follow-up queued while the model returns an EMPTY reply is not lost", async () => {
+    for (const via of ["steer", "followUp"] as const) {
+      let release!: () => void;
+      const emptyLater: Turn = async function* () {
+        await new Promise<void>((r) => (release = r));
+        yield { type: "done", message: { role: "assistant", content: "" }, finishReason: "stop" };
+      };
+      const s = setup([emptyLater, say("handled it")]);
+      const p = s.agent.prompt("go");
+      await waitFor(() => !!release);
+      s.agent[via]("please do X");
+      release();
+      await p;
+      expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i); // still reported
+      expect(s.calls).toHaveLength(2);
+      expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "please do X" });
+      expectValidHistory(s.agent.messages);
+    }
   });
 
   test("steer() and followUp() while idle change nothing", async () => {
