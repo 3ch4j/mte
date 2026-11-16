@@ -36,5 +36,12 @@ jobs:
       - name: "Every test belongs to a level"
         if: ${{ !cancelled() }}
         shell: bash
-        # bun exits non-zero when the filter matches nothing; that is the passing case here
-        run: "! bun test -t '^(?!L[1-4] )'"
+        # Pass ONLY on bun's "matched 0 tests" message. Inverting the exit code was wrong: a failing
+        # unleveled test also exits non-zero, which the inversion turned into a green step.
+        run: |
+          out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
+          echo "$out"
+          # bun's exact message for this filter, and no "Ran N tests" summary (a test that printed the phrase still ran);
+          # here-strings, so no SIGPIPE under pipefail
+          grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
+          if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi  # explicit: set -e ignores a negated '!' command

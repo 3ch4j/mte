@@ -86,6 +86,8 @@ createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, a
 - `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
 - `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
 - `steer()` và `followUp()` khi đang rảnh: không làm gì.
+- **Rollback**: khi một lượt chạy kết thúc (xong, lỗi hay abort), mọi text của người dùng mà model chưa trả lời đều bị rút lại: prompt bị huỷ (Ctrl+C), steering hoặc follow-up mà lần gọi model của nó lỗi. Nhờ đó không lượt chạy nào kết thúc bằng một user turn, retry sau lỗi không bị gửi hai lần, và các reply cùng vòng tool đã có vẫn được giữ. Các sự kiện `user` đã được phát rồi nên UI vẫn hiện thứ vừa bị rút lại và người dùng gõ lại được. Khi một steering bị rút lại, các tool result của vòng đó đã ghi `skipped: user sent a new message` được viết lại thành `skipped: the run was cancelled` (không để result nào trích dẫn một tin nhắn không còn); steering đã được trả lời thì giữ nguyên. Khớp với "không lưu gì dở dang".
+- **Quy tắc ghép user turn** (một chỗ duy nhất: `addUser`, dùng cho `prompt`, steering và follow-up): nếu message cuối của lịch sử là một user turn chưa được trả lời (reply rỗng giữa lượt chạy, hoặc nhiều steering đang chờ), text mới được **nối** vào đó bằng `"\n\n"` (thay object cuối bằng object mới, không sửa tại chỗ) thay vì thêm user turn thứ hai liền kề, vì chat template chặt (Mistral/Gemma trên vLLM, llama.cpp) từ chối hai user turn liên tiếp. Sự kiện `user` vẫn được phát cho từng text.
 - `onEvent` ném lỗi (lỗi UI) không bao giờ làm hỏng loop: mọi sự kiện đi qua một `emit` nuốt exception, nên `prompt()` không reject kể cả khi `onEvent` ném ở `end` hay `error`.
 - Khi `abort()`, tool chạy dở được chờ tối đa ~1s để tự dọn dẹp (ví dụ kill cây tiến trình) trước khi lượt chạy kết thúc, để lượt sau không chồng lên phần dọn dẹp; tool kẹt hẳn thì bị bỏ lại chạy ngầm.
 - Text chỉ gồm khoảng trắng coi như rỗng: reply không có tool_call thì lỗi `empty` và không lưu; có tool_call thì lưu với `content: null`.
@@ -114,7 +116,7 @@ type AgentEvent =
 | Ý nghĩa | "Dừng, làm khác đi" | "Xong việc này rồi làm tiếp việc kia" |
 | Chèn khi nào | Ngay sau tool đang chạy | Khi agent sắp dừng |
 | Tool còn lại trong lượt | Bỏ qua, trả `skipped: user sent a new message` | Chạy hết |
-| Nhiều tin đang chờ | Chèn tất cả một lần | Lần lượt từng tin |
+| Nhiều tin đang chờ | Chèn tất cả một lần (gộp thành một user turn, xem quy tắc ghép user turn bên trên) | Lần lượt từng tin |
 
 Trong UI: gõ khi agent đang chạy mặc định là **steering**; follow-up dùng tiền tố `>>` hoặc Alt+Enter.
 
@@ -143,7 +145,8 @@ type Tool = {
 - `tool_end.error` là `true` với mọi thứ không chạy bình thường (bị từ chối, bỏ qua, abort, arguments sai, tool không tồn tại, tool ném lỗi) và `false` chỉ khi có result bình thường. `tool_start` chỉ phát khi tool thật sự bắt đầu chạy.
 - Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
-- Output cắt còn tối đa 30KB (`clip()`); riêng `shell` và `search` giữ tối đa ~1.000.000 ký tự, `read` cắt theo 30000 ký tự và ranh giới dòng — tính cả dòng trailer, vì `clip()` cắt phần dư và lời nhắc "Use offset=" sẽ mất. `MAX_RESULT` (guard.ts) là hằng số dùng chung cho `clip()` và `read`, để hai hạn mức không lệch nhau; mọi chỗ cắt đều qua `cutAt()`, nên không bao giờ để lại nửa emoji. `search` đọc output theo từng chunk (stream) và dừng git khi chạm hạn mức.
+- Output của tool được cắt còn tối đa `MAX_RESULT` = 30000 ký tự (hằng số dùng chung của `clip()` và `read`, guard.ts). `clip()` giữ **đầu (~2/3) và đuôi (~1/3)**, marker `clipped` nằm giữa: phần cuối chứa exit code, lỗi, chỗ bị treo. Kết quả **tối đa `max`, tính cả marker**. Hai chỗ cắt ưu tiên ranh giới dòng (không để một mảnh dòng sau marker trông như dòng thật, ví dụ một hit của `search` mất đường dẫn); không có newline dùng được thì cắt theo ký tự, vẫn giữ nguyên phần cuối. Không bao giờ cắt giữa một cặp surrogate: mọi chỗ cắt qua `cutAt()` (và tail kiểm tra nửa sau của cặp), nên không để lại nửa emoji cho router.
+- Riêng `shell` và `search` giữ tối đa ~1.000.000 ký tự trước khi `clip()` xử lý, và `search` đọc output theo từng chunk (stream), dừng git khi chạm hạn mức. `read` cắt theo `MAX_RESULT` và ranh giới dòng, tính cả dòng trailer "Use offset=": `read` phải tự cắt trước vì `clip()` sẽ bỏ phần giữa của khoảng đã đọc, nên lời nhắc ở cuối cần nằm gọn trong hạn mức để không bị cắt.
 - **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
 - `read` đọc cả file vào bộ nhớ (`Bun.file().text()`) trước khi cắt: hạn mức chấp nhận được, vì file cực lớn là hiếm.
 

@@ -85,11 +85,14 @@ describe("L1 contract basics", () => {
 
   test("clip leaves short output alone and cuts long output with a marker", () => {
     expect(clip("short")).toBe("short");
-    const long = "x".repeat(40_000);
+    // head + tail: the end of an output (exit code, the error, where it hung) matters as much as the start
+    const long = "H".repeat(20_000) + "m".repeat(20_000) + "T".repeat(10_000);
     const c = clip(long);
-    expect(c.length).toBeLessThan(30_200);
-    expect(c.startsWith("x".repeat(30_000))).toBe(true);
+    expect(c.length).toBeLessThanOrEqual(30_000); // the marker counts toward the limit
+    expect(c.startsWith("H".repeat(15_000))).toBe(true);
+    expect(c.endsWith("T".repeat(5_000))).toBe(true);
     expect(c).toMatch(/clipped/i);
+    expect(c.indexOf("clipped")).toBeGreaterThan(15_000); // the marker sits between head and tail
   });
 });
 
@@ -415,9 +418,77 @@ describe("L4 real-world edges", () => {
   });
 
   test("clip never splits a surrogate pair (no lone half-emoji for routers to choke on)", () => {
-    const c = clip("x".repeat(29_999) + "🙂".repeat(10));
-    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(c)).toBe(false);
-    expect(c).toMatch(/clipped/i);
+    // emojis everywhere, so whatever the head/tail split points are, each one lands inside a pair
+    // pad moves the head cut, the trailing "y" moves the tail cut: together every cut lands on both halves of a pair
+    for (const pad of [0, 1, 2, 3]) for (const end of ["", "y"]) {
+      const c = clip("x".repeat(pad) + "🙂".repeat(25_000) + end);
+      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(c)).toBe(false); // no high half without its low half, and no orphan low half
+      expect(c).toMatch(/clipped/i);
+      expect(c.endsWith("🙂" + end)).toBe(true);
+    }
+  });
+
+  test("clip cuts on line boundaries, so no fragment after the marker passes for a real line", () => {
+    const lines = Array.from({ length: 3_000 }, (_, i) => `src/file${i}.ts:${i}:const match = ${i};`);
+    const c = clip(lines.join("\n"));
+    expect(c.length).toBeLessThanOrEqual(30_000);
+    const out = c.split("\n");
+    const marker = out.findIndex((l) => /clipped/i.test(l));
+    expect(marker).toBeGreaterThan(0);
+    const known = new Set(lines);
+    for (const [i, l] of out.entries()) if (i !== marker) expect(known.has(l)).toBe(true); // whole lines only
+    expect(out[0]).toBe(lines[0]!);
+    expect(out.at(-1)).toBe(lines.at(-1)!);
+  });
+
+  test("clip's tail never drops a whole line it had room for (e.g. the error line right before the end)", () => {
+    // sweep the tail length so the tail window starts at every position around the error line, including exactly at it
+    const tails: { s: string; t: string }[] = [];
+    for (let L = 9_500; L <= 10_500; L++) {
+      const s = "p".repeat(25_000) + "\nFATAL: build failed\n" + "x".repeat(L);
+      const c = clip(s);
+      const m = c.search(/\[clipped/);
+      tails.push({ s, t: c.slice(c.indexOf("\n", m) + 1) });
+    }
+    const budget = Math.max(...tails.map((x) => x.t.length)); // the longest tail clip ever kept
+    for (const { s, t } of tails) {
+      const pos = s.length - t.length;
+      expect(s.endsWith(t)).toBe(true);
+      if (s[pos - 1] !== "\n") continue; // a char cut (no usable newline): nothing to compare
+      const prev = pos - (s.lastIndexOf("\n", pos - 2) + 1); // the whole line just before the kept tail
+      expect(t.length + prev).toBeGreaterThan(budget); // it was dropped only because it did not fit
+    }
+  });
+
+  test("a stray newline right at the start of a cut window does not shrink that end to a few chars", () => {
+    // a line cut is only worth it if it keeps most of its window; otherwise cut on characters and use the budget
+    const early = clip("a\n" + "y".repeat(50_000) + "\nEND");
+    expect(early.length).toBeGreaterThan(27_000);
+    expect(early.startsWith("a\n" + "y".repeat(10_000))).toBe(true); // the head was not cut back to "a"
+    const late = clip("START" + "y".repeat(50_000) + "\nx\n");
+    expect(late.length).toBeGreaterThan(27_000);
+    expect(late.endsWith("y".repeat(5_000) + "\nx\n")).toBe(true); // the tail was not cut down to "x"
+  });
+
+  test("clip still keeps the end when the tail has no newline to cut at", () => {
+    const c = clip("first\n" + "y".repeat(40_000) + "exit code: 3");
+    expect(c.length).toBeLessThanOrEqual(30_000);
+    expect(c.endsWith("exit code: 3")).toBe(true);
+    expect(c.startsWith("first")).toBe(true);
+  });
+
+  test("clip never returns more than max chars, even just over the limit", () => {
+    for (const n of [30_001, 30_010, 30_050, 40_000, 1_000_000]) {
+      const c = clip("z".repeat(n));
+      expect(c.length).toBeLessThanOrEqual(30_000);
+      expect(c).toMatch(/clipped/i);
+    }
+    expect(clip("ab\n".repeat(1_000), 100).length).toBeLessThanOrEqual(100); // a custom max too
+    for (const max of [1, 10, 40, 41, 64, 79, 80, 81]) {
+      const c = clip("abc\n".repeat(100), max);
+      expect(c.length).toBeLessThanOrEqual(max); // even when the marker itself barely fits, or doesn't
+      expect("abc\n".repeat(100).startsWith(c.slice(0, Math.min(c.length, 1)))).toBe(true);
+    }
   });
 
   test("search path is literal: glob characters in a file name only match that file", async () => {

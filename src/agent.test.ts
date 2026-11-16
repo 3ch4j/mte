@@ -197,6 +197,18 @@ describe("L2 format and history", () => {
     expect(s.agent.messages[1]).toMatchObject({ role: "assistant", content: "Let me check." });
   });
 
+  test("a long tool result keeps its END for the model (exit code, error, where it hung)", async () => {
+    const loud: Tool = { name: "loud", description: "long log then a failure line", parameters: { type: "object", properties: {}, required: [] }, run: async () => "log line\n".repeat(5_000) + "FATAL: build failed\nexit code: 3" };
+    const { provider } = script(use([call("loud")]), say("ok"));
+    const agent = createAgent({ provider, tools: [loud], cwd: "/x", approve: async () => "yes", onEvent: () => {} });
+    await agent.prompt("go");
+    const content = toolMsgs(agent.messages)[0]!.content;
+    expect(content.length).toBeLessThan(30_200);
+    expect(content).toContain("exit code: 3");
+    expect(content).toContain("FATAL: build failed");
+    expect(content.startsWith("log line\n")).toBe(true);
+  });
+
   test("a huge tool result is clipped before it goes into history", async () => {
     const s = setup([use([call("big")]), say("ok")]);
     await s.agent.prompt("go");
@@ -374,7 +386,7 @@ describe("L3 errors and recovery", () => {
     const s = setup([say("\n  \n")]);
     await s.agent.prompt("hi");
     expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i);
-    expect(s.agent.messages).toEqual([{ role: "user", content: "hi" }]);
+    expect(s.agent.messages).toEqual([]); // no reply stored, so the turn is rolled back
   });
 
   test("whitespace-only text alongside tool calls is stored as content null", async () => {
@@ -390,16 +402,176 @@ describe("L3 errors and recovery", () => {
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "partial answer" });
   });
 
+  test("a run that fails before any reply is rolled back: history is exactly what it was before the run", async () => {
+    // retyping after a 503 must not send the text twice; strict templates also reject two user turns in a row
+    const failing: Turn = async function* () { throw new Error("HTTP 503: overloaded"); };
+    const s = setup([say("hello"), failing, failing, say("finally")]);
+    await s.agent.prompt("hi");
+    const before = structuredClone(s.agent.messages);
+    await s.agent.prompt("first question");
+    expect(s.agent.messages).toEqual(before);
+    await s.agent.prompt("second question");
+    expect(s.agent.messages).toEqual(before);
+    await s.agent.prompt("third question");
+    expect(s.calls.at(-1)!.messages).toEqual([...before, { role: "user", content: "third question" }]);
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "finally" });
+    // the UI was still told about every prompt, so it can show what failed and let the user retype it
+    expect(s.events.filter((e) => e.type === "user").map((e: any) => e.text)).toEqual(["hi", "first question", "second question", "third question"]);
+  });
+
+  test("Ctrl+C before any reply retracts the prompt: the model never sees it", async () => {
+    const s = setup([hang("thinking"), say("ok")]);
+    const p = s.agent.prompt("delete the build dir");
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    expect(s.agent.messages).toEqual([]);
+    await s.agent.prompt("no, just list it");
+    expect(s.calls[1]!.messages).toEqual([{ role: "user", content: "no, just list it" }]);
+  });
+
+  test("steers merged into a run that then fails are rolled back with it", async () => {
+    let release!: () => void;
+    const emptyThenFail: Turn = async function* () {
+      await new Promise<void>((r) => (release = r));
+      yield { type: "done", message: { role: "assistant", content: "" }, finishReason: "stop" };
+    };
+    const failing: Turn = async function* () { throw new Error("HTTP 502"); };
+    const s = setup([emptyThenFail, failing, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!release);
+    s.agent.steer("and also X");
+    release();
+    await p;
+    expect(s.agent.messages).toEqual([]);
+    await s.agent.prompt("fresh start");
+    expect(s.calls.at(-1)!.messages).toEqual([{ role: "user", content: "fresh start" }]);
+  });
+
+  test("a steer that landed after a tool round but was never answered is retracted when the run is cancelled", async () => {
+    // the run had a reply (the tool round stays), but Ctrl+C came before the model answered "s1": the user cancelled it
+    const failing: Turn = async function* () { throw new Error("HTTP 503"); };
+    const s = setup([use([call("slow")]), hang("thin"), failing, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.steer("s1");
+    s.gates.slow!();
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    expect(s.agent.messages.at(-1)!.role).toBe("tool"); // the tool round is kept, "s1" is not
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("s1"))).toBe(false);
+    expectValidHistory(s.agent.messages);
+    const before = structuredClone(s.agent.messages);
+    await s.agent.prompt("retry"); // fails with no reply: rolled back
+    expect(s.agent.messages).toEqual(before);
+    await s.agent.prompt("next");
+    expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "next" }); // no cancelled text rides along
+  });
+
+  test("a retracted steer leaves no tool result that cites it: the skipped calls say the run was cancelled", async () => {
+    const s = setup([use([call("slow"), call("echo", { x: 1 })]), hang("thin"), say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.steer("stop, do X");
+    s.gates.slow!();
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    const tools = s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+    expect(tools).toHaveLength(2);
+    expect(tools.some((t) => /new message/i.test(t))).toBe(false); // that message was retracted
+    expect(tools[1]).toMatch(/cancel/i);
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("stop, do X"))).toBe(false);
+    expectValidHistory(s.agent.messages);
+    await s.agent.prompt("next");
+    expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "next" });
+  });
+
+  test("a steer that WAS answered keeps its 'user sent a new message' skips", async () => {
+    const s = setup([use([call("slow"), call("echo", { x: 1 })]), say("ok, doing X")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.steer("stop, do X");
+    s.gates.slow!();
+    await p;
+    expect(s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content))[1]).toMatch(/new message/i);
+  });
+
+  test("merging into a user turn never changes a message array the provider already received", async () => {
+    let first: Message[] | undefined;
+    let release!: () => void;
+    const emptyLater: Turn = async function* (messages) {
+      first = messages; // the raw array, as a real provider (or a UI) might keep it
+      await new Promise<void>((r) => (release = r));
+      yield { type: "done", message: { role: "assistant", content: "" }, finishReason: "stop" };
+    };
+    const s = setup([emptyLater, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!release);
+    s.agent.steer("and X");
+    release();
+    await p;
+    expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "go\n\nand X" });
+    expect(first!.find((m) => m.role === "user")).toEqual({ role: "user", content: "go" }); // untouched
+  });
+
+  test("in one run, an answered steer keeps its skips while a later retracted steer's skips say cancelled", async () => {
+    const s = setup([use([call("slow"), call("echo", { n: 1 })]), use([call("slow"), call("echo", { n: 2 })]), hang("thin"), say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    const g1 = s.gates.slow!;
+    s.agent.steer("s1"); // answered: the model replies to it with the second tool round
+    g1();
+    await waitFor(() => !!s.gates.slow && s.gates.slow !== g1);
+    s.agent.steer("s2"); // never answered: Ctrl+C during the next model call
+    s.gates.slow!();
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    const tools = s.agent.messages.filter((m) => m.role === "tool").map((m) => String(m.content));
+    expect(tools).toHaveLength(4);
+    expect(tools[1]).toMatch(/new message/i); // s1 is still in history, so its skip may cite it
+    expect(tools[3]).toMatch(/cancel/i); // s2 was retracted
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("s1"))).toBe(true);
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("s2"))).toBe(false);
+  });
+
+  test("a follow-up that started a new model call but failed is retracted, the answered part stays", async () => {
+    const failing: Turn = async function* () { throw new Error("HTTP 500"); };
+    const s = setup([use([call("slow")]), say("first done"), failing, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.followUp("then do Y");
+    s.gates.slow!();
+    await p;
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "first done" });
+    await s.agent.prompt("do Y");
+    expect(s.calls.at(-1)!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["go", "do Y"]); // retyped once, not twice
+  });
+
+  test("a run that got a reply before failing keeps it (only a run with NO reply is rolled back)", async () => {
+    const failing: Turn = async function* () { throw new Error("HTTP 500"); };
+    const s = setup([use([call("echo", { text: "a" })]), failing, say("next")]);
+    await s.agent.prompt("do it");
+    expect(s.agent.messages[0]).toEqual({ role: "user", content: "do it" });
+    expect(s.agent.messages.some((m) => m.role === "assistant")).toBe(true);
+    expectValidHistory(s.agent.messages);
+    await s.agent.prompt("go on");
+    const roles = s.calls.at(-1)!.messages.map((m) => m.role);
+    for (let i = 1; i < roles.length; i++) expect(roles[i] === "user" && roles[i - 1] === "user").toBe(false);
+  });
+
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
     const failing: Turn = async function* () { yield { type: "text", delta: "par" }; throw new Error("HTTP 500: router down"); };
     const s = setup([failing, say("recovered")]);
     await s.agent.prompt("one");
     expect(types(s.events)).toEqual(["user", "error", "end"]);
     expect(String((s.events.find((e) => e.type === "error") as any).error)).toContain("router down");
-    expectValidHistory(s.agent.messages);
+    expect(s.agent.messages).toEqual([]); // no reply was stored, so "one" is rolled back
     await s.agent.prompt("two");
-    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "recovered" });
-    expect(s.calls[1]!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["one", "two"]);
+    expect(s.agent.messages).toEqual([{ role: "user", content: "two" }, { role: "assistant", content: "recovered" }]);
+    expect(s.calls[1]!.messages).toEqual([{ role: "user", content: "two" }]);
   });
 
   test("the loop stops after maxTurns model calls with an error", async () => {
@@ -424,7 +596,7 @@ describe("L3 errors and recovery", () => {
     const s = setup([say("")]);
     await s.agent.prompt("hi");
     expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i);
-    expect(s.agent.messages).toEqual([{ role: "user", content: "hi" }]);
+    expect(s.agent.messages).toEqual([]); // no reply stored, so the turn is rolled back
     expect(s.calls).toHaveLength(1);
     expect(s.events.at(-1)).toEqual({ type: "end" });
     expectValidHistory(s.agent.messages);
@@ -469,7 +641,12 @@ describe("L4 real-world edges", () => {
     s.gates.slow!();
     await p;
     expect(s.calls).toHaveLength(2);
-    expect(s.calls[1]!.messages.slice(-2)).toEqual([{ role: "user", content: "first" }, { role: "user", content: "second" }]);
+    // one user turn holding both, in order: two user turns in a row break strict chat templates
+    const last = s.calls[1]!.messages.at(-1)!;
+    expect(last.role).toBe("user");
+    expect(last.content).toBe("first\n\nsecond"); // joined by a blank line, as docs §2 says
+    expect(s.calls[1]!.messages.at(-2)!.role).not.toBe("user");
+    expect(s.events.filter((e) => e.type === "user" && (e as any).via === "steer").map((e: any) => e.text)).toEqual(["first", "second"]); // the UI still sees each one
   });
 
   test("a steer that arrives while the model is streaming text continues the run instead of ending it", async () => {
@@ -514,7 +691,7 @@ describe("L4 real-world edges", () => {
     const settled = await Promise.race([p.then(() => "settled"), sleep(2_000).then(() => "hung")]);
     expect(settled).toBe("settled");
     expect(types(s.events)).toEqual(["user", "end"]); // a user abort is not an error
-    expect(s.agent.messages).toEqual([{ role: "user", content: "one" }]);
+    expect(s.agent.messages).toEqual([]); // nothing partial, and the aborted prompt is retracted
     await s.agent.prompt("two");
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "fresh start" });
     expectValidHistory(s.agent.messages);
@@ -624,7 +801,7 @@ describe("L4 real-world edges", () => {
     const s = setup([racing, say("never")]);
     agentRef = s.agent;
     await s.agent.prompt("go");
-    expect(s.agent.messages).toEqual([{ role: "user", content: "go" }]); // nothing from the aborted turn
+    expect(s.agent.messages).toEqual([]); // nothing from the aborted turn, and the prompt is retracted
     expect(s.ran).toHaveLength(0);
     expect(s.calls).toHaveLength(1);
   });
@@ -696,7 +873,10 @@ describe("L4 real-world edges", () => {
       await p;
       expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i); // still reported
       expect(s.calls).toHaveLength(2);
-      expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "please do X" });
+      // the empty reply was not stored, so "go" is still unanswered: the queued text joins that turn, never a 2nd user turn
+      const sent = s.calls[1]!.messages;
+      expect(sent.map((m) => m.role)).toEqual(["user"]);
+      expect(sent[0]!.content).toBe("go\n\nplease do X");
       expectValidHistory(s.agent.messages);
     }
   });
