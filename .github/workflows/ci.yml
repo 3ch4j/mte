@@ -7,7 +7,12 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest] # tools kill processes and resolve links differently per OS
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10 # a hung shell test must not hold a runner for GitHub's 6h default
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
