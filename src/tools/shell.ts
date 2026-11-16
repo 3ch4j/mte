@@ -1,16 +1,31 @@
-import { str, type Tool } from "./guard.ts";
+import { cutAt, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
+const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
-function collect(stream: ReadableStream<Uint8Array>) {
+// `budget` is shared by both pipes; `over` fires once per pipe when the command has written more than we want to keep.
+// At the cap the reader is cancelled and the pipe left unread: the kill takes a moment, and a flood writes hundreds of MB in it.
+function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, over: () => void) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
   let text = "";
+  let hit = false;
   const done = (async () => {
-    for (let r = await reader.read(); !r.done; r = await reader.read()) text += decoder.decode(r.value, { stream: true });
-    text += decoder.decode();
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      const s = decoder.decode(r.value, { stream: true });
+      const room = Math.max(0, MAX_OUT - budget.chars);
+      text += s.slice(0, cutAt(s, room)); // keep the start, drop the flood, never half an emoji
+      budget.chars += s.length;
+      if (!hit && room < s.length) {
+        hit = true;
+        over();
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+    if (!hit) text += decoder.decode(); // a multi-byte char split across the last chunks
   })();
   return { done, get text() { return text; }, cancel: () => reader.cancel().catch(() => {}) };
 }
@@ -51,17 +66,21 @@ export const shell: Tool = {
     let why = "";
     let stopped!: () => void;
     const stopP = new Promise<void>((r) => (stopped = r));
-    const stop = (reason: string) => {
-      if (proc.exitCode !== null) return; // already finished: a late timer or abort must not turn a success into a failure
-      why ||= reason;
+    const stop = (reason: string, evenIfExited = false) => {
+      if (why) return; // a second stop (the other pipe's cap, a late abort) must not kill again
+      if (proc.exitCode !== null && !evenIfExited) return; // finished: a late timer or abort must not turn a success into a failure
+      why = reason;
+      if (proc.exitCode !== null) return; // a cut output still has to be reported, but there is nothing left to kill
       kill();
       stopped();
     };
     const timer = setTimeout(() => stop(`timed out after ${secs}s`), secs * 1000);
     const onAbort = () => stop("aborted");
     signal.addEventListener("abort", onAbort, { once: true });
-    const out = collect(proc.stdout);
-    const err = collect(proc.stderr);
+    const budget = { chars: 0 };
+    const over = () => stop(`output limit reached (${MAX_OUT} chars)`, true); // the text is cut: never silent
+    const out = collect(proc.stdout, budget, over);
+    const err = collect(proc.stderr, budget, over);
     try {
       // Drain both pipes while waiting, or 64 KB of output on one of them deadlocks the child.
       // An escaped descendant can hold them open forever, so after an exit or a stop wait only GRACE_MS more.
@@ -78,9 +97,10 @@ export const shell: Tool = {
       await Promise.race([killed, Bun.sleep(GRACE_MS)]);
       await Promise.all([out.cancel(), err.cancel()]); // no-op on a closed pipe; frees one an escaped descendant holds
       // Keep what was printed before the kill: it shows the model where the command hung.
+      const text = out.text + err.text; // already capped at MAX_OUT by the shared budget in collect()
       if (why) throw new Error(`command ${why}: ${command}
-${out.text}${err.text}`);
-      return out.text + err.text + (proc.exitCode ? `
+${text}`);
+      return text + (proc.exitCode ? `
 exit code: ${proc.exitCode}` : "");
     } finally {
       clearTimeout(timer);
