@@ -90,12 +90,12 @@ export function createAgent(o: {
     }
     emit({ type: "tool_start", call: c });
     try {
-      const running = Promise.resolve(tool.run(args, { cwd: o.cwd, signal }));
-      const out = await orAbort<unknown, typeof ABORTED>(signal, running, ABORTED);
+      const pending = Promise.resolve(tool.run(args, { cwd: o.cwd, signal }));
+      const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
       if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
       // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.
       let t: Timer | undefined;
-      await Promise.race([running.catch(() => {}), new Promise((r) => (t = setTimeout(r, TEARDOWN_MS)))]);
+      await Promise.race([pending.catch(() => {}), new Promise((r) => (t = setTimeout(r, TEARDOWN_MS)))]);
       clearTimeout(t);
       return ["aborted", true];
     } catch (e) {
@@ -154,7 +154,13 @@ export function createAgent(o: {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
       try {
-        addUser(text, "prompt");
+        // A run that failed or was aborted before any reply leaves its user turn unanswered. Strict chat templates
+        // (Mistral/Gemma on vLLM, llama.cpp) reject two user turns in a row, so the new text joins that turn.
+        const last = messages.at(-1);
+        if (last?.role === "user") {
+          last.content += `\n\n${text}`;
+          emit({ type: "user", text, via: "prompt" });
+        } else addUser(text, "prompt");
         await loop(ctl.signal);
       } catch (e) {
         backfill();

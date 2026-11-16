@@ -43,9 +43,16 @@ export function resolveIn(cwd: string, p: string): string {
   return abs;
 }
 
+// Long output keeps its head (about 2/3) and its tail (1/3): the end holds the exit code, the error, where it hung.
+// Neither cut may land inside a surrogate pair, so no router ever sees a lone half.
 export function clip(s: string, max = 30_000) {
   if (s.length <= max) return s;
-  const c = s.charCodeAt(max - 1);
-  const end = c >= 0xd800 && c <= 0xdbff ? max - 1 : max; // never cut a surrogate pair in half
-  return s.slice(0, end) + `\n… [clipped ${s.length - end} chars]`;
+  const head = Math.floor((max * 2) / 3);
+  let end = head;
+  if (isHigh(s.charCodeAt(end - 1))) end--;
+  let start = s.length - (max - head);
+  if (isLow(s.charCodeAt(start))) start++;
+  return s.slice(0, end) + `\n… [clipped ${start - end} chars] …\n` + s.slice(start);
 }
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;

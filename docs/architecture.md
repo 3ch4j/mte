@@ -86,6 +86,7 @@ createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, a
 - `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
 - `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
 - `steer()` và `followUp()` khi đang rảnh: không làm gì.
+- Lượt chạy lỗi hoặc bị abort trước khi có reply để lại một user turn chưa được trả lời. `prompt()` tiếp theo **nối** text mới vào user turn đó (`"\n\n"`) thay vì thêm user turn thứ hai liền kề, vì chat template chặt (Mistral/Gemma trên vLLM, llama.cpp) từ chối hai user turn liên tiếp. Sự kiện `user` vẫn được phát, và không mất chữ nào người dùng đã gõ.
 - `onEvent` ném lỗi (lỗi UI) không bao giờ làm hỏng loop: mọi sự kiện đi qua một `emit` nuốt exception, nên `prompt()` không reject kể cả khi `onEvent` ném ở `end` hay `error`.
 - Khi `abort()`, tool chạy dở được chờ tối đa ~1s để tự dọn dẹp (ví dụ kill cây tiến trình) trước khi lượt chạy kết thúc, để lượt sau không chồng lên phần dọn dẹp; tool kẹt hẳn thì bị bỏ lại chạy ngầm.
 - Text chỉ gồm khoảng trắng coi như rỗng: reply không có tool_call thì lỗi `empty` và không lưu; có tool_call thì lưu với `content: null`.
@@ -143,7 +144,7 @@ type Tool = {
 - `tool_end.error` là `true` với mọi thứ không chạy bình thường (bị từ chối, bỏ qua, abort, arguments sai, tool không tồn tại, tool ném lỗi) và `false` chỉ khi có result bình thường. `tool_start` chỉ phát khi tool thật sự bắt đầu chạy.
 - Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
-- Output cắt còn tối đa 30KB (`clip()`).
+- Output dài được `clip()` giữ **đầu (~2/3) và đuôi (~1/3)**, tổng tối đa ~30KB, marker `clipped` nằm giữa: phần cuối chứa exit code, lỗi, chỗ bị treo. Không bao giờ cắt giữa một cặp surrogate (không để nửa emoji cho router).
 - **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
 
 ### 4 tools
