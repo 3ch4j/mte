@@ -316,6 +316,36 @@ describe("L4 real-world edges", () => {
     expect(out).toContain("e".repeat(1000));
   }, 20_000);
 
+  test("shell timeout keeps the output printed before the kill (the model needs to see where it hung)", async () => {
+    // built at runtime so the text can't come from echoing the command itself
+    const msg = await run("shell", { command: `bun -e "console.log('progress-' + 6 * 7); setInterval(() => {}, 1000)"`, timeout: 1 })
+      .then((o) => o, (e: Error) => e.message);
+    expect(msg).toMatch(/timed out/i);
+    expect(msg).toContain("progress-42");
+  });
+
+  test("shell treats a missing, zero or negative timeout as the default, not as kill-now", async () => {
+    for (const timeout of [0, -5, undefined]) {
+      expect(await run("shell", { command: "echo still-runs", timeout })).toContain("still-runs");
+    }
+  });
+
+  test("an aborted search says it was aborted, not that git failed", async () => {
+    put("a.txt", "x\n");
+    const ac = new AbortController();
+    const p = run("search", { pattern: "x" }, ac.signal);
+    ac.abort();
+    const msg = await p.then((o) => "resolved: " + o, (e: Error) => e.message);
+    expect(msg).toMatch(/abort/i);
+  });
+
+  test("search output from CRLF files carries no stray carriage returns", async () => {
+    put("crlf.txt", "needle one\r\nneedle two\r\n");
+    const out = await run("search", { pattern: "needle" });
+    expect(out).toContain("crlf.txt:1:needle one");
+    expect(out).not.toContain("\r");
+  });
+
   test("search output paths are relative to cwd with forward slashes", async () => {
     put("deep/dir/file.ts", "needle\n");
     const out = await run("search", { pattern: "needle" });
