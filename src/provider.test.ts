@@ -1,0 +1,196 @@
+// Coordinator-owned black-box tests for the provider contract (docs/architecture.md §1).
+// Implementer: don't edit or delete these on your own; raise disagreements with the coordinator.
+import { afterEach, expect, test } from "bun:test";
+import { createProvider, type Message } from "./provider.ts";
+
+type Captured = { method: string; path: string; headers: Headers; body: any };
+let server: ReturnType<typeof Bun.serve> | undefined;
+let captured: Captured | undefined;
+
+afterEach(() => {
+  server?.stop(true);
+  server = undefined;
+  captured = undefined;
+});
+
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+// Serves raw string pieces, each flushed separately so lines can be split across network chunks.
+function serveRaw(pieces: string[], opts: { close?: boolean; status?: number } = {}) {
+  server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      captured = {
+        method: req.method,
+        path: new URL(req.url).pathname,
+        headers: req.headers,
+        body: await req.json(),
+      };
+      if (opts.status && opts.status >= 400) return new Response(pieces.join(""), { status: opts.status });
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(c) {
+          for (const p of pieces) {
+            c.enqueue(enc.encode(p));
+            await tick();
+          }
+          if (opts.close !== false) c.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  return `http://localhost:${server.port}/v1`;
+}
+
+const data = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
+const DONE = "data: [DONE]\n\n";
+const chunk = (delta: object) => data({ choices: [{ index: 0, delta }] });
+
+const user: Message[] = [{ role: "user", content: "hi" }];
+
+async function run(baseUrl: string, opts: { apiKey?: string; tools?: any[]; messages?: Message[] } = {}) {
+  const p = createProvider({ baseUrl, apiKey: opts.apiKey ?? "sk-test", model: "test-model" });
+  const texts: string[] = [];
+  let done: any;
+  for await (const e of p(opts.messages ?? user, opts.tools ?? [], new AbortController().signal)) {
+    if (e.type === "text") texts.push(e.delta);
+    else if (e.type === "done") done = e.message;
+  }
+  return { texts, done };
+}
+
+test("streams text deltas in order and assembles the final message", async () => {
+  const url = serveRaw([chunk({ role: "assistant", content: "Hel" }), chunk({ content: "lo " }), chunk({ content: "world" }), DONE]);
+  const { texts, done } = await run(url);
+  expect(texts).toEqual(["Hel", "lo ", "world"]);
+  expect(done.role).toBe("assistant");
+  expect(done.content).toBe("Hello world");
+  expect(done.tool_calls ?? []).toHaveLength(0);
+});
+
+test("merges a fragmented tool call: arguments appended, repeated name not doubled", async () => {
+  const url = serveRaw([
+    chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: "" } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { name: "read", arguments: '{"path":' } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: '"a.ts"}' } }] }),
+    DONE,
+  ]);
+  const { texts, done } = await run(url);
+  expect(texts).toEqual([]);
+  expect(done.content).toBeNull();
+  expect(done.tool_calls).toHaveLength(1);
+  expect(done.tool_calls).toMatchObject([
+    { id: "call_1", type: "function", function: { name: "read", arguments: '{"path":"a.ts"}' } },
+  ]);
+});
+
+test("keeps parallel tool calls separate by index", async () => {
+  const url = serveRaw([
+    chunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "read", arguments: '{"path"' } }] }),
+    chunk({ tool_calls: [{ index: 1, id: "b", type: "function", function: { name: "search", arguments: '{"pattern"' } }] }),
+    chunk({ tool_calls: [{ index: 0, function: { arguments: ':"x"}' } }] }),
+    chunk({ tool_calls: [{ index: 1, function: { arguments: ':"y"}' } }] }),
+    DONE,
+  ]);
+  const { done } = await run(url);
+  expect(done.tool_calls).toHaveLength(2);
+  expect(done.tool_calls).toMatchObject([
+    { id: "a", function: { name: "read", arguments: '{"path":"x"}' } },
+    { id: "b", function: { name: "search", arguments: '{"pattern":"y"}' } },
+  ]);
+});
+
+test("keeps text and tool calls in the same message", async () => {
+  const url = serveRaw([
+    chunk({ content: "Let me look." }),
+    chunk({ tool_calls: [{ index: 0, id: "c", type: "function", function: { name: "read", arguments: "{}" } }] }),
+    DONE,
+  ]);
+  const { texts, done } = await run(url);
+  expect(texts).toEqual(["Let me look."]);
+  expect(done.content).toBe("Let me look.");
+  expect(done.tool_calls).toHaveLength(1);
+});
+
+test("parses lines split across network chunks, CRLF endings, comments and no space after data:", async () => {
+  const line = `data:${JSON.stringify({ choices: [{ index: 0, delta: { content: "split ok" } }] })}\r\n\r\n`;
+  const cut1 = 7, cut2 = 30;
+  const url = serveRaw([": keep-alive\r\n\r\n", line.slice(0, cut1), line.slice(cut1, cut2), line.slice(cut2), "data: [DONE]\r\n\r\n"]);
+  const { texts, done } = await run(url);
+  expect(texts.join("")).toBe("split ok");
+  expect(done.content).toBe("split ok");
+});
+
+test("finalizes the message when the stream ends without [DONE]", async () => {
+  const url = serveRaw([chunk({ content: "no done marker" })]);
+  const { done } = await run(url);
+  expect(done.content).toBe("no done marker");
+});
+
+test("throws on an error chunk", async () => {
+  const url = serveRaw([chunk({ content: "partial" }), data({ error: { message: "rate limited" } })]);
+  await expect(run(url)).rejects.toThrow();
+});
+
+test("throws on a non-2xx response, mentioning the status", async () => {
+  const url = serveRaw(["unauthorized"], { status: 401 });
+  await expect(run(url)).rejects.toThrow(/401/);
+});
+
+test("throws on malformed JSON in a data line", async () => {
+  const url = serveRaw(["data: {not json\n\n", DONE]);
+  await expect(run(url)).rejects.toThrow();
+});
+
+test("abort stops a stream that is still open", async () => {
+  const url = serveRaw([chunk({ content: "first" })], { close: false });
+  const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model" });
+  const ac = new AbortController();
+  const consume = (async () => {
+    for await (const e of p(user, [], ac.signal)) if (e.type === "text") ac.abort();
+  })();
+  // Contract: the run settles (throwing or returning is both fine) instead of hanging on the open stream.
+  const settled = consume.then(() => "settled", () => "settled");
+  const hung = new Promise((r) => setTimeout(() => r("hung"), 2000));
+  expect(await Promise.race([settled, hung])).toBe("settled");
+});
+
+test("sends the expected request", async () => {
+  const url = serveRaw([DONE]);
+  await run(url);
+  expect(captured!.method).toBe("POST");
+  expect(captured!.path).toBe("/v1/chat/completions");
+  expect(captured!.headers.get("authorization")).toBe("Bearer sk-test");
+  expect(captured!.body.model).toBe("test-model");
+  expect(captured!.body.messages).toEqual(user);
+  expect(captured!.body.stream).toBe(true);
+  expect(captured!.body.stream_options).toEqual({ include_usage: true });
+  expect("tools" in captured!.body).toBe(false);
+  for (const k of ["max_completion_tokens", "response_format", "parallel_tool_calls"]) expect(k in captured!.body).toBe(false);
+});
+
+test("sends tools when given", async () => {
+  const tools = [{ type: "function", function: { name: "read", description: "read a file", parameters: { type: "object" } } }];
+  const url = serveRaw([DONE]);
+  await run(url, { tools });
+  expect(captured!.body.tools).toEqual(tools);
+});
+
+test("omits the Authorization header when apiKey is empty", async () => {
+  const url = serveRaw([DONE]);
+  await run(url, { apiKey: "" });
+  expect(captured!.headers.has("authorization")).toBe(false);
+});
+
+test("sends tool-result history in the shape routers expect", async () => {
+  const messages: Message[] = [
+    { role: "system", content: "sys" },
+    { role: "user", content: "read a.ts" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"a.ts"}' } }] },
+    { role: "tool", tool_call_id: "c1", content: "file body" },
+  ];
+  const url = serveRaw([DONE]);
+  await run(url, { messages });
+  expect(captured!.body.messages).toEqual(messages);
+});
