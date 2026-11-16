@@ -99,16 +99,19 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     }
 
     if (!ended) {
+      const body = raw.replace(/^:.*$/gm, "").trim(); // drop SSE comments (keep-alives)
       throw new Error(
         sawData
           ? "Stream ended before [DONE] or a finish_reason (cut off)"
-          : `Response is not an SSE stream: ${clip(raw.trim(), 200)}`,
+          : body
+            ? `Response is not an SSE stream: ${clip(body, 200)}`
+            : "Stream closed with no data",
       );
     }
 
     const tool_calls = calls.filter(Boolean);
-    // an empty tool_call_id makes the next request get rejected
-    tool_calls.forEach((c, i) => (c.id ||= `call_${i}`));
+    // an empty tool_call_id makes the next request get rejected; unique so ids never repeat across turns
+    for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID()}`;
     yield {
       type: "done",
       message: {
