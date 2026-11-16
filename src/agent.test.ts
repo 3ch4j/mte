@@ -613,6 +613,22 @@ describe("L4 real-world edges", () => {
     expect(toolMsgs(agent.messages)[0]!.content).toMatch(/aborted/i);
   });
 
+  test("a reply that completes in the same moment as abort() is not stored either", async () => {
+    // race: the router finishes just as the user hits Ctrl+C, so the provider returns normally instead of throwing
+    let agentRef!: ReturnType<typeof createAgent>;
+    const racing: Turn = async function* () {
+      yield { type: "text", delta: "done" };
+      agentRef.abort();
+      yield { type: "done", message: { role: "assistant", content: "done", tool_calls: [call("echo")] }, finishReason: "tool_calls" };
+    };
+    const s = setup([racing, say("never")]);
+    agentRef = s.agent;
+    await s.agent.prompt("go");
+    expect(s.agent.messages).toEqual([{ role: "user", content: "go" }]); // nothing from the aborted turn
+    expect(s.ran).toHaveLength(0);
+    expect(s.calls).toHaveLength(1);
+  });
+
   test("abort() drops queued steers and follow-ups", async () => {
     const s = setup([use([call("slow")]), say("next run")]);
     const p = s.agent.prompt("go");
