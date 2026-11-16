@@ -301,7 +301,7 @@ describe("L4 real-world edges", () => {
 
   // ---- PR 3: finishReason on "done", idle timeout ----
   const finish = async (url: string, idleTimeoutMs?: number) => {
-    const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model", ...(idleTimeoutMs && { idleTimeoutMs }) });
+    const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model", ...(idleTimeoutMs !== undefined && { idleTimeoutMs }) });
     let last: any;
     for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
     return last;
@@ -344,12 +344,12 @@ describe("L4 real-world edges", () => {
   });
 
   test("a slow but alive stream is not cut by the idle timeout (the timer resets on every byte)", async () => {
-    const pieces = Array.from({ length: 60 }, (_, i) => chunk({ content: String(i % 10) }));
-    const url = serveRaw([...pieces, DONE]); // ~5ms apart: ~300ms+ in total, longer than the 150ms limit, each gap far below it
+    const pieces = Array.from({ length: 120 }, (_, i) => chunk({ content: String(i % 10) }));
+    const url = serveRaw([...pieces, DONE]); // ~5ms apart: 600ms+ in total, longer than the 400ms limit, each gap far below it
     const t0 = Date.now();
-    const d = await finish(url, 150);
-    expect(Date.now() - t0).toBeGreaterThan(150); // the stream really outlasted one idle window
-    expect(d.message.content).toBe("0123456789".repeat(6));
+    const d = await finish(url, 400); // 400ms, not less: a loaded CI runner can stall the shared event loop for 100ms+
+    expect(Date.now() - t0).toBeGreaterThan(400); // the stream really outlasted one idle window
+    expect(d.message.content).toBe("0123456789".repeat(12));
   });
 
   test("the done event keeps the last NON-EMPTY finish_reason", async () => {
@@ -375,9 +375,7 @@ describe("L4 real-world edges", () => {
   }, 15_000);
 
   test("a complete final line sent without a trailing newline is still used when the stream then stalls", async () => {
-    const last = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}`; // no 
-
-
+    const last = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}`; // deliberately no trailing blank line
     const url = serveRaw([last], { close: false });
     const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3_000))]).catch((e: Error) => "rejected: " + e.message);
     expect(d).not.toBe("hung");
@@ -407,6 +405,26 @@ describe("L4 real-world edges", () => {
     let last: any;
     for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
     expect(last.message.content).toBe("late but fine");
+  });
+
+  test("a connectTimeoutMs SMALLER than idleTimeoutMs is honoured for the wait on headers", async () => {
+    server = Bun.serve({ port: 0, async fetch() { await new Promise((r) => setTimeout(r, 1_500)); return new Response(DONE, { headers: { "content-type": "text/event-stream" } }); } });
+    const p = createProvider({ baseUrl: "http://localhost:" + server.port + "/v1", apiKey: "sk-test", model: "test-model", idleTimeoutMs: 10_000, connectTimeoutMs: 300 });
+    const t0 = Date.now();
+    const r = await (async () => { for await (const _ of p(user, [], new AbortController().signal)); })().then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/^rejected: .*(idle|stall|timed out)/i);
+    expect(Date.now() - t0).toBeLessThan(1_200);
+  });
+
+  test("Ctrl+C while an HTTP error body is being read is an abort, not 'stalled'", async () => {
+    server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"error":"partial')); } }), { status: 500 }) });
+    const p = createProvider({ baseUrl: "http://localhost:" + server.port + "/v1", apiKey: "sk-test", model: "test-model", idleTimeoutMs: 10_000 });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 200);
+    const r = await (async () => { for await (const _ of p(user, [], ac.signal)); })().then(() => "resolved", (e: Error) => "rejected: " + e.name + " " + e.message);
+    expect(r).toMatch(/^rejected: /);
+    expect(r).not.toMatch(/stalled|unreadable/i);
+    expect(r).toMatch(/abort/i);
   });
 
   test("a stall in the middle of an SSE line is reported as idle, not as bad JSON", async () => {

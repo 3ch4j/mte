@@ -343,6 +343,53 @@ describe("L3 errors and recovery", () => {
     expect(agent.messages.at(-1)).toEqual({ role: "assistant", content: "ok" });
   });
 
+  test("arguments that parse to a non-object ([], null, 123) get an error result and the tool is not run", async () => {
+    const s = setup([use([call("echo", "[]"), call("echo", "null"), call("echo", "123")]), say("ok")]);
+    await s.agent.prompt("go");
+    expect(s.ran).toHaveLength(0);
+    for (const m of toolMsgs(s.agent.messages)) expect(m.content).toMatch(/object/i);
+    expectValidHistory(s.agent.messages);
+  });
+
+  test("approve() and tool.run() that return plain values (not promises) still work", async () => {
+    const plain: Tool = { name: "plain", description: "sync tool", parameters: { type: "object", properties: {}, required: [] }, dangerous: true, run: (() => "plain result") as any };
+    const { provider } = script(use([call("plain")]), say("ok"));
+    const agent = createAgent({ provider, tools: [plain], cwd: "/x", onEvent: () => {}, approve: (() => "yes") as any });
+    await agent.prompt("go");
+    expect(toolMsgs(agent.messages)[0]!.content).toBe("plain result");
+  });
+
+  test("a UI onEvent that throws on ANY event never makes prompt() reject or break the history", async () => {
+    for (const bad of ["user", "text", "tool_start", "tool_end", "error", "end"]) {
+      const failing: Turn = async function* () { throw new Error("router down"); };
+      const { provider } = script(use([call("echo")], "hi"), failing);
+      const agent = createAgent({ provider, tools: fakeTools().tools, cwd: "/x", approve: async () => "yes", onEvent: (e) => { if (e.type === bad) throw new Error("ui bug on " + bad); } });
+      const r = await agent.prompt("go").then(() => "resolved", (e: Error) => "rejected: " + e.message);
+      expect(r).toBe("resolved");
+      expectValidHistory(agent.messages);
+    }
+  });
+
+  test("a whitespace-only reply is treated as empty and never stored", async () => {
+    const s = setup([say("\n  \n")]);
+    await s.agent.prompt("hi");
+    expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i);
+    expect(s.agent.messages).toEqual([{ role: "user", content: "hi" }]);
+  });
+
+  test("whitespace-only text alongside tool calls is stored as content null", async () => {
+    const s = setup([use([call("echo")], "\n"), say("ok")]);
+    await s.agent.prompt("go");
+    expect(s.agent.messages[1]).toMatchObject({ role: "assistant", content: null });
+  });
+
+  test("finish_reason 'content_filter' is reported like 'length'", async () => {
+    const s = setup([say("partial answer", "content_filter")]);
+    await s.agent.prompt("hi");
+    expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/content_filter|filter/i);
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "partial answer" });
+  });
+
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
     const failing: Turn = async function* () { yield { type: "text", delta: "par" }; throw new Error("HTTP 500: router down"); };
     const s = setup([failing, say("recovered")]);
@@ -545,6 +592,25 @@ describe("L4 real-world edges", () => {
     agent.abort(); // ...and the abort lands in the same tick
     await p;
     expect(toolMsgs(agent.messages).map((m) => m.content)).toEqual(["aborted", "aborted"]);
+  });
+
+  test("abort() lets a tool that is tearing down finish (briefly) before the run ends", async () => {
+    let settledAt = 0;
+    const slowStop: Tool = {
+      name: "slowstop", description: "takes 300ms to clean up after abort", parameters: { type: "object", properties: {}, required: [] },
+      run: (_a, { signal }) => new Promise((_, rej) => signal.addEventListener("abort", () => setTimeout(() => { settledAt = Date.now(); rej(new Error("killed")); }, 300), { once: true })),
+    };
+    let started = false;
+    const { provider } = script(use([call("slowstop")]));
+    const agent = createAgent({ provider, tools: [slowStop], cwd: "/x", approve: async () => "yes", onEvent: (e) => { if (e.type === "tool_start") started = true; } });
+    const p = agent.prompt("go");
+    await waitFor(() => started);
+    agent.abort();
+    await p;
+    const endedAt = Date.now();
+    expect(settledAt).toBeGreaterThan(0); // the tool's teardown ran to completion...
+    expect(endedAt).toBeGreaterThanOrEqual(settledAt); // ...before the run ended, so the next run can't overlap it
+    expect(toolMsgs(agent.messages)[0]!.content).toMatch(/aborted/i);
   });
 
   test("abort() drops queued steers and follow-ups", async () => {

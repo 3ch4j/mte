@@ -346,7 +346,9 @@ describe("L4 real-world edges", () => {
   // out of the tool's reach by design; wait until it is really gone so afterEach can delete its cwd (Windows EBUSY)
   const killEscaped = async () => {
     let pid = 0;
-    try { pid = Number(readFileSync(join(cwd, "orphan.pid"), "utf8")); process.kill(pid); } catch { return; }
+    try { pid = Number(readFileSync(join(cwd, "orphan.pid"), "utf8")); } catch { return; }
+    if (!Number.isInteger(pid) || pid <= 0) return; // never process.kill(0): on POSIX that signals the test runner's own group
+    try { process.kill(pid); } catch { return; }
     for (let i = 0; i < 60; i++) { try { process.kill(pid, 0); } catch { return; } await sleep(50); }
   };
 
