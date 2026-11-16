@@ -57,6 +57,7 @@ function fakeTools() {
   const tools: Tool[] = [
     mk("echo", async (a) => `echo:${JSON.stringify(a)}`),
     mk("danger", async () => "danger ran", true),
+    mk("danger2", async () => "danger2 ran", true),
     mk("boom", async () => { throw new Error("kaboom-123"); }),
     mk("empty", async () => ""),
     mk("big", async () => "z".repeat(40_000)),
@@ -136,6 +137,16 @@ describe("L1 contract basics", () => {
     expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "tool", tool_call_id: c.id, content: 'echo:{"x":1}' });
     expect(s.agent.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool", "assistant"]);
     expectValidHistory(s.agent.messages);
+    expectValidHistory(s.calls[1]!.messages); // what the router actually received, not just our copy
+  });
+
+  test("every request in a run carries the system prompt and the tools, not just the first", async () => {
+    const s = setup([use([call("echo")]), say("done")], { system: "S" });
+    await s.agent.prompt("go");
+    for (const c of s.calls) {
+      expect(c.messages[0]).toEqual({ role: "system", content: "S" });
+      expect(c.tools).toHaveLength(7);
+    }
   });
 
   test("the system prompt goes first and tools are sent as OpenAI function schemas", async () => {
@@ -145,14 +156,27 @@ describe("L1 contract basics", () => {
     expect(s.calls[0]!.messages[1]).toEqual({ role: "user", content: "hi" });
     const echo = s.calls[0]!.tools.find((t) => t.function.name === "echo");
     expect(echo).toEqual({ type: "function", function: { name: "echo", description: "fake echo tool", parameters: { type: "object", properties: {}, required: [] } } });
-    expect(s.calls[0]!.tools).toHaveLength(6);
+    expect(s.calls[0]!.tools).toHaveLength(7);
   });
 
   test("prompt() resolves only after the run has ended", async () => {
-    const s = setup([use([call("echo")]), say("fin")]);
-    await s.agent.prompt("go");
+    const s = setup([hang("streaming")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    const state = await Promise.race([p.then(() => "resolved"), sleep(100).then(() => "pending")]);
+    expect(state).toBe("pending"); // still running: must not resolve early
+    s.agent.abort();
+    await p;
     expect(s.events.at(-1)).toEqual({ type: "end" });
     expect(s.events.filter((e) => e.type === "end")).toHaveLength(1);
+  });
+
+  test("a null finishReason (the router only sent [DONE]) is a normal end", async () => {
+    const s = setup([say("ok", null)]);
+    await s.agent.prompt("hi");
+    expect(s.events.filter((e) => e.type === "error")).toHaveLength(0);
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "ok" });
+    expect(s.events.at(-1)).toEqual({ type: "end" });
   });
 });
 
@@ -179,6 +203,7 @@ describe("L2 format and history", () => {
     const content = toolMsgs(s.agent.messages)[0]!.content;
     expect(content.length).toBeLessThan(30_200);
     expect(content).toMatch(/clipped/i);
+    expect((s.events.find((e) => e.type === "tool_end") as any).result).toBe(content); // the UI sees what the model sees
   });
 
   test("an empty tool result becomes '(no output)', never empty content", async () => {
@@ -224,6 +249,8 @@ describe("L3 errors and recovery", () => {
     await s.agent.prompt("go");
     expect(toolMsgs(s.agent.messages)[0]!.content).toMatch(/unknown tool.*nope|nope.*unknown/i);
     expect((s.events.find((e) => e.type === "tool_end") as any).error).toBe(true);
+    expect(s.calls).toHaveLength(2); // the model sees the error and answers
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "ok" });
     expectValidHistory(s.agent.messages);
   });
 
@@ -234,6 +261,8 @@ describe("L3 errors and recovery", () => {
     expect(first!.content).toContain("kaboom-123");
     expect(second!.content).toMatch(/^echo:/);
     expect(s.events.filter((e) => e.type === "error")).toHaveLength(0);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => e.error)).toEqual([true, false]);
+    expect(s.calls).toHaveLength(2);
     expectValidHistory(s.agent.messages);
   });
 
@@ -243,7 +272,27 @@ describe("L3 errors and recovery", () => {
     expect(s.asked).toEqual(["danger"]);
     expect(s.ran.map((r) => r.name)).toEqual(["echo"]);
     expect(toolMsgs(s.agent.messages)[1]!.content).toMatch(/denied|declined|rejected/i);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => e.error)).toEqual([false, true]);
+    expect(s.calls).toHaveLength(2);
     expectValidHistory(s.agent.messages);
+  });
+
+  test("approve() 'yes' runs the dangerous tool once and is not remembered", async () => {
+    const s = setup([use([call("danger")]), say("ok"), use([call("danger")]), say("ok2")], { approve: async () => "yes" });
+    await s.agent.prompt("one");
+    expect(s.ran.map((r) => r.name)).toEqual(["danger"]);
+    expect(toolMsgs(s.agent.messages)[0]!.content).toBe("danger ran");
+    expect((s.events.find((e) => e.type === "tool_end") as any).error).toBe(false);
+    await s.agent.prompt("two");
+    expect(s.asked).toEqual(["danger", "danger"]); // "yes" is one-shot, unlike "always"
+  });
+
+  test("approve() 'no' is not remembered either: the next call asks again", async () => {
+    const answers: ("no" | "yes")[] = ["no", "yes"];
+    const s = setup([use([call("danger")]), use([call("danger")]), say("ok")], { approve: async () => answers.shift()! });
+    await s.agent.prompt("go");
+    expect(s.asked).toEqual(["danger", "danger"]);
+    expect(s.ran.map((r) => r.name)).toEqual(["danger"]);
   });
 
   test("approve() 'always' is remembered for that tool for the rest of the session", async () => {
@@ -252,6 +301,12 @@ describe("L3 errors and recovery", () => {
     await s.agent.prompt("two");
     expect(s.asked).toEqual(["danger"]);
     expect(s.ran.filter((r) => r.name === "danger")).toHaveLength(3);
+  });
+
+  test("approve() 'always' covers only that tool, not every dangerous tool", async () => {
+    const s = setup([use([call("danger"), call("danger2")]), say("ok")], { approve: async () => "always" });
+    await s.agent.prompt("go");
+    expect(s.asked).toEqual(["danger", "danger2"]);
   });
 
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
@@ -276,11 +331,21 @@ describe("L3 errors and recovery", () => {
     expectValidHistory(s.agent.messages);
   });
 
+  test("without maxTurns the loop allows 50 model calls, no more", async () => {
+    const s = setup(Array.from({ length: 52 }, () => use([call("echo")])));
+    await s.agent.prompt("go");
+    expect(s.calls).toHaveLength(50);
+    expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/turn/i);
+    expectValidHistory(s.agent.messages);
+  });
+
   test("an empty assistant reply is reported and never stored as an empty message", async () => {
     const s = setup([say("")]);
     await s.agent.prompt("hi");
     expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i);
     expect(s.agent.messages).toEqual([{ role: "user", content: "hi" }]);
+    expect(s.calls).toHaveLength(1);
+    expect(s.events.at(-1)).toEqual({ type: "end" });
     expectValidHistory(s.agent.messages);
   });
 
@@ -309,7 +374,7 @@ describe("L4 real-world edges", () => {
     const results = toolMsgs(s.agent.messages);
     expect(results.map((r) => r.content)).toEqual(["slow done", "skipped: user sent a new message", "skipped: user sent a new message"]);
     expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "stop, do X instead" });
-    expect(s.events.filter((e) => e.type === "tool_end")).toHaveLength(3);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => e.error)).toEqual([false, true, true]); // anything that didn't run normally is flagged
     expect(s.events).toContainEqual({ type: "user", text: "stop, do X instead", via: "steer" });
     expectValidHistory(s.agent.messages);
   });
@@ -344,14 +409,14 @@ describe("L4 real-world edges", () => {
   });
 
   test("follow-ups wait until the agent would stop, then run one at a time, in order", async () => {
-    const s = setup([use([call("slow")]), say("task 1 done"), say("task 2 done"), say("task 3 done")]);
+    const s = setup([use([call("slow"), call("echo")]), say("task 1 done"), say("task 2 done"), say("task 3 done")]);
     const p = s.agent.prompt("task 1");
     await waitFor(() => !!s.gates.slow);
     s.agent.followUp("task 2");
     s.agent.followUp("task 3");
     s.gates.slow!();
     await p;
-    expect(s.ran.map((r) => r.name)).toEqual(["slow"]); // the tool round was not cut short
+    expect(s.ran.map((r) => r.name)).toEqual(["slow", "echo"]); // the tool round was not cut short
     expect(s.calls).toHaveLength(4);
     expect(s.calls[2]!.messages.at(-1)).toEqual({ role: "user", content: "task 2" });
     expect(s.calls[3]!.messages.at(-1)).toEqual({ role: "user", content: "task 3" });
@@ -379,9 +444,10 @@ describe("L4 real-world edges", () => {
     const p = s.agent.prompt("go");
     await waitFor(() => !!s.gates.slow);
     s.agent.abort();
-    await Promise.race([p, sleep(2_000)]);
+    expect(await Promise.race([p.then(() => "settled"), sleep(2_000).then(() => "hung")])).toBe("settled");
     expect(s.calls).toHaveLength(1);
     expect(s.ran.map((r) => r.name)).toEqual(["slow"]);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => e.error)).toEqual([true, true]);
     const results = toolMsgs(s.agent.messages);
     expect(results).toHaveLength(2);
     for (const r of results) expect(r.content).toMatch(/aborted/i);
@@ -411,7 +477,7 @@ describe("L4 real-world edges", () => {
     s.agent.steer("s1");
     s.agent.followUp("f1");
     s.agent.abort();
-    await p;
+    expect(await Promise.race([p.then(() => "settled"), sleep(2_000).then(() => "hung")])).toBe("settled");
     expect(s.calls).toHaveLength(1);
     await s.agent.prompt("again");
     expect(s.calls[1]!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["go", "again"]);
@@ -438,6 +504,8 @@ describe("L4 real-world edges", () => {
     await s.agent.prompt("hi");
     expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/length|cut off|truncat/i);
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "This answer was cut of" });
+    expect(s.calls).toHaveLength(1);
+    expect(s.events.at(-1)).toEqual({ type: "end" });
   });
 
   test("a tool call cut off by 'length' (broken JSON) still gets exactly one result", async () => {
@@ -448,6 +516,9 @@ describe("L4 real-world edges", () => {
     await s.agent.prompt("go");
     expect(s.ran).toHaveLength(0);
     expect(toolMsgs(s.agent.messages)).toHaveLength(1);
+    expect(toolMsgs(s.agent.messages)[0]!.content).toMatch(/json/i);
+    expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/length|cut off|truncat/i); // length is always reported
+    expect(s.calls).toHaveLength(2); // the model gets the error result and can retry
     expectValidHistory(s.agent.messages);
   });
 
@@ -459,18 +530,25 @@ describe("L4 real-world edges", () => {
     expect(s.events).toEqual([]);
     await s.agent.prompt("real");
     expect(s.calls[0]!.messages).toEqual([{ role: "user", content: "real" }]);
+    expect(s.calls).toHaveLength(1); // the idle follow-up was not queued for later
+    expect(s.agent.messages).toEqual([{ role: "user", content: "real" }, { role: "assistant", content: "ok" }]);
   });
 
   test("the loop never prints: all output goes through onEvent", async () => {
-    const orig = { log: console.log, error: console.error, warn: console.warn, info: console.info };
+    // assumes bun runs test files one after another (its default), so nothing else prints in this window
+    const orig = { log: console.log, error: console.error, warn: console.warn, info: console.info, debug: console.debug, trace: console.trace };
+    const write = process.stdout.write, ewrite = process.stderr.write;
     const printed: unknown[] = [];
-    console.log = console.error = console.warn = console.info = (...a: unknown[]) => { printed.push(a); };
+    console.log = console.error = console.warn = console.info = console.debug = console.trace = (...a: unknown[]) => { printed.push(a); };
+    process.stdout.write = process.stderr.write = ((c: unknown) => (printed.push(c), true)) as any;
     try {
       const failing: Turn = async function* () { throw new Error("x"); };
-      const s = setup([use([call("boom"), call("nope"), call("echo", "{bad")]), failing]);
+      const s = setup([use([call("boom"), call("nope"), call("echo", "{bad")], "Let me check"), failing]); // text, tools, then a provider error
       await s.agent.prompt("go");
     } finally {
       Object.assign(console, orig);
+      process.stdout.write = write;
+      process.stderr.write = ewrite;
     }
     expect(printed).toEqual([]);
   });

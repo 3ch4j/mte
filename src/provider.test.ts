@@ -329,6 +329,7 @@ describe("L4 real-world edges", () => {
       new Promise((r) => setTimeout(() => r("hung"), 3000)),
     ]);
     expect(r).toMatch(/^rejected: .*(idle|stall|timed out|no data)/i);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250); // honours idleTimeoutMs: 300, not some shorter constant
     expect(Date.now() - t0).toBeLessThan(2500);
   });
 
@@ -342,10 +343,33 @@ describe("L4 real-world edges", () => {
     expect(Date.now() - t0).toBeLessThan(2500);
   });
 
-  test("a slow but alive stream is not cut by the idle timeout", async () => {
-    const pieces = Array.from({ length: 8 }, (_, i) => chunk({ content: String(i) }));
-    const url = serveRaw([...pieces, DONE]); // ~5ms apart, total well beyond nothing but each gap far below the limit
-    const d = await finish(url, 300);
-    expect(d.message.content).toBe("01234567");
+  test("a slow but alive stream is not cut by the idle timeout (the timer resets on every byte)", async () => {
+    const pieces = Array.from({ length: 60 }, (_, i) => chunk({ content: String(i % 10) }));
+    const url = serveRaw([...pieces, DONE]); // ~5ms apart: ~300ms+ in total, longer than the 150ms limit, each gap far below it
+    const t0 = Date.now();
+    const d = await finish(url, 150);
+    expect(Date.now() - t0).toBeGreaterThan(150); // the stream really outlasted one idle window
+    expect(d.message.content).toBe("0123456789".repeat(6));
+  });
+
+  test("the done event keeps the last NON-EMPTY finish_reason", async () => {
+    const stop = (r: unknown) => data({ choices: [{ index: 0, delta: {}, finish_reason: r }] });
+    const usage = data({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+    let d = await finish(serveRaw([chunk({ content: "x" }), stop("stop"), stop(null), stop(""), usage, DONE]));
+    expect(d.finishReason).toBe("stop"); // later null / "" / usage-only chunks don't erase it
+    server!.stop(true);
+    d = await finish(serveRaw([chunk({ content: "x" }), stop("stop"), stop("length"), DONE]));
+    expect(d.finishReason).toBe("length"); // a later non-empty one wins
+    server!.stop(true);
+    d = await finish(serveRaw([chunk({ content: "x" }), stop(""), DONE]));
+    expect(d.finishReason).toBeNull(); // only empty ones: null
+  });
+
+  test("a router that stalls before sending any response headers also hits the idle timeout", async () => {
+    server = Bun.serve({ port: 0, async fetch() { await new Promise((r) => setTimeout(r, 3_000)); return new Response(DONE, { headers: { "content-type": "text/event-stream" } }); } });
+    const t0 = Date.now();
+    const r = await finish(`http://localhost:${server.port}/v1`, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/^rejected: .*(idle|stall|timed out|no data)/i);
+    expect(Date.now() - t0).toBeLessThan(2_500);
   });
 });
