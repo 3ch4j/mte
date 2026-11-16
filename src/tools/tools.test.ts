@@ -316,7 +316,9 @@ describe("L4 real-world edges", () => {
     const lines = out.split("\n").filter(Boolean);
     expect(lines.filter((l) => l.endsWith("needle-b"))).toHaveLength(1);
     expect(lines.filter((l) => l.endsWith("needle-a"))).toHaveLength(1);
-    expect(out).toMatch(/skipped.*link|link.*skipped/i); // the model is told some hits were reached through links
+    // only Windows git walks into links (junctions); POSIX git never crosses a symlink, so nothing is skipped there
+    if (process.platform === "win32") expect(out).toMatch(/skipped.*link|link.*skipped/i);
+    else expect(out).not.toMatch(/skipped/i); // a note there would be a false statement to the model
   }, 15_000);
 
   test("when every hit was reached through a link, search says so instead of a bare 'No matches'", async () => {
@@ -324,7 +326,9 @@ describe("L4 real-world edges", () => {
     symlinkSync(outside, join(cwd, "ext"), "junction");
     const out = await run("search", { pattern: "needle-out" });
     expect(out).not.toContain("only-there.txt"); // still no leak
-    expect(out).toMatch(/link/i);
+    expect(out).not.toContain("needle-out");
+    // Windows git walks the junction, so hits exist and are skipped with a note; POSIX git never crosses it: plain no-match
+    expect(out).toMatch(process.platform === "win32" ? /link/i : /no match/i);
   });
 
   test.skipIf(process.platform === "linux")("search path is matched case-insensitively where the filesystem is", async () => {
