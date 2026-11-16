@@ -1,0 +1,19 @@
+{
+  "name": "agent-sdk",
+  "version": "0.0.0",
+  "description": "Minimal terminal coding agent harness for OpenAI-compatible endpoints",
+  "license": "Apache-2.0",
+  "author": "Bach Vi",
+  "module": "index.ts",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "typecheck": "bun check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}

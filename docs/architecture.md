@@ -1,0 +1,226 @@
+# Kiến trúc
+
+## Cấu trúc thư mục
+
+```
+src/
+├── index.ts        # CLI, REPL, kiểm tra git, lệnh /resume /compact /clear /undo
+├── agent.ts        # agent loop, tool execution, steering, follow-up, abort
+├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions
+├── context.ts      # đếm token, prune, compact
+├── session.ts      # ghi/đọc lịch sử phiên JSONL
+├── prompt.ts       # buildSystem(): ghép system.md + phần động
+├── system.md       # system prompt cố định
+├── ui.ts           # terminal UI (readline + styleText)
+└── tools/
+    ├── index.ts    # registry (một mảng), resolveIn(), clip()
+    ├── read.ts
+    ├── write.ts
+    ├── shell.ts    # Bun Shell qua `bun exec`
+    └── search.ts   # git grep
+```
+
+Nguyên tắc: mỗi file làm một việc, không class/abstraction thừa, không dependency ngoài Bun và git.
+
+---
+
+## 1. Provider (`provider.ts`)
+
+Chỉ hỗ trợ **OpenAI `POST {OPENAI_BASE_URL}/chat/completions`** với `stream: true`.
+
+> Không dùng `/v1/completions` (API cũ, không có `messages` và tool calling).
+
+```ts
+type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
+  => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage }>;
+```
+
+**Hỗ trợ**
+
+- Header `Authorization: Bearer <OPENAI_API_KEY>`
+- Body: `model`, `messages`, `tools`, `stream: true`, `stream_options: { include_usage: true }`
+- Đọc SSE: các dòng `data:`, kết thúc ở `[DONE]`
+- `delta.content` → phát sự kiện `text` ngay
+- `delta.tool_calls` đến theo mảnh, gom theo `index`: `arguments` **nối thêm**, `name` **gán đè** (một số router gửi lặp tên)
+- Chunk có `{ error }` → ném lỗi
+- `AbortSignal` để Ctrl+C dừng được
+
+**Không hỗ trợ (để sau)**: Responses API, API riêng Anthropic/Gemini, chế độ không stream, retry/backoff, hiển thị `reasoning_content`, input ảnh.
+
+**Chỉ dùng phần chung** mà mọi router đều hiểu: 4 role `system`/`user`/`assistant`/`tool`, `tools` dạng `{ type: "function", function }`, `max_tokens` (không dùng `max_completion_tokens`), không dùng `response_format` hay `parallel_tool_calls`.
+
+---
+
+## 2. Agent loop (`agent.ts`)
+
+```
+prompt(text)
+ └ lặp (tối đa 50 lượt):
+     prune/compact context nếu cần
+     stream model → đẩy message assistant vào lịch sử
+     có tool_calls → thực thi tool          → lặp tiếp
+     có steering   → chèn tin nhắn user     → lặp tiếp
+     có follow-up  → lấy 1 tin              → lặp tiếp
+     không còn gì  → kết thúc
+```
+
+**API công khai**
+
+| Hàm | Tác dụng |
+|---|---|
+| `prompt(text)` | Bắt đầu một lượt chạy |
+| `steer(text)` | Chen ngang khi đang chạy |
+| `followUp(text)` | Xếp hàng, chạy sau khi xong |
+| `abort()` | Dừng lượt hiện tại (Ctrl+C) |
+| `onEvent(e)` | Sự kiện cho UI |
+
+**Sự kiện** (UI chỉ lắng nghe những sự kiện này, loop không gọi `console.log`):
+
+```ts
+type AgentEvent =
+  | { type: "text"; delta: string }
+  | { type: "tool_start"; call: ToolCall }
+  | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
+  | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
+  | { type: "error"; error: unknown }
+  | { type: "end" };
+```
+
+### Steering và follow-up
+
+| | Steering | Follow-up |
+|---|---|---|
+| Ý nghĩa | "Dừng, làm khác đi" | "Xong việc này rồi làm tiếp việc kia" |
+| Chèn khi nào | Ngay sau tool đang chạy | Khi agent sắp dừng |
+| Tool còn lại trong lượt | Bỏ qua, trả `skipped: user sent a new message` | Chạy hết |
+| Nhiều tin đang chờ | Chèn tất cả một lần | Lần lượt từng tin |
+
+Trong UI: gõ khi agent đang chạy mặc định là **steering**; follow-up dùng tiền tố `>>` hoặc Alt+Enter.
+
+### Abort
+
+Mỗi lượt chạy có một `AbortController`, truyền xuống `fetch` và `Bun.spawn` của shell nên tiến trình con bị kill thật. Tool chưa chạy nhận kết quả `aborted`.
+
+---
+
+## 3. Tool execution
+
+```ts
+type Tool = {
+  name: string;
+  description: string;
+  parameters: object;          // JSON Schema
+  dangerous?: boolean;         // cần approve() trước khi chạy
+  run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
+};
+```
+
+**Quy tắc**
+
+- `JSON.parse(arguments)` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa.
+- Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
+- Tool ném lỗi → thành tool result, vòng lặp không crash.
+- Output cắt còn tối đa 30KB (`clip()`).
+- **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
+
+### 4 tools
+
+| Tool | Cách làm | Ghi chú |
+|---|---|---|
+| `read` | `Bun.file(path).text()` | Chặn đường dẫn ngoài `cwd` |
+| `write` | `Bun.write(path, content)` | `dangerous`; chặn ngoài `cwd`; UI hiện diff |
+| `shell` | `Bun.spawn(["bun", "exec", command])` | `dangerous`; Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal` |
+| `search` | `git grep --no-index --exclude-standard -n -I -E -e <pattern>` | Chạy cả ngoài repo, vẫn tôn trọng `.gitignore` |
+
+`resolveIn(cwd, p)`: `path.resolve` rồi kiểm tra `path.relative` không bắt đầu bằng `..` và không phải đường dẫn tuyệt đối.
+
+---
+
+## 4. System prompt (`system.md` + `prompt.ts`)
+
+Phần **cố định trước**, phần **động sau**, để router chuyển tiếp sang Anthropic/OpenAI cache được phần đầu.
+
+```
+[system.md: cố định]
+  vai trò, quy tắc tool, an toàn, phong cách
+[phần động: tính một lần khi mở phiên]
+  cwd, hệ điều hành, ngày, có phải git repo không
+  nội dung ~/.harness/AGENTS.md và <cwd>/AGENTS.md
+```
+
+`buildSystem(cwd)` đọc `system.md` bằng `import system from "./system.md" with { type: "text" }`.
+
+Không đưa thứ thay đổi theo từng lượt (giờ phút, `git status`) vào system prompt: mất cache.
+
+---
+
+## 5. Memory
+
+**a) Dài hạn: `AGENTS.md`** (quy ước chung của Codex, opencode...)
+
+- `~/.harness/AGENTS.md`: sở thích chung của người dùng
+- `<cwd>/AGENTS.md`: quy ước của dự án
+- Nạp vào phần động của system prompt.
+- Không có tool memory riêng: model dùng `write` để sửa `AGENTS.md`; người dùng tự mở ra đọc/sửa được.
+
+**b) Lịch sử phiên: JSONL** (`session.ts`)
+
+- Mỗi message được ghi nối vào `~/.harness/sessions/<id>.jsonl` ngay khi phát sinh (crash không mất).
+- `/resume` liệt kê phiên gần đây, đọc file, nạp lại `agent.messages`.
+
+---
+
+## 6. Context (`context.ts`)
+
+Ba tầng, rẻ trước, đắt sau. Chạy trong loop **trước mỗi lần gọi model**.
+
+| Tầng | Khi nào | Làm gì | Gọi LLM? |
+|---|---|---|---|
+| 1. Cắt output | Mỗi lần tool chạy | Giới hạn 30KB | Không |
+| 2. Prune | Vượt ~60% context | Thay tool result cũ bằng `[đã rút gọn: read src/x.ts]` | Không |
+| 3. Compact | Vượt ~80% hoặc `/compact` | LLM tóm tắt lượt cũ; giữ system + tóm tắt + vài lượt gần nhất | Có |
+
+- **Đếm token**: ưu tiên `usage` từ API; router không trả thì ước lượng `ký tự / 4`.
+- **Kích thước context**: `CONTEXT_WINDOW` trong `.env` (mặc định 128000); harness không tự biết model sau router.
+- **Ranh giới cắt** chỉ ngay trước một message `user`, không bao giờ tách message assistant có `tool_calls` khỏi các tool result của nó.
+- **Bản tóm tắt giữ**: mục tiêu người dùng, file đã sửa, quyết định đã chốt, việc còn dở.
+
+---
+
+## 7. Terminal UI (`ui.ts`)
+
+`readline` + `styleText` của `node:util`, không dependency. Loop và UI tách nhau qua `onEvent` / `approve`.
+
+```
+harness v0.1 · model claude-sonnet · localhost:20128
+cwd C:\project · /help để xem lệnh
+
+› tìm chỗ khai báo hàm chat rồi thêm timeout
+
+Để tôi tìm trước.
+● search "function chat"
+  └ src/provider.ts:12
+● write src/provider.ts
+    - const res = await fetch(url, { method: "POST", body })
+    + const res = await fetch(url, { method: "POST", body, signal: AbortSignal.timeout(60_000) })
+┌ shell muốn chạy: bun test
+└ cho phép? [y]es / [n]o / [a]lways
+● shell bun test
+  └ 3 pass · 0 fail (+12 dòng ẩn)
+
+Đã thêm timeout 60s vào chat(), test vẫn pass.
+
+› nhập tin nhắn…
+ctrl+c dừng lượt · /clear · /model · /exit            12.4k tokens · 3 lượt
+```
+
+Ink/OpenTUI chỉ cân nhắc khi cần spinner động hoặc thanh trạng thái cố định dưới đáy trong lúc stream.
+
+---
+
+## Rủi ro đã biết
+
+- Router fallback sang model không hỗ trợ tool calling, hoặc trả `tool_calls` sai định dạng.
+- Router không trả `usage` khi stream → đếm token chỉ là ước lượng, compact có thể chạy muộn.
+- `bun exec` + `timeout` kill tiến trình trên Windows: cần kiểm chứng khi build.
+- `resolveIn()` chưa xử lý symlink trỏ ra ngoài `cwd`.

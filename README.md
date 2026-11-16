@@ -1,0 +1,62 @@
+# agent-sdk
+
+Một coding agent harness tối giản chạy trong terminal, viết bằng TypeScript trên [Bun](https://bun.com).
+Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/completions`**: OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...
+
+> Trạng thái: **đang thiết kế**. Repo hiện chứa tài liệu thiết kế; code sẽ được build theo [lộ trình](docs/roadmap.md).
+
+## Mục tiêu
+
+- **Gọn**: không framework, không dependency ngoài Bun và git.
+- **Không khóa vào một nhà cung cấp**: đổi router chỉ bằng cách sửa `.env`.
+- **Dễ dùng cho học sinh**: không cần cài Git Bash hay ripgrep; shell chạy giống nhau trên Windows, macOS, Linux.
+- **An toàn mặc định**: hỏi trước khi ghi file hoặc chạy lệnh, không động vào file ngoài thư mục làm việc.
+
+## Yêu cầu
+
+- [Bun](https://bun.com) ≥ 1.4
+- [git](https://git-scm.com/downloads) (bắt buộc: dùng cho tìm kiếm và hoàn tác)
+- Một endpoint tương thích OpenAI chat completions, có hỗ trợ tool calling
+
+## Cấu hình
+
+Tạo file `.env` từ [`.env.example`](.env.example):
+
+```env
+OPENAI_BASE_URL=http://localhost:20128/v1
+OPENAI_API_KEY=sk-...
+MODEL=your-model-name
+CONTEXT_WINDOW=128000
+```
+
+## Tính năng dự kiến
+
+| Phần | Mô tả |
+|---|---|
+| Agent loop | Gọi model → chạy tool → lặp, tối đa 50 lượt |
+| Streaming | In text ngay khi model trả về (SSE) |
+| Tool calling | 4 tools: `read`, `write`, `shell`, `search` |
+| Steering | Gõ khi agent đang chạy để chen ngang, đổi hướng |
+| Follow-up | Xếp hàng việc tiếp theo, chạy khi việc hiện tại xong |
+| Memory | `AGENTS.md` (dài hạn) + lịch sử phiên JSONL (`/resume`) |
+| Context | Cắt output → rút gọn tool result cũ → nén bằng LLM |
+
+Chi tiết: [docs/architecture.md](docs/architecture.md).
+
+## Lệnh trong REPL (dự kiến)
+
+| Lệnh | Tác dụng |
+|---|---|
+| `/clear` | Xóa lịch sử hội thoại |
+| `/compact` | Nén context ngay |
+| `/resume` | Mở lại một phiên cũ |
+| `/undo` | Trả file về bản commit gần nhất (`git checkout`) |
+| `/model` | Đổi model |
+| `/exit` | Thoát |
+| `Ctrl+C` | Dừng lượt hiện tại (không thoát) |
+
+## Giấy phép
+
+Copyright 2026 Bach Vi.
+
+Phát hành theo [Apache License 2.0](LICENSE). Xem thêm [NOTICE](NOTICE).
