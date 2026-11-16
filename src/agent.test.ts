@@ -745,7 +745,12 @@ describe("L4 real-world edges", () => {
       await p;
       expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/empty/i); // still reported
       expect(s.calls).toHaveLength(2);
-      expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "please do X" });
+      // the empty reply was not stored, so "go" is still unanswered: the queued text joins that turn, never a 2nd user turn
+      const sent = s.calls[1]!.messages;
+      expect(sent.map((m) => m.role)).toEqual(["user"]);
+      expect(sent[0]!.content).toContain("go");
+      expect(sent[0]!.content).toContain("please do X");
+      expect((sent[0]!.content as string).indexOf("go")).toBeLessThan((sent[0]!.content as string).indexOf("please do X"));
       expectValidHistory(s.agent.messages);
     }
   });
