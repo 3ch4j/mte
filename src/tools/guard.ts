@@ -49,6 +49,7 @@ export function resolveIn(cwd: string, p: string): string {
 const MARKER_ROOM = 40; // the "[clipped N chars]" marker counts toward max
 export function clip(s: string, max = 30_000) {
   if (s.length <= max) return s;
+  if (max < 2 * MARKER_ROOM) return s.slice(0, isHigh(s.charCodeAt(max - 1)) ? max - 1 : max); // no room for a marker plus both ends
   const room = max - MARKER_ROOM;
   const head = Math.floor((room * 2) / 3);
   const from = s.length - (room - head); // start of the tail window

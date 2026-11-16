@@ -63,7 +63,8 @@ export function createAgent(o: {
   // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
-    if (last?.role === "user") last.content += `\n\n${text}`;
+    // replace, never mutate: arrays already handed to the provider alias the old object
+    if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: `${last.content}\n\n${text}` };
     else messages.push({ role: "user", content: text });
     emit({ type: "user", text, via });
   };
@@ -158,8 +159,6 @@ export function createAgent(o: {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
       const mark = messages.length;
-      const prev = messages.at(-1); // a trailing user turn may absorb this run's text (see addUser)
-      const prevText = prev?.role === "user" ? prev.content : "";
       try {
         addUser(text, "prompt");
         await loop(ctl.signal);
@@ -167,13 +166,10 @@ export function createAgent(o: {
         backfill();
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
-        // A run that ends (error, abort, empty reply) with no assistant message after its user turn is rolled back to
-        // exactly what it was before prompt(): a cancelled prompt is retracted and a retry is not sent twice.
-        // The `user` events were already emitted, so the UI still shows what failed.
-        if (!messages.slice(mark).some((m) => m.role === "assistant")) {
-          messages.length = mark;
-          if (prev?.role === "user") prev.content = prevText;
-        }
+        // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
+        // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool
+        // round stay. The `user` events were already emitted, so the UI still shows it.
+        while (messages.length > mark && messages.at(-1)!.role === "user") messages.pop();
         steers.length = followUps.length = 0;
         running = undefined;
         emit({ type: "end" });
