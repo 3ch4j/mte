@@ -11,7 +11,19 @@ export type AgentEvent =
   | { type: "end" };
 
 const SKIPPED = "skipped: user sent a new message";
+const ABORTED = Symbol("aborted");
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+// Settles with p, or with `fallback` as soon as the signal aborts. p keeps running detached: some work (a tool on a FIFO,
+// a UI prompt) never looks at the signal, and the run must still end.
+function orAbort<T, F>(signal: AbortSignal, p: Promise<T>, fallback: F): Promise<T | F> {
+  return new Promise((resolve, reject) => {
+    const abort = () => resolve(fallback);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    p.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
 
 export function createAgent(o: {
   provider: Provider;
@@ -19,7 +31,7 @@ export function createAgent(o: {
   cwd: string;
   system?: string;
   maxTurns?: number;
-  approve(call: ToolCall, tool: Tool): Promise<"yes" | "no" | "always">;
+  approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<"yes" | "no" | "always">;
   onEvent(e: AgentEvent): void;
 }) {
   const messages: Message[] = [];
@@ -30,6 +42,14 @@ export function createAgent(o: {
   const steers: string[] = [];
   const followUps: string[] = [];
   let running: AbortController | undefined;
+
+  // A throw mid-round (a UI bug in onEvent, a tool misbehaving) must not leave tool_calls without results:
+  // every router rejects such a history, and the session would be dead for good.
+  const backfill = () => {
+    const i = messages.findLastIndex((m) => m.role === "assistant");
+    const calls = (messages[i] as AssistantMessage | undefined)?.tool_calls ?? [];
+    for (const c of calls.slice(messages.length - 1 - i)) messages.push({ role: "tool", tool_call_id: c.id, content: "Error: the run failed before this call finished" });
+  };
 
   const error = (e: unknown) => o.onEvent({ type: "error", error: e });
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
@@ -49,21 +69,13 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
     if (tool.dangerous && !always.has(tool.name)) {
-      // Ctrl+C at the prompt: the UI may never answer, so the wait must end with the run.
-      // shortcut: only the loop stops waiting; the UI's pending prompt is not told to stop. Upgrade by passing the signal to approve() so ui.ts can cancel it.
-      let onAbort!: () => void;
-      const aborted = new Promise<"no">((r) => {
-        onAbort = () => r("no");
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      });
       let answer: "yes" | "no" | "always";
       try {
-        answer = await Promise.race([o.approve(c, tool), aborted]);
+        // Ctrl+C at the prompt: the UI gets the signal to tear it down, and the wait ends with the run even if it never answers.
+        answer = await orAbort(signal, o.approve(c, tool, signal), "no" as const);
       } catch (e) {
-        return [`Error: could not ask for approval: ${errText(e)}`, true]; // UI closed, stdin EOF...
-      } finally {
-        signal.removeEventListener("abort", onAbort);
+        // a UI that cancels its prompt because of Ctrl+C is not an approval failure
+        return signal.aborted ? ["aborted", true] : [`Error: could not ask for approval: ${errText(e)}`, true]; // UI closed, stdin EOF...
       }
       if (signal.aborted) return ["aborted", true];
       if (answer === "always") always.add(tool.name);
@@ -71,7 +83,8 @@ export function createAgent(o: {
     }
     o.onEvent({ type: "tool_start", call: c });
     try {
-      return [await tool.run(args, { cwd: o.cwd, signal }), false];
+      const out = await orAbort<unknown, typeof ABORTED>(signal, tool.run(args, { cwd: o.cwd, signal }), ABORTED);
+      return out === ABORTED ? ["aborted", true] : [String(out ?? ""), false]; // a non-string result must not break clip()
     } catch (e) {
       return [signal.aborted ? "aborted" : `Error: ${errText(e)}`, true];
     }
@@ -130,6 +143,7 @@ export function createAgent(o: {
         addUser(text, "prompt");
         await loop(ctl.signal);
       } catch (e) {
+        backfill();
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
         steers.length = followUps.length = 0;

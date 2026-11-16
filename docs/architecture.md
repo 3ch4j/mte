@@ -46,7 +46,8 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - Chunk có `{ error }` → ném lỗi
 - `AbortSignal` để Ctrl+C dừng được
 - `finishReason` của sự kiện `done` là `finish_reason` cuối cùng khác rỗng (`null` nếu router chỉ gửi `[DONE]`)
-- `idleTimeoutMs` (mặc định 120s): không có byte nào trong chừng đó thời gian thì ném lỗi `idle`; nhưng nếu đã có `finish_reason` thì coi như kết thúc bình thường (một số router không gửi `[DONE]` và không đóng kết nối)
+- `idleTimeoutMs` (mặc định 120s): không có byte nào trong chừng đó thời gian giữa luồng thì ném lỗi `idle`. `connectTimeoutMs` (mặc định bằng `idleTimeoutMs`) giới hạn thời gian chờ header (prefill chậm). Giá trị `<= 0` hoặc không hữu hạn nghĩa là không đặt timer; giá trị quá `2^31-1` ms bị kẹp lại (không thì `setTimeout` bắn ngay). Body lỗi HTTP không bao giờ kết thúc cũng bị giới hạn bởi `idleTimeoutMs`
+- Sau `finish_reason`, chỉ đọc thêm một đoạn ngắn (`min(2s, idleTimeoutMs)`) để lấy chunk `usage` / `[DONE]`: một số router không gửi `[DONE]` và không đóng kết nối, nên coi như kết thúc bình thường thay vì chờ hết `idleTimeoutMs`. Dòng cuối bị cắt giữa chừng khi treo: dùng được nếu parse được, nếu không thì bỏ
 
 **Không hỗ trợ (để sau)**: Responses API, API riêng Anthropic/Gemini, chế độ không stream, retry/backoff, hiển thị `reasoning_content`, input ảnh.
 
@@ -85,6 +86,8 @@ createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, a
 - `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
 - `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
 - `steer()` và `followUp()` khi đang rảnh: không làm gì.
+- `approve(call, tool, signal)` nhận signal của lượt chạy để UI huỷ prompt `[y/n/a]` khi Ctrl+C; nếu UI không bao giờ trả lời (hoặc tool bỏ qua signal), `abort()` vẫn kết thúc lượt chạy (tool bị bỏ lại chạy ngầm, kết quả `aborted`).
+- Mọi `tool_call` của message assistant cuối luôn có đủ result: nếu giữa chừng có gì ném lỗi (UI `onEvent` lỗi, tool trả không phải string...), phần còn thiếu được điền bằng result lỗi để phiên không bị hỏng. Kết quả tool không phải string được ép thành string.
 - `finish_reason` là `length` hoặc `content_filter`: phát sự kiện `error`, nhưng reply vẫn được xử lý (tool_call bị cắt vẫn nhận đúng một result).
 - Reply rỗng (không text, không tool_call): phát sự kiện `error`, không bao giờ lưu message rỗng; steering/follow-up đang chờ vẫn được xử lý.
 - Provider lỗi hoặc đủ `maxTurns`: sự kiện `error` rồi `end`; không lưu gì dở dang, lượt sau vẫn chạy được. Hàng đợi steering/follow-up bị bỏ khi lượt chạy kết thúc.
