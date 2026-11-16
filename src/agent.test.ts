@@ -448,6 +448,25 @@ describe("L3 errors and recovery", () => {
     expect(s.calls.at(-1)!.messages).toEqual([{ role: "user", content: "fresh start" }]);
   });
 
+  test("a failed prompt that merged into a kept user turn gives that turn back unchanged", async () => {
+    // a steer lands after the last tool round, then Ctrl+C: the run had a reply, so the steer turn stays in history
+    const failing: Turn = async function* () { throw new Error("HTTP 503"); };
+    const s = setup([use([call("slow")]), hang("thin"), failing, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.steer("s1");
+    s.gates.slow!();
+    await waitFor(() => s.events.some((e) => e.type === "text"));
+    s.agent.abort();
+    await p;
+    expect(s.agent.messages.at(-1)).toEqual({ role: "user", content: "s1" });
+    const before = structuredClone(s.agent.messages);
+    await s.agent.prompt("retry"); // joins the "s1" turn, then fails with no reply
+    expect(s.agent.messages).toEqual(before); // "retry" is taken back out of the "s1" turn
+    await s.agent.prompt("next");
+    expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "s1\n\nnext" });
+  });
+
   test("a run that got a reply before failing keeps it (only a run with NO reply is rolled back)", async () => {
     const failing: Turn = async function* () { throw new Error("HTTP 500"); };
     const s = setup([use([call("echo", { text: "a" })]), failing, say("next")]);
