@@ -1,4 +1,4 @@
-import { str, type Tool } from "./guard.ts";
+import { cutAt, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
@@ -16,7 +16,7 @@ function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, 
     for (let r = await reader.read(); !r.done; r = await reader.read()) {
       const s = decoder.decode(r.value, { stream: true });
       const room = Math.max(0, MAX_OUT - budget.chars);
-      text += s.slice(0, room); // keep the start, drop the flood
+      text += s.slice(0, cutAt(s, room)); // keep the start, drop the flood, never half an emoji
       budget.chars += s.length;
       if (!hit && room < s.length) {
         hit = true;

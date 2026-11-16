@@ -1,7 +1,6 @@
-import { cutAt, int, resolveIn, str, type Tool } from "./guard.ts";
+import { cutAt, int, MAX_RESULT, resolveIn, str, type Tool } from "./guard.ts";
 
 const MAX_LINES = 2000;
-const MAX_CHARS = 30_000; // the agent clips anything longer, so a trailer has to fit inside this too
 const TRAILER = 120; // room for "\n[showing lines A-B of N. Use offset=B+1 to read more.]"
 
 // Split keeping each line's own "\n" (and "\r\n"): joining a prefix reproduces the stored text exactly.
@@ -27,20 +26,21 @@ export const read: Tool = {
     if (offset === 1 && !all.length) return ""; // before the offset check: 1 > 0 would otherwise read as past the end
     if (offset > all.length) throw new Error(`offset ${offset} is past the end: the file has ${all.length} lines`);
     // The whole file was asked for and it fits: return it exactly, with nothing appended.
-    if (offset === 1 && limit >= all.length && text.length <= MAX_CHARS) return text;
+    if (offset === 1 && limit >= all.length && text.length <= MAX_RESULT) return text;
     const shown: string[] = [];
     let size = 0;
     for (let i = offset - 1; i < all.length && shown.length < limit; i++) {
       const line = all[i]!;
-      if (size + line.length > MAX_CHARS - TRAILER) {
-        // A single line above the cap: return its start with a note, never an error.
-        if (!shown.length) {
-          const pre = `\n… [line ${i + 1} truncated at `;
-          const post = ` of ${line.length} chars]${i + 1 < all.length ? ` Use offset=${i + 2} to read on.` : ""}`;
-          const cut = cutAt(line, MAX_CHARS - pre.length - post.length - String(MAX_CHARS).length); // digits of the count
-          return line.slice(0, cut) + pre + cut + post;
-        }
-        break;
+      if (size + line.length > MAX_RESULT - TRAILER) {
+        if (shown.length) break; // the body is full
+        // A first line longer than the body budget: keep its start with a note, never an error.
+        const pre = `\n… [line ${i + 1} truncated at `;
+        const post = ` of ${line.length} chars]${i + 1 < all.length ? ` Use offset=${i + 2} to read on.` : ""}`;
+        const trailer = i + 1 < all.length ? `\n[showing lines ${offset}-${i + 1} of ${all.length}. Use offset=${i + 2} to read more.]` : "";
+        const room = MAX_RESULT - Math.max(pre.length + post.length + String(MAX_RESULT).length, trailer.length);
+        const cut = cutAt(line, room);
+        if (cut < line.length) return line.slice(0, cut) + pre + cut + post;
+        // It fits once only its note (not the trailer) shares the cap: fall through and keep it whole.
       }
       shown.push(line);
       size += line.length;

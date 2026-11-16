@@ -51,13 +51,16 @@ export function resolveIn(cwd: string, p: string): string {
   return abs;
 }
 
+// One cap for every tool result: read cuts to it and clip() trims whatever is longer (a trailer must fit inside it).
+export const MAX_RESULT = 30_000;
+
 // Where to cut s so it keeps at most max chars without splitting a surrogate pair (half an emoji).
 export const cutAt = (s: string, max: number) => {
   const c = s.charCodeAt(max - 1);
   return c >= 0xd800 && c <= 0xdbff ? max - 1 : max;
 };
 
-export function clip(s: string, max = 30_000) {
+export function clip(s: string, max = MAX_RESULT) {
   if (s.length <= max) return s;
   const end = cutAt(s, max);
   return s.slice(0, end) + `\n… [clipped ${s.length - end} chars]`;

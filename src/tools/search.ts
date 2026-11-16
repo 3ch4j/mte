@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { resolveIn, str, type Tool } from "./guard.ts";
+import { cutAt, resolveIn, str, type Tool } from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 
@@ -63,6 +63,7 @@ export const search: Tool = {
     const reader = proc.stdout.getReader();
     const decoder = new TextDecoder();
     let tail = ""; // a record still waiting for its newline
+    let eof = false; // the pipe closed on its own; anything else means git may still be running
     try {
       chunks: for (let r = await reader.read(); !r.done; r = await reader.read()) {
         const parts = (tail + decoder.decode(r.value, { stream: true })).split("\n"); // one copy per chunk, not per record
@@ -71,15 +72,21 @@ export const search: Tool = {
           add(rec);
           if (cut) break chunks;
         }
+        // One record can be a whole 40 MB minified line: keep a prefix (it starts with the path) instead of buffering it all.
+        if (tail.length > MAX_OUT) {
+          const room = MAX_OUT - size - 1;
+          if (room > 0) add(tail.slice(0, cutAt(tail, room)));
+          cut = true;
+          break chunks;
+        }
       }
-      if (!cut) add(tail + decoder.decode()); // git ends every record with a newline; be safe if it did not
+      eof = true;
+      add(tail + decoder.decode()); // git ends every record with a newline; be safe if it did not
     } catch (e) {
       if (!signal.aborted) throw e; // an abort kills git and can end the pipe with an error; that is not a search failure
     } finally {
-      if (cut) {
-        await reader.cancel().catch(() => {}); // stop the flood now; the kill then frees the pipe
-        proc.kill();
-      }
+      if (cut) await reader.cancel().catch(() => {}); // stop the flood now
+      if (!eof && proc.exitCode === null) proc.kill(); // never leave git running on an early exit
     }
     const [err, code] = await Promise.all([errP, proc.exited]);
     if (signal.aborted) throw new Error("search aborted");
