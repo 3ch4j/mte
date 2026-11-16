@@ -57,13 +57,8 @@ export const search: Tool = {
     // Say that hits were dropped (never which paths), so a link-only result is not read as "nothing there".
     const note = skipped ? `(${skipped} hits skipped: reached through a link)` : "";
     // A broad pattern can match a whole tree; stop adding hits at the cap, on a whole line.
-    let size = 0;
     let kept = 0;
-    for (; kept < hits.length; kept++) {
-      const hit = hits[kept]!;
-      if (size + hit.length + 1 > MAX_OUT) break;
-      size += hit.length + 1;
-    }
+    for (let size = 0; kept < hits.length && (size += hits[kept]!.length + 1) <= MAX_OUT; kept++);
     const lines = [...hits.slice(0, kept), note];
     if (kept < hits.length) lines.push(`… [truncated: showing ${kept} of ${hits.length} hits; narrow the path or pattern]`);
     return lines.filter(Boolean).join("\n") || "No matches";

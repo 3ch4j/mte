@@ -1,4 +1,4 @@
-import { int, resolveIn, str, type Tool } from "./guard.ts";
+import { cutAt, int, resolveIn, str, type Tool } from "./guard.ts";
 
 const MAX_LINES = 2000;
 const MAX_CHARS = 30_000;
@@ -31,8 +31,7 @@ export const read: Tool = {
       if (size + line.length > MAX_CHARS) {
         // A single line above the cap: return its start with a note, never an error.
         if (!shown.length) {
-          const c = line.charCodeAt(MAX_CHARS - 1);
-          const cut = c >= 0xd800 && c <= 0xdbff ? MAX_CHARS - 1 : MAX_CHARS; // not a lone surrogate half
+          const cut = cutAt(line, MAX_CHARS);
           return line.slice(0, cut) + `\n… [line ${i + 1} truncated at ${cut} of ${line.length} chars]`;
         }
         break;

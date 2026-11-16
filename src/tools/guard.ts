@@ -51,9 +51,14 @@ export function resolveIn(cwd: string, p: string): string {
   return abs;
 }
 
+// Where to cut s so it keeps at most max chars without splitting a surrogate pair (half an emoji).
+export const cutAt = (s: string, max: number) => {
+  const c = s.charCodeAt(max - 1);
+  return c >= 0xd800 && c <= 0xdbff ? max - 1 : max;
+};
+
 export function clip(s: string, max = 30_000) {
   if (s.length <= max) return s;
-  const c = s.charCodeAt(max - 1);
-  const end = c >= 0xd800 && c <= 0xdbff ? max - 1 : max; // never cut a surrogate pair in half
+  const end = cutAt(s, max);
   return s.slice(0, end) + `\n… [clipped ${s.length - end} chars]`;
 }

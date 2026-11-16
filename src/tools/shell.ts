@@ -1,4 +1,4 @@
-import { clip, str, type Tool } from "./guard.ts";
+import { str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
@@ -76,8 +76,9 @@ export const shell: Tool = {
     const onAbort = () => stop("aborted");
     signal.addEventListener("abort", onAbort, { once: true });
     const budget = { chars: 0 };
-    const out = collect(proc.stdout, budget, () => stop(`output limit reached (${MAX_OUT} chars)`));
-    const err = collect(proc.stderr, budget, () => stop(`output limit reached (${MAX_OUT} chars)`));
+    const over = () => stop(`output limit reached (${MAX_OUT} chars)`);
+    const out = collect(proc.stdout, budget, over);
+    const err = collect(proc.stderr, budget, over);
     try {
       // Drain both pipes while waiting, or 64 KB of output on one of them deadlocks the child.
       // An escaped descendant can hold them open forever, so after an exit or a stop wait only GRACE_MS more.
@@ -94,9 +95,10 @@ export const shell: Tool = {
       await Promise.race([killed, Bun.sleep(GRACE_MS)]);
       await Promise.all([out.cancel(), err.cancel()]); // no-op on a closed pipe; frees one an escaped descendant holds
       // Keep what was printed before the kill: it shows the model where the command hung.
+      const text = out.text + err.text; // already capped at MAX_OUT by the shared budget in collect()
       if (why) throw new Error(`command ${why}: ${command}
-${clip(out.text + err.text, MAX_OUT)}`);
-      return clip(out.text + err.text, MAX_OUT) + (proc.exitCode ? `
+${text}`);
+      return text + (proc.exitCode ? `
 exit code: ${proc.exitCode}` : "");
     } finally {
       clearTimeout(timer);
