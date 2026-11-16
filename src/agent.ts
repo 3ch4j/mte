@@ -11,6 +11,7 @@ export type AgentEvent =
   | { type: "end" };
 
 const SKIPPED = "skipped: user sent a new message";
+const SKIPPED_CANCELLED = "skipped: the run was cancelled"; // the steer that caused a skip was retracted
 const ABORTED = Symbol("aborted");
 const TEARDOWN_MS = 1_000; // after an abort, how long a tool gets to finish its own cleanup before the run ends
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -59,8 +60,13 @@ export function createAgent(o: {
     } catch {}
   };
   const error = (e: unknown) => emit({ type: "error", error: e });
+  // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
+  // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
-    messages.push({ role: "user", content: text });
+    const last = messages.at(-1);
+    // replace, never mutate: arrays already handed to the provider alias the old object
+    if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: `${last.content}\n\n${text}` };
+    else messages.push({ role: "user", content: text });
     emit({ type: "user", text, via });
   };
 
@@ -90,12 +96,12 @@ export function createAgent(o: {
     }
     emit({ type: "tool_start", call: c });
     try {
-      const running = Promise.resolve(tool.run(args, { cwd: o.cwd, signal }));
-      const out = await orAbort<unknown, typeof ABORTED>(signal, running, ABORTED);
+      const pending = Promise.resolve(tool.run(args, { cwd: o.cwd, signal }));
+      const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
       if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
       // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.
       let t: Timer | undefined;
-      await Promise.race([running.catch(() => {}), new Promise((r) => (t = setTimeout(r, TEARDOWN_MS)))]);
+      await Promise.race([pending.catch(() => {}), new Promise((r) => (t = setTimeout(r, TEARDOWN_MS)))]);
       clearTimeout(t);
       return ["aborted", true];
     } catch (e) {
@@ -139,7 +145,7 @@ export function createAgent(o: {
       if (signal.aborted) return;
 
       if (steers.length) {
-        for (const s of steers.splice(0)) addUser(s, "steer"); // all queued steers at once, in order
+        for (const q of steers.splice(0)) addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
       } else if (!calls.length) {
         const next = followUps.shift(); // only when the agent would stop, one at a time
         if (next === undefined) return;
@@ -153,6 +159,7 @@ export function createAgent(o: {
     async prompt(text: string) {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
+      const mark = messages.length;
       try {
         addUser(text, "prompt");
         await loop(ctl.signal);
@@ -160,6 +167,18 @@ export function createAgent(o: {
         backfill();
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
+        // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
+        // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool
+        // round stay. The `user` events were already emitted, so the UI still shows it.
+        const kept = messages.length;
+        while (messages.length > mark && messages.at(-1)!.role === "user") messages.pop();
+        if (messages.length < kept) {
+          // A retracted steer must not stay cited by the results it caused: "user sent a new message" now points at nothing.
+          for (let j = Math.max(messages.findLastIndex((m) => m.role === "assistant") + 1, mark); j < messages.length; j++) {
+            const m = messages[j]!;
+            if (m.role === "tool" && m.content === SKIPPED) messages[j] = { ...m, content: SKIPPED_CANCELLED };
+          }
+        }
         steers.length = followUps.length = 0;
         running = undefined;
         emit({ type: "end" });
