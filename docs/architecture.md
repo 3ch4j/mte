@@ -86,6 +86,9 @@ createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, a
 - `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
 - `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
 - `steer()` và `followUp()` khi đang rảnh: không làm gì.
+- `onEvent` ném lỗi (lỗi UI) không bao giờ làm hỏng loop: mọi sự kiện đi qua một `emit` nuốt exception, nên `prompt()` không reject kể cả khi `onEvent` ném ở `end` hay `error`.
+- Khi `abort()`, tool chạy dở được chờ tối đa ~1s để tự dọn dẹp (ví dụ kill cây tiến trình) trước khi lượt chạy kết thúc, để lượt sau không chồng lên phần dọn dẹp; tool kẹt hẳn thì bị bỏ lại chạy ngầm.
+- Text chỉ gồm khoảng trắng coi như rỗng: reply không có tool_call thì lỗi `empty` và không lưu; có tool_call thì lưu với `content: null`.
 - `approve(call, tool, signal)` nhận signal của lượt chạy để UI huỷ prompt `[y/n/a]` khi Ctrl+C; nếu UI không bao giờ trả lời (hoặc tool bỏ qua signal), `abort()` vẫn kết thúc lượt chạy (tool bị bỏ lại chạy ngầm, kết quả `aborted`).
 - Mọi `tool_call` của message assistant cuối luôn có đủ result: nếu giữa chừng có gì ném lỗi (UI `onEvent` lỗi, tool trả không phải string...), phần còn thiếu được điền bằng result lỗi để phiên không bị hỏng. Kết quả tool không phải string được ép thành string.
 - `finish_reason` là `length` hoặc `content_filter`: phát sự kiện `error`, nhưng reply vẫn được xử lý (tool_call bị cắt vẫn nhận đúng một result).

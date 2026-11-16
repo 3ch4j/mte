@@ -83,7 +83,10 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     }).finally(() => clearTimeout(connect));
     if (!res.ok) {
       const t = watch(idleMs); // an error body that never ends must not hang the run either
-      const text = await res.text().catch(() => "(error body stalled or unreadable)").finally(() => clearTimeout(t));
+      const text = await res.text().catch((e) => {
+        if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
+        throw e;
+      }).finally(() => clearTimeout(t));
       throw new Error(`HTTP ${res.status}: ${clip(text)}`);
     }
     if (!res.body) throw new Error("Stream closed with no data");

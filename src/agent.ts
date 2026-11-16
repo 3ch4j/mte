@@ -12,16 +12,17 @@ export type AgentEvent =
 
 const SKIPPED = "skipped: user sent a new message";
 const ABORTED = Symbol("aborted");
+const TEARDOWN_MS = 1_000; // after an abort, how long a tool gets to finish its own cleanup before the run ends
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // Settles with p, or with `fallback` as soon as the signal aborts. p keeps running detached: some work (a tool on a FIFO,
 // a UI prompt) never looks at the signal, and the run must still end.
-function orAbort<T, F>(signal: AbortSignal, p: Promise<T>, fallback: F): Promise<T | F> {
+function orAbort<T, F>(signal: AbortSignal, p: Promise<T> | T, fallback: F): Promise<T | F> {
   return new Promise((resolve, reject) => {
     const abort = () => resolve(fallback);
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
-    p.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    Promise.resolve(p).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
   });
 }
 
@@ -51,10 +52,16 @@ export function createAgent(o: {
     for (const c of calls.slice(messages.length - 1 - i)) messages.push({ role: "tool", tool_call_id: c.id, content: "Error: the run failed before this call finished" });
   };
 
-  const error = (e: unknown) => o.onEvent({ type: "error", error: e });
+  // A UI bug in onEvent must never break the loop or the history.
+  const emit = (e: AgentEvent) => {
+    try {
+      o.onEvent(e);
+    } catch {}
+  };
+  const error = (e: unknown) => emit({ type: "error", error: e });
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     messages.push({ role: "user", content: text });
-    o.onEvent({ type: "user", text, via });
+    emit({ type: "user", text, via });
   };
 
   // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
@@ -81,10 +88,16 @@ export function createAgent(o: {
       if (answer === "always") always.add(tool.name);
       else if (answer !== "yes") return ["Error: denied: the user declined to run this tool", true];
     }
-    o.onEvent({ type: "tool_start", call: c });
+    emit({ type: "tool_start", call: c });
     try {
-      const out = await orAbort<unknown, typeof ABORTED>(signal, tool.run(args, { cwd: o.cwd, signal }), ABORTED);
-      return out === ABORTED ? ["aborted", true] : [String(out ?? ""), false]; // a non-string result must not break clip()
+      const running = Promise.resolve(tool.run(args, { cwd: o.cwd, signal }));
+      const out = await orAbort<unknown, typeof ABORTED>(signal, running, ABORTED);
+      if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
+      // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.
+      let t: Timer | undefined;
+      await Promise.race([running.catch(() => {}), new Promise((r) => (t = setTimeout(r, TEARDOWN_MS)))]);
+      clearTimeout(t);
+      return ["aborted", true];
     } catch (e) {
       return [signal.aborted ? "aborted" : `Error: ${errText(e)}`, true];
     }
@@ -98,7 +111,7 @@ export function createAgent(o: {
       let finishReason: string | null = null;
       const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
       for await (const ev of o.provider(sent, schemas, signal)) {
-        if (ev.type === "text") o.onEvent(ev);
+        if (ev.type === "text") emit(ev);
         else ({ message: reply, finishReason } = ev);
       }
       if (signal.aborted) return; // nothing partial is kept
@@ -107,9 +120,10 @@ export function createAgent(o: {
       const calls = reply.tool_calls ?? [];
       const cutOff = finishReason === "length" || finishReason === "content_filter";
       if (cutOff) error(new Error(`reply ended early: finish_reason "${finishReason}" (length limit or content filter)`));
-      const empty = !reply.content && !calls.length;
+      const blank = !reply.content?.trim(); // whitespace-only text counts as no text
+      const empty = blank && !calls.length;
       if (empty && !cutOff) error(new Error("empty reply from the model"));
-      if (!empty) messages.push(reply); // never store an empty assistant message
+      if (!empty) messages.push(blank ? { ...reply, content: null } : reply); // never store an empty assistant message
 
       // Exactly one result per call, in order, before anything else is appended.
       for (const c of calls) {
@@ -120,7 +134,7 @@ export function createAgent(o: {
         else [result, isError] = await execute(c, signal);
         const content = clip(result) || "(no output)";
         messages.push({ role: "tool", tool_call_id: c.id, content });
-        o.onEvent({ type: "tool_end", call: c, result: content, error: isError });
+        emit({ type: "tool_end", call: c, result: content, error: isError });
       }
       if (signal.aborted) return;
 
@@ -148,7 +162,7 @@ export function createAgent(o: {
       } finally {
         steers.length = followUps.length = 0;
         running = undefined;
-        o.onEvent({ type: "end" });
+        emit({ type: "end" });
       }
     },
     steer(text: string) {
