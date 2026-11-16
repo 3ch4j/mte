@@ -34,4 +34,24 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
 6. **Fixing**: group bugs by type and pin down the affected area before changing code. Fix from that small area outward, keeping the logic consistent with the surrounding module and then the whole repo. No one-off patches.
-7. **Merge**: once there are no bugs left, `bun test` passes and CI is green, merge into `main` without asking. This is standing permission. If CI is missing or red, or any test fails, do not merge.
+7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash`) without asking the owner. This is standing permission. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
+
+## Test and evidence standard (owner's standing rules)
+
+**Tests come in levels.** Each PR's coordinator tests are grouped `describe("L1 …")`, `L2`, `L3`, `L4`, and each level is harder and checks more logic than the one before:
+- **L1 contract basics**: the happy path the plan promises.
+- **L2 format and framing**: how input really arrives (split chunks, CRLF, multi-byte UTF-8 cut across chunks, optional fields).
+- **L3 errors and recovery**: every failure the plan names, and that its message is useful.
+- **L4 real-world edges**: what real routers and users actually send (usage-only chunks, missing ids, abort mid-stream, repeated calls).
+
+**Grading the tests.** Before claiming a pass, the coordinator grades its own tests, not only the code:
+- Read each test's logic and expected values against the spec.
+- Run a mutation check with bugs drawn from the spec and from real router behavior, not from reading the implementation.
+- Every non-equivalent mutant must be caught. A miss means the suite has a gap: add a test, then rerun.
+
+**Pass evidence.** Publish it as an artifact before merging. It must contain:
+- **Problem statement**: what each level checks and why.
+- **Logs**: `bun test` run 3 times, `bun run typecheck`, and the CI run log for the head commit.
+- **Screenshots**: images of the test and CI runs.
+- **Metrics**: pass/fail and duration per level, plus the mutation score.
+- **Detailed measurement table**: one row per mutant, with which test caught it.
