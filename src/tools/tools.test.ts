@@ -455,6 +455,11 @@ describe("L4 real-world edges", () => {
       expect(c).toMatch(/clipped/i);
     }
     expect(clip("ab\n".repeat(1_000), 100).length).toBeLessThanOrEqual(100); // a custom max too
+    for (const max of [1, 10, 40, 41, 64, 79, 80, 81]) {
+      const c = clip("abc\n".repeat(100), max);
+      expect(c.length).toBeLessThanOrEqual(max); // even when the marker itself barely fits, or doesn't
+      expect("abc\n".repeat(100).startsWith(c.slice(0, Math.min(c.length, 1)))).toBe(true);
+    }
   });
 
   test("search path is literal: glob characters in a file name only match that file", async () => {

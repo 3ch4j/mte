@@ -44,4 +44,4 @@ jobs:
           # bun's exact message for this filter, and no "Ran N tests" summary (a test that printed the phrase still ran);
           # here-strings, so no SIGPIPE under pipefail
           grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
-          ! grep -qE '^Ran [0-9]+ tests?' <<<"$out"
+          if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi  # explicit: set -e ignores a negated '!' command

@@ -448,8 +448,8 @@ describe("L3 errors and recovery", () => {
     expect(s.calls.at(-1)!.messages).toEqual([{ role: "user", content: "fresh start" }]);
   });
 
-  test("a failed prompt that merged into a kept user turn gives that turn back unchanged", async () => {
-    // a steer lands after the last tool round, then Ctrl+C: the run had a reply, so the steer turn stays in history
+  test("a steer that landed after a tool round but was never answered is retracted when the run is cancelled", async () => {
+    // the run had a reply (the tool round stays), but Ctrl+C came before the model answered "s1": the user cancelled it
     const failing: Turn = async function* () { throw new Error("HTTP 503"); };
     const s = setup([use([call("slow")]), hang("thin"), failing, say("ok")]);
     const p = s.agent.prompt("go");
@@ -459,12 +459,27 @@ describe("L3 errors and recovery", () => {
     await waitFor(() => s.events.some((e) => e.type === "text"));
     s.agent.abort();
     await p;
-    expect(s.agent.messages.at(-1)).toEqual({ role: "user", content: "s1" });
+    expect(s.agent.messages.at(-1)!.role).toBe("tool"); // the tool round is kept, "s1" is not
+    expect(s.agent.messages.some((m) => m.role === "user" && String(m.content).includes("s1"))).toBe(false);
+    expectValidHistory(s.agent.messages);
     const before = structuredClone(s.agent.messages);
-    await s.agent.prompt("retry"); // joins the "s1" turn, then fails with no reply
-    expect(s.agent.messages).toEqual(before); // "retry" is taken back out of the "s1" turn
+    await s.agent.prompt("retry"); // fails with no reply: rolled back
+    expect(s.agent.messages).toEqual(before);
     await s.agent.prompt("next");
-    expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "s1\n\nnext" });
+    expect(s.calls.at(-1)!.messages.at(-1)).toEqual({ role: "user", content: "next" }); // no cancelled text rides along
+  });
+
+  test("a follow-up that started a new model call but failed is retracted, the answered part stays", async () => {
+    const failing: Turn = async function* () { throw new Error("HTTP 500"); };
+    const s = setup([use([call("slow")]), say("first done"), failing, say("ok")]);
+    const p = s.agent.prompt("go");
+    await waitFor(() => !!s.gates.slow);
+    s.agent.followUp("then do Y");
+    s.gates.slow!();
+    await p;
+    expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "first done" });
+    await s.agent.prompt("do Y");
+    expect(s.calls.at(-1)!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["go", "do Y"]); // retyped once, not twice
   });
 
   test("a run that got a reply before failing keeps it (only a run with NO reply is rolled back)", async () => {
