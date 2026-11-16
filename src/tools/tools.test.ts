@@ -14,7 +14,8 @@ beforeEach(() => {
   outside = realpathSync(mkdtempSync(join(tmpdir(), "tools-out-")));
 });
 afterEach(() => {
-  for (const d of [cwd, outside]) rmSync(d, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  // Windows can keep a dir locked briefly after a killed child exits (EBUSY); a leftover temp dir must not fail a test
+  for (const d of [cwd, outside]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 
 const tool = (name: string) => {
@@ -342,7 +343,14 @@ describe("L4 real-world edges", () => {
     writeFileSync(join(cwd, "parent.js"),
       "const c = require('child_process').spawn(process.execPath, ['tick.js'], { detached: true, stdio: 'inherit' }); require('fs').writeFileSync('orphan.pid', String(c.pid)); c.unref(); console.log('parent-' + 'output'); " + parentTail);
   };
-  const killEscaped = () => { try { process.kill(Number(readFileSync(join(cwd, "orphan.pid"), "utf8"))); } catch {} }; // out of the tool's reach by design
+  // out of the tool's reach by design; wait until it is really gone so afterEach can delete its cwd (Windows EBUSY)
+  const killEscaped = async () => {
+    let pid = 0;
+    try { pid = Number(readFileSync(join(cwd, "orphan.pid"), "utf8")); } catch { return; }
+    if (!Number.isInteger(pid) || pid <= 0) return; // never process.kill(0): on POSIX that signals the test runner's own group
+    try { process.kill(pid); } catch { return; }
+    for (let i = 0; i < 60; i++) { try { process.kill(pid, 0); } catch { return; } await sleep(50); }
+  };
 
   test("a command that exits normally but leaves a background child holding the pipes returns promptly as a success", async () => {
     spawnEscaped(""); // parent exits 0 right away, like `node server.js &`
@@ -357,7 +365,7 @@ describe("L4 real-world edges", () => {
       expect(r).not.toMatch(/exit code/i);
       expect(Date.now() - t0).toBeLessThan(6_000); // a short grace after exit, never the full timeout
     } finally {
-      killEscaped();
+      await killEscaped();
     }
   }, 25_000);
 
@@ -374,7 +382,7 @@ describe("L4 real-world edges", () => {
       expect(r).toMatch(/timed out/i);
       expect(r).toContain("parent-output"); // output printed before the stop is kept
     } finally {
-      killEscaped();
+      await killEscaped();
     }
   }, 20_000);
 

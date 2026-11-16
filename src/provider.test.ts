@@ -298,4 +298,176 @@ describe("L4 real-world edges", () => {
     const hung = new Promise((r) => setTimeout(() => r("hung"), 2000));
     expect(await Promise.race([settled, hung])).toBe("settled");
   });
+
+  // ---- PR 3: finishReason on "done", idle timeout ----
+  const finish = async (url: string, idleTimeoutMs?: number) => {
+    const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model", ...(idleTimeoutMs !== undefined && { idleTimeoutMs }) });
+    let last: any;
+    for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
+    return last;
+  };
+
+  test("the done event carries the finish_reason (stop, length, tool_calls)", async () => {
+    for (const reason of ["stop", "length", "tool_calls"]) {
+      const d = await finish(serveRaw([chunk({ content: "x" }), data({ choices: [{ index: 0, delta: {}, finish_reason: reason }] }), DONE]));
+      expect(d.finishReason).toBe(reason);
+      server!.stop(true);
+    }
+  });
+
+  test("the done event has finishReason null when the router only sends [DONE]", async () => {
+    const d = await finish(serveRaw([chunk({ content: "x" }), DONE]));
+    expect(d.finishReason).toBeNull();
+    expect(d.message.content).toBe("x");
+  });
+
+  test("a stream that goes silent mid-answer fails after idleTimeoutMs instead of hanging", async () => {
+    const url = serveRaw([chunk({ content: "half" })], { close: false });
+    const t0 = Date.now();
+    const r = await Promise.race([
+      finish(url, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message),
+      new Promise((r) => setTimeout(() => r("hung"), 3000)),
+    ]);
+    expect(r).toMatch(/^rejected: .*(idle|stall|timed out|no data)/i);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(250); // honours idleTimeoutMs: 300, not some shorter constant
+    expect(Date.now() - t0).toBeLessThan(2500);
+  });
+
+  test("a stream that goes silent AFTER finish_reason completes normally (some routers never send [DONE] or close)", async () => {
+    const url = serveRaw([chunk({ content: "complete answer" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })], { close: false });
+    const t0 = Date.now();
+    const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3000))]);
+    expect(d).not.toBe("hung");
+    expect((d as any).message.content).toBe("complete answer");
+    expect((d as any).finishReason).toBe("stop");
+    expect(Date.now() - t0).toBeLessThan(2500);
+  });
+
+  test("a slow but alive stream is not cut by the idle timeout (the timer resets on every byte)", async () => {
+    const pieces = Array.from({ length: 120 }, (_, i) => chunk({ content: String(i % 10) }));
+    const url = serveRaw([...pieces, DONE]); // ~5ms apart: 600ms+ in total, longer than the 400ms limit, each gap far below it
+    const t0 = Date.now();
+    const d = await finish(url, 400); // 400ms, not less: a loaded CI runner can stall the shared event loop for 100ms+
+    expect(Date.now() - t0).toBeGreaterThan(400); // the stream really outlasted one idle window
+    expect(d.message.content).toBe("0123456789".repeat(12));
+  });
+
+  test("the done event keeps the last NON-EMPTY finish_reason", async () => {
+    const stop = (r: unknown) => data({ choices: [{ index: 0, delta: {}, finish_reason: r }] });
+    const usage = data({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } });
+    let d = await finish(serveRaw([chunk({ content: "x" }), stop("stop"), stop(null), stop(""), usage, DONE]));
+    expect(d.finishReason).toBe("stop"); // later null / "" / usage-only chunks don't erase it
+    server!.stop(true);
+    d = await finish(serveRaw([chunk({ content: "x" }), stop("stop"), stop("length"), DONE]));
+    expect(d.finishReason).toBe("length"); // a later non-empty one wins
+    server!.stop(true);
+    d = await finish(serveRaw([chunk({ content: "x" }), stop(""), DONE]));
+    expect(d.finishReason).toBeNull(); // only empty ones: null
+  });
+
+  test("an open connection after finish_reason ends within a short drain, not the full idle timeout", async () => {
+    const url = serveRaw([chunk({ content: "answer" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }), data({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })], { close: false });
+    const t0 = Date.now();
+    const d = await Promise.race([finish(url, 20_000), new Promise((r) => setTimeout(() => r("hung"), 8_000))]);
+    expect(d).not.toBe("hung");
+    expect((d as any).message.content).toBe("answer");
+    expect(Date.now() - t0).toBeLessThan(5_000); // a few seconds at most, never the 20s idle window
+  }, 15_000);
+
+  test("a complete final line sent without a trailing newline is still used when the stream then stalls", async () => {
+    const last = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}`; // deliberately no trailing blank line
+    const url = serveRaw([last], { close: false });
+    const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3_000))]).catch((e: Error) => "rejected: " + e.message);
+    expect(d).not.toBe("hung");
+    expect((d as any).message?.content).toBe("done");
+  });
+
+  test("idleTimeoutMs 0, Infinity or above 2^31 does not make every request fail at once", async () => {
+    for (const idleTimeoutMs of [0, Infinity, 2 ** 31]) {
+      const url = serveRaw([chunk({ content: "a" }), chunk({ content: "b" }), DONE]);
+      const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model", idleTimeoutMs });
+      let last: any;
+      for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
+      expect(last.message.content).toBe("ab");
+      server!.stop(true);
+    }
+  });
+
+  test("connectTimeoutMs bounds the wait for headers separately from the idle gap", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        await new Promise((r) => setTimeout(r, 600)); // slow prefill: no headers for 600ms
+        return new Response(chunk({ content: "late but fine" }) + DONE, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "sk-test", model: "test-model", idleTimeoutMs: 200, connectTimeoutMs: 3_000 } as any);
+    let last: any;
+    for await (const e of p(user, [], new AbortController().signal)) if (e.type === "done") last = e;
+    expect(last.message.content).toBe("late but fine");
+  });
+
+  test("a connectTimeoutMs SMALLER than idleTimeoutMs is honoured for the wait on headers", async () => {
+    server = Bun.serve({ port: 0, async fetch() { await new Promise((r) => setTimeout(r, 1_500)); return new Response(DONE, { headers: { "content-type": "text/event-stream" } }); } });
+    const p = createProvider({ baseUrl: "http://localhost:" + server.port + "/v1", apiKey: "sk-test", model: "test-model", idleTimeoutMs: 10_000, connectTimeoutMs: 300 });
+    const t0 = Date.now();
+    const r = await (async () => { for await (const _ of p(user, [], new AbortController().signal)); })().then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/^rejected: .*(idle|stall|timed out)/i);
+    expect(Date.now() - t0).toBeLessThan(1_200);
+  });
+
+  test("Ctrl+C while an HTTP error body is being read is an abort, not 'stalled'", async () => {
+    server = Bun.serve({ port: 0, fetch: () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"error":"partial')); } }), { status: 500 }) });
+    const p = createProvider({ baseUrl: "http://localhost:" + server.port + "/v1", apiKey: "sk-test", model: "test-model", idleTimeoutMs: 10_000 });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 200);
+    const r = await (async () => { for await (const _ of p(user, [], ac.signal)); })().then(() => "resolved", (e: Error) => "rejected: " + e.name + " " + e.message);
+    expect(r).toMatch(/^rejected: /);
+    expect(r).not.toMatch(/stalled|unreadable/i);
+    expect(r).toMatch(/abort/i);
+  });
+
+  test("a stall in the middle of an SSE line is reported as idle, not as bad JSON", async () => {
+    const url = serveRaw(['data: {"choices":[{"index":0,"delta":{"content":"Hel'], { close: false });
+    const r = await finish(url, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/idle|stall|timed out/i);
+    expect(r).not.toMatch(/bad json/i);
+  });
+
+  test("a stall mid-line AFTER the finish_reason still returns the finished answer", async () => {
+    const url = serveRaw([chunk({ content: "complete answer" }), data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }), 'data: {"usage":{"prompt_to'], { close: false });
+    const d = await Promise.race([finish(url, 300), new Promise((r) => setTimeout(() => r("hung"), 3000))]).catch((e: Error) => "rejected: " + e.message);
+    expect(d).not.toBe("hung");
+    expect((d as any).message?.content).toBe("complete answer");
+  });
+
+  test("an HTTP error whose body never finishes still fails within the idle timeout", async () => {
+    server = Bun.serve({
+      port: 0,
+      fetch: () => new Response(new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('{"error":"partial')); } }), { status: 500 }),
+    });
+    const t0 = Date.now();
+    const r = await Promise.race([
+      finish(`http://localhost:${server.port}/v1`, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message),
+      new Promise((r) => setTimeout(() => r("hung"), 3000)),
+    ]);
+    expect(r).toMatch(/^rejected: .*(500|idle|stall|timed out)/i);
+    expect(Date.now() - t0).toBeLessThan(2_500);
+  });
+
+  test("a 2xx response with no body at all is a clear provider error, not an engine TypeError", async () => {
+    server = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 204 }) });
+    const r = await finish(`http://localhost:${server.port}/v1`).then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/^rejected: /);
+    expect(r).toMatch(/no data|empty|no body/i);
+    expect(r).not.toMatch(/null is not an object|cannot read|getReader/i);
+  });
+
+  test("a router that stalls before sending any response headers also hits the idle timeout", async () => {
+    server = Bun.serve({ port: 0, async fetch() { await new Promise((r) => setTimeout(r, 3_000)); return new Response(DONE, { headers: { "content-type": "text/event-stream" } }); } });
+    const t0 = Date.now();
+    const r = await finish(`http://localhost:${server.port}/v1`, 300).then(() => "resolved", (e: Error) => "rejected: " + e.message);
+    expect(r).toMatch(/^rejected: .*(idle|stall|timed out|no data)/i);
+    expect(Date.now() - t0).toBeLessThan(2_500);
+  });
 });

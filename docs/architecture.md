@@ -33,7 +33,7 @@ Chỉ hỗ trợ **OpenAI `POST {OPENAI_BASE_URL}/chat/completions`** với `str
 
 ```ts
 type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
-  => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage }>;
+  => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
 ```
 
 **Hỗ trợ**
@@ -45,6 +45,9 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - `delta.tool_calls` đến theo mảnh, gom theo `index`: `arguments` **nối thêm**, `name` **gán đè** (một số router gửi lặp tên)
 - Chunk có `{ error }` → ném lỗi
 - `AbortSignal` để Ctrl+C dừng được
+- `finishReason` của sự kiện `done` là `finish_reason` cuối cùng khác rỗng (`null` nếu router chỉ gửi `[DONE]`)
+- `idleTimeoutMs` (mặc định 120s): không có byte nào trong chừng đó thời gian giữa luồng thì ném lỗi `idle`. `connectTimeoutMs` (mặc định bằng `idleTimeoutMs`) giới hạn thời gian chờ header (prefill chậm). Giá trị `<= 0` hoặc không hữu hạn nghĩa là không đặt timer; giá trị quá `2^31-1` ms bị kẹp lại (không thì `setTimeout` bắn ngay). Body lỗi HTTP không bao giờ kết thúc cũng bị giới hạn bởi `idleTimeoutMs`
+- Sau `finish_reason`, chỉ đọc thêm một đoạn ngắn (`min(2s, idleTimeoutMs)`) để lấy chunk `usage` / `[DONE]`: một số router không gửi `[DONE]` và không đóng kết nối, nên coi như kết thúc bình thường thay vì chờ hết `idleTimeoutMs`. Dòng cuối bị cắt giữa chừng khi treo: dùng được nếu parse được, nếu không thì bỏ
 
 **Không hỗ trợ (để sau)**: Responses API, API riêng Anthropic/Gemini, chế độ không stream, retry/backoff, hiển thị `reasoning_content`, input ảnh.
 
@@ -74,6 +77,23 @@ prompt(text)
 | `followUp(text)` | Xếp hàng, chạy sau khi xong |
 | `abort()` | Dừng lượt hiện tại (Ctrl+C) |
 | `onEvent(e)` | Sự kiện cho UI |
+
+```ts
+createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, approve, onEvent })
+  // => { messages, prompt, steer, followUp, abort }
+```
+
+- `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
+- `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
+- `steer()` và `followUp()` khi đang rảnh: không làm gì.
+- `onEvent` ném lỗi (lỗi UI) không bao giờ làm hỏng loop: mọi sự kiện đi qua một `emit` nuốt exception, nên `prompt()` không reject kể cả khi `onEvent` ném ở `end` hay `error`.
+- Khi `abort()`, tool chạy dở được chờ tối đa ~1s để tự dọn dẹp (ví dụ kill cây tiến trình) trước khi lượt chạy kết thúc, để lượt sau không chồng lên phần dọn dẹp; tool kẹt hẳn thì bị bỏ lại chạy ngầm.
+- Text chỉ gồm khoảng trắng coi như rỗng: reply không có tool_call thì lỗi `empty` và không lưu; có tool_call thì lưu với `content: null`.
+- `approve(call, tool, signal)` nhận signal của lượt chạy để UI huỷ prompt `[y/n/a]` khi Ctrl+C; nếu UI không bao giờ trả lời (hoặc tool bỏ qua signal), `abort()` vẫn kết thúc lượt chạy (tool bị bỏ lại chạy ngầm, kết quả `aborted`).
+- Mọi `tool_call` của message assistant cuối luôn có đủ result: nếu giữa chừng có gì ném lỗi (UI `onEvent` lỗi, tool trả không phải string...), phần còn thiếu được điền bằng result lỗi để phiên không bị hỏng. Kết quả tool không phải string được ép thành string.
+- `finish_reason` là `length` hoặc `content_filter`: phát sự kiện `error`, nhưng reply vẫn được xử lý (tool_call bị cắt vẫn nhận đúng một result).
+- Reply rỗng (không text, không tool_call): phát sự kiện `error`, không bao giờ lưu message rỗng; steering/follow-up đang chờ vẫn được xử lý.
+- Provider lỗi hoặc đủ `maxTurns`: sự kiện `error` rồi `end`; không lưu gì dở dang, lượt sau vẫn chạy được. Hàng đợi steering/follow-up bị bỏ khi lượt chạy kết thúc.
 
 **Sự kiện** (UI chỉ lắng nghe những sự kiện này, loop không gọi `console.log`):
 
@@ -118,7 +138,9 @@ type Tool = {
 
 **Quy tắc**
 
-- `JSON.parse(arguments)` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa.
+- `arguments` rỗng hoặc chỉ có khoảng trắng được coi là `{}` trước khi parse. Các trường hợp khác: `JSON.parse` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa (tool không chạy). `arguments` phải parse ra một **object** JSON, mảng/`null`/số là lỗi.
+- Các tool trong một lượt chạy **lần lượt, từng cái một, theo thứ tự call**.
+- `tool_end.error` là `true` với mọi thứ không chạy bình thường (bị từ chối, bỏ qua, abort, arguments sai, tool không tồn tại, tool ném lỗi) và `false` chỉ khi có result bình thường. `tool_start` chỉ phát khi tool thật sự bắt đầu chạy.
 - Tool `dangerous` (`write`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`.
 - Tool ném lỗi → thành tool result, vòng lặp không crash.
 - Output cắt còn tối đa 30KB (`clip()`).

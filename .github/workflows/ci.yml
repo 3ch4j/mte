@@ -20,4 +20,21 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
-      - run: bun test
+      # One step per test level (CLAUDE.md "Test and evidence standard"), so each level reports its own status and time.
+      # `!cancelled()`: a failing level must not hide the result of the next one.
+      - name: "L1 contract basics"
+        run: bun test -t "^L1 "
+      - name: "L2 format"
+        if: ${{ !cancelled() }}
+        run: bun test -t "^L2 "
+      - name: "L3 errors"
+        if: ${{ !cancelled() }}
+        run: bun test -t "^L3 "
+      - name: "L4 real-world edges"
+        if: ${{ !cancelled() }}
+        run: bun test -t "^L4 "
+      - name: "Every test belongs to a level"
+        if: ${{ !cancelled() }}
+        shell: bash
+        # bun exits non-zero when the filter matches nothing; that is the passing case here
+        run: "! bun test -t '^(?!L[1-4] )'"
