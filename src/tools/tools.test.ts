@@ -659,6 +659,42 @@ describe("L3 errors and boundaries (3b)", () => {
     }
   });
 
+  test("output that crosses the cap only after the command exited is still reported as cut, never silently", async () => {
+    // the pipe hands over everything only after exit, so the cap is crossed when there is nothing left to kill
+    const real = Bun.spawn;
+    (Bun as any).spawn = (...a: any[]) => {
+      const p = (real as any)(...a);
+      const late = new ReadableStream<Uint8Array>({
+        async start(c) {
+          const all = new Uint8Array(await new Response(p.stdout).arrayBuffer());
+          await p.exited;
+          c.enqueue(all);
+          c.close();
+        },
+      });
+      return new Proxy(p, { get: (t, k) => (k === "stdout" ? late : typeof t[k] === "function" ? t[k].bind(t) : t[k]) });
+    };
+    let text = "";
+    try {
+      text = await run("shell", { command: `bun -e "process.stdout.write('a'.repeat(1500000))"` });
+    } catch (e) {
+      text = (e as Error).message;
+    } finally {
+      (Bun as any).spawn = real;
+    }
+    expect(text).toMatch(/limit/i);
+  }, 30_000);
+
+  test("a timeout followed at once by an abort still reports the timeout (the first reason wins)", async () => {
+    const ctl = new AbortController();
+    // run() arms its 1 s timer before its first await, so this abort fires right after it in the same timer phase
+    const p = run("shell", { command: `bun -e "setTimeout(() => {}, 60000)"`, timeout: 1 }, ctl.signal);
+    setTimeout(() => ctl.abort(), 1_000);
+    const msg = await p.then(() => "resolved", (e) => (e as Error).message);
+    expect(msg).toMatch(/timed out/i);
+    expect(msg).not.toMatch(/aborted/i);
+  }, 30_000);
+
   test("shell's output cap never leaves half an emoji (the agent's clip keeps the end now)", async () => {
     let text = "";
     try {
