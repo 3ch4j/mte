@@ -638,14 +638,38 @@ describe("L3 errors and boundaries (3b)", () => {
     put("emoji.txt", "x".repeat(29_999) + "🙂" + "x".repeat(10_000));
     const out = await run("read", { path: "emoji.txt" });
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(out)).toBe(false);
-    expect(out.startsWith("x".repeat(29_999))).toBe(true);
+    expect(out.startsWith("x".repeat(29_000))).toBe(true); // near the cap, leaving room for the note
+  });
+
+  test("the whole read result, trailer included, fits in 30000 chars (the agent clips anything longer)", async () => {
+    put("big.txt", Array.from({ length: 1_000 }, (_, i) => String(i + 1).padStart(4, "0") + ":" + "b".repeat(95)).join("\n") + "\n");
+    const out = await run("read", { path: "big.txt" });
+    expect(out.length).toBeLessThanOrEqual(30_000);
+    expect(out).toMatch(/\[showing lines 1-\d+ of 1000\. Use offset=\d+ to read more\.\]$/);
+    put("min.js", "x".repeat(100_000));
+    expect((await run("read", { path: "min.js" })).length).toBeLessThanOrEqual(30_000); // note included
+  });
+
+  test("offset: null and limit: null mean 'not given' (models send null for optional params)", async () => {
+    put("f.txt", lines(5));
+    expect(await run("read", { path: "f.txt", offset: null, limit: null })).toBe(lines(5));
+  });
+
+  test("a long FIRST line followed by more lines still says how to continue", async () => {
+    put("mixed.txt", "x".repeat(50_000) + "\nsecond line\nthird line\n");
+    const out = await run("read", { path: "mixed.txt" });
+    expect(out.length).toBeLessThanOrEqual(30_000);
+    expect(out).toMatch(/truncat/i);
+    expect(out).toMatch(/offset\D{0,3}2\b/); // the model can go on to line 2
+    expect(await run("read", { path: "mixed.txt", offset: 2 })).toBe("second line\nthird line\n");
   });
 
   test("a single line longer than the size cap is still returned in part, with a note, not an error", async () => {
     put("min.js", "x".repeat(100_000));
     const out = await run("read", { path: "min.js" });
-    expect(out.startsWith("x".repeat(30_000))).toBe(true); // exactly the first 30000 chars...
-    expect(out.startsWith("x".repeat(30_001))).toBe(false); // ...and not one more
+    const shown = out.match(/^x+/)![0].length;
+    expect(shown).toBeGreaterThan(29_000); // as much of the line as fits, with the note, in 30000 chars
+    expect(out.length).toBeLessThanOrEqual(30_000);
     expect(out).toMatch(/truncat|cut|clipped/i);
   });
 });
