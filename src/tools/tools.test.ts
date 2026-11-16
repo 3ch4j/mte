@@ -523,3 +523,125 @@ describe("L4 real-world edges", () => {
     expect(out).not.toContain(cwd);
   });
 });
+
+// ---------- PR 3b: tools hardening (read ranges, output caps) ----------
+const lines = (n: number, eol = "\n") => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join(eol) + eol;
+
+describe("L1 contract basics (3b)", () => {
+  test("read accepts optional integer offset and limit; path stays the only required argument", () => {
+    const p = tool("read").parameters as any;
+    expect(p.required).toEqual(["path"]);
+    expect(p.properties.offset.type).toBe("integer");
+    expect(p.properties.limit.type).toBe("integer");
+  });
+
+  test("read with offset and limit returns exactly that slice of lines", async () => {
+    put("f.txt", lines(10));
+    const out = await run("read", { path: "f.txt", offset: 3, limit: 2 });
+    expect(out.startsWith("line 3\nline 4\n")).toBe(true);
+    expect(out).not.toContain("line 5");
+    expect(out).not.toContain("line 2\n");
+  });
+});
+
+describe("L2 format and encoding (3b)", () => {
+  test("a small file read without offset/limit is still returned exactly, with no trailer", async () => {
+    const body = "a\r\nb\nno-newline-end";
+    put("s.txt", body);
+    expect(await run("read", { path: "s.txt" })).toBe(body);
+  });
+
+  test("a long file is cut at 2000 lines by default, with a trailer that says how to continue", async () => {
+    put("long.txt", lines(2500));
+    const out = await run("read", { path: "long.txt" });
+    expect(out).toContain("line 2000\n");
+    expect(out).not.toContain("line 2001\n");
+    expect(out).toMatch(/1\D+2000\D+2500/); // e.g. "lines 1-2000 of 2500"
+    expect(out).toMatch(/offset\D{0,3}2001/);
+  });
+
+  test("continuing with offset reads the rest and reports the real line numbers", async () => {
+    put("long.txt", lines(2500));
+    const out = await run("read", { path: "long.txt", offset: 2001 });
+    expect(out.startsWith("line 2001\n")).toBe(true);
+    expect(out).toContain("line 2500\n");
+    expect(out).not.toMatch(/offset\D{0,3}2501/); // nothing left to continue
+  });
+
+  test("a slice that is not the whole file says which lines it shows", async () => {
+    put("f.txt", lines(50));
+    const out = await run("read", { path: "f.txt", offset: 10, limit: 5 });
+    expect(out).toMatch(/10\D+14\D+50/);
+    expect(out).toMatch(/offset\D{0,3}15/);
+  });
+
+  test("CRLF files are sliced by line and keep their line endings", async () => {
+    put("crlf.txt", lines(5, "\r\n"));
+    const out = await run("read", { path: "crlf.txt", offset: 2, limit: 2 });
+    expect(out.startsWith("line 2\r\nline 3\r\n")).toBe(true);
+  });
+
+  test("a file with very long lines is cut by size too, on a line boundary, never past ~30K chars", async () => {
+    put("wide.txt", Array.from({ length: 100 }, (_, i) => `${i + 1}:` + "w".repeat(1_000)).join("\n") + "\n");
+    const out = await run("read", { path: "wide.txt" });
+    expect(out.length).toBeLessThan(31_000);
+    const shown = out.split("\n").filter((l) => /^\d+:w+$/.test(l));
+    expect(shown.length).toBeGreaterThan(20);
+    expect(shown.every((l) => l.length === `${l.split(":")[0]}:`.length + 1_000)).toBe(true); // no half lines
+    expect(out).toMatch(new RegExp(`offset\\D{0,3}${shown.length + 1}`));
+  });
+});
+
+describe("L3 errors and boundaries (3b)", () => {
+  test("offset or limit that is not a positive integer is rejected, naming the argument", async () => {
+    put("f.txt", lines(5));
+    for (const [args, key] of [[{ offset: 0 }, "offset"], [{ offset: -1 }, "offset"], [{ offset: 1.5 }, "offset"], [{ offset: "2" }, "offset"], [{ limit: 0 }, "limit"], [{ limit: "x" }, "limit"]] as const) {
+      const e = await fail(run("read", { path: "f.txt", ...args }));
+      expect(e.message).toMatch(new RegExp(`\\b${key}\\b`));
+    }
+  });
+
+  test("an offset past the end is an error that says how many lines the file has", async () => {
+    put("f.txt", lines(5));
+    const e = await fail(run("read", { path: "f.txt", offset: 99 }));
+    expect(e.message).toMatch(/\b5\b/);
+  });
+
+  test("a single line longer than the size cap is still returned in part, with a note, not an error", async () => {
+    put("min.js", "x".repeat(100_000));
+    const out = await run("read", { path: "min.js" });
+    expect(out.length).toBeLessThan(31_000);
+    expect(out).toContain("x".repeat(1_000));
+    expect(out).toMatch(/truncat|cut|clipped/i);
+  });
+});
+
+describe("L4 real-world edges (3b)", () => {
+  test("a command that floods output is stopped at the output limit instead of eating memory until the timeout", async () => {
+    writeFileSync(join(cwd, "flood.js"), "const b = 'y'.repeat(65536); for (;;) process.stdout.write(b);");
+    const t0 = Date.now();
+    const r = await Promise.race([
+      run("shell", { command: "bun flood.js", timeout: 60 }).then((o) => "resolved: " + o, (e: Error) => "rejected: " + e.message),
+      sleep(20_000).then(() => "hung"),
+    ]);
+    expect(r).not.toBe("hung");
+    expect(Date.now() - t0).toBeLessThan(15_000); // far below the 60s timeout
+    expect(r).toMatch(/output limit|too much output|truncated/i);
+    expect(r.length).toBeLessThan(1_200_000);
+    expect(r).toContain("y".repeat(1_000)); // the start of the output is kept
+  }, 30_000);
+
+  test("large but finite output below the limit is returned whole", async () => {
+    const out = await run("shell", { command: `bun -e "process.stdout.write('o'.repeat(500000))"` });
+    expect(out).toContain("o".repeat(500_000));
+    expect(out).not.toMatch(/output limit|truncated/i);
+  });
+
+  test("search output is capped too, with a note, so one broad pattern can't return megabytes", async () => {
+    put("many.txt", Array.from({ length: 100_000 }, (_, i) => `needle row ${i}`).join("\n") + "\n");
+    const out = await run("search", { pattern: "needle" });
+    expect(out.length).toBeLessThan(1_200_000);
+    expect(out).toContain("many.txt:1:needle row 0");
+    expect(out).toMatch(/truncat|limit|more/i);
+  }, 30_000);
+});
