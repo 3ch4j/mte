@@ -62,7 +62,8 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
     for await (const line of lines(res.body!)) {
       if (!line.startsWith("data:")) {
-        if (!sawData && !line.startsWith(":") && raw.length < 200) raw += line + "\n"; // `:` comments are keep-alives
+        // comments (`:`) and other SSE fields are framing, not a sign the body isn't SSE
+        if (!sawData && !/^(:|event:|id:|retry:)/.test(line) && raw.length < 200) raw += line + "\n";
         continue;
       }
       const data = line.slice(5).trim();
@@ -106,7 +107,8 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
 
     const tool_calls = calls.filter(Boolean);
     // an empty tool_call_id makes the next request get rejected; only empty ids are replaced, with unique ones
-    for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID()}`;
+    // (dashes dropped: OpenAI/Azure reject ids over 40 chars)
+    for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID().replaceAll("-", "")}`;
     yield {
       type: "done",
       message: {
