@@ -13,8 +13,8 @@ export const read: Tool = {
     type: "object",
     properties: {
       path: { type: "string", description: "File path, relative to the working directory" },
-      offset: { type: "integer", description: "First line to read (1-based, default 1)" },
-      limit: { type: "integer", description: "Maximum number of lines to read (default 2000)" },
+      offset: { type: "integer", minimum: 1, description: "First line to read (1-based, default 1)" },
+      limit: { type: "integer", minimum: 1, description: "Maximum number of lines to read (default 2000)" },
     },
     required: ["path"],
   },
@@ -22,7 +22,7 @@ export const read: Tool = {
     const offset = int(args, "offset", 1);
     const limit = int(args, "limit", MAX_LINES);
     const all = splitLines(await Bun.file(resolveIn(cwd, str(args, "path"))).text());
-    if (!all.length) return "";
+    if (offset === 1 && !all.length) return "";
     if (offset > all.length) throw new Error(`offset ${offset} is past the end: the file has ${all.length} lines`);
     const shown: string[] = [];
     let size = 0;
