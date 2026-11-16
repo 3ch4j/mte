@@ -56,7 +56,7 @@ export function clip(s: string, max = 30_000) {
   // a line cut is used only if it keeps at least half of its window; otherwise cut on characters
   let end = s.lastIndexOf("\n", head - 1);
   if (end < head / 2) end = isHigh(s.charCodeAt(head - 1)) ? head - 1 : head;
-  let start = s.indexOf("\n", from) + 1;
+  let start = s.indexOf("\n", from - 1) + 1; // from - 1: a line that starts exactly at the window is kept whole
   if (start === 0 || start - from > (s.length - from) / 2) start = isLow(s.charCodeAt(from)) ? from + 1 : from;
   return s.slice(0, end) + `\n… [clipped ${start - end} chars] …\n` + s.slice(start);
 }

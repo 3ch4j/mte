@@ -11,6 +11,7 @@ export type AgentEvent =
   | { type: "end" };
 
 const SKIPPED = "skipped: user sent a new message";
+const SKIPPED_CANCELLED = "skipped: the run was cancelled"; // the steer that caused a skip was retracted
 const ABORTED = Symbol("aborted");
 const TEARDOWN_MS = 1_000; // after an abort, how long a tool gets to finish its own cleanup before the run ends
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -169,7 +170,15 @@ export function createAgent(o: {
         // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
         // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool
         // round stay. The `user` events were already emitted, so the UI still shows it.
+        const kept = messages.length;
         while (messages.length > mark && messages.at(-1)!.role === "user") messages.pop();
+        if (messages.length < kept) {
+          // A retracted steer must not stay cited by the results it caused: "user sent a new message" now points at nothing.
+          for (let j = Math.max(messages.findLastIndex((m) => m.role === "assistant") + 1, mark); j < messages.length; j++) {
+            const m = messages[j]!;
+            if (m.role === "tool" && m.content === SKIPPED) messages[j] = { ...m, content: SKIPPED_CANCELLED };
+          }
+        }
         steers.length = followUps.length = 0;
         running = undefined;
         emit({ type: "end" });
