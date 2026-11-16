@@ -21,8 +21,13 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 
 ## Feature workflow (owner's standing rules)
 
+**Roles.** Two Claude sessions work together:
+- **Coordinator / reviewer**: plans each PR, hands the plan to the implementer, runs `/code-review`, and gives feedback as a senior dev. It listens to the implementer's pushback and solves problems together with them, rather than only issuing orders.
+- **Implementer** (a session in herdr): writes code and tests on the feature branch, runs `/simplify`, opens the PR, and fixes review findings. If a plan or a finding looks wrong, it says so to the coordinator instead of following it silently.
+- Disagreements neither side can settle go to the owner.
+
 1. **Branch**: every new feature starts on its own branch off `main`.
-2. **After implementing**: run `/simplify`, then `/code-review` under the review rules below.
+2. **After implementing**: the implementer runs `/simplify`, then the coordinator runs `/code-review` under the review rules below.
 3. **Review rounds**: at most 3 review rounds per PR; round 1 is the PR's first review. If bugs remain after round 3, stop and report to the owner to discuss a fix together. Do not start a round 4.
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
