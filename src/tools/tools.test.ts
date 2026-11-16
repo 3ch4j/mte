@@ -647,7 +647,7 @@ describe("L3 errors and boundaries (3b)", () => {
 
   test("a line just over the body budget is never reported as truncated when it was returned whole", async () => {
     for (const len of [29_881, 29_900, 29_929, 29_950]) {
-      put("near.txt", "first\n" + "q".repeat(len) + "\nthird\n");
+      put("near.txt", "first\n" + "q".repeat(len) + "\n" + "t".repeat(500) + "\n"); // the rest does NOT fit, so line 2 is paged alone
       const out = await run("read", { path: "near.txt", offset: 2 });
       expect(out.length).toBeLessThanOrEqual(30_000);
       const m = out.match(/truncated at (\d+) of (\d+)/);
@@ -669,6 +669,45 @@ describe("L3 errors and boundaries (3b)", () => {
     expect(text).toMatch(/limit/i);
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)).toBe(false);
   }, 30_000);
+
+  test("at the search cap every row is a whole real hit, never a fragment of one (any line width)", async () => {
+    for (const w of [1, 7, 13, 29, 61, 97, 131]) {
+      const lines = Array.from({ length: Math.ceil(1_300_000 / (w + 14)) }, (_, i) => `needle ${i} ${"y".repeat(w)}`);
+      put("many.txt", lines.join("\n") + "\n");
+      const out = await run("search", { pattern: "needle", path: "many.txt" });
+      expect(out).toMatch(/truncat/i);
+      for (const row of out.split("\n")) {
+        const m = row.match(/^many\.txt:(\d+):(.*)$/);
+        if (!m) continue; // the notes
+        expect(m[2]).toBe(lines[Number(m[1]) - 1]!); // a cut-off row would read as a real match
+      }
+    }
+  }, 60_000);
+
+  test("search stops git itself when it hits the cap (does not rely on a closed pipe)", async () => {
+    const real = Bun.spawn;
+    let killed = false;
+    (Bun as any).spawn = (...a: any[]) => {
+      const p = (real as any)(...a);
+      const kill = p.kill.bind(p);
+      p.kill = (...k: any[]) => { killed = true; return kill(...k); };
+      return p;
+    };
+    try {
+      put("flood.txt", ("needle " + "z".repeat(90) + "\n").repeat(20_000));
+      const out = await run("search", { pattern: "needle" });
+      expect(out).toMatch(/truncat/i);
+      expect(killed).toBe(true);
+    } finally {
+      (Bun as any).spawn = real;
+    }
+  }, 30_000);
+
+  test("a read from offset > 1 whose rest fits in 30000 chars comes back whole, no trailer", async () => {
+    const rest = "a".repeat(15_000) + "\n" + "b".repeat(14_949) + "\n"; // 29,951 chars
+    put("rest.txt", "first\n" + rest);
+    expect(await run("read", { path: "rest.txt", offset: 2 })).toBe(rest);
+  });
 
   test("one huge matching line (a minified bundle) is cut fast and still gives a hit with its path", async () => {
     put("bundle.min.js", "needle" + "x".repeat(40_000_000) + "\n");
