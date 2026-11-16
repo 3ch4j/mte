@@ -316,18 +316,49 @@ describe("L4 real-world edges", () => {
     const lines = out.split("\n").filter(Boolean);
     expect(lines.filter((l) => l.endsWith("needle-b"))).toHaveLength(1);
     expect(lines.filter((l) => l.endsWith("needle-a"))).toHaveLength(1);
+    expect(out).toMatch(/skipped.*link|link.*skipped/i); // the model is told some hits were reached through links
   }, 15_000);
+
+  test("when every hit was reached through a link, search says so instead of a bare 'No matches'", async () => {
+    writeFileSync(join(outside, "only-there.txt"), "needle-out\n");
+    symlinkSync(outside, join(cwd, "ext"), "junction");
+    const out = await run("search", { pattern: "needle-out" });
+    expect(out).not.toContain("only-there.txt"); // still no leak
+    expect(out).toMatch(/link/i);
+  });
 
   test.skipIf(process.platform === "linux")("search path is matched case-insensitively where the filesystem is", async () => {
     put("src/a.ts", "needle\n");
     expect(await run("search", { pattern: "needle", path: "SRC" })).toContain("a.ts:1:needle");
   });
 
-  test("shell timeout is a hard stop even when an escaped descendant keeps the pipes open", async () => {
-    // parent exits at once; its detached child inherits stdout/stderr and ticks forever (like `start /b`, `setsid`, daemons)
+  // A detached child that inherits stdout/stderr and ticks forever (like `server &`, `start /b`, `setsid`, daemons).
+  const spawnEscaped = (parentTail: string) => {
     writeFileSync(join(cwd, "tick.js"), "setInterval(() => require('fs').appendFileSync('orphan.txt', 'x'), 50)");
     writeFileSync(join(cwd, "parent.js"),
-      "const c = require('child_process').spawn(process.execPath, ['tick.js'], { detached: true, stdio: 'inherit' }); require('fs').writeFileSync('orphan.pid', String(c.pid)); c.unref(); console.log('parent-exits');");
+      "const c = require('child_process').spawn(process.execPath, ['tick.js'], { detached: true, stdio: 'inherit' }); require('fs').writeFileSync('orphan.pid', String(c.pid)); c.unref(); console.log('parent-' + 'output'); " + parentTail);
+  };
+  const killEscaped = () => { try { process.kill(Number(readFileSync(join(cwd, "orphan.pid"), "utf8"))); } catch {} }; // out of the tool's reach by design
+
+  test("a command that exits normally but leaves a background child holding the pipes returns promptly as a success", async () => {
+    spawnEscaped(""); // parent exits 0 right away, like `node server.js &`
+    try {
+      const t0 = Date.now();
+      const r = await Promise.race([
+        run("shell", { command: "bun parent.js", timeout: 30 }).then((o) => "resolved: " + o, (e: Error) => "rejected: " + e.message),
+        sleep(15_000).then(() => "hung"),
+      ]);
+      expect(r).toMatch(/^resolved: /); // not "timed out": the command itself finished fine
+      expect(r).toContain("parent-output");
+      expect(r).not.toMatch(/exit code/i);
+      expect(Date.now() - t0).toBeLessThan(6_000); // a short grace after exit, never the full timeout
+    } finally {
+      killEscaped();
+    }
+  }, 25_000);
+
+  test("shell timeout is a hard stop even when an escaped descendant keeps the pipes open", async () => {
+    spawnEscaped("setInterval(() => {}, 1000);"); // parent itself also hangs, so the timeout must fire
     try {
       const t0 = Date.now();
       const r = await Promise.race([
@@ -337,11 +368,25 @@ describe("L4 real-world edges", () => {
       expect(r).not.toBe("hung");
       expect(Date.now() - t0).toBeLessThan(7_000);
       expect(r).toMatch(/timed out/i);
-      expect(r).toContain("parent-exits"); // output printed before the stop is kept
+      expect(r).toContain("parent-output"); // output printed before the stop is kept
     } finally {
-      try { process.kill(Number(readFileSync(join(cwd, "orphan.pid"), "utf8"))); } catch {} // the escaped child is out of the tool's reach by design
+      killEscaped();
     }
   }, 20_000);
+
+  test("search finds Vietnamese file names whatever Unicode form the filesystem stores (NFD on macOS)", async () => {
+    put("tiếng-việt.txt".normalize("NFD"), "needle-vi\n");
+    const out = await run("search", { pattern: "needle-vi" });
+    expect(out.normalize("NFC")).toContain("tiếng-việt.txt:1:needle-vi");
+  });
+
+  test("an already-aborted search says 'search aborted', the same as a mid-flight abort", async () => {
+    put("a.txt", "x\n");
+    const ac = new AbortController();
+    ac.abort();
+    const e = await fail(run("search", { pattern: "x" }, ac.signal));
+    expect(e.message).toMatch(/search aborted/i);
+  });
 
   test("shell with a huge timeout still runs the command (no setTimeout overflow)", async () => {
     for (const timeout of [1e10, 3_000_000, Number.MAX_SAFE_INTEGER]) {
