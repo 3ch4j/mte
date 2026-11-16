@@ -162,6 +162,25 @@ test("fills in a unique id when the router sends tool calls without one", async 
   expect(new Set(ids).size).toBe(2);
 });
 
+test("filled-in ids never collide with real ids or repeat across turns", async () => {
+  const pieces = [
+    chunk({ tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }] }),
+    chunk({ tool_calls: [{ index: 1, type: "function", function: { name: "read", arguments: "{}" } }] }),
+    DONE,
+  ];
+  const turn1 = (await run(serveRaw(pieces))).done.tool_calls.map((c: any) => c.id);
+  server!.stop(true);
+  const turn2 = (await run(serveRaw(pieces))).done.tool_calls.map((c: any) => c.id);
+  expect(turn1[0]).toBe("call_1");
+  expect(new Set(turn1).size).toBe(2);
+  expect(turn2[1]).not.toBe(turn1[1]);
+});
+
+test("a body with only SSE comments says no data arrived, not that it isn't SSE", async () => {
+  const url = serveRaw([": keep-alive\n\n"]);
+  await expect(run(url)).rejects.toThrow(/no data/i);
+});
+
 test("throws on an error chunk", async () => {
   const url = serveRaw([chunk({ content: "partial" }), data({ error: { message: "rate limited" } })]);
   await expect(run(url)).rejects.toThrow();
