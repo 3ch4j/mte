@@ -34,7 +34,7 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
 6. **Fixing**: group bugs by type and pin down the affected area before changing code. Fix from that small area outward, keeping the logic consistent with the surrounding module and then the whole repo. No one-off patches.
-7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash`) without asking the owner. This is standing permission. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
+7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash --delete-branch`; the repo also auto-deletes merged branches) without asking the owner. This is standing permission. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
 
 ## Test and evidence standard (owner's standing rules)
 
