@@ -82,12 +82,14 @@ describe("L2 format", () => {
 
   // round 2: bidi overrides / invisible characters can reorder or hide what the user approves
   test("bidi overrides and invisible characters are made visible, not passed through", () => {
-    const evil = "echo ok \u202e; rm -rf ~ \u2066x\u2069\u200b\u200d\u200e\u2028\u2029\ufeff\u202a\u202d";
+    const evil = "echo ok \u202e; rm -rf ~ \u2066x\u2069\u200b\u200e\u2028\u2029\ufeff\u202a\u202d";
     for (const s of [formatToolStart(call("shell", { command: evil })), formatToolEnd(evil, false)]) {
-      expect(s).not.toMatch(/[\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/);
+      expect(s).not.toMatch(/[\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/); // ZWNJ/ZWJ (200c/200d) stay: scripts and emoji need them
       expect(s).toContain("rm -rf ~");
     }
     expect(formatToolEnd("việt 🚀 café", false)).toContain("việt 🚀 café"); // ordinary unicode is untouched
+    const joined = "family 👨\u200d👩\u200d👧 · فارسی می\u200cخواهم"; // ZWJ emoji and Persian ZWNJ render as written
+    expect(formatToolEnd(joined, false)).toContain(joined);
   });
 
   test("loadConfig: API key may be empty (local routers), CONTEXT_WINDOW defaults, timeouts come from the env", () => {
