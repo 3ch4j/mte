@@ -10,6 +10,8 @@ export type AgentEvent =
   | { type: "error"; error: unknown }
   | { type: "end" };
 
+export type Approval = "yes" | "no" | "always";
+
 const SKIPPED = "skipped: user sent a new message";
 const SKIPPED_CANCELLED = "skipped: the run was cancelled"; // the steer that caused a skip was retracted
 const ABORTED = Symbol("aborted");
@@ -33,7 +35,7 @@ export function createAgent(o: {
   cwd: string;
   system?: string;
   maxTurns?: number;
-  approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<"yes" | "no" | "always">;
+  approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
 }) {
   const messages: Message[] = [];
@@ -82,7 +84,7 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
     if (tool.dangerous && !always.has(tool.name)) {
-      let answer: "yes" | "no" | "always";
+      let answer: Approval;
       try {
         // Ctrl+C at the prompt: the UI gets the signal to tear it down, and the wait ends with the run even if it never answers.
         answer = await orAbort(signal, o.approve(c, tool, signal), "no" as const);

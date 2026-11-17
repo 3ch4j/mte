@@ -3,12 +3,12 @@
 Một coding agent harness tối giản chạy trong terminal, viết bằng TypeScript trên [Bun](https://bun.com).
 Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/completions`**: OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...
 
-> Trạng thái: **đang thiết kế**. Repo hiện chứa tài liệu thiết kế; code sẽ được build theo [lộ trình](docs/roadmap.md).
+> Trạng thái: **đang xây dựng** theo [lộ trình](docs/roadmap.md). Lõi đã chạy được (provider, agent loop, 4 tool, REPL); system prompt, phiên làm việc và quản lý context chưa có.
 
 ## Mục tiêu
 
 - **Gọn**: không framework, không dependency ngoài Bun và git.
-- **Không khóa vào một nhà cung cấp**: đổi router chỉ bằng cách sửa `.env`.
+- **Không khóa vào một nhà cung cấp**: đổi router chỉ bằng cách sửa file `.env` của harness.
 - **Dễ dùng cho học sinh**: không cần cài Git Bash hay ripgrep; shell chạy giống nhau trên Windows, macOS, Linux.
 - **An toàn mặc định**: hỏi trước khi ghi file hoặc chạy lệnh, không động vào file ngoài thư mục làm việc.
 
@@ -56,17 +56,18 @@ harness         # hoặc: harness --config /đường/dẫn/file.env
 
 Chi tiết: [docs/architecture.md](docs/architecture.md).
 
-## Lệnh trong REPL (dự kiến)
+## Lệnh trong REPL
+
+Đã có:
 
 | Lệnh | Tác dụng |
 |---|---|
-| `/clear` | Xóa lịch sử hội thoại |
-| `/compact` | Nén context ngay |
-| `/resume` | Mở lại một phiên cũ |
-| `/undo` | Trả file về bản commit gần nhất (`git checkout`) |
-| `/model` | Đổi model |
+| `/model <tên>` | Đổi model cho phần còn lại của phiên (giữ lịch sử, không ghi file); `/model` một mình in model hiện tại |
 | `/exit` | Thoát |
-| `Ctrl+C` | Dừng lượt hiện tại (không thoát) |
+| `Ctrl+C` | Đang chạy một lượt: dừng lượt. Đang rảnh: thoát |
+| gõ khi agent đang chạy | Chen ngang (steering); tiền tố `>>` để xếp hàng làm tiếp (follow-up) |
+
+Dự kiến: `/clear` (xóa lịch sử), `/compact` (nén context), `/resume` (mở lại phiên cũ), `/undo` (trả file về bản commit gần nhất).
 
 ## Giấy phép
 

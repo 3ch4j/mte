@@ -4,17 +4,17 @@
 
 ```
 src/
-├── index.ts        # CLI, REPL, kiểm tra git, lệnh /resume /compact /clear /undo
+├── index.ts        # CLI: cấu hình, wizard --setup, REPL, kiểm tra git, /model /exit (sau này: /resume /compact /clear /undo)
 ├── agent.ts        # agent loop, tool execution, steering, follow-up, abort
 ├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions
 ├── context.ts      # đếm token, prune, compact
 ├── session.ts      # ghi/đọc lịch sử phiên JSONL
 ├── prompt.ts       # buildSystem(): ghép system.md + phần động
 ├── system.md       # system prompt cố định
-├── ui.ts           # terminal UI (readline + styleText)
+├── ui.ts           # hàm thuần cho UI (định tuyến input, định dạng, clean()); không in, không màu
 └── tools/
     ├── index.ts    # registry (một mảng)
-    ├── guard.ts    # kiểu Tool, resolveIn(), clip(), str(): module lá, không import tool nào
+    ├── guard.ts    # kiểu Tool, resolveIn(), clip(), cutAt(), str(), childEnv(): module lá, không import tool nào
     ├── read.ts
     ├── write.ts
     ├── shell.ts    # Bun Shell qua `bun exec`
@@ -155,9 +155,9 @@ type Tool = {
 | Tool | Cách làm | Ghi chú |
 |---|---|---|
 | `read` | `Bun.file(path).text()` + cắt theo dòng | Chặn đường dẫn ngoài `cwd`; `offset` (dòng đầu, 1-based, mặc định 1) và `limit` (số dòng, mặc định 2000), cả hai phải là số nguyên dương (`minimum: 1` trong schema để model biết trước); `null` được coi như không truyền (model hay gửi `null` cho tham số tuỳ chọn); khi hỏi cả file mà nó vừa (≤ 2000 dòng và ≤ 30000 ký tự) thì trả nguyên văn, không thêm gì; tương tự, range từ offset bất kỳ mà là trọn phần còn lại của file, vừa `limit` dòng và vừa 30000 ký tự thì cũng trả nguyên văn, không trailer; nếu không thì trả đúng các dòng đã chọn (giữ CRLF), cắt ở ranh giới dòng sao cho **cả body lẫn trailer ≤ 30000 ký tự** (chừa ~120 ký tự cho trailer), rồi thêm dòng `[showing lines A-B of N. Use offset=B+1 to read more.]` khi còn dòng sau B; dòng đầu tiên dài hơn hạn mức thì trả phần đầu kèm ghi chú "truncated", và nếu còn dòng sau thì ghi chú nói luôn `Use offset=<dòng kế> to read on.` (không phải lỗi); dòng chỉ vừa vượt ngưỡng body nhưng vẫn nằm gọn trong 30000 khi chia sẻ chỗ với ghi chú/trailer thì được trả nguyên văn, không dán nhãn "truncated" giả; `offset` vượt quá cuối file là lỗi, thông báo nêu số dòng của file; file rỗng trả `""` khi offset là 1 (hoặc không có), còn offset ≥ 2 là lỗi "file has 0 lines" |
-| `write` | `Bun.write(path, content)` | `dangerous`; chặn ngoài `cwd`; UI hiện diff |
-| `shell` | `Bun.spawn([process.execPath, "exec", "--", command])` | `dangerous`; Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal`; kill cả cây tiến trình (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); lệnh bắt đầu bằng `-` vẫn là lệnh (`bun exec -- <command>`); gom output tối đa ~1.000.000 ký tự, vượt thì huỷ reader, dừng lệnh (kill như timeout) và báo `output limit reached` kèm phần đầu output; nếu lệnh đã tự exit đúng lúc chạm hạn mức thì kết quả vẫn báo đã chạm hạn mức (không im lặng cắt); cắt bằng `cutAt()` nên không để lại nửa emoji |
-| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Chạy cả ngoài repo, vẫn tôn trọng `.gitignore`; `-z` để tên file không bị quote; git đi xuyên link/junction, nên chỉ giữ kết quả có realpath trùng đường dẫn thường (không đi qua link: loại cả đường ra ngoài `cwd` lẫn bản trùng); pathspec lấy từ realpath nên đúng chữ hoa/thường; stdout đọc theo từng chunk (như `shell.collect()`), giữ phần record dở giữa hai chunk, lọc và format từng hit ngay khi đến — không buffer cả output (một pattern rộng có thể ra hàng trăm MB); đủ ~1.000.000 ký tự thì huỷ reader, kill git (khi thoát sớm bất kỳ: chạm hạn mức, lỗi đọc, abort) và trả phần đã giữ; chỉ record đã trọn mới thành hit, không bao giờ thêm row dở dang ở cuối (khi chạm cap thì kill git ngay, không chờ pipe đóng), kèm ghi chú `truncated` nói output bị cắt tại hạn mức, nên thu hẹp path hoặc pattern (vì dừng sớm nên không biết tổng số hit); một record khổng lồ (một dòng bundle 40 MB) thì giữ prefix của record — bắt đầu bằng đường dẫn — làm hit rồi dừng, không buffer cả record; stderr được drain song song; abort (kể cả signal đã abort trước khi chạy) → "search aborted"; exit code > 1 là lỗi, trừ khi chính ta kill git vì chạm hạn mức |
+| `write` | `Bun.write(path, content)` | `dangerous`; chặn ngoài `cwd`; lời nhắc approval hiện đường dẫn + 5 dòng đầu (chưa có diff đầy đủ) |
+| `shell` | `Bun.spawn([process.execPath, "exec", "--", command])` | `dangerous`; spawn với `env: childEnv()` (không rò API key, xem §8); Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal`; kill cả cây tiến trình (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); lệnh bắt đầu bằng `-` vẫn là lệnh (`bun exec -- <command>`); gom output tối đa ~1.000.000 ký tự, vượt thì huỷ reader, dừng lệnh (kill như timeout) và báo `output limit reached` kèm phần đầu output; nếu lệnh đã tự exit đúng lúc chạm hạn mức thì kết quả vẫn báo đã chạm hạn mức (không im lặng cắt); cắt bằng `cutAt()` nên không để lại nửa emoji |
+| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Spawn với `env: childEnv()` (như `shell`); chạy cả ngoài repo, vẫn tôn trọng `.gitignore`; `-z` để tên file không bị quote; git đi xuyên link/junction, nên chỉ giữ kết quả có realpath trùng đường dẫn thường (không đi qua link: loại cả đường ra ngoài `cwd` lẫn bản trùng); pathspec lấy từ realpath nên đúng chữ hoa/thường; stdout đọc theo từng chunk (như `shell.collect()`), giữ phần record dở giữa hai chunk, lọc và format từng hit ngay khi đến — không buffer cả output (một pattern rộng có thể ra hàng trăm MB); đủ ~1.000.000 ký tự thì huỷ reader, kill git (khi thoát sớm bất kỳ: chạm hạn mức, lỗi đọc, abort) và trả phần đã giữ; chỉ record đã trọn mới thành hit, không bao giờ thêm row dở dang ở cuối (khi chạm cap thì kill git ngay, không chờ pipe đóng), kèm ghi chú `truncated` nói output bị cắt tại hạn mức, nên thu hẹp path hoặc pattern (vì dừng sớm nên không biết tổng số hit); một record khổng lồ (một dòng bundle 40 MB) thì giữ prefix của record — bắt đầu bằng đường dẫn — làm hit rồi dừng, không buffer cả record; stderr được drain song song; abort (kể cả signal đã abort trước khi chạy) → "search aborted"; exit code > 1 là lỗi, trừ khi chính ta kill git vì chạm hạn mức |
 
 `resolveIn(cwd, p)`: `path.resolve`, kiểm tra từng segment qua `path.relative` (không phải `..`, không tuyệt đối), rồi kiểm tra lại realpath của tổ tiên gần nhất còn tồn tại (đích của `write` có thể chưa có) nằm trong realpath của `cwd`. Symlink/junction trỏ ra ngoài và symlink treo bị từ chối.
 
@@ -210,7 +210,7 @@ Ba tầng, rẻ trước, đắt sau. Chạy trong loop **trước mỗi lần g
 | 3. Compact | Vượt ~80% hoặc `/compact` | LLM tóm tắt lượt cũ; giữ system + tóm tắt + vài lượt gần nhất | Có |
 
 - **Đếm token**: ưu tiên `usage` từ API; router không trả thì ước lượng `ký tự / 4`.
-- **Kích thước context**: `CONTEXT_WINDOW` trong `.env` (mặc định 128000); harness không tự biết model sau router.
+- **Kích thước context**: `CONTEXT_WINDOW` trong `.env` của harness (mặc định 128000; xem §8); harness không tự biết model sau router.
 - **Ranh giới cắt** chỉ ngay trước một message `user`, không bao giờ tách message assistant có `tool_calls` khỏi các tool result của nó.
 - **Bản tóm tắt giữ**: mục tiêu người dùng, file đã sửa, quyết định đã chốt, việc còn dở.
 
@@ -218,11 +218,11 @@ Ba tầng, rẻ trước, đắt sau. Chạy trong loop **trước mỗi lần g
 
 ## 7. Terminal UI (`ui.ts`)
 
-`readline` + `styleText` của `node:util`, không dependency. Loop và UI tách nhau qua `onEvent` / `approve`.
+`readline` + `styleText` của `node:util` (cả hai nằm ở `index.ts`; `ui.ts` chỉ chứa hàm thuần trả chuỗi thường), không dependency. Loop và UI tách nhau qua `onEvent` / `approve`.
 
 ```
-harness v0.1 · model claude-sonnet · localhost:20128
-cwd C:\project · /help để xem lệnh
+harness · model claude-sonnet · localhost:20128
+cwd C:\project · /model · /exit · ctrl+c dừng lượt
 
 › tìm chỗ khai báo hàm chat rồi thêm timeout
 
@@ -247,7 +247,9 @@ Ink/OpenTUI chỉ cân nhắc khi cần spinner động hoặc thanh trạng th�
 
 **Đã làm (PR 6)**: banner, cảnh báo git, `[y/n/a]`, `/model`, `/exit`, steering/follow-up. Chưa làm: `/help`, `/clear`, `/resume`, `/undo`, thanh token, Alt+Enter, diff đầy đủ của `write` (hiện đường dẫn + 5 dòng đầu).
 
-### Cấu hình (`index.ts`)
+---
+
+## 8. Entry point (`index.ts`): cấu hình, wizard, REPL
 
 - **Cấu hình thuộc về harness, không thuộc cwd.** Nguồn duy nhất là một file, đọc bằng `parseEnv` của `node:util`: đường dẫn lấy từ argv `--config <file>` hoặc `--config=<file>` (`util.parseArgs` strict: cờ lạ hay thiếu giá trị thì in một dòng nêu tên cờ rồi exit khác 0, không bao giờ rơi về cấu hình mặc định hay wizard), mặc định `<repo harness>/.env`. Không đọc biến cấu hình nào từ `process.env` (kể cả đường dẫn file): Bun tự nạp `.env` của cwd vào `process.env`, nên một dự án mà đặt được đường dẫn cấu hình là chuyển hướng được model và key của harness. Để `.env` của dự án (`HTTP(S)_PROXY`, `NODE_TLS_*`...) cũng không lọt vào `fetch` của chính harness, shebang là `#!/usr/bin/env -S bun --no-env-file` và script `start` là `bun --no-env-file src/index.ts` (đã kiểm chứng: shim `bun link` trên Windows giữ nguyên cờ của shebang).
 - **Biến**: `OPENAI_BASE_URL` (bắt buộc, phải là URL `http:` hoặc `https:`), `MODEL` (bắt buộc); `OPENAI_API_KEY` (mặc định rỗng, router local không cần); `CONTEXT_WINDOW` (mặc định 128000); `IDLE_TIMEOUT_MS`, `CONNECT_TIMEOUT_MS` (tuỳ chọn, số nguyên >= 0, 0 = không đặt timer). Lỗi cấu hình: một dòng `Error: ... (đường dẫn file)` nêu tên biến, ra stderr, exit 1, không stack.

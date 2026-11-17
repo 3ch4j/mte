@@ -1,5 +1,6 @@
-// Pure text helpers for the REPL. See docs/architecture.md §7.
+// Pure helpers for the REPL (input routing, formatting). See docs/architecture.md §7.
 // Everything here returns PLAIN text (no colour): styling is index.ts's job, so lengths and tests do not depend on a TTY.
+import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
 import { cutAt } from "./tools/guard.ts";
 
@@ -12,7 +13,7 @@ type Input =
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
-export function parseApproval(s: string): "yes" | "no" | "always" | null {
+export function parseApproval(s: string): Approval | null {
   const a = s.trim().toLowerCase();
   if (a === "y" || a === "yes") return "yes";
   if (a === "n" || a === "no" || a === "") return "no"; // an empty answer must never run a tool
@@ -36,7 +37,7 @@ export function routeInput(line: string, running: boolean): Input | null {
 
 const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", search: "pattern" };
 
-const parseArgs = (call: ToolCall): any => {
+const argsOf = (call: ToolCall): any => {
   try {
     return JSON.parse(call.function.arguments);
   } catch {
@@ -55,7 +56,7 @@ export const clean = (s: string) =>
   });
 
 export function formatToolStart(call: ToolCall): string {
-  const v = parseArgs(call)?.[KEY_ARG[call.function.name] ?? ""];
+  const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
   return short(clean(`● ${call.function.name} ${typeof v === "string" ? v : ""}`).replace(/\s+/g, " ").trim(), W);
 }
 
@@ -79,8 +80,11 @@ function wrap(s: string): string {
   for (let line of s.split("\n")) {
     do {
       const i = line.length > W ? cutAt(line, W) : line.length;
-      if (out.length < MAX_CMD_LINES) out.push(line.slice(0, i));
-      else hidden += i;
+      if (out.length >= MAX_CMD_LINES) {
+        hidden += line.length; // the rest of this line is not shown, so there is no need to walk it
+        break;
+      }
+      out.push(line.slice(0, i));
       line = line.slice(i);
     } while (line);
   }
@@ -89,7 +93,7 @@ function wrap(s: string): string {
 
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the path and first lines of a write.
 export function formatApproval(call: ToolCall): string {
-  const a = parseArgs(call);
+  const a = argsOf(call);
   if (call.function.name === "shell" && typeof a?.command === "string") return wrap(clean(a.command));
   if (call.function.name === "write" && typeof a?.path === "string") {
     const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
