@@ -1,9 +1,12 @@
-// Pure helpers for the REPL (input routing, formatting). See docs/architecture.md §7.
+// Helpers for the REPL (input routing, formatting). See docs/architecture.md §7.
 // Everything here returns PLAIN text (no colour): styling is index.ts's job, so lengths and tests do not depend on a TTY.
+// All of it is pure except the write approval (formatApproval): it asks the file system where the write would really land
+// (realTargetIn, which follows links), because that is what the user is agreeing to.
+import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
-import { cutAt, resolveIn } from "./tools/guard.ts";
+import { cutAt, realTargetIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
 type Input =
@@ -63,8 +66,11 @@ export const clean = (s: string) =>
     return n < 0x100 ? `${BS}x${n.toString(16).padStart(2, "0")}` : `${BS}u{${n.toString(16)}}`;
   });
 
-// clean THEN cut to the display width: escaping makes text longer, so the width has to be bounded after it.
-const shortLine = (s: string) => short(clean(s), W);
+// clean THEN cut to the display width: escaping makes text longer, so the width has to be bounded after it. Only a raw prefix
+// is cleaned: clean never shortens text, so n + 2 raw characters already give more than n output characters (enough for `short`
+// to cut in the same place), and a huge line costs no more than a short one.
+const shorten = (s: string, n: number) => short(clean(s.length > n + 2 ? s.slice(0, cutAt(s, n + 2)) : s), n);
+const shortLine = (s: string) => shorten(s, W);
 
 export function formatToolStart(call: ToolCall): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
@@ -83,46 +89,67 @@ export function formatToolEnd(result: string, error: boolean): string {
 }
 
 // A command is shown whole, wrapped to W columns (cutting it would hide a tail the model chose), up to MAX_CMD_LINES lines;
-// past that a marker says how much is not shown. A line is cut where cutAt allows, so never inside a surrogate pair.
+// past that a marker says how many source lines are not shown (a partly shown one counts as hidden). Only a prefix is cleaned
+// and wrapped: whenever s is longer than it, the prefix alone fills more than MAX_CMD_LINES lines, so the marker always fires
+// and the rest of s is only scanned for newlines. A line is cut where cutAt allows, so never inside a surrogate pair.
 const MAX_CMD_LINES = 20;
+const CMD_PREFIX = MAX_CMD_LINES * (W + 1) + 40;
 function wrap(s: string): string {
+  const cut = s.length > CMD_PREFIX ? cutAt(s, CMD_PREFIX) : s.length;
+  const src = clean(s.slice(0, cut)).split("\n");
+  let total = src.length; // source lines of the whole text: the prefix may end mid-line, and its remainder only adds newlines
+  for (let i = s.indexOf("\n", cut); i >= 0; i = s.indexOf("\n", i + 1)) total++;
   const out: string[] = [];
-  let hidden = 0;
-  for (let line of s.split("\n")) {
+  for (let i = 0; i < src.length; i++) {
+    let line = src[i]!;
     do {
-      const i = line.length > W ? cutAt(line, W) : line.length;
-      if (out.length >= MAX_CMD_LINES) {
-        hidden += line.length; // the rest of this line is not shown, so there is no need to walk it
-        break;
-      }
-      out.push(line.slice(0, i));
-      line = line.slice(i);
+      if (out.length >= MAX_CMD_LINES) return `${out.join("\n")}\n… (+${total - i} dòng ẩn: lệnh quá dài, hãy từ chối nếu không chắc)`;
+      const n = line.length > W ? cutAt(line, W) : line.length;
+      out.push(line.slice(0, n));
+      line = line.slice(n);
     } while (line);
   }
-  return out.join("\n") + (hidden ? `\n… (+${hidden} ký tự ẩn: lệnh quá dài, hãy từ chối nếu không chắc)` : "");
+  return out.join("\n");
 }
 
-// Where a write really lands, relative to cwd. The path the model sent is not what the user must judge: a long prefix
-// followed by `/../../.git/hooks/pre-commit` would be cut before the part that matters. Outside the cwd the tool refuses
-// (resolveIn), so the raw path is shown with a note.
+// Where a write really lands, relative to the real cwd. Neither the path the model sent nor its lexical resolution is what the
+// user must judge: a long prefix before `/../../.git/hooks/x` would be cut, and a link `innocent -> .git/hooks` makes
+// `innocent/x` land in `.git/hooks/x`. realTargetIn is the safety check the tool itself runs, so display and check agree.
+// Outside the cwd the tool refuses, so the raw path is shown with a note.
 function writeTarget(p: string, cwd: string): string {
   try {
-    return relative(cwd, resolveIn(cwd, p)) || ".";
+    return relative(realpathSync.native(cwd), realTargetIn(cwd, p)) || ".";
   } catch {
     return `${p}\n(không nằm trong thư mục làm việc hoặc không hợp lệ: tool sẽ từ chối)`;
   }
 }
 
-// What the user is agreeing to, shown in the approval prompt: the whole command, or the resolved path and first lines of a
+// The first `max` lines of a text and how many lines it has in all (a trailing newline does not start a line), found by
+// scanning for newlines: nothing is split or cleaned beyond what is shown.
+function firstLines(text: string, max: number) {
+  const head: string[] = [];
+  let total = 0;
+  let from = 0;
+  for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) {
+    if (head.length < max) head.push(text.slice(from, i).replace(/\r$/, ""));
+    total++;
+    from = i + 1;
+  }
+  if (from < text.length || total === 0) { // a last line without a newline, or the only line
+    total++;
+    if (head.length < max) head.push(text.slice(from));
+  }
+  return { head, total };
+}
+
+// What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and first lines of a
 // write. `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
 export function formatApproval(call: ToolCall, cwd: string): string {
   const a = argsOf(call);
-  if (call.function.name === "shell" && typeof a?.command === "string") return wrap(clean(a.command));
+  if (call.function.name === "shell" && typeof a?.command === "string") return wrap(a.command);
   if (call.function.name === "write" && typeof a?.path === "string") {
-    const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
-    const more = lines.length - 5;
-    // clean THEN shorten: escaping makes text longer, so the width must be bounded after it. The target is wrapped, never cut.
-    return wrap(clean(writeTarget(a.path, cwd))) + lines.slice(0, 5).map((l) => `\n    + ${shortLine(l)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : "");
+    const { head, total } = firstLines(String(a.content ?? ""), 5);
+    return wrap(writeTarget(a.path, cwd)) + head.map((l) => `\n    + ${shortLine(l)}`).join("") + (total > 5 ? `\n    (+${total - 5} dòng)` : "");
   }
-  return short(clean(call.function.arguments), 500);
+  return shorten(call.function.arguments, 500);
 }

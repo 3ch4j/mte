@@ -3,11 +3,11 @@
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges (end to end).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkGit, loadConfig } from "./index.ts";
-import { clean, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
+import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
@@ -905,6 +905,43 @@ describe("L2 format", () => {
     const persian = cp(0x6cc, 0x200c, 0x6cc); // ZWNJ
     expect(clean(`${family} ${persian}`)).toBe(`${family} ${persian}`);
   });
+
+  // round 4 – approval bounds
+  const approval = (name: string, args: object) => formatApproval({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } }, dir);
+  const shellApproval = (command: string) => approval("shell", { command });
+
+  test("the shell approval counts hidden LINES: whole lines not shown, and a partly shown line counts as hidden", () => {
+    const lines = (n: number) => Array.from({ length: n }, (_, i) => `echo line-${i + 1}`).join("\n");
+    const thirty = shellApproval(lines(30));
+    expect(thirty).toContain("echo line-20");
+    expect(thirty).not.toContain("echo line-21");
+    expect(thirty).toMatch(/\+10 dòng ẩn/);
+    expect(thirty).toContain("hãy từ chối nếu không chắc");
+    expect(shellApproval(lines(20))).not.toMatch(/ẩn/); // exactly the cap: nothing hidden
+    expect(shellApproval("a".repeat(5_000))).toMatch(/\+1 dòng ẩn/); // one source line, only its first 20 rows shown
+    const wide = Array.from({ length: 80 }, () => "c".repeat(300)).join("\n"); // 2 rows per line: 10 lines shown
+    expect(shellApproval(wide)).toMatch(/\+70 dòng ẩn/);
+  });
+
+  test("the shell approval of a huge command stays small and still says how many lines are hidden", () => {
+    const big = shellApproval("a".repeat(1_000_000));
+    expect(big.length).toBeLessThan(4_000);
+    expect(big).toMatch(/\+1 dòng ẩn/);
+    const manyLines = shellApproval(("b".repeat(500_000) + "\n").repeat(3)); // 3 lines and the empty one after the last newline
+    expect(manyLines.length).toBeLessThan(4_000);
+    expect(manyLines).toMatch(/\+4 dòng ẩn/);
+  });
+
+  test("the write approval counts the content lines it does not show, however long the content is", () => {
+    const content = Array.from({ length: 100_000 }, (_, i) => `l${i}`).join("\n") + "\n"; // a trailing newline starts no line
+    const out = approval("write", { path: "a.txt", content });
+    expect(out).toContain("+ l4");
+    expect(out).not.toContain("+ l5");
+    expect(out).toMatch(/\(\+99995 dòng\)/);
+    expect(approval("write", { path: "a.txt", content: "a\nb\n" })).not.toMatch(/dòng\)/); // 2 lines, nothing hidden
+    expect(approval("write", { path: "a.txt", content: "1\n2\n3\n4\n5\n6\n7" })).toMatch(/\(\+2 dòng\)/);
+    expect(approval("write", { path: "a.txt", content: "x\r\ny" })).toContain("+ x\n"); // CRLF splits like LF
+  });
 });
 
 describe("L4 real-world edges", () => {
@@ -939,6 +976,24 @@ describe("L4 real-world edges", () => {
       expect(s.out).toMatch(/tool sẽ từ chối/);
       s.send("n");
       await s.waitFor(/declined/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+
+  test("the write approval follows a link: `innocent/pre-commit` is shown as the .git/hooks file it will really write", async () => {
+    gitInit(dir);
+    symlinkSync(join(dir, ".git", "hooks"), join(dir, "innocent"), "junction"); // a junction on Windows (no admin needed), a symlink elsewhere
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "innocent/pre-commit", content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write it");
+      await s.waitFor(/\[y\]es/i);
+      expect(s.out).toMatch(/muốn chạy: \.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
+      expect(s.out).not.toContain("innocent"); // not the name of the link
+      s.send("n");
+      await s.waitFor(/declined/);
+      expect(await Bun.file(join(dir, ".git", "hooks", "pre-commit")).exists()).toBe(false);
       await s.exit();
     } finally { r.stop(); }
   }, 25_000);
