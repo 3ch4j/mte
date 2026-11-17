@@ -1233,11 +1233,14 @@ describe("L3 errors (round 6)", () => {
   }, 15_000);
 
   test("every child process goes through one spawn helper in guard.ts: no direct Bun.spawn elsewhere in src", async () => {
-    // plan contract (round 6, C): the key-safe env is the only path, so a new spawn site cannot forget it
-    const files = ["index.ts", "agent.ts", "provider.ts", "ui.ts", "tools/shell.ts", "tools/search.ts", "tools/read.ts", "tools/write.ts", "tools/index.ts"];
+    // plan contract (round 6, C): the key-safe env is the only path, so a new spawn site cannot forget it.
+    // Every source file, so a new file cannot slip past; only whole-line comments are skipped, so a "//" inside a string
+    // (a URL) cannot hide a real call on the same line (agreed with the implementer, round 6).
+    const files = [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)].filter((f) => !f.endsWith(".test.ts") && f.replaceAll("\\", "/") !== "tools/guard.ts");
+    expect(files.length).toBeGreaterThan(5);
     for (const f of files) {
       const src = await Bun.file(join(import.meta.dir, f)).text();
-      expect({ f, direct: /Bun\.spawn(Sync)?\s*\(/.test(src.replace(/\/\/.*$/gm, "")) }).toEqual({ f, direct: false });
+      expect({ f, direct: /Bun\.spawn(Sync)?\s*\(/.test(src.replace(/^\s*\/\/.*$/gm, "")) }).toEqual({ f, direct: false });
     }
   });
 });
