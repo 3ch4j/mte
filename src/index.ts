@@ -1,7 +1,7 @@
 #!/usr/bin/env -S bun --no-env-file
 // Entry point: harness config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
-import { chmodSync } from "node:fs";
+import { chmodSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
@@ -64,12 +64,17 @@ export async function checkGit(cwd: string) {
 }
 
 // The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
+const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL"];
 const WIZARD_LINE = /^\s*(export\s+)?(OPENAI_BASE_URL|OPENAI_API_KEY|MODEL)\s*=/;
+// The wizard replaces only its own three keys: every other key of the old file must read back unchanged.
+const sameOthers = (before: Env, now: Env) => Object.keys(before).filter((k) => !WIZARD_KEYS.includes(k)).every((k) => before[k] === now[k]);
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   out(`Cấu hình sẽ được ghi vào ${envFile}\n`);
-  // an existing file keeps its other lines (CONTEXT_WINDOW, timeouts, anything else): only the three wizard keys are replaced
-  const old = await Bun.file(envFile).text().catch(() => "");
-  const kept = old.split(/\r?\n/).filter((l) => l.trim() !== "" && !WIZARD_LINE.test(l)).map((l) => l + "\n").join("");
+  // An existing file keeps its other lines verbatim (blank lines, CRLF, a multi-line quoted value); only the wizard's own lines go.
+  const old = await Bun.file(envFile).text().catch((e) => { if (e?.code === "ENOENT") return ""; throw e; });
+  const before = parseEnv(old);
+  const kept = old.match(/[^\n]*\n|[^\n]+$/g)?.filter((l) => !WIZARD_LINE.test(l)).join("") ?? "";
+  if (!sameOthers(before, parseEnv(kept))) throw new Error("file cũ có một giá trị nhiều dòng chứa tên biến của wizard; sửa tay hoặc xoá file rồi chạy lại --setup");
   // Each value is written in the first quote style (plain, ", ', `) that reads back as the same value.
   const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
   const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
@@ -82,12 +87,12 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
       out(`  ${err}\n`);
     }
   };
-  // The WHOLE file must parse back to the answers, not each line alone: one line can change how the next is read (an unclosed quote).
+  // The WHOLE file must parse back to the answers and keep the other keys: one line can change how the next is read (an unclosed quote).
   const render = (url: string, key: string, model: string) => {
     for (const a of quotes(url)) for (const b of quotes(key)) for (const c of quotes(model)) {
       const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\n${kept}`;
       const p = parseEnv(text);
-      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.MODEL === model) return text;
+      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.MODEL === model && sameOthers(before, p)) return text;
     }
   };
   for (;;) {
@@ -96,11 +101,13 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     const model = await field("MODEL (tên model trên router): ", (v) => check(Boolean(v), v));
     const text = render(url, key, model);
     if (text) {
-      // creates the file with 0600, or empties an existing one (a write keeps the old mode). Not atomic: a crash before the last
-      // write leaves an empty file (the old lines are already in `kept`/`text`); a temp file + rename would change a symlinked config.
-      await Bun.write(envFile, "", { mode: 0o600 });
-      if (process.platform !== "win32") chmodSync(envFile, 0o600);
-      await Bun.write(envFile, text);
+      // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
+      // (A rename replaces a symlinked config with a regular file: accepted, the config is the harness's own.)
+      const tmp = `${envFile}.tmp`;
+      await Bun.write(tmp, "", { mode: 0o600 }); // the mode applies on create; a stale .tmp keeps its old mode, hence the chmod
+      if (process.platform !== "win32") chmodSync(tmp, 0o600);
+      await Bun.write(tmp, text);
+      renameSync(tmp, envFile);
       return;
     }
     out("  các giá trị này không ghi được cùng nhau vào file .env (ảnh hưởng qua dấu nháy của nhau), nhập lại từ đầu\n");
@@ -125,7 +132,8 @@ function parseFlags() {
 async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: string) => Promise<string>) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
   try {
-    const st = await Bun.file(envFile).stat().catch(() => undefined);
+    // only ENOENT means "no file yet"; EACCES, ENOTDIR, ELOOP... are the real error and go to die() as they are
+    const st = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
     if (st && !st.isFile()) throw new Error("config path is not a file"); // not even --setup can write there
     // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
     if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; dùng --setup để tạo");
@@ -159,12 +167,15 @@ async function main() {
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
+  // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
+  const flush = () => { if (held) { out(clean(held)); held = ""; } };
+  const print = (s: string) => { flush(); out(s); };
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
 
   const approve = (call: ToolCall, _tool: unknown, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
-      out(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${ASK}`);
+      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${ASK}`);
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
@@ -177,7 +188,7 @@ async function main() {
     });
 
   function onEvent(e: AgentEvent) {
-    if (e.type !== "text" && held) { out(clean(held)); held = ""; } // a held tail that never got its pair is flushed before any other output
+    if (e.type !== "text") flush(); // a held tail that never got its pair is written before any other output
     switch (e.type) {
       case "text": {
         const s = held + e.delta;
@@ -218,8 +229,13 @@ async function main() {
       process.exit(exitCode);
     })());
   };
+  // a run still going when stdin closes or a signal arrives is cut short: a failure, and it says why; idle, it is a normal end
+  const stop = (why: string) => {
+    if (busy && !closing) console.error(`\n${why}: the running turn was aborted`);
+    return shutdown(busy ? 1 : 0);
+  };
   process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
-  for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void shutdown(0));
+  for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void stop(s));
   // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). Bun does not route a rejection to uncaughtException.
   const crash = (e: unknown) => {
     console.error(clean(e instanceof Error ? (e.stack ?? e.message) : String(e)));
@@ -238,11 +254,11 @@ async function main() {
     if (pending) { // the next line answers the approval; it is never a steer
       const a = parseApproval(r.value);
       if (a) pending(a);
-      else out(ASK);
+      else print(ASK);
       continue;
     }
     const m = routeInput(r.value, busy);
-    if (!m) { if (!busy) out("› "); continue; } // a blank line: the prompt is shown again
+    if (!m) { if (!busy) print("› "); continue; } // a blank line: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
       last = agent.prompt(m.text);
@@ -250,16 +266,14 @@ async function main() {
     else if (m.kind === "followUp") agent.followUp(m.text);
     else {
       if (m.name === "exit") await shutdown(0);
-      else { // /model: the only other command routeInput produces (keep in step with its regex)
+      else if (m.name === "model") {
         if (m.args) cfg.model = m.args; // this session only: the file is never rewritten
-        out(`model: ${clean(cfg.model)}\n`);
-      }
-      if (!busy) out("› ");
+        print(`model: ${clean(cfg.model)}\n`);
+      } else print(`lệnh không có: /${m.name}\n`); // unreachable today (routeInput yields only exit and model): a new command gets its own branch
+      if (!busy) print("› ");
     }
   }
-  // stdin closed: a turn still running is cut short, which is a failure and must say why; an idle EOF is a normal end
-  if (busy) console.error("\nstdin closed: the running turn was aborted");
-  await shutdown(busy ? 1 : 0);
+  await stop("stdin closed"); // EOF during a turn is a failure; EOF while idle is a normal end
 }
 
 if (import.meta.main) await main();

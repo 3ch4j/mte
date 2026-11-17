@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { parseEnv } from "node:util";
 import { checkGit, loadConfig } from "./index.ts";
 import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
 
@@ -201,6 +202,20 @@ describe("L3 errors", () => {
     expect(await Bun.file(s.envFile).text()).toMatch(/^MODEL=m$/m);
     await s.exit();
   }, 20_000);
+
+  test("--setup refuses before the wizard questions when an old multi-line value holds a wizard key name; the file is not touched", async () => {
+    const before = 'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="x\nMODEL=y"\n';
+    writeFileSync(join(cfgDir, ".env"), before);
+    const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
+    await s.waitFor(/ghi đè/);
+    s.send("y");
+    const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    expect(code).not.toBe("hung");
+    expect(code).not.toBe(0);
+    expect(s.out).toMatch(/--setup/); // says how to fix it
+    expect(s.out).not.toMatch(/OPENAI_BASE_URL \(vd/); // the wizard questions were never asked
+    expect(await Bun.file(s.envFile).text()).toBe(before);
+  }, 15_000);
 });
 
 // ---------- end to end: the real entry point against a fake router ----------
@@ -732,7 +747,10 @@ describe("L4 real-world edges", () => {
       s.send("y");
       for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
       s.proc.kill("SIGTERM");
-      expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).not.toBe("hung");
+      const code = await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+      expect(code).not.toBe("hung");
+      expect(code).toBe(1); // a turn cut short by a signal is a failure, like EOF
+      expect(s.out).toContain("SIGTERM: the running turn was aborted");
       await Bun.sleep(4_000);
       expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
     } finally { r.stop(); }
@@ -968,6 +986,45 @@ describe("L4 real-world edges", () => {
       s.send("hi");
       await s.waitFor(new RegExp(rocket + "b"));
       expect(s.out).toContain("a" + rocket + "b");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("--setup keeps the other lines verbatim (a blank line inside a quoted value included) and leaves no .tmp file", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "verbatim" }]);
+    try {
+      writeFileSync(join(cfgDir, ".env"), 'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="line1\n\nline3"\nCONNECT_TIMEOUT_MS=600000\n');
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/ghi đè/);
+      s.send("y");
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("new-model");
+      await s.waitFor(/new-model/); // banner: the wizard wrote the file and the harness started
+      const parsed = parseEnv(await Bun.file(s.envFile).text());
+      expect(parsed.SECRET).toBe("line1\n\nline3");
+      expect(parsed.MODEL).toBe("new-model");
+      expect(parsed.CONNECT_TIMEOUT_MS).toBe("600000");
+      expect(await Bun.file(s.envFile + ".tmp").exists()).toBe(false);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("a held CR is written before the approval prompt, never after it: no stray CR glyph after [y]es", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "pre\r", tool: { name: "shell", args: { command: "echo held" } } }, { text: "done" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("run it");
+      await s.waitFor(/\[y\]es/i);
+      s.send("n");
+      await s.waitFor(/done/);
+      expect(s.out.slice(s.out.indexOf("[y]es"))).not.toContain(String.fromCharCode(0x240d));
       await s.exit();
     } finally { r.stop(); }
   }, 20_000);
