@@ -272,7 +272,7 @@ describe("L4 real-world edges", () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "set up and running" }]);
     try {
-      const s = repl(null, dir);
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]); // an explicit --config only gets the wizard with --setup
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send(r.url);
       await s.waitFor(/OPENAI_API_KEY/);
@@ -503,7 +503,7 @@ describe("L4 real-world edges", () => {
     const key = `ab"c d#e'f`;
     const r = fakeRouter([{ text: "key ok" }]);
     try {
-      const s = repl(null, dir);
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send("localhost:20128/v1"); // no scheme
       for (const t0 = Date.now(); count(s.out, /OPENAI_BASE_URL/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`bad URL not re-asked:\n${s.out}`);
@@ -620,7 +620,7 @@ describe("L4 real-world edges", () => {
     const model = "m #1";
     const r = fakeRouter([{ text: "round trip ok" }]);
     try {
-      const s = repl(null, dir);
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send(r.url);
       await s.waitFor(/OPENAI_API_KEY/);
@@ -782,6 +782,7 @@ describe("L4 real-world edges", () => {
     expect(code).not.toBe("hung");
     expect(code).not.toBe(0);
     expect(s.out).toContain(missing); // the message names the offending path
+    expect(s.out).toContain("--setup"); // and says how to create the file
     expect(s.out).not.toMatch(/OPENAI_BASE_URL/); // never fell through to the first-run wizard
     expect(await Bun.file(missing).exists()).toBe(false); // no file was created there
   }, 15_000);
@@ -793,6 +794,46 @@ describe("L4 real-world edges", () => {
     const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     expect(code).not.toBe("hung");
     expect(code).not.toBe(0);
+    expect(s.out).not.toMatch(/OPENAI_BASE_URL/);
+  }, 15_000);
+
+  test("--setup on an existing config asks before overwriting: 'n' exits 0 and keeps the file, 'y' runs the wizard and rewrites it", async () => {
+    gitInit(dir);
+    const r = fakeRouter([]);
+    try {
+      const again = () => repl(cfg(r.url), dir, {}, (f) => ["--config", f, "--setup"]); // (re)writes the file with MODEL=fake-model first
+      const s = again();
+      await s.waitFor(/ghi đè/);
+      expect(s.out).not.toMatch(/OPENAI_BASE_URL/); // nothing is asked before the answer
+      const before = await Bun.file(s.envFile).text();
+      s.send("n");
+      expect(await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")])).toBe(0);
+      expect(await Bun.file(s.envFile).text()).toBe(before); // untouched
+      expect(s.out).not.toMatch(/OPENAI_BASE_URL/);
+
+      const s2 = again();
+      await s2.waitFor(/ghi đè/);
+      s2.send("y");
+      await s2.waitFor(/OPENAI_BASE_URL/);
+      s2.send(r.url);
+      await s2.waitFor(/OPENAI_API_KEY/);
+      s2.send("");
+      await s2.waitFor(/MODEL/);
+      s2.send("rewritten-model");
+      await s2.waitFor(/rewritten-model/); // banner of the new session
+      expect(await Bun.file(s2.envFile).text()).toMatch(/^MODEL=rewritten-model$/m);
+      await s2.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("--setup with --config <directory> exits non-zero at once, before any wizard question", async () => {
+    const d = join(cfgDir, "setup-dir");
+    mkdirSync(d);
+    const s = repl(null, dir, {}, () => ["--setup", "--config", d]);
+    const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    expect(code).not.toBe("hung");
+    expect(code).not.toBe(0);
+    expect(s.out).toContain(d);
     expect(s.out).not.toMatch(/OPENAI_BASE_URL/);
   }, 15_000);
 });
