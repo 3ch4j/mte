@@ -40,15 +40,15 @@ describe("L1 contract basics", () => {
   test("extraHeaders are sent on the request", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/v1`, extraHeaders: { "X-Title": "harness", "HTTP-Referer": "https://example.test" } });
-    expect(r.seen[0].headers.get("x-title")).toBe("harness");
-    expect(r.seen[0].headers.get("http-referer")).toBe("https://example.test");
-    expect(r.seen[0].headers.get("authorization")).toBe("Bearer sk-x"); // defaults stay
+    expect(r.seen[0]!.headers.get("x-title")).toBe("harness");
+    expect(r.seen[0]!.headers.get("http-referer")).toBe("https://example.test");
+    expect(r.seen[0]!.headers.get("authorization")).toBe("Bearer sk-x"); // defaults stay
   });
 
   test("extraBody fields are merged into the JSON body", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/v1`, extraBody: { temperature: 0.2, max_tokens: 512, reasoning: { effort: "high" } } });
-    expect(r.seen[0].body).toMatchObject({ model: "m1", stream: true, temperature: 0.2, max_tokens: 512, reasoning: { effort: "high" } });
+    expect(r.seen[0]!.body).toMatchObject({ model: "m1", stream: true, temperature: 0.2, max_tokens: 512, reasoning: { effort: "high" } });
   });
 
   test("loadConfig parses EXTRA_HEADERS and EXTRA_BODY JSON", () => {
@@ -59,7 +59,7 @@ describe("L1 contract basics", () => {
   test("no extras: the request is exactly as before (no new fields)", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/v1` });
-    expect(Object.keys(r.seen[0].body).sort()).toEqual(["messages", "model", "stream", "stream_options"]);
+    expect(Object.keys(r.seen[0]!.body).sort()).toEqual(["messages", "model", "stream", "stream_options"]);
   });
 });
 
@@ -75,14 +75,14 @@ describe("L2 format", () => {
   ])("baseUrl %p -> POST %p", async (suffix, path) => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}${suffix}` });
-    expect(r.seen[0].path).toBe(path);
+    expect(r.seen[0]!.path).toBe(path);
   });
 
   test("a query string on the baseUrl is kept after the path", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/openai/v1?api-version=2024-10-21` });
-    expect(r.seen[0].path).toBe("/openai/v1/chat/completions");
-    expect(r.seen[0].search).toBe("?api-version=2024-10-21");
+    expect(r.seen[0]!.path).toBe("/openai/v1/chat/completions");
+    expect(r.seen[0]!.search).toBe("?api-version=2024-10-21");
   });
 
   test("EXTRA_* may be absent or blank", () => {
@@ -124,28 +124,28 @@ describe("L4 real-world edges", () => {
   test("null in extraBody drops a default field (servers that reject stream_options)", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/v1`, extraBody: { stream_options: null } });
-    expect("stream_options" in r.seen[0].body).toBe(false);
-    expect(r.seen[0].body.stream).toBe(true);
+    expect("stream_options" in r.seen[0]!.body).toBe(false);
+    expect(r.seen[0]!.body.stream).toBe(true);
   });
 
   test("an extra header overrides the default one case-insensitively (custom auth scheme)", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/v1`, extraHeaders: { authorization: "Token abc" } });
-    expect(r.seen[0].headers.get("authorization")).toBe("Token abc");
+    expect(r.seen[0]!.headers.get("authorization")).toBe("Token abc");
   });
 
   test("an api-key style header works with an empty OPENAI_API_KEY (no Bearer sent)", async () => {
     const r = router();
     await run({ ...base, apiKey: "", baseUrl: `${r.root}/v1`, extraHeaders: { "api-key": "k1" } });
-    expect(r.seen[0].headers.get("api-key")).toBe("k1");
-    expect(r.seen[0].headers.get("authorization")).toBeNull();
+    expect(r.seen[0]!.headers.get("api-key")).toBe("k1");
+    expect(r.seen[0]!.headers.get("authorization")).toBeNull();
   });
 
   test("harness-owned fields win even if extraBody is passed straight to createProvider", async () => {
     const r = router();
     await run({ ...base, baseUrl: `${r.root}/v1`, extraBody: { model: "evil", stream: false, messages: [], tools: [] } }, [tool]);
-    expect(r.seen[0].body).toMatchObject({ model: "m1", stream: true, messages: user });
-    expect(r.seen[0].body.tools).toHaveLength(1);
+    expect(r.seen[0]!.body).toMatchObject({ model: "m1", stream: true, messages: user });
+    expect(r.seen[0]!.body.tools).toHaveLength(1);
   });
 
   test("extras apply to every request, not only the first", async () => {
@@ -159,9 +159,9 @@ describe("L4 real-world edges", () => {
     const r = router();
     const c = loadConfig(env({ OPENAI_BASE_URL: `${r.root}/v1/chat/completions/`, EXTRA_HEADERS: '{"X-Org":"o1"}', EXTRA_BODY: '{"stream_options":null,"top_p":0.9}' }));
     await run(c);
-    expect(r.seen[0].path).toBe("/v1/chat/completions");
-    expect(r.seen[0].headers.get("x-org")).toBe("o1");
-    expect(r.seen[0].body.top_p).toBe(0.9);
-    expect("stream_options" in r.seen[0].body).toBe(false);
+    expect(r.seen[0]!.path).toBe("/v1/chat/completions");
+    expect(r.seen[0]!.headers.get("x-org")).toBe("o1");
+    expect(r.seen[0]!.body.top_p).toBe(0.9);
+    expect("stream_options" in r.seen[0]!.body).toBe(false);
   });
 });
