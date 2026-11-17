@@ -46,9 +46,13 @@ const parseArgs = (call: ToolCall): any => {
 
 // Model and tool output reaches the terminal: a raw ESC or CR in it can rewrite what the user is asked to approve
 // (`rm -rf ~ #<ESC>[2K<CR>bun test`). Everything printed that came from the model or a tool goes through this.
-// Tab and newline stay; ESC and the other C0/C1 controls and DEL become visible text, CR becomes ␍.
+// Tab and newline stay; ESC and the other C0/C1 controls and DEL become visible text, CR becomes ␍. Bidi overrides and
+// zero-width / line-separator / BOM characters (they reorder or hide what the user reads) become `\u{…}`; plain unicode is untouched.
 export const clean = (s: string) =>
-  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, (c) => (c === "\r" ? "␍" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`));
+  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g, (c) => {
+    const n = c.charCodeAt(0);
+    return c === "\r" ? "␍" : n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : `\\u{${n.toString(16)}}`;
+  });
 
 export function formatToolStart(call: ToolCall): string {
   const v = parseArgs(call)?.[KEY_ARG[call.function.name] ?? ""];

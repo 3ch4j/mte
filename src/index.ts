@@ -3,7 +3,7 @@
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { parseEnv, styleText } from "node:util";
+import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent } from "./agent.ts";
 import { createProvider, type Provider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
@@ -43,32 +43,52 @@ export function loadConfig(env: Env) {
   };
 }
 
+// "not a repo" gets the `git init` hint; any other failure (safe.directory, git missing, inside .git/) shows what git itself said.
 export async function checkGit(cwd: string) {
+  let why: string;
   try {
-    const p = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-    if ((await p.exited) === 0) return { ok: true, message: "" };
-  } catch {} // git not installed: same warning
-  return { ok: false, message: "⚠ Thư mục này không phải git repo (git được dùng cho hoàn tác). Chạy `git init` để bật." };
+    const p = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
+    const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    if (code === 0 && stdout.trim() === "true") return { ok: true, message: "" };
+    if (code === 0) why = "đang đứng trong thư mục .git, không phải working tree";
+    else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ Thư mục này không phải git repo (git được dùng cho hoàn tác). Chạy `git init` để bật." };
+    else why = stderr.trim().split("\n")[0] || `git thoát với mã ${code}`;
+  } catch (e) {
+    why = errText(e); // git is not installed
+  }
+  return { ok: false, message: `⚠ Không kiểm tra được git: ${clean(why)}` };
 }
 
 // First run: ask for the three settings and write the harness env file. Prompts name the variables on purpose.
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   process.stdout.write(`Chưa có cấu hình, tạo ${envFile}\n`);
-  // A value is written in the first quote style that parseEnv reads back exactly (plain, ", ', `); one that fits none is refused.
-  const encode = (v: string) => [v, `"${v}"`, `'${v}'`, `\`${v}\``].find((c) => parseEnv(`K=${c}`).K === v);
-  const field = async (name: string, q: string, ok: (v: string) => boolean) => {
+  const field = async (q: string, ok: (v: string) => boolean) => {
     for (;;) {
       const v = await ask(q);
-      const c = encode(v);
-      if (ok(v) && c !== undefined) return `${name}=${c}\n`;
+      if (ok(v)) return v;
       process.stdout.write("  giá trị không hợp lệ, nhập lại\n");
     }
   };
-  const text =
-    (await field("OPENAI_BASE_URL", "OPENAI_BASE_URL (vd http://localhost:20128/v1): ", isHttpUrl)) +
-    (await field("OPENAI_API_KEY", "OPENAI_API_KEY (để trống nếu router local): ", () => true)) +
-    (await field("MODEL", "MODEL (tên model trên router): ", Boolean));
-  await Bun.write(envFile, text, { mode: 0o600 });
+  // Each value is written in the first quote style (plain, ", ', `) for which the WHOLE file parses back to the answers:
+  // one line can change how the next is read (an unclosed quote), so styles are tried together, not line by line.
+  const render = (v: string[]) => {
+    const q = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
+    for (const a of q(v[0]!)) for (const b of q(v[1]!)) for (const c of q(v[2]!)) {
+      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\n`;
+      const p = parseEnv(text);
+      if (p.OPENAI_BASE_URL === v[0] && p.OPENAI_API_KEY === v[1] && p.MODEL === v[2]) return text;
+    }
+  };
+  for (;;) {
+    const vals = [
+      await field("OPENAI_BASE_URL (vd http://localhost:20128/v1): ", isHttpUrl),
+      await field("OPENAI_API_KEY (để trống nếu router local): ", () => true),
+      await field("MODEL (tên model trên router): ", Boolean),
+    ];
+    const text = render(vals);
+    if (text) return void (await Bun.write(envFile, text, { mode: 0o600 }));
+    process.stdout.write("  không ghi được tổ hợp giá trị này vào file (có đủ cả 3 loại dấu nháy?), nhập lại từ đầu\n");
+  }
 }
 
 const ASK = "└ cho phép? [y]es / [n]o / [a]lways ";
@@ -76,10 +96,13 @@ const ASK = "└ cho phép? [y]es / [n]o / [a]lways ";
 async function main() {
   // Config belongs to the harness: the file comes from argv (`--config <file>`) or the harness dir, never from the cwd or the
   // process env, because Bun loads a project's .env into process.env and a project must not redirect our config.
-  const i = process.argv.indexOf("--config");
-  const envFile = i < 0 ? join(import.meta.dir, "..", ".env") : process.argv[i + 1];
-  if (!envFile) {
-    console.error("Error: --config needs a file path");
+  // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
+  let envFile: string;
+  try {
+    envFile = parseArgs({ options: { config: { type: "string" } }, strict: true }).values.config ?? join(import.meta.dir, "..", ".env");
+    if (!envFile) throw new Error("Option '--config' needs a file path");
+  } catch (e) {
+    console.error(`Error: ${errText(e)}`);
     process.exit(1);
   }
   const out = (s: string) => process.stdout.write(s);
@@ -160,7 +183,7 @@ async function main() {
     exitCode = Math.max(exitCode, code); // a later, milder reason must not turn a failure into a success
     return (closing ??= (async () => {
       agent.abort();
-      await last; // the agent gives a running tool ~1s to clean up
+      await Promise.race([last, Bun.sleep(2_000)]); // the agent gives a running tool ~1s to clean up; a wedged run must not hang the exit
       process.exit(exitCode);
     })());
   };
@@ -171,9 +194,7 @@ async function main() {
     void shutdown(1);
   });
 
-  let host = cfg.baseUrl;
-  try { host = new URL(cfg.baseUrl).host; } catch {}
-  out(`harness · model ${model} · ${host}\ncwd ${process.cwd()} · /model · /exit · ctrl+c dừng lượt\n`);
+  out(`harness · model ${model} · ${new URL(cfg.baseUrl).host}\ncwd ${process.cwd()} · /model · /exit · ctrl+c dừng lượt\n`);
   const git = await gitCheck;
   if (!git.ok) out(`${styleText("yellow", git.message)}\n`);
   out("\n› ");
