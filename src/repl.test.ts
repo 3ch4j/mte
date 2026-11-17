@@ -3,7 +3,7 @@
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges (end to end).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkGit, loadConfig } from "./index.ts";
@@ -159,7 +159,7 @@ describe("L3 errors", () => {
 });
 
 // ---------- end to end: the real entry point against a fake router ----------
-type Reply = { text?: string; tool?: { name: string; args: object }; status?: number };
+type Reply = { text?: string; texts?: string[]; tool?: { name: string; args: object }; status?: number };
 function fakeRouter(replies: Reply[]) {
   const bodies: any[] = [];
   const auth: (string | null)[] = [];
@@ -173,6 +173,7 @@ function fakeRouter(replies: Reply[]) {
       const chunks: string[] = [];
       const d = (o: object) => chunks.push(`data: ${JSON.stringify(o)}\n\n`);
       if (r.text) d({ choices: [{ index: 0, delta: { content: r.text } }] });
+      for (const t of r.texts ?? []) d({ choices: [{ index: 0, delta: { content: t } }] }); // several content deltas, one per string
       if (r.tool) d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `call_${bodies.length}`, type: "function", function: { name: r.tool.name, arguments: JSON.stringify(r.tool.args) } }] } }] });
       d({ choices: [{ index: 0, delta: {}, finish_reason: r.tool ? "tool_calls" : "stop" }] });
       chunks.push("data: [DONE]\n\n");
@@ -836,4 +837,39 @@ describe("L4 real-world edges", () => {
     expect(s.out).toContain(d);
     expect(s.out).not.toMatch(/OPENAI_BASE_URL/);
   }, 15_000);
+
+  // ---------- round 4 (owner re-review) – small fixes ----------
+  test.skipIf(process.platform === "win32")("--setup chmods an existing config to 0600 (Bun.write keeps the old mode on overwrite)", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "mode ok" }]);
+    try {
+      const s = repl(cfg(r.url), dir, {}, (f) => ["--config", f, "--setup"]);
+      chmodSync(s.envFile, 0o644); // the file already exists with a loose mode; the wizard has not written yet
+      await s.waitFor(/ghi đè/);
+      s.send("y");
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("wizard-model");
+      await s.waitFor(/wizard-model/); // banner: the wizard wrote the file and the harness started
+      expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("a CRLF split across two streamed deltas prints as one newline, never a stray carriage-return glyph", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ texts: ["line1\r", "\nline2"] }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("hi");
+      await s.waitFor(/line2/);
+      expect(s.out).not.toContain(String.fromCharCode(0x240d)); // the glyph clean() prints for a raw CR
+      expect(s.out).toContain("line1\nline2");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
 });

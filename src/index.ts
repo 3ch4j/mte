@@ -1,11 +1,12 @@
 #!/usr/bin/env -S bun --no-env-file
 // Entry point: harness config, setup wizard, REPL. See docs/architecture.md §7.
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
+import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
-import { createProvider, type Provider, type ToolCall } from "./provider.ts";
+import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv } from "./tools/guard.ts";
 import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
@@ -86,7 +87,8 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     const model = await field("MODEL (tên model trên router): ", Boolean);
     const text = render(url, key, model);
     if (text) {
-      await Bun.write(envFile, text, { mode: 0o600 });
+      await Bun.write(envFile, text, { mode: 0o600 }); // the mode applies only on create: an overwritten file keeps its old one
+      if (process.platform !== "win32") chmodSync(envFile, 0o600);
       return;
     }
     process.stdout.write("  không ghi được tổ hợp giá trị này vào file (có đủ cả 3 loại dấu nháy?), nhập lại từ đầu\n");
@@ -142,9 +144,9 @@ async function main() {
   // shortcut: short placeholder keys (true, ollama) aren't scrubbed, since matching by value would wipe unrelated variables; upgrade if a real short key appears
   if (cfg.apiKey.length >= 8) for (const [k, v] of Object.entries(process.env)) if (v === cfg.apiKey) delete process.env[k];
 
-  let current = createProvider(cfg);
-  const provider: Provider = (...a) => current(...a); // /model swaps `current`; the agent and its history stay
+  const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
+  let heldCR = ""; // a CR at the end of a text delta: its LF may come in the next one (CRLF split across deltas)
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
 
@@ -163,10 +165,14 @@ async function main() {
     });
 
   function onEvent(e: AgentEvent) {
+    if (e.type !== "text" && heldCR) { out(clean(heldCR)); heldCR = ""; } // a CR that never got its LF is flushed before any other output
     switch (e.type) {
-      case "text":
-        out(clean(e.delta.replace(/\r\n/g, "\n")));
+      case "text": {
+        const s = heldCR + e.delta;
+        heldCR = s.endsWith("\r") ? "\r" : "";
+        out(clean((heldCR ? s.slice(0, -1) : s).replace(/\r\n/g, "\n")));
         break;
+      }
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
         if (e.via !== "prompt") out(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
         break;
@@ -208,8 +214,8 @@ async function main() {
 
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
   out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(process.cwd())} · /model · /exit · ctrl+c dừng lượt\n`);
-  const git = await gitCheck;
-  if (!git.ok) out(`${styleText("yellow", git.message)}\n`);
+  const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
+  if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
   out("\n› ");
 
   for (let r; !(r = await lines.next()).done; ) {
@@ -229,10 +235,7 @@ async function main() {
     else {
       if (m.name === "exit") await shutdown(0);
       else if (m.name === "model") {
-        if (m.args) {
-          cfg.model = m.args;
-          current = createProvider(cfg); // this session only: the file is never rewritten
-        }
+        if (m.args) cfg.model = m.args; // this session only: the file is never rewritten
         out(`model: ${clean(cfg.model)}\n`);
       } else out(`lệnh không có: /${m.name}\n`);
       if (!busy) out("› ");
