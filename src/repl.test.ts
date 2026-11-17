@@ -877,16 +877,18 @@ describe("L4 real-world edges", () => {
 // ---------- round 4 (owner re-review) – security ----------
 // Characters are built with String.fromCodePoint, never written as raw or \u-escaped literals, so no invisible character
 // ever sits in this file.
-describe("round 4 (owner re-review) – security", () => {
-  const cp = (...n: number[]) => String.fromCodePoint(...n);
+// The CI gate "Every test belongs to a level" needs each test under a describe named L1..L4, so these join the level blocks.
+const cp = (...n: number[]) => String.fromCodePoint(...n);
 
-  test("L2: clean() escapes by Unicode property: hangul fillers, braille blank, variation selectors, CGJ", () => {
+describe("L2 format", () => {
+  // round 4 – security
+  test("clean() escapes by Unicode property: hangul fillers, braille blank, variation selectors, CGJ", () => {
     for (const n of [0x3164, 0x2800, 0xfe00, 0xe0100, 0x34f, 0x115f, 0xffa0]) { // FE00 and E0100: variation selectors (VS16, U+FE0F, is exempt, see below)
       expect(clean(`a${cp(n)}b`)).toBe(`a\\u{${n.toString(16)}}b`); // visible form, nothing raw left
     }
   });
 
-  test("L2: clean() leaves ordinary text alone: Vietnamese, emoji (with and without VS16), tab/newline, and the ZWJ/ZWNJ joiners", () => {
+  test("clean() leaves ordinary text alone: Vietnamese, emoji (with and without VS16), tab/newline, and the ZWJ/ZWNJ joiners", () => {
     const ok = `việt ${cp(0x1f680)} café ${cp(0x2764)} tab\there\nnext line`;
     expect(clean(ok)).toBe(ok);
     const vs16 = `${cp(0x2764, 0xfe0f)} ${cp(0x263a, 0xfe0f)}`; // heart and smiling face with emoji presentation selected
@@ -895,8 +897,11 @@ describe("round 4 (owner re-review) – security", () => {
     const persian = cp(0x6cc, 0x200c, 0x6cc); // ZWNJ
     expect(clean(`${family} ${persian}`)).toBe(`${family} ${persian}`);
   });
+});
 
-  test("L4: the write approval shows where the file really lands, not a long prefix that hides it", async () => {
+describe("L4 real-world edges", () => {
+  // round 4 – security
+  test("the write approval shows where the file really lands, not a long prefix that hides it", async () => {
     gitInit(dir);
     const path = "docs/" + "x".repeat(170) + "/../../.git/hooks/pre-commit";
     const r = fakeRouter([{ tool: { name: "write", args: { path, content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
@@ -914,7 +919,7 @@ describe("round 4 (owner re-review) – security", () => {
     } finally { r.stop(); }
   }, 25_000);
 
-  test("L4: a write outside the working directory shows its raw path with a note (the tool would refuse it)", async () => {
+  test("a write outside the working directory shows its raw path with a note (the tool would refuse it)", async () => {
     gitInit(dir);
     const r = fakeRouter([{ tool: { name: "write", args: { path: "../escape-target.txt", content: "x" } } }, { text: "declined" }]);
     try {
