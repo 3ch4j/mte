@@ -153,6 +153,14 @@ describe("L3 errors", () => {
     expect((await checkGit(dir)).ok).toBe(true);
   });
 
+  test("checkGit inside a repo's .git directory is not ok (git exits 0 but prints false)", async () => {
+    Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
+    const r = await checkGit(join(dir, ".git"));
+    expect(r.ok).toBe(false);
+    expect(r.message).not.toBe("");
+    expect(r.message).not.toMatch(/git init/);
+  });
+
   test("formatToolEnd marks an error result as an error", () => {
     expect(formatToolEnd("Error: kaboom", true)).not.toBe(formatToolEnd("Error: kaboom", false));
   });
