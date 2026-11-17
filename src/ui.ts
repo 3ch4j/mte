@@ -49,7 +49,7 @@ const parseArgs = (call: ToolCall): any => {
 // Tab and newline stay; ESC and the other C0/C1 controls and DEL become visible text, CR becomes ␍. Bidi overrides and
 // zero-width / line-separator / BOM characters (they reorder or hide what the user reads) become `\u{…}`; plain unicode is untouched.
 export const clean = (s: string) =>
-  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g, (c) => {
+  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g, (c) => {
     const n = c.charCodeAt(0);
     return c === "\r" ? "␍" : n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : `\\u{${n.toString(16)}}`;
   });
