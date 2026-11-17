@@ -64,36 +64,44 @@ export async function checkGit(cwd: string) {
 }
 
 // The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
+const WIZARD_LINE = /^\s*(export\s+)?(OPENAI_BASE_URL|OPENAI_API_KEY|MODEL)\s*=/;
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   out(`Cấu hình sẽ được ghi vào ${envFile}\n`);
-  const field = async (q: string, ok: (v: string) => boolean) => {
+  // an existing file keeps its other lines (CONTEXT_WINDOW, timeouts, anything else): only the three wizard keys are replaced
+  const old = await Bun.file(envFile).text().catch(() => "");
+  const kept = old.split(/\r?\n/).filter((l) => l.trim() !== "" && !WIZARD_LINE.test(l)).map((l) => l + "\n").join("");
+  // Each value is written in the first quote style (plain, ", ', `) that reads back as the same value.
+  const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
+  const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
+  const check = (ok: boolean, v: string) => (!ok ? "giá trị không hợp lệ, nhập lại" : fits(v) ? undefined : "giá trị này không thể lưu đúng trong file .env, hãy đổi giá trị và nhập lại");
+  const field = async (q: string, validate: (v: string) => string | undefined) => {
     for (;;) {
       const v = await ask(q);
-      if (ok(v)) return v;
-      out("  giá trị không hợp lệ, nhập lại\n");
+      const err = validate(v);
+      if (err === undefined) return v;
+      out(`  ${err}\n`);
     }
   };
-  // Each value is written in the first quote style (plain, ", ', `) for which the WHOLE file parses back to the answers:
-  // one line can change how the next is read (an unclosed quote), so styles are tried together, not line by line.
+  // The WHOLE file must parse back to the answers, not each line alone: one line can change how the next is read (an unclosed quote).
   const render = (url: string, key: string, model: string) => {
-    const q = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
-    for (const a of q(url)) for (const b of q(key)) for (const c of q(model)) {
-      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\n`;
+    for (const a of quotes(url)) for (const b of quotes(key)) for (const c of quotes(model)) {
+      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\n${kept}`;
       const p = parseEnv(text);
       if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.MODEL === model) return text;
     }
   };
   for (;;) {
-    const url = await field("OPENAI_BASE_URL (vd http://localhost:20128/v1): ", isHttpUrl);
-    const key = await field("OPENAI_API_KEY (để trống nếu router local): ", () => true);
-    const model = await field("MODEL (tên model trên router): ", Boolean);
+    const url = await field("OPENAI_BASE_URL (vd http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
+    const key = await field("OPENAI_API_KEY (để trống nếu router local): ", (v) => check(true, v));
+    const model = await field("MODEL (tên model trên router): ", (v) => check(Boolean(v), v));
     const text = render(url, key, model);
     if (text) {
-      await Bun.write(envFile, text, { mode: 0o600 }); // the mode applies only on create: an overwritten file keeps its old one
+      await Bun.write(envFile, "", { mode: 0o600 }); // creates the file with 0600, or empties an existing one (a write keeps the old mode)
       if (process.platform !== "win32") chmodSync(envFile, 0o600);
+      await Bun.write(envFile, text);
       return;
     }
-    out("  không ghi được tổ hợp giá trị này vào file (có đủ cả 3 loại dấu nháy?), nhập lại từ đầu\n");
+    out("  các giá trị này không ghi được cùng nhau vào file .env (ảnh hưởng qua dấu nháy của nhau), nhập lại từ đầu\n");
   }
 }
 
@@ -148,7 +156,7 @@ async function main() {
 
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
-  let heldCR = ""; // a CR at the end of a text delta: its LF may come in the next one (CRLF split across deltas)
+  let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
 
@@ -167,12 +175,13 @@ async function main() {
     });
 
   function onEvent(e: AgentEvent) {
-    if (e.type !== "text" && heldCR) { out(clean(heldCR)); heldCR = ""; } // a CR that never got its LF is flushed before any other output
+    if (e.type !== "text" && held) { out(clean(held)); held = ""; } // a held tail that never got its pair is flushed before any other output
     switch (e.type) {
       case "text": {
-        const s = heldCR + e.delta;
-        heldCR = s.endsWith("\r") ? "\r" : "";
-        out(clean((heldCR ? s.slice(0, -1) : s).replace(/\r\n/g, "\n")));
+        const s = held + e.delta;
+        const tail = s.slice(-1);
+        held = tail === "\r" || /^[\uD800-\uDBFF]$/.test(tail) ? tail : "";
+        out(clean(s.slice(0, s.length - held.length).replace(/\r\n/g, "\n")));
         break;
       }
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
@@ -209,10 +218,13 @@ async function main() {
   };
   process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
   for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void shutdown(0));
-  process.on("uncaughtException", (e) => {
-    console.error(clean(e instanceof Error ? (e.stack ?? e.message) : String(e))); // a crash is a bug: keep the stack, but cleaned (a router's text may be in it)
+  // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). Bun does not route a rejection to uncaughtException.
+  const crash = (e: unknown) => {
+    console.error(clean(e instanceof Error ? (e.stack ?? e.message) : String(e)));
     void shutdown(1);
-  });
+  };
+  process.on("uncaughtException", crash);
+  process.on("unhandledRejection", crash);
 
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
   out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c dừng lượt\n`);
@@ -228,7 +240,7 @@ async function main() {
       continue;
     }
     const m = routeInput(r.value, busy);
-    if (!m) continue;
+    if (!m) { if (!busy) out("› "); continue; } // a blank line: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
       last = agent.prompt(m.text);
@@ -236,10 +248,10 @@ async function main() {
     else if (m.kind === "followUp") agent.followUp(m.text);
     else {
       if (m.name === "exit") await shutdown(0);
-      else if (m.name === "model") {
+      else {
         if (m.args) cfg.model = m.args; // this session only: the file is never rewritten
         out(`model: ${clean(cfg.model)}\n`);
-      } else out(`lệnh không có: /${m.name}\n`);
+      }
       if (!busy) out("› ");
     }
   }

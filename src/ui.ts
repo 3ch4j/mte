@@ -25,11 +25,11 @@ export function parseApproval(s: string): Approval | null {
   return null;
 }
 
-// "/model x" is a command at any time; "/usr/bin/x is broken" is not (the name must be a word followed by space or end).
+// Only the known commands are commands: "/model x" is one at any time, while "/tmp is full" is text for the model (a path or a sentence).
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
-  const cmd = t.match(/^\/(\w+)(?:\s+(.*))?$/);
+  const cmd = t.match(/^\/(exit|model)(?:\s+(.*))?$/);
   if (cmd) return { kind: "command", name: cmd[1]!, args: cmd[2] ?? "" };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {

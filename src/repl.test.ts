@@ -30,12 +30,19 @@ describe("L1 contract basics", () => {
     expect(parseApproval("maybe")).toBeNull(); // the UI asks again
   });
 
-  test("routeInput: idle text is a prompt; while running it steers; '>>' queues a follow-up; '/x' is a command", () => {
+  test("routeInput: idle text is a prompt; while running it steers; '>>' queues a follow-up; '/exit' and '/model' are commands", () => {
     expect(routeInput("fix the bug", false)).toEqual({ kind: "prompt", text: "fix the bug" });
     expect(routeInput("stop, do X", true)).toEqual({ kind: "steer", text: "stop, do X" });
     expect(routeInput(">> then run the tests", true)).toEqual({ kind: "followUp", text: "then run the tests" });
     expect(routeInput("/exit", false)).toEqual({ kind: "command", name: "exit", args: "" });
     expect(routeInput("/model gpt-x", true)).toEqual({ kind: "command", name: "model", args: "gpt-x" });
+  });
+
+  test("routeInput: only /exit and /model are commands; any other '/' line is text for the model", () => {
+    expect(routeInput("/tmp is full, clean it", false)).toEqual({ kind: "prompt", text: "/tmp is full, clean it" });
+    expect(routeInput("/tmp is full, clean it", true)).toEqual({ kind: "steer", text: "/tmp is full, clean it" });
+    expect(routeInput("/help", false)).toEqual({ kind: "prompt", text: "/help" });
+    expect(routeInput("/exits soon", false)).toEqual({ kind: "prompt", text: "/exits soon" });
   });
 
   test("loadConfig reads the .env variables", () => {
@@ -164,6 +171,24 @@ describe("L3 errors", () => {
   test("formatToolEnd marks an error result as an error", () => {
     expect(formatToolEnd("Error: kaboom", true)).not.toBe(formatToolEnd("Error: kaboom", false));
   });
+
+  test("--setup: a value that cannot be stored in .env is named as such and re-asked alone (the URL is not asked again)", async () => {
+    const bad = `a" #'\``; // no quote style reads this value back unchanged
+    const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
+    await s.waitFor(/OPENAI_BASE_URL/);
+    s.send("http://localhost:1/v1");
+    await s.waitFor(/OPENAI_API_KEY/);
+    s.send(bad);
+    await s.waitFor(/không thể lưu đúng trong file \.env/);
+    expect(s.out).not.toMatch(/dấu nháy/); // the message does not blame quote types
+    expect(count(s.out, /OPENAI_BASE_URL/)).toBe(1);
+    s.send("sk-ok");
+    await s.waitFor(/MODEL/);
+    s.send("m");
+    await s.waitFor(/harness · model m/);
+    expect(await Bun.file(s.envFile).text()).toMatch(/^MODEL=m$/m);
+    await s.exit();
+  }, 20_000);
 });
 
 // ---------- end to end: the real entry point against a fake router ----------
@@ -877,6 +902,60 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/line2/);
       expect(s.out).not.toContain(String.fromCharCode(0x240d)); // the glyph clean() prints for a raw CR
       expect(s.out).toContain("line1\nline2");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("a blank line while idle shows the prompt again and is not sent to the model", async () => {
+    gitInit(dir);
+    const r = fakeRouter([]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      await s.waitFor(/›/);
+      const before = count(s.out, /›/);
+      s.send("");
+      for (const t0 = Date.now(); count(s.out, /›/) <= before; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no prompt after a blank line:\n${s.out}`);
+      expect(r.bodies.length).toBe(0);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("--setup keeps the other keys of an existing file and replaces only the three wizard keys", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "kept" }]);
+    try {
+      const s = repl({ ...cfg(r.url), CONNECT_TIMEOUT_MS: "600000", CONTEXT_WINDOW: "32000" }, dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/ghi đè/);
+      s.send("y");
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("new-model");
+      await s.waitFor(/new-model/); // banner: the wizard wrote the file and the harness started
+      const text = await Bun.file(s.envFile).text();
+      expect(text).toContain("CONNECT_TIMEOUT_MS=600000");
+      expect(text).toContain("CONTEXT_WINDOW=32000");
+      expect(text).toMatch(/^MODEL=new-model$/m);
+      expect(text).not.toMatch(/^MODEL=fake-model$/m);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("a surrogate pair split across two streamed deltas prints as one character, not a lone half", async () => {
+    gitInit(dir);
+    const hi = String.fromCharCode(0xd83d);
+    const lo = String.fromCharCode(0xde80);
+    const rocket = String.fromCodePoint(0x1f680);
+    const r = fakeRouter([{ texts: ["a" + hi, lo + "b"] }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("hi");
+      await s.waitFor(new RegExp(rocket + "b"));
+      expect(s.out).toContain("a" + rocket + "b");
       await s.exit();
     } finally { r.stop(); }
   }, 20_000);
