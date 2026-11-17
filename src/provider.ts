@@ -54,26 +54,54 @@ async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer |
   if (buf) yield buf;
 }
 
-export function createProvider(cfg: { baseUrl: string; apiKey: string; model: string; idleTimeoutMs?: number; connectTimeoutMs?: number }): Provider {
+const OWNED_BODY = new Set(["model", "messages", "tools", "stream"]);
+
+// Use baseUrl as given, except fold a trailing /chat/completions back before appending it once.
+// Query string stays put; never synthesise a /v1 prefix.
+function completionsUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  let p = u.pathname.replace(/\/+$/, "");
+  p = p.replace(/\/chat\/completions$/, "");
+  u.pathname = `${p}/chat/completions`;
+  return u.toString();
+}
+
+export function createProvider(cfg: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  idleTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  extraHeaders?: Record<string, string>;
+  extraBody?: Record<string, unknown>;
+}): Provider {
   const idleMs = cfg.idleTimeoutMs ?? 120_000; // max silence mid-stream
   const connectMs = cfg.connectTimeoutMs ?? idleMs; // max wait for the response headers (slow prefill)
   const drainMs = idleMs > 0 ? Math.min(DRAIN_MS, idleMs) : DRAIN_MS;
   return async function* (messages, tools, signal) {
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-    const body = {
+    // Headers.set is case-insensitive, so an extra header replaces a default (e.g. `authorization` replaces Bearer).
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (cfg.apiKey) headers.set("Authorization", `Bearer ${cfg.apiKey}`);
+    for (const [k, v] of Object.entries(cfg.extraHeaders ?? {})) headers.set(k, v);
+
+    const body: Record<string, unknown> = {
       model: cfg.model,
       messages,
       ...(tools.length && { tools }), // some routers reject `tools: []`
       stream: true,
       stream_options: { include_usage: true },
     };
+    for (const [k, v] of Object.entries(cfg.extraBody ?? {})) {
+      if (OWNED_BODY.has(k)) continue; // harness owns these, even against a straight createProvider call
+      if (v === null) delete body[k]; // null drops a default field (e.g. stream_options)
+      else body[k] = v;
+    }
     // Stalled network: abort our own fetch. A user abort still comes through `signal`.
     const idle = new AbortController();
     const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
     const watch = (ms: number) => arm(ms, () => idle.abort());
     const connect = watch(connectMs);
-    const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+    const res = await fetch(completionsUrl(cfg.baseUrl), {
       method: "POST",
       headers,
       body: JSON.stringify(body),
