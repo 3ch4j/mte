@@ -3,7 +3,7 @@
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges (end to end).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkGit, loadConfig } from "./index.ts";
@@ -11,6 +11,12 @@ import { formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
+
+// Every REPL a test spawns is killed afterwards, so a failed waitFor never leaves a harness running.
+// Registered FIRST: bun runs afterEach hooks in registration order, so a still-running harness is
+// killed before either temp cwd (dir or cfgDir) is removed by the two rmSync hooks below.
+const procs: { kill(): void }[] = [];
+afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
 
 let dir: string;
 beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), "repl-"))); });
@@ -92,6 +98,24 @@ describe("L2 format", () => {
     expect(formatToolEnd(joined, false)).toContain(joined);
   });
 
+  // round 3: more invisible format characters (Arabic mark, word joiners, soft hyphen, MVS, Unicode tag block).
+  // Built with String.fromCodePoint so the source itself contains no raw invisible characters.
+  test("formatToolStart/End escape Arabic mark, word joiners, soft hyphen, MVS and Unicode tags", () => {
+    const cps = [0x061c, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x00ad, 0x180e, 0xe0001, 0xe0041, 0xe007f];
+    const evil = "echo " + cps.map((c) => String.fromCodePoint(c)).join("") + " rm -rf ~";
+    for (const s of [formatToolStart(call("shell", { command: evil })), formatToolEnd(evil, false), formatToolEnd(evil, true)]) {
+      for (const c of cps) expect(s).not.toContain(String.fromCodePoint(c)); // no raw occurrence left
+      expect(s).toContain("rm -rf ~"); // the dangerous part stays visible
+    }
+  });
+
+  // round 3: hiding exactly one line saves nothing, so show all 5 and keep the marker only for >= 2 hidden.
+  test("formatToolEnd shows all 5 lines when only one could be hidden", () => {
+    const out = formatToolEnd(["l1", "l2", "l3", "l4", "l5"].join("\n"), false);
+    for (const l of ["l1", "l2", "l3", "l4", "l5"]) expect(out).toContain(l);
+    expect(out).not.toMatch(/ẩn/);
+  });
+
   test("loadConfig: API key may be empty (local routers), CONTEXT_WINDOW defaults, timeouts come from the env", () => {
     const c = loadConfig({ ...baseEnv, OPENAI_API_KEY: "", IDLE_TIMEOUT_MS: "5000", CONNECT_TIMEOUT_MS: "600000" });
     expect(c.apiKey).toBe("");
@@ -162,9 +186,6 @@ function fakeRouter(replies: Reply[]) {
 let cfgDir: string;
 beforeEach(() => { cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "repl-cfg-"))); });
 afterEach(() => { try { rmSync(cfgDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
-// every REPL a test spawns is killed afterwards, so a failed waitFor never leaves a harness running
-const procs: { kill(): void }[] = [];
-afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
 const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
 // harness: contents of the harness env file (null = no file yet: first run). procEnv: extra variables in the process environment.
@@ -391,7 +412,7 @@ describe("L4 real-world edges", () => {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(/fake-model/);
       s.send("first try");
-      await s.waitFor(/500/);
+      await s.waitFor(/HTTP 500/);
       expect(s.out).not.toMatch(/^\s+at .+:\d+:\d+/m); // no stack frames
       s.send("second try");
       await s.waitFor(/recovered/);
@@ -670,4 +691,108 @@ describe("L4 real-world edges", () => {
       expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
     } finally { r.stop(); }
   }, 30_000);
+
+  // ---------- round 3 additions ----------
+  test("the approval prompt is cleaned: ESC, CR and bidi overrides never reach the screen raw", async () => {
+    gitInit(dir);
+    const cmd = "echo ok " + String.fromCharCode(0x1b) + "[2K" + String.fromCharCode(0x0d) + String.fromCodePoint(0x202e) + " rm -rf ~";
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: cmd } } }, { text: "denied, moving on" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("go");
+      await s.waitFor(/\[y\]es/i);
+      expect(s.out).toContain("rm -rf ~"); // the dangerous part stays visible
+      expect(s.out).not.toContain(String.fromCharCode(0x1b)); // no raw ESC
+      expect(s.out).not.toContain(String.fromCharCode(0x0d)); // no raw CR (could repaint the line)
+      expect(s.out).not.toContain(String.fromCodePoint(0x202e)); // no raw bidi override
+      s.send("n");
+      await s.waitFor(/denied, moving on/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+
+  test("the approval prompt stays within 200 columns even for a command full of bidi overrides", async () => {
+    gitInit(dir);
+    const cmd = String.fromCodePoint(0x202e).repeat(300) + " rm -rf ~";
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: cmd } } }, { text: "done" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("go");
+      await s.waitFor(/\[y\]es/i);
+      const lines = s.out.split("\n");
+      let block: string[] = [];
+      let blocks = 0;
+      for (const line of lines) {
+        const t = line.trimStart();
+        if (t.startsWith("┌")) { block = [line]; continue; }
+        if (!block.length) continue;
+        block.push(line);
+        if (t.startsWith("└")) {
+          for (const b of block) expect(b.length).toBeLessThanOrEqual(200);
+          const joined = block.join("\n");
+          expect(joined.includes("rm -rf ~") || /…|\.\.\./.test(joined)).toBe(true); // visible text or a truncation marker
+          blocks++;
+          block = [];
+        }
+      }
+      expect(blocks).toBeGreaterThan(0);
+      s.send("n");
+      await s.waitFor(/done/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+
+  test("streamed model text is cleaned: ESC OSC and BEL are not printed raw", async () => {
+    gitInit(dir);
+    const text = String.fromCharCode(0x1b) + "]0;pwned" + String.fromCharCode(0x07) + " hello";
+    const r = fakeRouter([{ text }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("hi");
+      await s.waitFor(/hello/);
+      expect(s.out).not.toContain(String.fromCharCode(0x1b));
+      expect(s.out).not.toContain(String.fromCharCode(0x07));
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("the banner is cleaned: a raw ESC in MODEL is escaped but the model name stays visible", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "banner ok" }]);
+    try {
+      // envText writes the real ESC byte into the harness env file via the MODEL value.
+      const s = repl(cfg(r.url, { MODEL: "evil" + String.fromCharCode(0x1b) + "[31mmodel" }), dir);
+      await s.waitFor(/evil/);
+      expect(s.out).not.toContain(String.fromCharCode(0x1b));
+      expect(s.out).toMatch(/evil.*model/);
+      s.send("hi");
+      await s.waitFor(/banner ok/);
+      expect(s.out).not.toContain(String.fromCharCode(0x1b));
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("--config <missing file> exits non-zero, names the path, and never starts the wizard", async () => {
+    const missing = join(cfgDir, "missing.env");
+    const s = repl(null, dir, {}, () => ["--config", missing]);
+    const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    expect(code).not.toBe("hung");
+    expect(code).not.toBe(0);
+    expect(s.out).toContain(missing); // the message names the offending path
+    expect(s.out).not.toMatch(/OPENAI_BASE_URL/); // never fell through to the first-run wizard
+    expect(await Bun.file(missing).exists()).toBe(false); // no file was created there
+  }, 15_000);
+
+  test("--config <directory> fails immediately, before any wizard question", async () => {
+    const d = join(cfgDir, "config-dir");
+    mkdirSync(d);
+    const s = repl(null, dir, {}, () => ["--config", d]);
+    const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    expect(code).not.toBe("hung");
+    expect(code).not.toBe(0);
+    expect(s.out).not.toMatch(/OPENAI_BASE_URL/);
+  }, 15_000);
 });
