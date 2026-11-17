@@ -10,11 +10,13 @@ export type AgentEvent =
   | { type: "error"; error: unknown }
   | { type: "end" };
 
+export type Approval = "yes" | "no" | "always";
+
 const SKIPPED = "skipped: user sent a new message";
 const SKIPPED_CANCELLED = "skipped: the run was cancelled"; // the steer that caused a skip was retracted
 const ABORTED = Symbol("aborted");
 const TEARDOWN_MS = 1_000; // after an abort, how long a tool gets to finish its own cleanup before the run ends
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // Settles with p, or with `fallback` as soon as the signal aborts. p keeps running detached: some work (a tool on a FIFO,
 // a UI prompt) never looks at the signal, and the run must still end.
@@ -33,14 +35,14 @@ export function createAgent(o: {
   cwd: string;
   system?: string;
   maxTurns?: number;
-  approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<"yes" | "no" | "always">;
+  approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
 }) {
   const messages: Message[] = [];
   const maxTurns = o.maxTurns ?? 50;
   const byName = new Map(o.tools.map((t) => [t.name, t]));
   const schemas = o.tools.map((t) => ({ type: "function" as const, function: { name: t.name, description: t.description, parameters: t.parameters } }));
-  const always = new Set<string>(); // dangerous tools the user approved for the whole session
+  const always = new Set<string>(); // dangerous tools the user approved for the whole session (never one that is not alwaysable)
   const steers: string[] = [];
   const followUps: string[] = [];
   let running: AbortController | undefined;
@@ -82,7 +84,7 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
     if (tool.dangerous && !always.has(tool.name)) {
-      let answer: "yes" | "no" | "always";
+      let answer: Approval;
       try {
         // Ctrl+C at the prompt: the UI gets the signal to tear it down, and the wait ends with the run even if it never answers.
         answer = await orAbort(signal, o.approve(c, tool, signal), "no" as const);
@@ -91,8 +93,10 @@ export function createAgent(o: {
         return signal.aborted ? ["aborted", true] : [`Error: could not ask for approval: ${errText(e)}`, true]; // UI closed, stdin EOF...
       }
       if (signal.aborted) return ["aborted", true];
-      if (answer === "always") always.add(tool.name);
-      else if (answer !== "yes") return ["Error: denied: the user declined to run this tool", true];
+      // Fail-closed: only "yes" runs the tool, and "always" runs it too (once, when the tool cannot be remembered). Anything
+      // else (a UI bug returning undefined, an unknown answer) denies: a dangerous tool must never run on a broken approval.
+      if (answer === "always" && tool.alwaysable !== false) always.add(tool.name);
+      else if (answer !== "yes" && answer !== "always") return ["Error: denied: the user declined to run this tool", true];
     }
     emit({ type: "tool_start", call: c });
     try {

@@ -1,14 +1,29 @@
-// Leaf module (imports no tool): the Tool type, path guard, arg check and output clip. See docs/architecture.md §3.
+// Leaf module (imports no tool): the Tool type, the path guard (resolveIn / realTargetIn), arg checks, output clip (clip / cutAt)
+// and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type Tool = {
   name: string;
   description: string;
   parameters: object; // JSON Schema
   dangerous?: boolean; // needs approve() before it runs
+  alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
   run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
 };
+
+// Every child process gets its env from here. Bun.spawn's default env is a startup snapshot that ignores
+// `delete process.env.X`, and index.ts deletes the API key there; a copy of the live env keeps it out of children.
+export const childEnv = () => ({ ...process.env });
+
+// The one spawn: nothing in this repo starts a child process without the live env (a caller's own variables are added on top).
+export function spawnTool<
+  const In extends Bun.SpawnOptions.Writable = "ignore",
+  const Out extends Bun.SpawnOptions.Readable = "pipe",
+  const Err extends Bun.SpawnOptions.Readable = "inherit",
+>(cmd: string[], opts: Bun.SpawnOptions.SpawnOptions<In, Out, Err>) {
+  return Bun.spawn<In, Out, Err>(cmd, { ...opts, env: { ...childEnv(), ...opts.env } });
+}
 
 // Model-supplied arguments are untrusted: `content: 123` must not become a silent overwrite.
 export const str = (args: any, key: string): string => {
@@ -31,24 +46,32 @@ export const isInside = (base: string, target: string) => {
   return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
 };
 
-// Realpath of the nearest existing ancestor: write targets may not exist yet.
+// Where a write to `abs` really lands: the real path of the nearest existing ancestor (symlinks and junctions followed),
+// plus the segments below it that do not exist yet (write targets may not exist).
 // A dangling link counts as existing (lstat) and is refused, since writing would follow it.
-const realOfNearest = (p: string): string => {
-  for (let q = p; ; q = dirname(q)) {
+const realTarget = (abs: string): string => {
+  for (let q = abs; ; q = dirname(q)) {
     try {
-      return realpathSync.native(q);
+      return join(realpathSync.native(q), relative(q, abs));
     } catch {
-      try { lstatSync(q); } catch { if (dirname(q) !== q) continue; throw new Error(`cannot resolve ${p}`); }
-      throw new Error(`${p}: unresolvable link (outside working directory?)`);
+      try { lstatSync(q); } catch { if (dirname(q) !== q) continue; throw new Error(`cannot resolve ${abs}`); }
+      throw new Error(`${abs}: unresolvable link (outside working directory?)`);
     }
   }
 };
 
-export function resolveIn(cwd: string, p: string): string {
+// The safety check of every path tool, and the real target it judged. The write approval shows THIS path, so what the user
+// reads is what was checked: `innocent/x` where `innocent` is a link to `.git/hooks` is shown (and checked) as `.git/hooks/x`.
+export function realTargetIn(cwd: string, p: string): string {
   const abs = resolve(cwd, p);
-  if (!isInside(cwd, abs) || !isInside(realpathSync.native(cwd), realOfNearest(abs)))
-    throw new Error(`path is outside the working directory: ${p}`);
-  return abs;
+  const real = isInside(cwd, abs) ? realTarget(abs) : undefined; // the real path is only looked up for a lexically inside path
+  if (!real || !isInside(realpathSync.native(cwd), real)) throw new Error(`path is outside the working directory: ${p}`);
+  return real;
+}
+
+export function resolveIn(cwd: string, p: string): string {
+  realTargetIn(cwd, p); // throws when the path (or where a link sends it) leaves the working directory
+  return resolve(cwd, p);
 }
 
 // One cap for every tool result: read cuts to it and clip() trims whatever is longer (a trailer must fit inside it).

@@ -4,6 +4,7 @@ export const write: Tool = {
   name: "write",
   description: "Create or fully overwrite a file inside the working directory. Missing parent directories are created.",
   dangerous: true,
+  alwaysable: false, // a link can make two writes with the same path land in different places: every write is asked
   parameters: {
     type: "object",
     properties: {

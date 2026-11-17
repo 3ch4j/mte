@@ -912,3 +912,29 @@ describe("L4 real-world edges", () => {
     expect(printed).toEqual([]);
   });
 });
+
+// ---------- round 6 (PR 6): tools that cannot be remembered, and a fail-closed approval gate ----------
+describe("L3 errors and recovery (round 6)", () => {
+  test("an approval that is not yes/no/always (undefined, a typo, null) denies: the gate fails closed", async () => {
+    for (const odd of [undefined, "", "Yes", null, "maybe"]) {
+      const s = setup([use([call("danger")]), say("ok")], { approve: async () => odd as any });
+      await s.agent.prompt("go");
+      expect({ odd, ran: s.ran.map((r) => r.name) }).toEqual({ odd, ran: [] });
+      expect(toolMsgs(s.agent.messages)[0]!.content).toMatch(/denied|declined/i);
+      expectValidHistory(s.agent.messages);
+    }
+  });
+});
+
+describe("L4 real-world edges (round 6)", () => {
+  test("'always' on a tool with alwaysable:false runs that call once and asks again next time", async () => {
+    const s = setup([use([call("danger")]), use([call("danger")]), say("ok")], { approve: async () => "always" });
+    // mark the fake dangerous tool as not rememberable (like `write`) before the run
+    const t = (s as any).tools.find((x: Tool) => x.name === "danger") as Tool & { alwaysable?: boolean };
+    t.alwaysable = false;
+    await s.agent.prompt("go");
+    expect(s.ran.map((r) => r.name)).toEqual(["danger", "danger"]); // each call ran: "always" was a yes, never a denial
+    expect(s.asked).toEqual(["danger", "danger"]); // and it was not remembered: the second call asked again
+    expectValidHistory(s.agent.messages);
+  });
+});
