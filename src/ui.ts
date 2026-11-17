@@ -49,8 +49,8 @@ const parseArgs = (call: ToolCall): any => {
 // Tab and newline stay; ESC and the other C0/C1 controls and DEL become visible text, CR becomes ␍. Bidi overrides and
 // zero-width / line-separator / BOM characters (they reorder or hide what the user reads) become `\u{…}`; plain unicode is untouched.
 export const clean = (s: string) =>
-  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/g, (c) => {
-    const n = c.charCodeAt(0);
+  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, (c) => {
+    const n = c.codePointAt(0)!;
     return c === "\r" ? "␍" : n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : `\\u{${n.toString(16)}}`;
   });
 
@@ -62,9 +62,11 @@ export function formatToolStart(call: ToolCall): string {
 // First 3 lines and the LAST one (clip() keeps the tail because the exit code / failure is there), with the hidden count between.
 // An error starts with ✗ instead of └ so it differs even without colour (NO_COLOR, pipes, CI).
 export function formatToolEnd(result: string, error: boolean): string {
-  const lines = result.trimEnd().split(/\r?\n/).map((l) => short(clean(l), W));
+  const lines = result.trimEnd().split(/\r?\n/);
   const hidden = lines.length - 4;
-  const shown = hidden > 0 ? [...lines.slice(0, 3), `… (+${hidden} dòng ẩn)`, lines.at(-1)!] : lines;
+  const fmt = (l: string) => short(clean(l), W); // only the lines that are shown get cleaned; the result may be 30 KB
+  // one hidden line costs as much room as its own marker, so the marker appears from two hidden lines on
+  const shown = hidden >= 2 ? [...lines.slice(0, 3).map(fmt), `… (+${hidden} dòng ẩn)`, fmt(lines.at(-1)!)] : lines.map(fmt);
   return `  ${error ? "✗" : "└"} ${shown.join("\n    ")}`;
 }
 
@@ -75,7 +77,8 @@ export function formatApproval(call: ToolCall): string {
   if (call.function.name === "write" && typeof a?.path === "string") {
     const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
     const more = lines.length - 5;
-    return clean(a.path + lines.slice(0, 5).map((l) => `\n    + ${short(l, W)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : ""));
+    // clean THEN shorten: escaping makes text longer, so the width must be bounded after it
+    return short(clean(a.path), W) + lines.slice(0, 5).map((l) => `\n    + ${short(clean(l), W)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : "");
   }
-  return clean(short(call.function.arguments, 500));
+  return short(clean(call.function.arguments), 500);
 }

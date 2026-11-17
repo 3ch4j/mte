@@ -98,8 +98,11 @@ async function main() {
   // process env, because Bun loads a project's .env into process.env and a project must not redirect our config.
   // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
   let envFile: string;
+  let explicit: boolean; // the user named the file: it must exist, and the first-run wizard never creates it
   try {
-    envFile = parseArgs({ options: { config: { type: "string" } }, strict: true }).values.config ?? join(import.meta.dir, "..", ".env");
+    const given = parseArgs({ options: { config: { type: "string" } }, strict: true }).values.config;
+    explicit = given !== undefined;
+    envFile = given ?? join(import.meta.dir, "..", ".env");
     if (!envFile) throw new Error("Option '--config' needs a file path");
   } catch (e) {
     console.error(`Error: ${errText(e)}`);
@@ -118,7 +121,9 @@ async function main() {
 
   let cfg: ReturnType<typeof loadConfig>;
   try {
-    if (!(await Bun.file(envFile).exists())) await setup(envFile, ask);
+    const st = await Bun.file(envFile).stat().catch(() => undefined);
+    if (explicit && !st?.isFile()) throw new Error("config file not found or not a file");
+    if (!st) await setup(envFile, ask); // only the default path gets a wizard
     cfg = loadConfig(parseEnv(await Bun.file(envFile).text()));
   } catch (e) {
     console.error(`Error: ${errText(e)} (${envFile})`);
@@ -194,7 +199,8 @@ async function main() {
     void shutdown(1);
   });
 
-  out(`harness · model ${model} · ${new URL(cfg.baseUrl).host}\ncwd ${process.cwd()} · /model · /exit · ctrl+c dừng lượt\n`);
+  // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
+  out(`harness · model ${clean(model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(process.cwd())} · /model · /exit · ctrl+c dừng lượt\n`);
   const git = await gitCheck;
   if (!git.ok) out(`${styleText("yellow", git.message)}\n`);
   out("\n› ");
@@ -220,7 +226,7 @@ async function main() {
           model = m.args;
           current = createProvider({ ...cfg, model }); // this session only: the file is never rewritten
         }
-        out(`model: ${model}\n`);
+        out(`model: ${clean(model)}\n`);
       } else out(`lệnh không có: /${m.name}\n`);
       if (!busy) out("› ");
     }
