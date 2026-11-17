@@ -15,6 +15,8 @@ type Env = Record<string, string | undefined>;
 
 const isHttpUrl = (s: string) => /^https?:$/.test(URL.parse(s)?.protocol ?? "");
 
+const out = (s: string) => process.stdout.write(s);
+
 // A startup failure: one line on stderr (the text may come from a file or a router, so it is cleaned), no stack, exit 1.
 const die = (e: unknown, where = ""): never => {
   console.error(`Error: ${clean(errText(e))}${where}`);
@@ -63,12 +65,12 @@ export async function checkGit(cwd: string) {
 
 // The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
-  process.stdout.write(`Cấu hình sẽ được ghi vào ${envFile}\n`);
+  out(`Cấu hình sẽ được ghi vào ${envFile}\n`);
   const field = async (q: string, ok: (v: string) => boolean) => {
     for (;;) {
       const v = await ask(q);
       if (ok(v)) return v;
-      process.stdout.write("  giá trị không hợp lệ, nhập lại\n");
+      out("  giá trị không hợp lệ, nhập lại\n");
     }
   };
   // Each value is written in the first quote style (plain, ", ', `) for which the WHOLE file parses back to the answers:
@@ -91,7 +93,7 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
       if (process.platform !== "win32") chmodSync(envFile, 0o600);
       return;
     }
-    process.stdout.write("  không ghi được tổ hợp giá trị này vào file (có đủ cả 3 loại dấu nháy?), nhập lại từ đầu\n");
+    out("  không ghi được tổ hợp giá trị này vào file (có đủ cả 3 loại dấu nháy?), nhập lại từ đầu\n");
   }
 }
 
@@ -127,8 +129,8 @@ async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: stri
 
 async function main() {
   const flags = parseFlags();
-  const out = (s: string) => process.stdout.write(s);
-  const gitCheck = checkGit(process.cwd()); // runs while config loads; awaited just before the first prompt
+  const cwd = process.cwd(); // the one working directory: the agent's tools, the write approval and the banner all use it
+  const gitCheck = checkGit(cwd); // runs while config loads; raced against 2 s before the first prompt (a slow git must not hold it up)
   const rl = createInterface({ input: process.stdin });
   const lines = rl[Symbol.asyncIterator](); // created now so lines typed during startup are kept
   const ask = async (q: string) => {
@@ -152,7 +154,7 @@ async function main() {
 
   const approve = (call: ToolCall, _tool: unknown, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
-      out(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call)}\n${ASK}`);
+      out(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${ASK}`);
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
@@ -192,7 +194,7 @@ async function main() {
     }
   }
 
-  const agent = createAgent({ provider, tools, cwd: process.cwd(), approve, onEvent });
+  const agent = createAgent({ provider, tools, cwd, approve, onEvent });
 
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.
   let closing: Promise<void> | undefined;
@@ -213,7 +215,7 @@ async function main() {
   });
 
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
-  out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(process.cwd())} · /model · /exit · ctrl+c dừng lượt\n`);
+  out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c dừng lượt\n`);
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
   if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
   out("\n› ");

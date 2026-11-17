@@ -29,6 +29,8 @@ MODEL=your-model-name
 CONTEXT_WINDOW=128000
 ```
 
+`CONTEXT_WINDOW` hiện chỉ được kiểm tra hợp lệ, chưa dùng cho đến bước quản lý context.
+
 Tuỳ chọn (đơn vị ms, số nguyên >= 0, `0` = không đặt timer): `IDLE_TIMEOUT_MS` (im lặng tối đa giữa chừng khi stream, mặc định 120000) và `CONNECT_TIMEOUT_MS` (chờ header tối đa, mặc định bằng `IDLE_TIMEOUT_MS`; tăng lên khi model local mở đầu chậm).
 
 ## Chạy
@@ -40,7 +42,7 @@ cd đường/dẫn/dự/án
 harness         # hoặc: harness --config /đường/dẫn/file.env
 ```
 
-`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/agent-sdk/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (chỉ file trong đó đọc/ghi được); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè? [y/N]` trước. Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong [docs/architecture.md](docs/architecture.md)).
+`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/agent-sdk/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (chỉ file trong đó đọc/ghi được); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè <đường dẫn>? [y/N]` trước, và chỉ ghi lại 3 biến bắt buộc (các biến tuỳ chọn đã chỉnh sẽ mất). Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Bảng đầy đủ các tổ hợp `--config` / `--setup` nằm ở [docs/architecture.md](docs/architecture.md) §8. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong cùng tài liệu).
 
 ## Tính năng dự kiến
 

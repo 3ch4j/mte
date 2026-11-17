@@ -63,6 +63,9 @@ export const clean = (s: string) =>
     return n < 0x100 ? `${BS}x${n.toString(16).padStart(2, "0")}` : `${BS}u{${n.toString(16)}}`;
   });
 
+// clean THEN cut to the display width: escaping makes text longer, so the width has to be bounded after it.
+const shortLine = (s: string) => short(clean(s), W);
+
 export function formatToolStart(call: ToolCall): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
   return short(clean(`● ${call.function.name} ${typeof v === "string" ? v : ""}`).replace(/\s+/g, " ").trim(), W);
@@ -73,9 +76,9 @@ export function formatToolStart(call: ToolCall): string {
 export function formatToolEnd(result: string, error: boolean): string {
   const lines = result.trimEnd().split(/\r?\n/);
   const hidden = lines.length - 4;
-  const fmt = (l: string) => short(clean(l), W); // only the lines that are shown get cleaned; the result may be 30 KB
-  // one hidden line costs as much room as its own marker, so the marker appears from two hidden lines on
-  const shown = hidden >= 2 ? [...lines.slice(0, 3).map(fmt), `… (+${hidden} dòng ẩn)`, fmt(lines.at(-1)!)] : lines.map(fmt);
+  // only the lines that are shown get cleaned (the result may be 30 KB); one hidden line costs as much room as its own marker,
+  // so the marker appears from two hidden lines on
+  const shown = hidden >= 2 ? [...lines.slice(0, 3).map(shortLine), `… (+${hidden} dòng ẩn)`, shortLine(lines.at(-1)!)] : lines.map(shortLine);
   return `  ${error ? "✗" : "└"} ${shown.join("\n    ")}`;
 }
 
@@ -111,15 +114,15 @@ function writeTarget(p: string, cwd: string): string {
 }
 
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the resolved path and first lines of a
-// write. `cwd` is the agent's working directory (the same process.cwd() index.ts gives createAgent).
-export function formatApproval(call: ToolCall, cwd = process.cwd()): string {
+// write. `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
+export function formatApproval(call: ToolCall, cwd: string): string {
   const a = argsOf(call);
   if (call.function.name === "shell" && typeof a?.command === "string") return wrap(clean(a.command));
   if (call.function.name === "write" && typeof a?.path === "string") {
     const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
     const more = lines.length - 5;
     // clean THEN shorten: escaping makes text longer, so the width must be bounded after it. The target is wrapped, never cut.
-    return wrap(clean(writeTarget(a.path, cwd))) + lines.slice(0, 5).map((l) => `\n    + ${short(clean(l), W)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : "");
+    return wrap(clean(writeTarget(a.path, cwd))) + lines.slice(0, 5).map((l) => `\n    + ${shortLine(l)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : "");
   }
   return short(clean(call.function.arguments), 500);
 }
