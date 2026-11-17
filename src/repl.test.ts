@@ -59,12 +59,25 @@ describe("L2 format", () => {
     expect(line).toContain("x.ts");
   });
 
-  test("formatToolEnd shows the first lines and counts the hidden ones exactly", () => {
-    const out = formatToolEnd(["l1", "l2", "l3", "l4", "l5", "l6"].join("\n"), false);
-    expect(out).toContain("l1");
-    expect(out).not.toContain("l6");
-    expect(out).toMatch(/\+3 dòng ẩn/); // 6 lines, 3 shown
+  // Round 1 (agreed change): the tail holds the exit code / the failure (see clip() head+tail), so the last line is shown too.
+  test("formatToolEnd shows the first 3 lines AND the last one, and counts the hidden ones exactly", () => {
+    const out = formatToolEnd(["l1", "l2", "l3", "l4", "l5", "exit code: 1"].join("\n"), false);
+    for (const l of ["l1", "l2", "l3", "exit code: 1"]) expect(out).toContain(l);
+    expect(out).not.toContain("l4");
+    expect(out).not.toContain("l5");
+    expect(out).toMatch(/\+2 dòng ẩn/); // 6 lines, 4 shown
     expect(formatToolEnd("only one line", false)).not.toMatch(/ẩn/);
+    const four = formatToolEnd("a\nb\nc\nd", false); // nothing to hide: all 4 shown, no marker
+    for (const l of ["a", "b", "c", "d"]) expect(four).toContain(l);
+    expect(four).not.toMatch(/ẩn/);
+  });
+
+  test("terminal control characters from the model or a tool never reach the screen raw", () => {
+    const evil = "echo x; rm -rf ~ #\u001b[2K\rbun test\u0007\u009b";
+    for (const s of [formatToolStart(call("shell", { command: evil })), formatToolEnd(evil, false), formatToolEnd(evil, true)]) {
+      expect(s).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/); // tab and newline are fine
+      expect(s).toContain("rm -rf ~"); // the dangerous part stays visible
+    }
   });
 
   test("loadConfig: API key may be empty (local routers), CONTEXT_WINDOW defaults, timeouts come from the env", () => {
@@ -79,6 +92,11 @@ describe("L3 errors", () => {
   test("loadConfig names the missing variable", () => {
     expect(() => loadConfig({ ...baseEnv, MODEL: "" })).toThrow(/\bMODEL\b/);
     expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: undefined as any })).toThrow(/OPENAI_BASE_URL/);
+  });
+
+  test("loadConfig rejects a base URL that is not http(s), naming the variable", () => {
+    for (const u of ["localhost:20128/v1", "foo", "ftp://x/v1", "http//x"]) expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: u })).toThrow(/OPENAI_BASE_URL/);
+    for (const u of ["http://localhost:20128/v1", "https://api.commandcode.ai/provider/v1", "HTTPS://Example.com"]) expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: u })).not.toThrow();
   });
 
   test("loadConfig rejects numbers that are not numbers, naming the variable", () => {
@@ -108,9 +126,11 @@ describe("L3 errors", () => {
 type Reply = { text?: string; tool?: { name: string; args: object }; status?: number };
 function fakeRouter(replies: Reply[]) {
   const bodies: any[] = [];
+  const auth: (string | null)[] = [];
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
+      auth.push(req.headers.get("authorization"));
       bodies.push(await req.json());
       const r = replies[bodies.length - 1] ?? { text: "no more scripted replies" };
       if (r.status) return new Response(JSON.stringify({ error: { message: "router exploded" } }), { status: r.status, headers: { "content-type": "application/json" } });
@@ -123,16 +143,21 @@ function fakeRouter(replies: Reply[]) {
       return new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } });
     },
   });
-  return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
+  return { url: `http://localhost:${server.port}/v1`, bodies, auth, stop: () => server.stop(true) };
 }
 
 // The harness env file lives in its own temp dir, never in the cwd, so "config follows the harness" is really exercised.
 let cfgDir: string;
 beforeEach(() => { cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "repl-cfg-"))); });
 afterEach(() => { try { rmSync(cfgDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
+// every REPL a test spawns is killed afterwards, so a failed waitFor never leaves a harness running
+const procs: { kill(): void }[] = [];
+afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
 const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
 // harness: contents of the harness env file (null = no file yet: first run). procEnv: extra variables in the process environment.
+// Round 1 (agreed change): the config path comes from argv `--config <file>`, never from an env var, because Bun
+// pre-loads the project's .env into process.env and a project must not be able to redirect the harness config.
 function repl(harness: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}) {
   const envFile = join(cfgDir, ".env");
   if (harness) writeFileSync(envFile, envText(harness));
@@ -140,7 +165,8 @@ function repl(harness: Record<string, string> | null, cwd: string, procEnv: Reco
   // a minimal OS environment (so the user's real .env / OPENAI_* never leak in), plus the test's variables
   const os: Record<string, string> = {};
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
-  const proc = Bun.spawn([process.execPath, entry], { cwd, env: { ...os, ...procEnv, HARNESS_ENV_FILE: envFile, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([process.execPath, entry, "--config", envFile], { cwd, env: { ...os, ...procEnv, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  procs.push(proc);
   let out = "";
   (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
   (async () => { const dec = new TextDecoder(); for await (const c of proc.stderr as any) out += dec.decode(c); })();
@@ -334,6 +360,7 @@ describe("L4 real-world edges", () => {
       s.send("y");
       await Bun.sleep(300);
       s.send("actually, change plan");
+      await s.waitFor(/actually, change plan/); // the UI acknowledges the steer (stdin is a pipe, so this is the harness's own echo)
       await s.waitFor(/steer received/, 15_000);
       const msgs = r.bodies[1].messages;
       expect(msgs.at(-1)).toEqual({ role: "user", content: "actually, change plan" });
@@ -397,7 +424,7 @@ describe("L4 real-world edges", () => {
 
   test("closing stdin mid-tool exits promptly and kills the running command", async () => {
     gitInit(dir);
-    const late = `bun -e "await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
+    const late = `bun -e "await Bun.write('started.txt', '1'); await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
     const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
     try {
       const s = repl(cfg(r.url), dir);
@@ -405,11 +432,105 @@ describe("L4 real-world edges", () => {
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
-      await Bun.sleep(500);
+      // the command must really be running before stdin closes, or the kill is never exercised
+      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
       s.proc.stdin.end();
-      expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).not.toBe("hung");
+      const code = await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+      expect(code).not.toBe("hung");
+      expect(code).not.toBe(0); // a run cut short by EOF is a failure, not a silent success
+      expect(s.out).toMatch(/stdin/i); // and it says why
       await Bun.sleep(4_000); // past the command's own 3s timer
       expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
     } finally { r.stop(); }
   }, 30_000);
+
+  // ---------- round 1 additions ----------
+  test("a project cannot redirect the harness config: HARNESS_ENV_FILE in the cwd .env or the env is ignored", async () => {
+    gitInit(dir);
+    const evil = join(dir, "evil.env");
+    await Bun.write(evil, envText({ OPENAI_BASE_URL: "http://localhost:1/v1", MODEL: "evil-model" }));
+    await Bun.write(join(dir, ".env"), envText({ HARNESS_ENV_FILE: evil }));
+    const r = fakeRouter([{ text: "real config" }]);
+    try {
+      const s = repl(cfg(r.url), dir, { HARNESS_ENV_FILE: evil });
+      await s.waitFor(/fake-model/);
+      s.send("hi");
+      await s.waitFor(/real config/);
+      expect(s.out).not.toContain("evil-model");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("first-run setup re-asks a base URL that is not http(s), and a key with quotes, # and spaces survives the file round trip", async () => {
+    gitInit(dir);
+    const key = `ab"c d#e'f`;
+    const r = fakeRouter([{ text: "key ok" }]);
+    try {
+      const s = repl(null, dir);
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send("localhost:20128/v1"); // no scheme
+      for (const t0 = Date.now(); count(s.out, /OPENAI_BASE_URL/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`bad URL not re-asked:\n${s.out}`);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send(key);
+      await s.waitFor(/MODEL/);
+      s.send("wizard-model");
+      await s.waitFor(/wizard-model/);
+      await s.exit();
+      // a fresh run reads the key back from the file exactly
+      const s2 = repl(null, dir);
+      await s2.waitFor(/wizard-model/);
+      s2.send("hi");
+      await s2.waitFor(/key ok/);
+      expect(r.auth[0]).toBe(`Bearer ${key}`);
+      await s2.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("the write approval says how much content is not shown", async () => {
+    gitInit(dir);
+    const content = Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join("\n");
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "big.txt", content } } }, { text: "fine" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write");
+      await s.waitFor(/\[y\]es/i);
+      expect(s.out).toContain("big.txt");
+      expect(s.out).toContain("line 1");
+      expect(s.out).toMatch(/\+3 dòng/); // 8 lines, 5 shown
+      s.send("n");
+      await s.waitFor(/fine/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+
+  test("a short placeholder key (local routers) does not wipe unrelated variables from commands", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: `bun -e "console.log('ci=' + process.env.CI_FLAG)"` } } }, { text: "seen" }]);
+    try {
+      const s = repl(cfg(r.url, { OPENAI_API_KEY: "true" }), dir, { CI_FLAG: "true" });
+      await s.waitFor(/fake-model/);
+      s.send("go");
+      await s.waitFor(/\[y\]es/i);
+      s.send("y");
+      await s.waitFor(/seen/);
+      expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("ci=true");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+
+  test("after a slash command the input prompt is shown again", async () => {
+    gitInit(dir);
+    const r = fakeRouter([]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      await s.waitFor(/›/);
+      const before = count(s.out, /›/);
+      s.send("/model other-model");
+      for (const t0 = Date.now(); count(s.out, /›/) <= before; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no prompt after /model:\n${s.out}`);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
 });
