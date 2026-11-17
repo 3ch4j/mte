@@ -1,14 +1,23 @@
-#!/usr/bin/env bun
+#!/usr/bin/env -S bun --no-env-file
 // Entry point: harness config, first-run setup, REPL. See docs/architecture.md §7.
+// --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent } from "./agent.ts";
 import { createProvider, type Provider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
-import { formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
+import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
 
 type Env = Record<string, string | undefined>;
+
+const isHttpUrl = (s: string) => {
+  try {
+    return /^https?:$/.test(new URL(s).protocol);
+  } catch {
+    return false;
+  }
+};
 
 export function loadConfig(env: Env) {
   const need = (name: string) => {
@@ -16,6 +25,8 @@ export function loadConfig(env: Env) {
     if (!v) throw new Error(`${name} is not set`);
     return v;
   };
+  const baseUrl = need("OPENAI_BASE_URL");
+  if (!isHttpUrl(baseUrl)) throw new Error("OPENAI_BASE_URL must be an http:// or https:// URL");
   const int = (name: string, min: number) => {
     const v = env[name]?.trim();
     if (!v) return undefined;
@@ -23,7 +34,7 @@ export function loadConfig(env: Env) {
     return +v;
   };
   return {
-    baseUrl: need("OPENAI_BASE_URL"),
+    baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
     model: need("MODEL"),
     contextWindow: int("CONTEXT_WINDOW", 1) ?? 128_000,
@@ -43,25 +54,34 @@ export async function checkGit(cwd: string) {
 // First run: ask for the three settings and write the harness env file. Prompts name the variables on purpose.
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   process.stdout.write(`Chưa có cấu hình, tạo ${envFile}\n`);
-  const need = async (q: string) => {
+  // A value is written in the first quote style that parseEnv reads back exactly (plain, ", ', `); one that fits none is refused.
+  const encode = (v: string) => [v, `"${v}"`, `'${v}'`, `\`${v}\``].find((c) => parseEnv(`K=${c}`).K === v);
+  const field = async (name: string, q: string, ok: (v: string) => boolean) => {
     for (;;) {
       const v = await ask(q);
-      if (v) return v;
+      const c = encode(v);
+      if (ok(v) && c !== undefined) return `${name}=${c}\n`;
+      process.stdout.write("  giá trị không hợp lệ, nhập lại\n");
     }
   };
-  const url = await need("OPENAI_BASE_URL (vd http://localhost:20128/v1): ");
-  const key = await ask("OPENAI_API_KEY (để trống nếu router local): ");
-  const model = await need("MODEL (tên model trên router): ");
-  // shortcut: a value containing a double quote is not escaped; none of URL, key or model normally has one
-  const q = (v: string) => (/[\s#"'`]/.test(v) ? `"${v}"` : v);
-  await Bun.write(envFile, `OPENAI_BASE_URL=${q(url)}\nOPENAI_API_KEY=${q(key)}\nMODEL=${q(model)}\n`, { mode: 0o600 });
+  const text =
+    (await field("OPENAI_BASE_URL", "OPENAI_BASE_URL (vd http://localhost:20128/v1): ", isHttpUrl)) +
+    (await field("OPENAI_API_KEY", "OPENAI_API_KEY (để trống nếu router local): ", () => true)) +
+    (await field("MODEL", "MODEL (tên model trên router): ", Boolean));
+  await Bun.write(envFile, text, { mode: 0o600 });
 }
 
 const ASK = "└ cho phép? [y]es / [n]o / [a]lways ";
 
 async function main() {
-  // Config belongs to the harness, never to the cwd or the process env (Bun loads the cwd .env into process.env).
-  const envFile = process.env.HARNESS_ENV_FILE || join(import.meta.dir, "..", ".env");
+  // Config belongs to the harness: the file comes from argv (`--config <file>`) or the harness dir, never from the cwd or the
+  // process env, because Bun loads a project's .env into process.env and a project must not redirect our config.
+  const i = process.argv.indexOf("--config");
+  const envFile = i < 0 ? join(import.meta.dir, "..", ".env") : process.argv[i + 1];
+  if (!envFile) {
+    console.error("Error: --config needs a file path");
+    process.exit(1);
+  }
   const out = (s: string) => process.stdout.write(s);
   const gitCheck = checkGit(process.cwd()); // runs while config loads; awaited just before the first prompt
   const rl = createInterface({ input: process.stdin });
@@ -82,8 +102,9 @@ async function main() {
     process.exit(1);
   }
 
-  // The key must not reach commands the model runs: Bun.spawn gets a copy of process.env (shell.ts, search.ts).
-  if (cfg.apiKey) for (const [k, v] of Object.entries(process.env)) if (v === cfg.apiKey) delete process.env[k];
+  // The key must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts).
+  // shortcut: short placeholder keys (true, ollama) aren't scrubbed, since matching by value would wipe unrelated variables; upgrade if a real short key appears
+  if (cfg.apiKey.length >= 8) for (const [k, v] of Object.entries(process.env)) if (v === cfg.apiKey) delete process.env[k];
 
   let model = cfg.model;
   let current = createProvider(cfg);
@@ -109,7 +130,10 @@ async function main() {
   function onEvent(e: AgentEvent) {
     switch (e.type) {
       case "text":
-        out(e.delta);
+        out(clean(e.delta.replace(/\r\n/g, "\n")));
+        break;
+      case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
+        if (e.via !== "prompt") out(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
         break;
       case "tool_start":
         out(`\n${styleText("cyan", formatToolStart(e.call))}\n`);
@@ -118,7 +142,7 @@ async function main() {
         out(`${styleText(e.error ? "red" : "dim", formatToolEnd(e.result, e.error))}\n`);
         break;
       case "error": // one line, no stack
-        console.error(styleText("red", `\nError: ${errText(e.error).replace(/\s+/g, " ")}`));
+        console.error(styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`));
         break;
       case "end":
         busy = false;
@@ -131,16 +155,19 @@ async function main() {
 
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.
   let closing: Promise<void> | undefined;
-  const shutdown = (code: number) =>
-    (closing ??= (async () => {
+  let exitCode = 0;
+  const shutdown = (code: number) => {
+    exitCode = Math.max(exitCode, code); // a later, milder reason must not turn a failure into a success
+    return (closing ??= (async () => {
       agent.abort();
       await last; // the agent gives a running tool ~1s to clean up
-      process.exit(code);
+      process.exit(exitCode);
     })());
+  };
   process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
   for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void shutdown(0));
   process.on("uncaughtException", (e) => {
-    console.error(`Error: ${errText(e)}`);
+    console.error(e instanceof Error ? (e.stack ?? e.message) : String(e)); // a crash is a bug: keep the stack
     void shutdown(1);
   });
 
@@ -165,16 +192,21 @@ async function main() {
       last = agent.prompt(m.text);
     } else if (m.kind === "steer") agent.steer(m.text);
     else if (m.kind === "followUp") agent.followUp(m.text);
-    else if (m.name === "exit") await shutdown(0);
-    else if (m.name === "model") {
-      if (m.args) {
-        model = m.args;
-        current = createProvider({ ...cfg, model }); // this session only: the file is never rewritten
-      }
-      out(`model: ${model}\n`);
-    } else out(`lệnh không có: /${m.name}\n`);
+    else {
+      if (m.name === "exit") await shutdown(0);
+      else if (m.name === "model") {
+        if (m.args) {
+          model = m.args;
+          current = createProvider({ ...cfg, model }); // this session only: the file is never rewritten
+        }
+        out(`model: ${model}\n`);
+      } else out(`lệnh không có: /${m.name}\n`);
+      if (!busy) out("› ");
+    }
   }
-  await shutdown(0); // stdin closed
+  // stdin closed: a turn still running is cut short, which is a failure and must say why; an idle EOF is a normal end
+  if (busy) console.error("\nstdin closed: the running turn was aborted");
+  await shutdown(busy ? 1 : 0);
 }
 
 if (import.meta.main) await main();

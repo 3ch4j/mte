@@ -9,7 +9,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "start": "bun src/index.ts",
+    "start": "bun --no-env-file src/index.ts",
     "typecheck": "bun check"
   },
   "devDependencies": {

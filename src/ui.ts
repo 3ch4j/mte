@@ -44,26 +44,34 @@ const parseArgs = (call: ToolCall): any => {
   }
 };
 
+// Model and tool output reaches the terminal: a raw ESC or CR in it can rewrite what the user is asked to approve
+// (`rm -rf ~ #<ESC>[2K<CR>bun test`). Everything printed that came from the model or a tool goes through this.
+// Tab and newline stay; ESC and the other C0/C1 controls and DEL become visible text, CR becomes ␍.
+export const clean = (s: string) =>
+  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, (c) => (c === "\r" ? "␍" : `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`));
+
 export function formatToolStart(call: ToolCall): string {
   const v = parseArgs(call)?.[KEY_ARG[call.function.name] ?? ""];
-  return short(`● ${call.function.name} ${typeof v === "string" ? v : ""}`.replace(/\s+/g, " ").trim(), W);
+  return short(clean(`● ${call.function.name} ${typeof v === "string" ? v : ""}`).replace(/\s+/g, " ").trim(), W);
 }
 
-// First 3 lines; an error starts with ✗ instead of └ so it differs even without colour (NO_COLOR, pipes, CI).
+// First 3 lines and the LAST one (clip() keeps the tail because the exit code / failure is there), with the hidden count between.
+// An error starts with ✗ instead of └ so it differs even without colour (NO_COLOR, pipes, CI).
 export function formatToolEnd(result: string, error: boolean): string {
-  const lines = result.trimEnd().split(/\r?\n/);
-  const hidden = lines.length - 3;
-  const shown = lines.slice(0, 3).map((l) => short(l, W)).join("\n    ");
-  return `  ${error ? "✗" : "└"} ${shown}${hidden > 0 ? ` (+${hidden} dòng ẩn)` : ""}`;
+  const lines = result.trimEnd().split(/\r?\n/).map((l) => short(clean(l), W));
+  const hidden = lines.length - 4;
+  const shown = hidden > 0 ? [...lines.slice(0, 3), `… (+${hidden} dòng ẩn)`, lines.at(-1)!] : lines;
+  return `  ${error ? "✗" : "└"} ${shown.join("\n    ")}`;
 }
 
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the path and first lines of a write.
 export function formatApproval(call: ToolCall): string {
   const a = parseArgs(call);
-  if (call.function.name === "shell" && typeof a?.command === "string") return a.command;
+  if (call.function.name === "shell" && typeof a?.command === "string") return clean(a.command);
   if (call.function.name === "write" && typeof a?.path === "string") {
-    const head = String(a.content ?? "").split(/\r?\n/, 5).map((l) => `\n    + ${short(l, W)}`).join("");
-    return a.path + head;
+    const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
+    const more = lines.length - 5;
+    return clean(a.path + lines.slice(0, 5).map((l) => `\n    + ${short(l, W)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : ""));
   }
-  return short(call.function.arguments, 500);
+  return clean(short(call.function.arguments, 500));
 }
