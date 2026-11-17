@@ -8,12 +8,22 @@ export type Tool = {
   description: string;
   parameters: object; // JSON Schema
   dangerous?: boolean; // needs approve() before it runs
+  alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
   run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
 };
 
-// Every Bun.spawn that runs model-chosen work passes this. Bun.spawn's default env is a startup snapshot that ignores
+// Every child process gets its env from here. Bun.spawn's default env is a startup snapshot that ignores
 // `delete process.env.X`, and index.ts deletes the API key there; a copy of the live env keeps it out of children.
 export const childEnv = () => ({ ...process.env });
+
+// The one spawn: nothing in this repo starts a child process without the live env (a caller's own variables are added on top).
+export function spawnTool<
+  const In extends Bun.SpawnOptions.Writable = "ignore",
+  const Out extends Bun.SpawnOptions.Readable = "pipe",
+  const Err extends Bun.SpawnOptions.Readable = "inherit",
+>(cmd: string[], opts: Bun.SpawnOptions.SpawnOptions<In, Out, Err>) {
+  return Bun.spawn<In, Out, Err>(cmd, { ...opts, env: { ...childEnv(), ...opts.env } });
+}
 
 // Model-supplied arguments are untrusted: `content: 123` must not become a silent overwrite.
 export const str = (args: any, key: string): string => {

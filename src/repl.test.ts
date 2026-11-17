@@ -1075,9 +1075,9 @@ describe("L2 format", () => {
     const big = shellApproval("a".repeat(1_000_000));
     expect(big.length).toBeLessThan(4_000);
     expect(big).toMatch(/\+1 dòng ẩn/);
-    const manyLines = shellApproval(("b".repeat(500_000) + "\n").repeat(3)); // 3 lines and the empty one after the last newline
+    const manyLines = shellApproval(("b".repeat(500_000) + "\n").repeat(3)); // 3 lines: a trailing newline starts no line (same rule as write)
     expect(manyLines.length).toBeLessThan(4_000);
-    expect(manyLines).toMatch(/\+4 dòng ẩn/);
+    expect(manyLines).toMatch(/\+3 dòng ẩn/);
   });
 
   test("the write approval counts the content lines it does not show, however long the content is", () => {
@@ -1156,4 +1156,136 @@ describe("L4 real-world edges", () => {
       await s.exit();
     } finally { r.stop(); }
   }, 25_000);
+});
+
+// ---------- round 6 (owner-approved extra round): approval scope, paste, spawn path, wizard order ----------
+describe("L1 contract basics (round 6)", () => {
+  test("the shell prompt says [a]lways covers every later call of that tool for the rest of the session", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: "echo scope" } } }, { text: "ok" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("go");
+      await s.waitFor(/\[y\]es/i);
+      expect(s.out).toMatch(/\[a\]lways[^\n]*shell[^\n]*phiên/i); // names the tool and the session scope on the prompt line
+      s.send("n");
+      await s.waitFor(/ok/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+});
+
+describe("L2 format (round 6)", () => {
+  const shellApproval = (command: string) => formatApproval(call("shell", { command }), dir);
+  const lines = (n: number) => Array.from({ length: n }, (_, i) => `echo line-${i + 1}`).join("\n");
+
+  test("a trailing newline starts no line in the shell approval: 20 lines + '\n' hide nothing", () => {
+    expect(shellApproval(lines(20) + "\n")).not.toMatch(/ẩn/);
+    expect(shellApproval(lines(21) + "\n")).toMatch(/\+1 dòng ẩn/);
+    expect(shellApproval(lines(20) + "\r\n")).not.toMatch(/ẩn/); // CRLF ending, same rule
+    expect(shellApproval(lines(20) + "\n\n")).toMatch(/\+1 dòng ẩn/); // a real empty line is still a line
+  });
+
+  test("a multi-line paste at the idle prompt is ONE prompt with its newlines kept, not a prompt plus steers", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "got all three" }, { text: "unexpected second request" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.proc.stdin.write("first line\nsecond line\nthird line\n"); s.proc.stdin.flush(); // one chunk, as a terminal paste arrives
+      await s.waitFor(/got all three/);
+      await Bun.sleep(500); // a stray steer would trigger a second request here
+      expect(r.bodies.length).toBe(1);
+      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "first line\nsecond line\nthird line" });
+      expect(s.out).not.toMatch(/steer/i);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("a pasted block that starts with /model or /exit is text for the model, not a command", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "pasted block answered" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.proc.stdin.write("/model evil\n/exit\nexplain these lines\n"); s.proc.stdin.flush();
+      await s.waitFor(/pasted block answered/);
+      expect(r.bodies[0].model).toBe("fake-model");
+      expect(r.bodies[0].messages.at(-1).content).toBe("/model evil\n/exit\nexplain these lines");
+      expect(s.proc.exitCode).toBeNull(); // still running
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+});
+
+describe("L3 errors (round 6)", () => {
+  test("--setup with an unwritable config path fails BEFORE asking for the API key, and names the path", async () => {
+    const blocker = join(cfgDir, "not-a-dir");
+    writeFileSync(blocker, "x"); // a file where the config's parent directory should be: no OS can create a file under it
+    const bad = join(blocker, ".env");
+    const s = repl(null, dir, {}, () => ["--config", bad, "--setup"]);
+    const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    expect(code).not.toBe("hung"); // it did not sit waiting for wizard answers
+    expect(code).not.toBe(0);
+    expect(s.out).not.toMatch(/OPENAI_API_KEY/); // the key question was never asked
+    expect(s.out).toContain("not-a-dir");
+  }, 15_000);
+
+  test("every child process goes through one spawn helper in guard.ts: no direct Bun.spawn elsewhere in src", async () => {
+    // plan contract (round 6, C): the key-safe env is the only path, so a new spawn site cannot forget it
+    const files = ["index.ts", "agent.ts", "provider.ts", "ui.ts", "tools/shell.ts", "tools/search.ts", "tools/read.ts", "tools/write.ts", "tools/index.ts"];
+    for (const f of files) {
+      const src = await Bun.file(join(import.meta.dir, f)).text();
+      expect({ f, direct: /Bun\.spawn(Sync)?\s*\(/.test(src.replace(/\/\/.*$/gm, "")) }).toEqual({ f, direct: false });
+    }
+  });
+});
+
+describe("L4 real-world edges (round 6)", () => {
+  test("[a]lways is not offered for write: every write asks, even after the user tries 'a'", async () => {
+    gitInit(dir);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path: "one.txt", content: "1" } } },
+      { tool: { name: "write", args: { path: "two.txt", content: "2" } } },
+      { text: "both written" },
+    ]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write two files");
+      await s.waitFor(/cho phép\?/);
+      expect(s.out.split("\n").find((l) => /cho phép\?/.test(l))).not.toMatch(/\[a\]/i); // not on the write prompt
+      s.send("a"); // not an answer for write: the same question is asked again (never a silent "no", never "always")
+      for (const t0 = Date.now(); count(s.out, /cho phép\?/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no re-ask after 'a':\n${s.out}`);
+      expect(r.bodies.length).toBe(1); // the re-ask is local: the model was not told "denied"
+      s.send("y"); // answers the FIRST write
+      for (const t0 = Date.now(); count(s.out, /cho phép\?/) < 3; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`second write did not ask:\n${s.out}`);
+      expect(await Bun.file(join(dir, "one.txt")).text()).toBe("1");
+      expect(await Bun.file(join(dir, "two.txt")).exists()).toBe(false); // the second write did not run unasked
+      s.send("y");
+      await s.waitFor(/both written/);
+      expect(await Bun.file(join(dir, "two.txt")).text()).toBe("2");
+      expect(r.bodies[1].messages.filter((m: any) => m.role === "tool").map((m: any) => m.content).join("\n")).not.toMatch(/denied/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("the write tool line shows where the file really lands, not the path the model typed", async () => {
+    gitInit(dir);
+    mkdirSync(join(dir, "sub"));
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "sub/../landed.txt", content: "x" } } }, { text: "done" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write");
+      await s.waitFor(/cho phép\?/);
+      s.send("y");
+      await s.waitFor(/done/);
+      const line = s.out.split("\n").find((l) => /● write/.test(l)) ?? "";
+      expect(line).toContain("landed.txt");
+      expect(line).not.toContain("sub/..");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
 });

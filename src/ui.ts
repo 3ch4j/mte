@@ -42,6 +42,14 @@ export function routeInput(line: string, running: boolean): Input | null {
   return { kind: "steer", text: t };
 }
 
+// A pasted block is one message: its lines are joined, and a block of several lines is never a command (only the whole
+// line is, see routeInput), so a paste that happens to start with /exit is sent to the model.
+export function routeBlock(lines: string[], running: boolean): Input | null {
+  const text = lines.join("\n");
+  const m = routeInput(text, running);
+  return lines.length === 1 || m?.kind !== "command" ? m : { kind: running ? "steer" : "prompt", text: text.trim() };
+}
+
 const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", search: "pattern" };
 
 const argsOf = (call: ToolCall): any => {
@@ -79,9 +87,13 @@ const shortLine = (s: string) => shorten(s, W);
 // cost no more than a short one. Collapsing can shrink the head, so it is widened until it is long enough on its own (more than
 // W characters, so `short` cuts at the same place as on the whole text) or the whole argument has been used: same result as
 // processing everything.
-export function formatToolStart(call: ToolCall): string {
+// `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which the harness never
+// changes, so a caller that omits it still shows the real target instead of the path the model typed.
+export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
-  const text = typeof v === "string" ? v : "";
+  // write shows the real target, not the string the model typed: `innocent/x` where `innocent` links to `.git/hooks`
+  // is a hook write. The approval box shows the same path, so the two agree.
+  const text = call.function.name === "write" && typeof v === "string" ? writeTarget(v, cwd) : typeof v === "string" ? v : "";
   for (let n = W + 2; ; n *= 4) {
     const head = text.length > n ? text.slice(0, cutAt(text, n)) : text;
     const line = clean(`● ${call.function.name} ${head}`).replace(/\s+/g, " ").trim();
@@ -107,10 +119,13 @@ export function formatToolEnd(result: string, error: boolean): string {
 const MAX_CMD_LINES = 20;
 const CMD_PREFIX = MAX_CMD_LINES * (W + 1) + 40;
 function wrap(s: string): string {
-  const cut = s.length > CMD_PREFIX ? cutAt(s, CMD_PREFIX) : s.length;
+  // A trailing newline ENDS the last line, it does not start an empty one: counting that empty line hid a real line at
+  // the cap (a 20-line command ending in \n reported "+1 dòng ẩn" and showed 20 of 20).
+  const end = s.endsWith("\n") ? s.length - 1 : s.length;
+  const cut = end > CMD_PREFIX ? cutAt(s, CMD_PREFIX) : end;
   const src = clean(s.slice(0, cut)).split("\n");
   let total = src.length; // source lines of the whole text: the prefix may end mid-line, and its remainder only adds newlines
-  for (let i = s.indexOf("\n", cut); i >= 0; i = s.indexOf("\n", i + 1)) total++;
+  for (let i = s.indexOf("\n", cut); i >= 0 && i < end; i = s.indexOf("\n", i + 1)) total++;
   const out: string[] = [];
   for (let i = 0; i < src.length; i++) {
     let line = src[i]!;

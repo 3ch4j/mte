@@ -42,7 +42,7 @@ export function createAgent(o: {
   const maxTurns = o.maxTurns ?? 50;
   const byName = new Map(o.tools.map((t) => [t.name, t]));
   const schemas = o.tools.map((t) => ({ type: "function" as const, function: { name: t.name, description: t.description, parameters: t.parameters } }));
-  const always = new Set<string>(); // dangerous tools the user approved for the whole session
+  const always = new Set<string>(); // dangerous tools the user approved for the whole session (never one that is not alwaysable)
   const steers: string[] = [];
   const followUps: string[] = [];
   let running: AbortController | undefined;
@@ -93,8 +93,10 @@ export function createAgent(o: {
         return signal.aborted ? ["aborted", true] : [`Error: could not ask for approval: ${errText(e)}`, true]; // UI closed, stdin EOF...
       }
       if (signal.aborted) return ["aborted", true];
-      if (answer === "always") always.add(tool.name);
-      else if (answer !== "yes") return ["Error: denied: the user declined to run this tool", true];
+      // Fail-closed: only "yes" runs the tool, and "always" runs it too (once, when the tool cannot be remembered). Anything
+      // else (a UI bug returning undefined, an unknown answer) denies: a dangerous tool must never run on a broken approval.
+      if (answer === "always" && tool.alwaysable !== false) always.add(tool.name);
+      else if (answer !== "yes" && answer !== "always") return ["Error: denied: the user declined to run this tool", true];
     }
     emit({ type: "tool_start", call: c });
     try {

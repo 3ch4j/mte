@@ -1,15 +1,15 @@
 #!/usr/bin/env -S bun --no-env-file
 // Entry point: harness config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
-import { chmodSync, renameSync } from "node:fs";
-import { join } from "node:path";
+import { accessSync, renameSync, rmSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
-import { childEnv } from "./tools/guard.ts";
-import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
+import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
+import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeBlock, routeInput } from "./ui.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -51,7 +51,7 @@ export function loadConfig(env: Env) {
 export async function checkGit(cwd: string) {
   let why: string;
   try {
-    const p = Bun.spawn(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...childEnv(), LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
+    const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     if (code === 0 && stdout.trim() === "true") return { ok: true, message: "" };
     if (code === 0) why = "đang đứng trong thư mục .git, không phải working tree";
@@ -65,9 +65,22 @@ export async function checkGit(cwd: string) {
 
 // The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
 const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL"];
-const WIZARD_LINE = /^\s*(export\s+)?(OPENAI_BASE_URL|OPENAI_API_KEY|MODEL)\s*=/;
+const WIZARD_LINE = new RegExp(`^\\s*(export\\s+)?(${WIZARD_KEYS.join("|")})\\s*=`); // a line that sets one of the wizard's keys
 // The wizard replaces only its own three keys: every other key of the old file must read back unchanged.
 const sameOthers = (before: Env, now: Env) => Object.keys(before).filter((k) => !WIZARD_KEYS.includes(k)).every((k) => before[k] === now[k]);
+// The wizard must not ask for the key before it knows it can keep it: the parent must be a writable directory, and an existing
+// file must not be read-only. (On Windows a directory's permission cannot be read this way; a read-only file is still caught.)
+function ensureWritable(envFile: string) {
+  const stat = (p: string) => { try { return statSync(p); } catch (e: any) { if (e?.code === "ENOENT") return undefined; throw e; } };
+  const denied = (p: string) => { try { accessSync(p, 0o2); return false; } catch (e: any) { return e?.code !== "ENOENT"; } }; // W_OK
+  // The nearest EXISTING ancestor must be a writable directory: the write creates the missing directories below it (so
+  // --config into a new folder still works), and a file in the way is not writable into.
+  let dir = dirname(envFile);
+  let st = stat(dir);
+  while (!st && dir !== dirname(dir)) st = stat((dir = dirname(dir)));
+  if (!st?.isDirectory() || denied(dir) || denied(envFile)) throw new Error(`config file is not writable: ${envFile}`);
+}
+
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   out(`Cấu hình sẽ được ghi vào ${envFile}\n`);
   // An existing file keeps its other lines verbatim (blank lines, CRLF, a multi-line quoted value); only the wizard's own lines go.
@@ -104,17 +117,24 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
       // (A rename replaces a symlinked config with a regular file: accepted, the config is the harness's own.)
       const tmp = `${envFile}.tmp`;
-      await Bun.write(tmp, "", { mode: 0o600 }); // the mode applies on create; a stale .tmp keeps its old mode, hence the chmod
-      if (process.platform !== "win32") chmodSync(tmp, 0o600);
-      await Bun.write(tmp, text);
-      renameSync(tmp, envFile);
+      rmSync(tmp, { force: true }); // so the file below is created fresh: the mode applies only on create, and a stale .tmp (or a link) must not be reused
+      try {
+        await Bun.write(tmp, text, { mode: 0o600 });
+        renameSync(tmp, envFile);
+      } catch (e) {
+        rmSync(tmp, { force: true }); // a failed write or rename must not leave the API key behind in a temp file
+        throw e;
+      }
       return;
     }
     out("  các giá trị này không ghi được cùng nhau vào file .env (ảnh hưởng qua dấu nháy của nhau), nhập lại từ đầu\n");
   }
 }
 
-const ASK = "└ cho phép? [y]es / [n]o / [a]lways ";
+// `always` is offered only for a tool that may be remembered, and it names what it covers: on every later call of THIS tool
+// (by name), for the rest of the session. `write` is never offered it (a link can move the next write somewhere else).
+const askFor = (tool: Tool) =>
+  `└ cho phép? [y]es / [n]o ${tool.alwaysable === false ? "" : `[a]lways: mọi lần gọi ${tool.name} từ giờ, cả phiên `}`;
 
 // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
 function parseFlags() {
@@ -138,7 +158,10 @@ async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: stri
     // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
     if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; dùng --setup để tạo");
     if (st && flags.setup && parseApproval(await ask(`ghi đè ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
-    if (flags.setup || !st) await setup(envFile, ask);
+    if (flags.setup || !st) {
+      ensureWritable(envFile);
+      await setup(envFile, ask);
+    }
     return loadConfig(parseEnv(await Bun.file(envFile).text()));
   } catch (e) {
     return die(e, ` (${envFile})`);
@@ -172,10 +195,14 @@ async function main() {
   const print = (s: string) => { flush(); out(s); };
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
+  let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
+  let askAlways = false; // whether `a` is a valid answer to askText
 
-  const approve = (call: ToolCall, _tool: unknown, signal: AbortSignal) =>
+  const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
-      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${ASK}`);
+      askAlways = tool.alwaysable !== false;
+      askText = askFor(tool);
+      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${askText}`);
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
@@ -192,16 +219,16 @@ async function main() {
     switch (e.type) {
       case "text": {
         const s = held + e.delta;
-        const tail = s.slice(-1);
-        held = tail === "\r" || /^[\uD800-\uDBFF]$/.test(tail) ? tail : "";
-        out(clean(s.slice(0, s.length - held.length).replace(/\r\n/g, "\n")));
+        const keep = s.endsWith("\r") ? s.length - 1 : cutAt(s, s.length); // cutAt backs off one unit when s ends in a lone high surrogate
+        held = s.slice(keep);
+        out(clean(s.slice(0, keep).replace(/\r\n/g, "\n")));
         break;
       }
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
         if (e.via !== "prompt") out(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
         break;
       case "tool_start":
-        out(`\n${styleText("cyan", formatToolStart(e.call))}\n`);
+        out(`\n${styleText("cyan", formatToolStart(e.call, cwd))}\n`);
         break;
       case "tool_end":
         out(`${styleText(e.error ? "red" : "dim", formatToolEnd(e.result, e.error))}\n`);
@@ -250,26 +277,63 @@ async function main() {
   if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
   out("\n› ");
 
-  for (let r; !(r = await lines.next()).done; ) {
+  // One read in flight; a race that loses must keep it, or the line it holds is dropped and the next read starts after it.
+  let inFlight: Promise<IteratorResult<string>> | undefined;
+  const read = async () => {
+    const p = (inFlight ??= lines.next());
+    try {
+      return await p;
+    } finally {
+      if (inFlight === p) inFlight = undefined;
+    }
+  };
+  const PAUSE = Symbol("pause");
+  // Lines typed or pasted together arrive before the event loop goes idle (and a pipe delivers them in one chunk): gather
+  // them into ONE block, so a paste is one prompt (or one steer) instead of one turn per line.
+  const gather = async (first: string) => {
+    const block = [first];
+    for (;;) {
+      const r = await Promise.race([read(), new Promise<typeof PAUSE>((res) => setImmediate(() => res(PAUSE)))]);
+      if (r === PAUSE) return { block };
+      if (r.done) return { block, eof: true };
+      block.push(r.value);
+    }
+  };
+
+  let eof = false; // stdin ended inside a gathered block: the block is still handled, then the loop ends
+  while (!eof) {
+    const r = await read();
+    if (r.done) break;
     if (pending) { // the next line answers the approval; it is never a steer
       const a = parseApproval(r.value);
-      if (a) pending(a);
-      else print(ASK);
+      // `a` where it is not offered is not an answer (it means "this once" for a write, never a silent denial): ask again
+      if (a && a === "always" && !askAlways) print(askText);
+      else if (a) pending(a);
+      else print(askText);
       continue;
     }
-    const m = routeInput(r.value, busy);
-    if (!m) { if (!busy) print("› "); continue; } // a blank line: the prompt is shown again
+    const g = await gather(r.value);
+    eof = Boolean(g.eof);
+    const m = routeBlock(g.block, busy);
+    if (!m) { if (!busy) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
       last = agent.prompt(m.text);
     } else if (m.kind === "steer") agent.steer(m.text);
     else if (m.kind === "followUp") agent.followUp(m.text);
     else {
-      if (m.name === "exit") await shutdown(0);
-      else if (m.name === "model") {
-        if (m.args) cfg.model = m.args; // this session only: the file is never rewritten
-        print(`model: ${clean(cfg.model)}\n`);
-      } else print(`lệnh không có: /${m.name}\n`); // unreachable today (routeInput yields only exit and model): a new command gets its own branch
+      switch (m.name) {
+        case "exit":
+          await shutdown(0);
+          break;
+        case "model": // this session only: the file is never rewritten
+          if (m.args) cfg.model = m.args;
+          print(`model: ${clean(cfg.model)}\n`);
+          break;
+        default: {
+          const _: never = m.name; // a new command in routeInput needs its own branch here, or this fails to compile
+        }
+      }
       if (!busy) print("› ");
     }
   }
