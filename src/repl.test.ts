@@ -1289,3 +1289,204 @@ describe("L4 real-world edges (round 6)", () => {
     } finally { r.stop(); }
   }, 20_000);
 });
+
+describe("L4 real-world edges (round 6, key)", () => {
+  // spec §8 "Không rò key": every process.env entry whose VALUE is the configured key (>= 8 chars) is removed, and every
+  // child is spawned with the live env. Bun.spawn's default env is the startup snapshot, so a key that was in the
+  // harness's startup env (here under two names) leaks unless the spawn passes childEnv().
+  test("a command the model runs never sees the configured API key, even when it was in the harness's startup environment", async () => {
+    gitInit(dir);
+    const probe = `bun -e "console.log('KEY=' + (process.env.OPENAI_API_KEY ?? 'none') + ' ALIAS=' + (process.env.MY_ROUTER_KEY ?? 'none'))"`;
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: probe } } }, { text: "probed" }]);
+    const key = "sk-real-key-123456";
+    try {
+      const s = repl(cfg(r.url, { OPENAI_API_KEY: key }), dir, { OPENAI_API_KEY: key, MY_ROUTER_KEY: key });
+      await s.waitFor(/fake-model/);
+      s.send("probe");
+      await s.waitFor(/\[y\]es/i);
+      s.send("y");
+      await s.waitFor(/probed/);
+      const result = r.bodies[1].messages.find((m: any) => m.role === "tool").content;
+      expect(result).toContain("KEY=none ALIAS=none");
+      expect(result).not.toContain(key);
+      expect(r.auth[0]).toBe(`Bearer ${key}`); // the harness itself still uses it
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+});
+
+// ---------- round 6, batch 2: independent tests from the round-6 contract (A–E) and docs §7/§8, graded by mutation ----------
+describe("L1 contract basics (round 6, batch 2)", () => {
+  test("every commented example in .env.example is a valid setting once uncommented", async () => {
+    const example = await Bun.file(join(import.meta.dir, "..", ".env.example")).text();
+    const examples = [...example.matchAll(/^#\s*([A-Z_]+)=(.*)$/gm)];
+    expect(examples.length).toBeGreaterThan(0);
+    for (const [, k, v] of examples) expect(() => loadConfig({ ...baseEnv, [k!]: parseEnv(`${k}=${v}`)[k!] })).not.toThrow();
+  });
+
+  test("the wizard's temp file <harness>/.env.tmp is git-ignored, like .env", () => {
+    const root = join(import.meta.dir, "..");
+    for (const f of [".env", ".env.tmp"]) expect({ f, code: Bun.spawnSync(["git", "check-ignore", "-q", f], { cwd: root }).exitCode }).toEqual({ f, code: 0 });
+  });
+});
+
+describe("L2 format (round 6, batch 2)", () => {
+  test("a pasted '/model' line followed by a model name is ONE prompt, never a model switch", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "two pasted lines answered" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.proc.stdin.write("/model\nevil-model\n"); s.proc.stdin.flush(); // \s in a /model pattern would join these into "/model evil-model"
+      await s.waitFor(/two pasted lines answered/);
+      expect(r.bodies[0].model).toBe("fake-model");
+      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "/model\nevil-model" });
+      expect(s.out).not.toMatch(/model: evil-model/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("a CRLF paste is one prompt with LF newlines and no stray CR", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "crlf ok" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.proc.stdin.write("alpha\r\nbeta\r\n"); s.proc.stdin.flush();
+      await s.waitFor(/crlf ok/);
+      expect(r.bodies.length).toBe(1);
+      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "alpha\nbeta" });
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("a multi-line paste while a tool runs is ONE steer, not one steer per line", async () => {
+    gitInit(dir);
+    const slow = `bun -e "await Bun.sleep(2000); console.log('slow-done')"`;
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: slow } } }, { text: "one steer received" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("start");
+      await s.waitFor(/\[y\]es/i);
+      s.send("y");
+      await Bun.sleep(300);
+      s.proc.stdin.write("change plan\nuse the other file\n"); s.proc.stdin.flush();
+      await s.waitFor(/one steer received/, 15_000);
+      const users = r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => m.content);
+      expect(users.at(-1)).toBe("change plan\nuse the other file");
+      expect(users).not.toContain("change plan"); // not split into two turns
+      expect(count(s.out, /↳ steer:/)).toBe(1);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+});
+
+describe("L3 errors (round 6, batch 2)", () => {
+  // Fault injection from outside the code under test: a --preload swaps node:fs.renameSync for one that fails,
+  // the way a full disk, an antivirus lock or a read-only mount makes the final rename fail.
+  const failingRename = (to: string) => {
+    const fault = join(cfgDir, "fault.ts");
+    writeFileSync(fault, `import { mock } from "bun:test";\nimport * as real from "node:fs";\nmock.module("node:fs", () => ({ ...real, renameSync: () => { throw Object.assign(new Error("injected rename failure"), { code: "EIO" }); } }));\n`);
+    const entry = join(import.meta.dir, "index.ts");
+    const os: Record<string, string> = {};
+    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
+    const proc = Bun.spawn([process.execPath, "--preload", fault, entry, "--config", to, "--setup"], { cwd: dir, env: { ...os, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    procs.push(proc);
+    return proc;
+  };
+
+  test("a failed final rename leaves no <file>.tmp behind: the API key is not left in a temp file", async () => {
+    const envFile = join(cfgDir, ".env");
+    const proc = failingRename(envFile);
+    proc.stdin.write("http://localhost:1/v1\nsk-must-not-linger-123\nm\n"); proc.stdin.flush(); proc.stdin.end();
+    const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    const err = await new Response(proc.stderr).text();
+    expect(code).not.toBe("hung");
+    expect(code).not.toBe(0);
+    expect(err).toContain("injected rename failure"); // the real cause is reported
+    expect(await Bun.file(`${envFile}.tmp`).exists()).toBe(false);
+    expect(await Bun.file(envFile).exists()).toBe(false); // and no half config either
+  }, 15_000);
+
+  test("a failed rename over an existing config keeps the old file byte for byte and leaves no .tmp", async () => {
+    const envFile = join(cfgDir, ".env");
+    const before = "OPENAI_BASE_URL=http://old.example/v1\nOPENAI_API_KEY=sk-old-key-000\nMODEL=old\n";
+    writeFileSync(envFile, before);
+    const proc = failingRename(envFile);
+    proc.stdin.write("y\nhttp://localhost:1/v1\nsk-new-key-123\nm\n"); proc.stdin.flush(); proc.stdin.end();
+    const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+    expect(code).not.toBe("hung");
+    expect(code).not.toBe(0);
+    expect(await Bun.file(envFile).text()).toBe(before);
+    expect(await Bun.file(`${envFile}.tmp`).exists()).toBe(false);
+  }, 15_000);
+
+  test("a stale <file>.tmp from an old crash is replaced, and gone after a successful setup", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "fresh setup works" }]);
+    try {
+      writeFileSync(join(cfgDir, ".env.tmp"), "OPENAI_API_KEY=sk-stale-leftover\nGARBAGE");
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("fresh-model");
+      await s.waitFor(/fresh-model/);
+      expect(await Bun.file(join(cfgDir, ".env.tmp")).exists()).toBe(false);
+      const written = await Bun.file(s.envFile).text();
+      expect(written).not.toContain("sk-stale-leftover");
+      expect(written).not.toContain("GARBAGE");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+});
+
+describe("L4 real-world edges (round 6, batch 2)", () => {
+  test("every spelling of 'always' at a write prompt re-asks; none approves the rest of the session", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "w.txt", content: "w" } } }, { text: "written once" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write");
+      await s.waitFor(/cho phép\?/);
+      let asks = 1;
+      for (const a of ["a", "A", "always", " always "]) {
+        s.send(a);
+        asks++;
+        for (const t0 = Date.now(); count(s.out, /cho phép\?/) < asks; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`'${a}' did not re-ask:\n${s.out}`);
+      }
+      expect(await Bun.file(join(dir, "w.txt")).exists()).toBe(false);
+      expect(r.bodies.length).toBe(1); // nothing reached the model while it re-asked
+      s.send("y");
+      await s.waitFor(/written once/);
+      expect(await Bun.file(join(dir, "w.txt")).text()).toBe("w");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("after 'a' on shell, a later write still asks: 'always' is per tool, never a session-wide pass", async () => {
+    gitInit(dir);
+    const r = fakeRouter([
+      { tool: { name: "shell", args: { command: "echo s1" } } },
+      { tool: { name: "write", args: { path: "after.txt", content: "x" } } },
+      { text: "end" },
+    ]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("go");
+      await s.waitFor(/\[a\]lways/i);
+      s.send("a");
+      for (const t0 = Date.now(); count(s.out, /cho phép\?/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`write did not ask:\n${s.out}`);
+      expect(await Bun.file(join(dir, "after.txt")).exists()).toBe(false);
+      s.send("n");
+      await s.waitFor(/end/);
+      expect(await Bun.file(join(dir, "after.txt")).exists()).toBe(false);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+});
