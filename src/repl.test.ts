@@ -182,10 +182,11 @@ const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags
 const gitInit = (d: string) => Bun.spawnSync(["git", "init", "-q"], { cwd: d });
 
 describe("L1 contract basics (packaging)", () => {
-  test("package.json exposes a `harness` bin pointing at src/index.ts, which has a bun shebang", async () => {
+  test("package.json exposes a `harness` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file", async () => {
     const pkg = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
     expect(pkg.bin?.harness).toMatch(/^(\.\/)?src\/index\.ts$/);
-    expect((await Bun.file(join(import.meta.dir, "index.ts")).text()).startsWith("#!/usr/bin/env bun")).toBe(true);
+    expect(await Bun.file(join(import.meta.dir, "index.ts")).text()).toMatch(/^#!\/usr\/bin\/env -S bun --no-env-file\r?\n/); // round 1: the project .env must never load into the harness
+    expect(pkg.scripts?.start).toMatch(/--no-env-file/);
   });
 });
 
