@@ -1,8 +1,9 @@
 // Pure helpers for the REPL (input routing, formatting). See docs/architecture.md §7.
 // Everything here returns PLAIN text (no colour): styling is index.ts's job, so lengths and tests do not depend on a TTY.
+import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
-import { cutAt } from "./tools/guard.ts";
+import { cutAt, resolveIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
 type Input =
@@ -46,13 +47,18 @@ const argsOf = (call: ToolCall): any => {
 };
 
 // Model and tool output reaches the terminal: a raw ESC or CR in it can rewrite what the user is asked to approve
-// (`rm -rf ~ #<ESC>[2K<CR>bun test`). Everything printed that came from the model or a tool goes through this.
-// Tab and newline stay; ESC and the other C0/C1 controls and DEL become visible text, CR becomes ␍. Bidi overrides and
-// zero-width / line-separator / BOM characters (they reorder or hide what the user reads) become `\u{…}`; plain unicode is untouched.
+// (`rm -rf ~ #<ESC>[2K<CR>bun test`), and invisible characters can hide or reorder it. Everything printed that came from
+// the model or a tool goes through this. The rule is by Unicode property, not a list: every control (Cc), format (Cf),
+// line/paragraph separator (Zl/Zp) and default-ignorable character is shown as a visible escape (`\x1b`, `\u{202e}`), CR as ␍,
+// plus U+2800 (braille blank, drawn as nothing but not default-ignorable). Kept as they are: tab, newline, and ZWJ/ZWNJ
+// (U+200D/U+200C), which join letters and emoji and cannot reorder text. Ordinary unicode (việt 🚀) is untouched.
+const BS = String.fromCharCode(92);
 export const clean = (s: string) =>
-  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b\u200e\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, (c) => {
+  s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/gu, (c) => {
     const n = c.codePointAt(0)!;
-    return c === "\r" ? "␍" : n < 0x100 ? `\\x${n.toString(16).padStart(2, "0")}` : `\\u{${n.toString(16)}}`;
+    if (n === 9 || n === 10 || n === 0x200c || n === 0x200d) return c;
+    if (n === 13) return "␍";
+    return n < 0x100 ? `${BS}x${n.toString(16).padStart(2, "0")}` : `${BS}u{${n.toString(16)}}`;
   });
 
 export function formatToolStart(call: ToolCall): string {
@@ -91,15 +97,27 @@ function wrap(s: string): string {
   return out.join("\n") + (hidden ? `\n… (+${hidden} ký tự ẩn: lệnh quá dài, hãy từ chối nếu không chắc)` : "");
 }
 
-// What the user is agreeing to, shown in the approval prompt: the whole command, or the path and first lines of a write.
-export function formatApproval(call: ToolCall): string {
+// Where a write really lands, relative to cwd. The path the model sent is not what the user must judge: a long prefix
+// followed by `/../../.git/hooks/pre-commit` would be cut before the part that matters. Outside the cwd the tool refuses
+// (resolveIn), so the raw path is shown with a note.
+function writeTarget(p: string, cwd: string): string {
+  try {
+    return relative(cwd, resolveIn(cwd, p)) || ".";
+  } catch {
+    return `${p}\n(không nằm trong thư mục làm việc hoặc không hợp lệ: tool sẽ từ chối)`;
+  }
+}
+
+// What the user is agreeing to, shown in the approval prompt: the whole command, or the resolved path and first lines of a
+// write. `cwd` is the agent's working directory (the same process.cwd() index.ts gives createAgent).
+export function formatApproval(call: ToolCall, cwd = process.cwd()): string {
   const a = argsOf(call);
   if (call.function.name === "shell" && typeof a?.command === "string") return wrap(clean(a.command));
   if (call.function.name === "write" && typeof a?.path === "string") {
     const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
     const more = lines.length - 5;
-    // clean THEN shorten: escaping makes text longer, so the width must be bounded after it
-    return short(clean(a.path), W) + lines.slice(0, 5).map((l) => `\n    + ${short(clean(l), W)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : "");
+    // clean THEN shorten: escaping makes text longer, so the width must be bounded after it. The target is wrapped, never cut.
+    return wrap(clean(writeTarget(a.path, cwd))) + lines.slice(0, 5).map((l) => `\n    + ${short(clean(l), W)}`).join("") + (more > 0 ? `\n    (+${more} dòng)` : "");
   }
   return short(clean(call.function.arguments), 500);
 }

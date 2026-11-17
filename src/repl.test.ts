@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkGit, loadConfig } from "./index.ts";
-import { formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
+import { clean, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
@@ -872,4 +872,59 @@ describe("L4 real-world edges", () => {
       await s.exit();
     } finally { r.stop(); }
   }, 20_000);
+});
+
+// ---------- round 4 (owner re-review) – security ----------
+// Characters are built with String.fromCodePoint, never written as raw or \u-escaped literals, so no invisible character
+// ever sits in this file.
+describe("round 4 (owner re-review) – security", () => {
+  const cp = (...n: number[]) => String.fromCodePoint(...n);
+
+  test("L2: clean() escapes by Unicode property: hangul fillers, braille blank, variation selectors, CGJ", () => {
+    for (const n of [0x3164, 0x2800, 0xfe0f, 0xe0100, 0x34f, 0x115f, 0xffa0]) {
+      expect(clean(`a${cp(n)}b`)).toBe(`a\\u{${n.toString(16)}}b`); // visible form, nothing raw left
+    }
+  });
+
+  test("L2: clean() leaves ordinary text alone: Vietnamese, emoji without VS16, tab/newline, and the ZWJ/ZWNJ joiners", () => {
+    const ok = `việt ${cp(0x1f680)} café ${cp(0x2764)} tab\there\nnext line`;
+    expect(clean(ok)).toBe(ok);
+    const family = cp(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467); // ZWJ sequence
+    const persian = cp(0x6cc, 0x200c, 0x6cc); // ZWNJ
+    expect(clean(`${family} ${persian}`)).toBe(`${family} ${persian}`);
+  });
+
+  test("L4: the write approval shows where the file really lands, not a long prefix that hides it", async () => {
+    gitInit(dir);
+    const path = "docs/" + "x".repeat(170) + "/../../.git/hooks/pre-commit";
+    const r = fakeRouter([{ tool: { name: "write", args: { path, content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write it");
+      await s.waitFor(/\[y\]es/i);
+      expect(s.out).toMatch(/muốn chạy: \.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
+      expect(s.out).not.toContain("x".repeat(20)); // not the model's long prefix
+      s.send("n");
+      await s.waitFor(/declined/);
+      expect(await Bun.file(join(dir, ".git", "hooks", "pre-commit")).exists()).toBe(false);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
+
+  test("L4: a write outside the working directory shows its raw path with a note (the tool would refuse it)", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "../escape-target.txt", content: "x" } } }, { text: "declined" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("write it");
+      await s.waitFor(/\[y\]es/i);
+      expect(s.out).toContain("escape-target.txt");
+      expect(s.out).toMatch(/tool sẽ từ chối/);
+      s.send("n");
+      await s.waitFor(/declined/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 25_000);
 });
