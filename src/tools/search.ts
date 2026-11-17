@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { cutAt, resolveIn, str, type Tool } from "./guard.ts";
+import { childEnv, cutAt, resolveIn, str, type Tool } from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 
@@ -29,7 +29,7 @@ export const search: Tool = {
     const where = args.path == null ? "." : relative(root, real(resolveIn(cwd, str(args, "path")))).replaceAll(sep, "/") || ".";
     // -z: NUL after the file name, so odd names are never quoted/escaped. --no-color: a user's color=always must not break parsing.
     const proc = Bun.spawn(["git", "grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E", "-e", pattern, "--", where === "." ? "." : `:(literal)${where}`], {
-      cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal, env: { ...process.env }, // a copy: the default snapshot would still hold the deleted API key
+      cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal, env: childEnv(),
     });
     // git grep walks into links (Windows junctions, loops): keep only hits whose real path is their plain path, so no link was crossed.
     // That drops escapes outside cwd and duplicate aliases alike. Case-insensitive where the filesystem is.

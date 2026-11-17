@@ -1,4 +1,4 @@
-import { cutAt, str, type Tool } from "./guard.ts";
+import { childEnv, cutAt, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
@@ -52,8 +52,7 @@ export const shell: Tool = {
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     // `--` so a command starting with "-" is a command, not a bun flag.
     const posix = process.platform !== "win32";
-    // env: a copy, because Bun.spawn's default is a startup snapshot that ignores `delete process.env.X` (index.ts removes the API key)
-    const proc = Bun.spawn([process.execPath, "exec", "--", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix, env: { ...process.env } });
+    const proc = Bun.spawn([process.execPath, "exec", "--", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix, env: childEnv() });
     let killed: Promise<unknown> = Promise.resolve();
     const kill = () => {
       if (proc.exitCode !== null) return; // its PID may belong to someone else by now, and the tree is orphaned anyway

@@ -3,13 +3,12 @@
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv, styleText } from "node:util";
-import { createAgent, type AgentEvent } from "./agent.ts";
+import { createAgent, errText, type AgentEvent } from "./agent.ts";
 import { createProvider, type Provider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
 
 type Env = Record<string, string | undefined>;
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export function loadConfig(env: Env) {
   const need = (name: string) => {
@@ -64,6 +63,7 @@ async function main() {
   // Config belongs to the harness, never to the cwd or the process env (Bun loads the cwd .env into process.env).
   const envFile = process.env.HARNESS_ENV_FILE || join(import.meta.dir, "..", ".env");
   const out = (s: string) => process.stdout.write(s);
+  const gitCheck = checkGit(process.cwd()); // runs while config loads; awaited just before the first prompt
   const rl = createInterface({ input: process.stdin });
   const lines = rl[Symbol.asyncIterator](); // created now so lines typed during startup are kept
   const ask = async (q: string) => {
@@ -147,7 +147,7 @@ async function main() {
   let host = cfg.baseUrl;
   try { host = new URL(cfg.baseUrl).host; } catch {}
   out(`harness · model ${model} · ${host}\ncwd ${process.cwd()} · /model · /exit · ctrl+c dừng lượt\n`);
-  const git = await checkGit(process.cwd());
+  const git = await gitCheck;
   if (!git.ok) out(`${styleText("yellow", git.message)}\n`);
   out("\n› ");
 

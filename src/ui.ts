@@ -3,7 +3,8 @@
 import type { ToolCall } from "./provider.ts";
 import { cutAt } from "./tools/guard.ts";
 
-export type Input =
+const W = 160; // max width of one displayed line
+type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
@@ -45,14 +46,14 @@ const parseArgs = (call: ToolCall): any => {
 
 export function formatToolStart(call: ToolCall): string {
   const v = parseArgs(call)?.[KEY_ARG[call.function.name] ?? ""];
-  return short(`● ${call.function.name} ${typeof v === "string" ? v : ""}`.replace(/\s+/g, " ").trim(), 160);
+  return short(`● ${call.function.name} ${typeof v === "string" ? v : ""}`.replace(/\s+/g, " ").trim(), W);
 }
 
 // First 3 lines; an error starts with ✗ instead of └ so it differs even without colour (NO_COLOR, pipes, CI).
 export function formatToolEnd(result: string, error: boolean): string {
   const lines = result.trimEnd().split(/\r?\n/);
   const hidden = lines.length - 3;
-  const shown = lines.slice(0, 3).map((l) => short(l, 160)).join("\n    ");
+  const shown = lines.slice(0, 3).map((l) => short(l, W)).join("\n    ");
   return `  ${error ? "✗" : "└"} ${shown}${hidden > 0 ? ` (+${hidden} dòng ẩn)` : ""}`;
 }
 
@@ -61,7 +62,7 @@ export function formatApproval(call: ToolCall): string {
   const a = parseArgs(call);
   if (call.function.name === "shell" && typeof a?.command === "string") return a.command;
   if (call.function.name === "write" && typeof a?.path === "string") {
-    const head = String(a.content ?? "").split(/\r?\n/).slice(0, 5).map((l) => `\n    + ${short(l, 160)}`).join("");
+    const head = String(a.content ?? "").split(/\r?\n/, 5).map((l) => `\n    + ${short(l, W)}`).join("");
     return a.path + head;
   }
   return short(call.function.arguments, 500);

@@ -14,7 +14,7 @@ const SKIPPED = "skipped: user sent a new message";
 const SKIPPED_CANCELLED = "skipped: the run was cancelled"; // the steer that caused a skip was retracted
 const ABORTED = Symbol("aborted");
 const TEARDOWN_MS = 1_000; // after an abort, how long a tool gets to finish its own cleanup before the run ends
-const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+export const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // Settles with p, or with `fallback` as soon as the signal aborts. p keeps running detached: some work (a tool on a FIFO,
 // a UI prompt) never looks at the signal, and the run must still end.

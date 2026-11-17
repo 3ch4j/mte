@@ -10,6 +10,10 @@ export type Tool = {
   run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
 };
 
+// Every Bun.spawn that runs model-chosen work passes this. Bun.spawn's default env is a startup snapshot that ignores
+// `delete process.env.X`, and index.ts deletes the API key there; a copy of the live env keeps it out of children.
+export const childEnv = () => ({ ...process.env });
+
 // Model-supplied arguments are untrusted: `content: 123` must not become a silent overwrite.
 export const str = (args: any, key: string): string => {
   const v = args?.[key];
