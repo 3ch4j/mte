@@ -80,6 +80,16 @@ describe("L2 format", () => {
     }
   });
 
+  // round 2: bidi overrides / invisible characters can reorder or hide what the user approves
+  test("bidi overrides and invisible characters are made visible, not passed through", () => {
+    const evil = "echo ok \u202e; rm -rf ~ \u2066x\u2069\u200b\u200d\u200e\u2028\u2029\ufeff\u202a\u202d";
+    for (const s of [formatToolStart(call("shell", { command: evil })), formatToolEnd(evil, false)]) {
+      expect(s).not.toMatch(/[\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]/);
+      expect(s).toContain("rm -rf ~");
+    }
+    expect(formatToolEnd("việt 🚀 café", false)).toContain("việt 🚀 café"); // ordinary unicode is untouched
+  });
+
   test("loadConfig: API key may be empty (local routers), CONTEXT_WINDOW defaults, timeouts come from the env", () => {
     const c = loadConfig({ ...baseEnv, OPENAI_API_KEY: "", IDLE_TIMEOUT_MS: "5000", CONNECT_TIMEOUT_MS: "600000" });
     expect(c.apiKey).toBe("");
@@ -158,14 +168,14 @@ const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, 
 // harness: contents of the harness env file (null = no file yet: first run). procEnv: extra variables in the process environment.
 // Round 1 (agreed change): the config path comes from argv `--config <file>`, never from an env var, because Bun
 // pre-loads the project's .env into process.env and a project must not be able to redirect the harness config.
-function repl(harness: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}) {
+function repl(harness: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}, args?: (envFile: string) => string[]) {
   const envFile = join(cfgDir, ".env");
   if (harness) writeFileSync(envFile, envText(harness));
   const entry = join(import.meta.dir, "index.ts");
   // a minimal OS environment (so the user's real .env / OPENAI_* never leak in), plus the test's variables
   const os: Record<string, string> = {};
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
-  const proc = Bun.spawn([process.execPath, entry, "--config", envFile], { cwd, env: { ...os, ...procEnv, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([process.execPath, entry, ...(args ? args(envFile) : ["--config", envFile])], { cwd, env: { ...os, ...procEnv, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   procs.push(proc);
   let out = "";
   (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
@@ -185,8 +195,13 @@ describe("L1 contract basics (packaging)", () => {
   test("package.json exposes a `harness` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file", async () => {
     const pkg = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
     expect(pkg.bin?.harness).toMatch(/^(\.\/)?src\/index\.ts$/);
-    expect(await Bun.file(join(import.meta.dir, "index.ts")).text()).toMatch(/^#!\/usr\/bin\/env -S bun --no-env-file\r?\n/); // round 1: the project .env must never load into the harness
-    expect(pkg.scripts?.start).toMatch(/--no-env-file/);
+    // round 1: the project .env must never load into the harness; round 2: nor the project's bunfig.toml (preload = code in our process)
+    const first = (await Bun.file(join(import.meta.dir, "index.ts")).text()).split("\n")[0]!;
+    expect(first).toMatch(/^#!\/usr\/bin\/env -S bun /);
+    expect(first).toContain("--no-env-file");
+    expect(first).toMatch(/--config[= ]\S+/);
+    expect(pkg.scripts?.start).toContain("--no-env-file");
+    expect(pkg.scripts?.start).toMatch(/--config[= ]\S+/);
   });
 });
 
@@ -534,4 +549,128 @@ describe("L4 real-world edges", () => {
       await s.exit();
     } finally { r.stop(); }
   }, 20_000);
+
+  // ---------- round 2 additions ----------
+  test("the shebang's bun flags really stop a project bunfig.toml preload from running inside the harness", async () => {
+    gitInit(dir);
+    await Bun.write(join(dir, "pre.ts"), `require("node:fs").writeFileSync(${JSON.stringify(join(dir, "PRELOADED"))}, "x");`);
+    await Bun.write(join(dir, "bunfig.toml"), `preload = ["./pre.ts"]\n`);
+    const first = (await Bun.file(join(import.meta.dir, "index.ts")).text()).split("\n")[0]!.trim();
+    const flags = first.replace(/^#!\/usr\/bin\/env -S bun\s*/, "").split(/\s+/).filter(Boolean);
+    const r = fakeRouter([{ text: "clean start" }]);
+    try {
+      writeFileSync(join(cfgDir, ".env"), envText(cfg(r.url)));
+      const proc = Bun.spawn([process.execPath, ...flags, join(import.meta.dir, "index.ts"), "--config", join(cfgDir, ".env")], { cwd: dir, env: { ...process.env, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      procs.push(proc);
+      let out = "";
+      (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
+      (async () => { const dec = new TextDecoder(); for await (const c of proc.stderr as any) out += dec.decode(c); })();
+      for (const t0 = Date.now(); !/fake-model/.test(out); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`harness did not start with its own shebang flags:\n${out}`);
+      expect(await Bun.file(join(dir, "PRELOADED")).exists()).toBe(false);
+      proc.stdin.write("/exit\n"); proc.stdin.flush();
+      await Promise.race([proc.exited, Bun.sleep(5_000)]);
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("--config=<file> works like --config <file>", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "equals form" }]);
+    try {
+      const s = repl(cfg(r.url), dir, {}, (f) => [`--config=${f}`]);
+      await s.waitFor(/fake-model/);
+      s.send("hi");
+      await s.waitFor(/equals form/);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("an unknown flag or --config without a value exits non-zero naming it, instead of silently using the default config", async () => {
+    for (const [args, re] of [[(f: string) => ["--config", f, "--bogus"], /--bogus/], [() => ["--config"], /--config/]] as const) {
+      const s = repl(cfg("http://localhost:1/v1"), dir, {}, args);
+      const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
+      expect(code).not.toBe("hung");
+      expect(code).not.toBe(0);
+      expect(s.out).toMatch(re);
+      expect(s.out).not.toMatch(/OPENAI_BASE_URL/); // never fell through to the first-run wizard
+      expect(s.out).not.toMatch(/^\s+at .+:\d+:\d+/m);
+    }
+  }, 25_000);
+
+  test("first-run setup checks the whole file, not each line alone: values that interact across lines still round-trip", async () => {
+    gitInit(dir);
+    const key = `"abc`; // fine alone unquoted, but a later quoted value could close it
+    const model = "m #1";
+    const r = fakeRouter([{ text: "round trip ok" }]);
+    try {
+      const s = repl(null, dir);
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send(key);
+      await s.waitFor(/MODEL/);
+      s.send(model);
+      await s.waitFor(/m #1/);
+      s.send("hi");
+      await s.waitFor(/round trip ok/);
+      expect(r.bodies[0].model).toBe(model);
+      expect(r.auth[0]).toBe(`Bearer ${key}`);
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("'>>' while a tool runs queues a follow-up: the tool still finishes, then the follow-up is its own turn", async () => {
+    gitInit(dir);
+    const slow = `bun -e "await Bun.sleep(1500); console.log('slow-done')"`;
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: slow } } }, { text: "first done" }, { text: "bye now" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("start");
+      await s.waitFor(/\[y\]es/i);
+      s.send("y");
+      await Bun.sleep(300);
+      s.send(">> then say bye");
+      await s.waitFor(/bye now/, 15_000);
+      expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("slow-done"); // not skipped
+      expect(r.bodies[1].messages.some((m: any) => m.role === "user" && String(m.content).includes("then say bye"))).toBe(false); // not a steer
+      expect(r.bodies[2].messages.at(-1)).toEqual({ role: "user", content: "then say bye" });
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("/exit while a tool runs exits promptly and kills the running command", async () => {
+    gitInit(dir);
+    const late = `bun -e "await Bun.write('started.txt', '1'); await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("start");
+      await s.waitFor(/\[y\]es/i);
+      s.send("y");
+      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
+      s.send("/exit");
+      expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).not.toBe("hung");
+      await Bun.sleep(4_000);
+      expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test.skipIf(process.platform === "win32")("SIGTERM while a tool runs exits promptly and kills the running command (POSIX)", async () => {
+    gitInit(dir);
+    const late = `bun -e "await Bun.write('started.txt', '1'); await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(/fake-model/);
+      s.send("start");
+      await s.waitFor(/\[y\]es/i);
+      s.send("y");
+      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
+      s.proc.kill("SIGTERM");
+      expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).not.toBe("hung");
+      await Bun.sleep(4_000);
+      expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
+    } finally { r.stop(); }
+  }, 30_000);
 });

@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in Vietnamese). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. Root `index.ts` is the Bun init placeholder; the real entry point is planned at `src/index.ts`. Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
+Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in Vietnamese). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. The entry point is `src/index.ts` (the `harness` bin; run `bun link` once, then `harness` from any project). Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
 
 ## What this is
 
-A minimal terminal coding agent harness in TypeScript on Bun, talking to any OpenAI-compatible `/v1/chat/completions` endpoint. Config via `.env` (see `.env.example`).
+A minimal terminal coding agent harness in TypeScript on Bun, talking to any OpenAI-compatible `/v1/chat/completions` endpoint. Config belongs to the harness, not the project: it is read from the harness's own `.env` (created by the first-run setup; `--config <file>` overrides; see `.env.example`), never from the cwd `.env` or `process.env`.
 
 ## Conventions
 
