@@ -61,7 +61,7 @@ export async function checkGit(cwd: string) {
 
 // First run: ask for the three settings and write the harness env file. Prompts name the variables on purpose.
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
-  process.stdout.write(`Chưa có cấu hình, tạo ${envFile}\n`);
+  process.stdout.write(`Cấu hình sẽ được ghi vào ${envFile}\n`);
   const field = async (q: string, ok: (v: string) => boolean) => {
     for (;;) {
       const v = await ask(q);
@@ -98,11 +98,13 @@ async function main() {
   // process env, because Bun loads a project's .env into process.env and a project must not redirect our config.
   // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
   let envFile: string;
-  let explicit: boolean; // the user named the file: it must exist, and the first-run wizard never creates it
+  let explicit: boolean; // the user named the file: it must exist, unless --setup asks to create it
+  let wantSetup: boolean; // --setup: run the wizard now, even if the file exists
   try {
-    const given = parseArgs({ options: { config: { type: "string" } }, strict: true }).values.config;
-    explicit = given !== undefined;
-    envFile = given ?? join(import.meta.dir, "..", ".env");
+    const { values } = parseArgs({ options: { config: { type: "string" }, setup: { type: "boolean" } }, strict: true });
+    explicit = values.config !== undefined;
+    wantSetup = values.setup === true;
+    envFile = values.config ?? join(import.meta.dir, "..", ".env");
     if (!envFile) throw new Error("Option '--config' needs a file path");
   } catch (e) {
     console.error(`Error: ${errText(e)}`);
@@ -122,8 +124,15 @@ async function main() {
   let cfg: ReturnType<typeof loadConfig>;
   try {
     const st = await Bun.file(envFile).stat().catch(() => undefined);
-    if (explicit && !st?.isFile()) throw new Error("config file not found or not a file");
-    if (!st) await setup(envFile, ask); // only the default path gets a wizard
+    if (st && !st.isFile()) throw new Error("config path is not a file"); // not even --setup can write there
+    if (wantSetup) {
+      if (st && parseApproval(await ask(`ghi đè ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
+      await setup(envFile, ask);
+    } else if (!st) {
+      // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
+      if (explicit) throw new Error("config file not found; dùng --setup để tạo");
+      await setup(envFile, ask);
+    }
     cfg = loadConfig(parseEnv(await Bun.file(envFile).text()));
   } catch (e) {
     console.error(`Error: ${errText(e)} (${envFile})`);

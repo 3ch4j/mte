@@ -40,7 +40,7 @@ cd đường/dẫn/dự/án
 harness         # hoặc: harness --config /đường/dẫn/file.env
 ```
 
-`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/agent-sdk/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (chỉ file trong đó đọc/ghi được); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có hoặc không phải file thì harness báo lỗi và thoát, không hỏi 3 câu và không tạo file; chỉ đường dẫn mặc định mới có bước hỏi lần đầu. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong [docs/architecture.md](docs/architecture.md)).
+`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/agent-sdk/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (chỉ file trong đó đọc/ghi được); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè? [y/N]` trước. Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong [docs/architecture.md](docs/architecture.md)).
 
 ## Tính năng dự kiến
 
