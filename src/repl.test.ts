@@ -1,5 +1,5 @@
 // Coordinator-owned black-box tests for the REPL (index.ts + ui.ts), PR 6 plan, docs/architecture.md §7.
-// Config contract: read ONLY from the harness env file (default <harness>/.env, override HARNESS_ENV_FILE), never from the cwd .env.
+// Config contract: read ONLY from the harness env file (default <harness>/.env, override with argv `--config <file>`), never from the cwd .env or process.env.
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges (end to end).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
