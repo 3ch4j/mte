@@ -12,6 +12,7 @@ src/
 ├── prompt.ts       # buildSystem(): ghép system.md + phần động
 ├── system.md       # system prompt cố định
 ├── ui.ts           # hàm cho UI (định tuyến input, định dạng, clean()); không in, không màu; thuần, trừ formatApproval (đọc hệ thống file)
+├── term.ts         # chế độ TTY: thanh prompt ghim đáy (đọc phím, sửa dòng, vẽ thanh); hàm thuần + một bộ điều khiển màn hình
 └── tools/
     ├── index.ts    # registry (một mảng)
     ├── guard.ts    # kiểu Tool, resolveIn(), realTargetIn(), isInside(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): module lá, không import tool nào
@@ -244,9 +245,53 @@ cwd C:\project · /model · /exit · ctrl+c dừng lượt
 ctrl+c dừng lượt · /clear · /model · /exit            12.4k tokens · 3 lượt
 ```
 
-Ink/OpenTUI chỉ cân nhắc khi cần spinner động hoặc thanh trạng thái cố định dưới đáy trong lúc stream.
+Spinner động và thanh cố định dưới đáy được tự viết bằng chuỗi ANSI trong `term.ts` (xem §7b), không dùng Ink/OpenTUI: repo không có dependency ngoài Bun và git. *(Owner chốt ở PR 7.)*
 
 **Đã làm (PR 6)**: banner, cảnh báo git, `[y/n/a]`, `/model`, `/exit`, steering/follow-up. Chưa làm: `/help`, `/clear`, `/resume`, `/undo`, thanh token, Alt+Enter, diff đầy đủ của `write` (hiện đường dẫn + 5 dòng đầu). Mock-up trên là đích; bản hiện tại khác ở chỗ: không có diff `-`/`+` của `write` (chỉ đường dẫn và các dòng `+`), không có thanh token và `/clear`, và `… (+N dòng ẩn)` nằm một dòng riêng; dòng `tool_start` không thêm dấu nháy quanh đối số (`● search function chat`); với `write`, hộp `┌ write muốn chạy: <đích thật>` kèm các dòng `+` hiện TRƯỚC khi duyệt, rồi sau khi duyệt mới có `● write <đường dẫn như model gửi>` và dòng kết quả; không có dòng gợi ý `nhập tin nhắn…`.
+
+---
+
+## 7b. Thanh prompt ghim đáy (`term.ts`, PR 7)
+
+**Khi nào bật.** Khi `stdin.isTTY && stdout.isTTY` và `NO_TUI` không phải `1`. Mọi trường hợp khác (pipe, CI, toàn bộ test hiện có) dùng chế độ dòng ở §7/§8, không đổi một byte nào. `NO_TUI=1` là lối thoát khi một terminal vẽ sai.
+
+**Bố cục.** Màn hình `rows × cols` chia hai phần. Phía trên là vùng cuộn: hàng `1` tới `rows - h`, đặt bằng DECSTBM `ESC[1;{rows-h}r`. Phía dưới là thanh cao `h` hàng, gồm: viền trên, 1 tới 5 hàng nhập (giãn theo nội dung), viền dưới, dòng trạng thái.
+
+```
+◆ … output cuộn ở đây (banner, câu trả lời, khối tool, box duyệt) …
+
+────────────────────────────────────────────
+› dừng lại, làm cách khác▌
+────────────────────────────────────────────
+ ⠋ đang chạy · deepseek-flash · C:\harness-try
+```
+
+- **Một đường ghi duy nhất cho output.** Mọi thứ harness in ra (text stream, dòng tool, box duyệt, `↳`, lỗi, banner) đi qua một hàm. Hàm này lưu con trỏ, nhảy về cuối vùng cuộn, ghi, rồi trả con trỏ về đúng chỗ trong thanh. Không có đường nào khác ghi thẳng ra `stdout`, nên thanh không bao giờ bị output đè lên.
+- **Đổi cỡ** (`stdout` phát `resize`): tính lại `h` và vùng cuộn, vẽ lại thanh ở hàng đáy mới. Nếu cửa sổ quá thấp để chứa thanh cộng ít nhất 1 hàng cuộn, thanh co lại còn 1 hàng nhập.
+- **Trả terminal về như cũ.** Mọi đường thoát (`/exit`, Ctrl+C lúc rảnh, Ctrl+D, EOF, SIGTERM, SIGHUP, `crash`) đều: đặt lại vùng cuộn `ESC[r`, tắt bracketed paste `ESC[?2004l`, hiện con trỏ, tắt raw mode, đưa con trỏ xuống dưới cùng. Mã thoát giữ đúng như §8.
+
+**Đọc phím** (`parseKeys(text) → { events, rest }`, thuần). Đầu vào là chuỗi đã giải mã: phía gọi dùng `TextDecoder` với `stream: true`, nên UTF-8 bị cắt giữa hai chunk không tới được đây. Một chuỗi escape chưa trọn ở cuối chunk được trả trong `rest`, và phía gọi nối nó vào đầu chunk sau. Các event:
+
+| Phím | Byte vào | Event |
+|---|---|---|
+| chữ in được (kể cả tiếng Việt, emoji) | — | `{ kind: "text", text }` (gộp một dãy liên tiếp) |
+| Enter | `\r` (hoặc `\n`) | `enter` |
+| Backspace | `\x7f` hoặc `\b` | `backspace` |
+| Delete | `ESC[3~` | `delete` |
+| ← → ↑ ↓ | `ESC[D/C/A/B` hoặc `ESCOD/C/A/B` | `left`, `right`, `up`, `down` |
+| Home / End | `ESC[H`, `ESC[1~`, `ESCOH`, `\x01` / `ESC[F`, `ESC[4~`, `ESCOF`, `\x05` | `home`, `end` |
+| Ctrl+C / Ctrl+D | `\x03` / `\x04` | `ctrlC`, `ctrlD` |
+| Paste | giữa `ESC[200~` và `ESC[201~` | `{ kind: "paste", text }`: một event, CRLF và CR đổi thành LF, ký tự điều khiển bên trong là văn bản, không phải phím |
+
+Chuỗi escape không nhận ra thì bỏ qua và không sinh chữ rác. Một paste chưa có `ESC[201~` thì toàn bộ phần đó nằm trong `rest`.
+
+**Sửa dòng** (`edit(state, event) → { state, submit? }`, thuần). `state` gồm `text`, `cursor`, `history` và vị trí trong lịch sử. Con trỏ và việc xoá đi theo **cụm grapheme** (`Intl.Segmenter`): một emoji ghép hay một chữ có dấu tổ hợp là một bước. `enter` trả `submit` bằng toàn bộ `text` rồi làm rỗng ô nhập. Văn bản khác rỗng và khác mục cuối được thêm vào lịch sử. ↑ và ↓ duyệt lịch sử trong phiên; ↓ qua mục mới nhất thì trả lại bản nháp đang gõ dở. Sửa một mục gọi lại từ lịch sử không làm đổi lịch sử. `paste` chèn nguyên khối tại con trỏ.
+
+**Vẽ thanh** (`renderBar(state, { cols, rows, busy, frame, model, cwd, ask? }) → { lines, cursor: { row, col } }`, thuần). Mọi dòng có độ rộng `Bun.stringWidth(line) ≤ cols` (độ rộng hiển thị, không phải `.length`). Số hàng nhập bằng số hàng văn bản cần sau khi xuống dòng theo `cols`, tối đa 5. Quá 5 thì chỉ hiện 5 hàng chứa con trỏ. Mọi văn bản trong thanh đi qua `clean()`. Dòng trạng thái: lúc chạy là `{spinner} đang chạy`, lúc rảnh là `rảnh`, sau đó là `· model · cwd`; cwd bị cắt từ bên trái bằng `…` để vừa `cols`. Khi `ask` có giá trị (đang chờ duyệt tool), hàng nhập đầu tiên mở đầu bằng câu hỏi duyệt thay cho `› `. Spinner chỉ đổi khung lúc đang chạy, tối đa 10 lần mỗi giây; lúc rảnh không có timer nào chạy.
+
+**Ngữ nghĩa giữ nguyên §8.** Enter là một dòng hoàn chỉnh, rồi đi qua `routeInput`. Một `paste` là một lượt gom đi qua `routeBlock` (nên khối nhiều dòng không bao giờ là lệnh); trong chế độ TTY cơ chế này thay cho việc gom bằng `setImmediate`. Lúc rảnh, câu đã gửi được in lại vào vùng cuộn dạng `› <câu>` (đã qua `clean()`), vì raw mode không tự hiện lại chữ đã gõ. Lúc đang chạy, câu gửi đi là steer và vẫn in dòng `↳` như cũ. Duyệt tool: box nội dung in ở vùng cuộn, câu hỏi nằm trong thanh, câu trả lời gõ trong thanh với đúng các luật ở §8 (Enter rỗng là "no", `a` ở `write` thì hỏi lại, câu trả lời không rõ thì hỏi lại). Ctrl+C: đang chạy thì dừng lượt, rảnh thì thoát mã 0. Ctrl+D: chỉ có tác dụng khi ô nhập rỗng; lúc rảnh thì thoát mã 0, **lúc đang chạy thì bỏ qua** (dừng lượt là việc của Ctrl+C). *(Khác chế độ dòng, nơi EOF giữa lượt là thoát mã 1: owner chốt ở PR 7 để lỡ tay không giết mất lượt dài.)*
+
+**Test.** Phần thuần có test đơn vị. E2E chạy trong PTY thật (`Bun.spawn({ terminal: { cols, rows, data } })`, có cả trên Windows qua ConPTY) với router giả: thanh nằm ở các hàng đáy; stream dài không đè lên thanh; chữ gõ trong lúc stream chỉ xuất hiện trong thanh và tới model dưới dạng steer; paste nhiều dòng là một prompt; duyệt `y`/`n` gõ trong thanh; đổi cỡ PTY thì thanh vẽ lại ở đáy mới; khi thoát, output cuối có `ESC[r` và mã thoát đúng; `NO_TUI=1` trong PTY thì chạy chế độ dòng.
 
 ---
 
