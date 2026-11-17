@@ -45,6 +45,18 @@ describe("L1 contract basics", () => {
     expect(routeInput("/exits soon", false)).toEqual({ kind: "prompt", text: "/exits soon" });
   });
 
+  test("routeInput: a command is the whole line ('/exit', '/model', '/model <one token>'); a sentence that starts with them is text for the model", () => {
+    const sentence = "/model is returning 404, why?";
+    expect(routeInput(sentence, false)).toEqual({ kind: "prompt", text: sentence });
+    expect(routeInput(sentence, true)).toEqual({ kind: "steer", text: sentence });
+    expect(routeInput("/exit now please", false)).toEqual({ kind: "prompt", text: "/exit now please" });
+    expect(routeInput("/exit now please", true)).toEqual({ kind: "steer", text: "/exit now please" });
+    expect(routeInput("/model a/b:c", false)).toEqual({ kind: "command", name: "model", args: "a/b:c" });
+    expect(routeInput("/model deepseek-chat", true)).toEqual({ kind: "command", name: "model", args: "deepseek-chat" });
+    expect(routeInput("/model", false)).toEqual({ kind: "command", name: "model", args: "" });
+    expect(routeInput("  /exit  ", false)).toEqual({ kind: "command", name: "exit", args: "" });
+  });
+
   test("loadConfig reads the .env variables", () => {
     const c = loadConfig({ ...baseEnv, CONTEXT_WINDOW: "64000" });
     expect(c).toMatchObject({ baseUrl: "http://localhost:1/v1", apiKey: "sk-test", model: "test-model", contextWindow: 64000 });
@@ -1020,6 +1032,17 @@ describe("L2 format", () => {
     expect(approval("write", { path: "a.txt", content: "a\nb\n" })).not.toMatch(/dòng\)/); // 2 lines, nothing hidden
     expect(approval("write", { path: "a.txt", content: "1\n2\n3\n4\n5\n6\n7" })).toMatch(/\(\+2 dòng\)/);
     expect(approval("write", { path: "a.txt", content: "x\r\ny" })).toContain("+ x\n"); // CRLF splits like LF
+  });
+
+  test("formatToolStart processes only the head of a huge argument and still gives the whole-text result", () => {
+    const start = (command: string) => formatToolStart({ id: "c1", type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } });
+    expect(start("a".repeat(1_000_000)).length).toBeLessThanOrEqual(160);
+    // collapsing whitespace shrinks text: a fixed-size head would end at "● shell x" and lose everything after the spaces
+    const spaced = start("x" + " ".repeat(1_000) + "y".repeat(500));
+    expect(spaced.length).toBe(160);
+    expect(spaced.startsWith("● shell x yyy")).toBe(true);
+    expect(spaced.endsWith("…")).toBe(true);
+    expect(start(" ".repeat(1_000_000) + "end")).toBe("● shell end");
   });
 });
 

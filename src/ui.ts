@@ -25,12 +25,15 @@ export function parseApproval(s: string): Approval | null {
   return null;
 }
 
-// Only the known commands are commands: "/model x" is one at any time, while "/tmp is full" is text for the model (a path or a sentence).
+// A command is the WHOLE line and nothing else: "/exit", "/model" or "/model <one token>" (a model name like `org/m:tag`). Anything
+// else that starts with a slash ("/tmp is full", "/model is returning 404, why?", "/exit now please") is text for the model:
+// a sentence must never rename the model or quit the session.
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
-  const cmd = t.match(/^\/(exit|model)(?:\s+(.*))?$/);
-  if (cmd) return { kind: "command", name: cmd[1] as "exit" | "model", args: cmd[2] ?? "" }; // the regex above is the whole list
+  if (t === "/exit") return { kind: "command", name: "exit", args: "" };
+  const model = t.match(/^\/model(?:\s+(\S+))?$/);
+  if (model) return { kind: "command", name: "model", args: model[1] ?? "" };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();
@@ -72,9 +75,18 @@ export const clean = (s: string) =>
 const shorten = (s: string, n: number) => short(clean(s.length > n + 2 ? s.slice(0, cutAt(s, n + 2)) : s), n);
 const shortLine = (s: string) => shorten(s, W);
 
+// One line: clean, collapse whitespace, cut to W. Only a head of the argument is processed, because a huge command or path must
+// cost no more than a short one. Collapsing can shrink the head, so it is widened until it is long enough on its own (more than
+// W characters, so `short` cuts at the same place as on the whole text) or the whole argument has been used: same result as
+// processing everything.
 export function formatToolStart(call: ToolCall): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
-  return short(clean(`● ${call.function.name} ${typeof v === "string" ? v : ""}`).replace(/\s+/g, " ").trim(), W);
+  const text = typeof v === "string" ? v : "";
+  for (let n = W + 2; ; n *= 4) {
+    const head = text.length > n ? text.slice(0, cutAt(text, n)) : text;
+    const line = clean(`● ${call.function.name} ${head}`).replace(/\s+/g, " ").trim();
+    if (head === text || line.length > W) return short(line, W);
+  }
 }
 
 // First 3 lines and the LAST one (clip() keeps the tail because the exit code / failure is there), with the hidden count between.

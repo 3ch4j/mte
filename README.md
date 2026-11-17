@@ -69,7 +69,7 @@ Chi tiết: [docs/architecture.md](docs/architecture.md).
 | `Ctrl+C` | Đang chạy một lượt: dừng lượt. Đang rảnh: thoát |
 | gõ khi agent đang chạy | Chen ngang (steering); tiền tố `>>` để xếp hàng làm tiếp (follow-up) |
 
-Chỉ `/exit` và `/model` là lệnh: một dòng khác bắt đầu bằng `/` (ví dụ `/tmp đầy rồi, dọn giúp`) được gửi cho model như một prompt bình thường.
+Một lệnh là cả dòng và không gì khác: đúng `/exit`, đúng `/model`, hoặc `/model` kèm đúng MỘT tên không có khoảng trắng (như `/model deepseek-chat`, `/model org/model:tag`). Mọi dòng khác bắt đầu bằng `/` (ví dụ `/tmp đầy rồi, dọn giúp`, `/model đang trả về 404, tại sao?`, `/exit ngay nhé`) được gửi cho model như một prompt bình thường (hoặc steering lúc đang chạy).
 
 Dự kiến: `/clear` (xóa lịch sử), `/compact` (nén context), `/resume` (mở lại phiên cũ), `/undo` (trả file về bản commit gần nhất).
 
