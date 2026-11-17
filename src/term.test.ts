@@ -558,6 +558,40 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 30_000);
 
+  test("after the window grows, the old bar does not stay behind in the middle of the screen", async () => {
+    const r = fakeRouter([]);
+    try {
+      const s = tty(r.url, { cols: 80, rows: 15 });
+      await ready(s);
+      s.resize(80, 30);
+      await s.waitFor(() => s.bar().status.includes("rảnh") && isRule(s.bar().rule1), "the bar at the bottom of 80x30");
+      await Bun.sleep(300);
+      expect(s.lines().filter(isRule).length).toBe(2); // only the live bar's two rules
+      expect(s.lines().filter((l) => /rảnh ·/.test(l)).length).toBe(1);
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("colored output (no NO_COLOR) wraps by what is visible: color codes take no columns", async () => {
+    // a tool result exactly as wide as the screen with its 4-column "  └ " lead: it fits on one row only if the
+    // color codes around it (styleText "dim") are not counted as columns
+    const cols = 60;
+    const line = "x".repeat(cols - 4);
+    const r = fakeRouter([{ tool: { name: "read", args: { path: "w.txt" } } }, { texts: ["read done"] }]);
+    try {
+      writeFileSync(join(dir, "w.txt"), line);
+      const s = tty(r.url, { cols, env: { NO_COLOR: "", FORCE_COLOR: "1" } });
+      await ready(s);
+      await s.type("read it" + ENTER);
+      await s.waitScreen(/read done/);
+      const shown = s.lines().find((l) => l.includes("xxxx")) ?? "";
+      expect(shown).toContain(line); // the whole result on one row, not broken early by miscounted color codes
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
   test("a long streamed answer scrolls above the bar and never overwrites it", async () => {
     const r = fakeRouter([{ texts: Array.from({ length: 60 }, (_, i) => `answer row ${i + 1}\n`), delay: 5 }]);
     try {
