@@ -4,6 +4,7 @@
 import { clean } from "./ui.ts";
 
 const ESC = "\x1b[";
+const SGR = /(\x1b\[[0-9;:?]*[@-~])/; // a colour/mode sequence (styleText): no columns, goes through untouched
 const FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const graphemes = (s: string) => [...SEG.segment(s)];
@@ -275,12 +276,21 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       col = 0;
       if (s.startsWith("\n")) s = s.slice(1); // the break this newline would have made is already done
     }
-    for (const g of SEG.segment(s)) {
-      if (g.segment === "\n") { out += "\r\n"; col = 0; continue; } // raw mode has no ONLCR: a line break needs its CR
-      const w = width(g.segment);
-      if (w > 0 && col + w > cols) { out += "\r\n"; col = 0; }
-      out += g.segment;
-      col += w;
+    for (const part of s.split(SGR)) {
+      if (!part) continue;
+      if (SGR.test(part)) { out += part; continue; } // colour takes no columns: counting it would wrap coloured lines early
+      for (const g of SEG.segment(part)) {
+        if (g.segment === "\n") { out += "\r\n"; col = 0; continue; } // raw mode has no ONLCR: a line break needs its CR
+        if (g.segment === "\t") { // a tab jumps to the next stop, clamped at the last column; the count must follow
+          out += "\t";
+          col = Math.min(cols - 1, (Math.floor(col / 8) + 1) * 8);
+          continue;
+        }
+        const w = width(g.segment);
+        if (w > 0 && col + w > cols) { out += "\r\n"; col = 0; }
+        out += g.segment;
+        col += w;
+      }
     }
     raw(bottom > 0 ? out + barPos() : out);
   };
@@ -313,6 +323,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     for (const w of waiting.splice(0)) w(undefined);
   };
   const onResize = () => {
+    let wipe = "";
+    if (barTop > 0) { // a taller window would leave the old bar in the middle of the screen: wipe it from its top down
+      for (let r = barTop; r <= size().rows; r++) wipe += `${ESC}${r};1H${ESC}2K`;
+      raw(wipe);
+    }
     barTop = 0;
     col = 0;
     draw();
