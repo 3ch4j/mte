@@ -70,10 +70,27 @@ export function formatToolEnd(result: string, error: boolean): string {
   return `  ${error ? "✗" : "└"} ${shown.join("\n    ")}`;
 }
 
+// A command is shown whole, wrapped to W columns (cutting it would hide a tail the model chose), up to MAX_CMD_LINES lines;
+// past that a marker says how much is not shown. A line is cut where cutAt allows, so never inside a surrogate pair.
+const MAX_CMD_LINES = 20;
+function wrap(s: string): string {
+  const out: string[] = [];
+  let hidden = 0;
+  for (let line of s.split("\n")) {
+    do {
+      const i = line.length > W ? cutAt(line, W) : line.length;
+      if (out.length < MAX_CMD_LINES) out.push(line.slice(0, i));
+      else hidden += i;
+      line = line.slice(i);
+    } while (line);
+  }
+  return out.join("\n") + (hidden ? `\n… (+${hidden} ký tự ẩn: lệnh quá dài, hãy từ chối nếu không chắc)` : "");
+}
+
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the path and first lines of a write.
 export function formatApproval(call: ToolCall): string {
   const a = parseArgs(call);
-  if (call.function.name === "shell" && typeof a?.command === "string") return clean(a.command);
+  if (call.function.name === "shell" && typeof a?.command === "string") return wrap(clean(a.command));
   if (call.function.name === "write" && typeof a?.path === "string") {
     const lines = String(a.content ?? "").replace(/\r?\n$/, "").split(/\r?\n/);
     const more = lines.length - 5;
