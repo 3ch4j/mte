@@ -1,7 +1,7 @@
 #!/usr/bin/env -S bun --no-env-file
 // Entry point: harness config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
-import { accessSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
@@ -120,6 +120,7 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
       rmSync(tmp, { force: true }); // so the file below is created fresh: the mode applies only on create, and a stale .tmp (or a link) must not be reused
       try {
         await Bun.write(tmp, text, { mode: 0o600 });
+        if (process.platform !== "win32") chmodSync(tmp, 0o600); // Bun.write does not reliably apply the mode on create: the key must not be readable by others
         renameSync(tmp, envFile);
       } catch (e) {
         rmSync(tmp, { force: true }); // a failed write or rename must not leave the API key behind in a temp file
