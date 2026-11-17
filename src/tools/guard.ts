@@ -1,4 +1,5 @@
-// Leaf module (imports no tool): the Tool type, path guard, arg check and output clip. See docs/architecture.md §3.
+// Leaf module (imports no tool): the Tool type, the path guard (resolveIn / realTargetIn), arg checks, output clip (clip / cutAt)
+// and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -53,9 +54,8 @@ const realTarget = (abs: string): string => {
 // reads is what was checked: `innocent/x` where `innocent` is a link to `.git/hooks` is shown (and checked) as `.git/hooks/x`.
 export function realTargetIn(cwd: string, p: string): string {
   const abs = resolve(cwd, p);
-  if (!isInside(cwd, abs)) throw new Error(`path is outside the working directory: ${p}`);
-  const real = realTarget(abs);
-  if (!isInside(realpathSync.native(cwd), real)) throw new Error(`path is outside the working directory: ${p}`);
+  const real = isInside(cwd, abs) ? realTarget(abs) : undefined; // the real path is only looked up for a lexically inside path
+  if (!real || !isInside(realpathSync.native(cwd), real)) throw new Error(`path is outside the working directory: ${p}`);
   return real;
 }
 

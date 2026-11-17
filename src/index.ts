@@ -1,5 +1,5 @@
 #!/usr/bin/env -S bun --no-env-file
-// Entry point: harness config, setup wizard, REPL. See docs/architecture.md §7.
+// Entry point: harness config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
@@ -96,7 +96,9 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     const model = await field("MODEL (tên model trên router): ", (v) => check(Boolean(v), v));
     const text = render(url, key, model);
     if (text) {
-      await Bun.write(envFile, "", { mode: 0o600 }); // creates the file with 0600, or empties an existing one (a write keeps the old mode)
+      // creates the file with 0600, or empties an existing one (a write keeps the old mode). Not atomic: a crash before the last
+      // write leaves an empty file (the old lines are already in `kept`/`text`); a temp file + rename would change a symlinked config.
+      await Bun.write(envFile, "", { mode: 0o600 });
       if (process.platform !== "win32") chmodSync(envFile, 0o600);
       await Bun.write(envFile, text);
       return;
@@ -248,7 +250,7 @@ async function main() {
     else if (m.kind === "followUp") agent.followUp(m.text);
     else {
       if (m.name === "exit") await shutdown(0);
-      else {
+      else { // /model: the only other command routeInput produces (keep in step with its regex)
         if (m.args) cfg.model = m.args; // this session only: the file is never rewritten
         out(`model: ${clean(cfg.model)}\n`);
       }

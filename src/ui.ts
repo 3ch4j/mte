@@ -13,7 +13,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: string; args: string };
+  | { kind: "command"; name: "exit" | "model"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -30,7 +30,7 @@ export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
   const cmd = t.match(/^\/(exit|model)(?:\s+(.*))?$/);
-  if (cmd) return { kind: "command", name: cmd[1]!, args: cmd[2] ?? "" };
+  if (cmd) return { kind: "command", name: cmd[1] as "exit" | "model", args: cmd[2] ?? "" }; // the regex above is the whole list
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();
