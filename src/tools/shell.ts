@@ -52,7 +52,8 @@ export const shell: Tool = {
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     // `--` so a command starting with "-" is a command, not a bun flag.
     const posix = process.platform !== "win32";
-    const proc = Bun.spawn([process.execPath, "exec", "--", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
+    // env: a copy, because Bun.spawn's default is a startup snapshot that ignores `delete process.env.X` (index.ts removes the API key)
+    const proc = Bun.spawn([process.execPath, "exec", "--", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix, env: { ...process.env } });
     let killed: Promise<unknown> = Promise.resolve();
     const kill = () => {
       if (proc.exitCode !== null) return; // its PID may belong to someone else by now, and the tree is orphaned anyway

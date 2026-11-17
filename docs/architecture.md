@@ -245,6 +245,19 @@ ctrl+c dừng lượt · /clear · /model · /exit            12.4k tokens · 3 
 
 Ink/OpenTUI chỉ cân nhắc khi cần spinner động hoặc thanh trạng thái cố định dưới đáy trong lúc stream.
 
+**Đã làm (PR 6)**: banner, cảnh báo git, `[y/n/a]`, `/model`, `/exit`, steering/follow-up. Chưa làm: `/help`, `/clear`, `/resume`, `/undo`, thanh token, Alt+Enter, diff đầy đủ của `write` (hiện đường dẫn + 5 dòng đầu).
+
+### Cấu hình (`index.ts`)
+
+- **Cấu hình thuộc về harness, không thuộc cwd.** Nguồn duy nhất là file tại `HARNESS_ENV_FILE`, mặc định `<repo harness>/.env`, đọc bằng `parseEnv` của `node:util`. `HARNESS_ENV_FILE` là biến duy nhất đọc từ `process.env`: Bun tự nạp `.env` của cwd vào `process.env`, và `.env` của một dự án không bao giờ được đổi model hay key của harness.
+- **Biến**: `OPENAI_BASE_URL`, `MODEL` (bắt buộc); `OPENAI_API_KEY` (mặc định rỗng, router local không cần); `CONTEXT_WINDOW` (mặc định 128000); `IDLE_TIMEOUT_MS`, `CONNECT_TIMEOUT_MS` (tuỳ chọn, số nguyên >= 0, 0 = không đặt timer). Lỗi cấu hình: một dòng `Error: ... (đường dẫn file)` nêu tên biến, ra stderr, exit 1, không stack.
+- **Lần chạy đầu** (chưa có file): hỏi `OPENAI_BASE_URL`, `OPENAI_API_KEY` (được để trống), `MODEL`, ghi file (mode 0600) rồi vào phiên luôn. Lần sau không hỏi gì.
+- **`/model <tên>`** đổi model cho phần còn lại của phiên, giữ lịch sử, không ghi file. Agent nhận một provider bọc `(...a) => current(...a)`; `/model` dựng lại `current`. `/model` không đối số in model hiện tại.
+- **Approval**: khi đang chờ `[y/n/a]`, dòng stdin kế tiếp là câu trả lời (không bao giờ là steer); trả lời không rõ thì hỏi lại; signal abort trả "no".
+- **Không rò key**: sau khi đọc cấu hình, mọi mục `process.env` có giá trị bằng `OPENAI_API_KEY` bị xoá. `Bun.spawn` mặc định dùng bản chụp env lúc khởi động (xoá `process.env` không tới được tiến trình con), nên `shell` và `search` truyền `env: { ...process.env }`.
+- **Không để lệnh mồ côi**: stdin EOF, SIGTERM, SIGHUP, `uncaughtException` gọi `abort()`, đợi lượt chạy (agent chờ ~1s cho tool dọn dẹp) rồi mới thoát. Ctrl+C: đang chạy thì dừng lượt, rảnh thì thoát.
+- `main` chỉ chạy khi `import.meta.main`, nên test import được `loadConfig` / `checkGit`.
+
 ---
 
 ## Rủi ro đã biết

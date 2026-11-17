@@ -4,10 +4,12 @@
   "description": "Minimal terminal coding agent harness for OpenAI-compatible endpoints",
   "license": "Apache-2.0",
   "author": "Bach Vi",
-  "module": "index.ts",
+  "module": "src/index.ts",
+  "bin": { "harness": "src/index.ts" },
   "type": "module",
   "private": true,
   "scripts": {
+    "start": "bun src/index.ts",
     "typecheck": "bun check"
   },
   "devDependencies": {

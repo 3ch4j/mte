@@ -20,7 +20,7 @@ Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/com
 
 ## Cấu hình
 
-Tạo file `.env` từ [`.env.example`](.env.example):
+Cấu hình nằm ở file `.env` **của harness** (cạnh thư mục `src/`, hoặc đường dẫn trong biến `HARNESS_ENV_FILE`), không phải `.env` của dự án bạn đang làm việc. Lần chạy đầu, nếu chưa có file, harness hỏi 3 câu rồi tự tạo. Hoặc tạo tay từ [`.env.example`](.env.example):
 
 ```env
 OPENAI_BASE_URL=http://localhost:20128/v1
