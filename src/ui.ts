@@ -50,13 +50,15 @@ const argsOf = (call: ToolCall): any => {
 // (`rm -rf ~ #<ESC>[2K<CR>bun test`), and invisible characters can hide or reorder it. Everything printed that came from
 // the model or a tool goes through this. The rule is by Unicode property, not a list: every control (Cc), format (Cf),
 // line/paragraph separator (Zl/Zp) and default-ignorable character is shown as a visible escape (`\x1b`, `\u{202e}`), CR as ␍,
-// plus U+2800 (braille blank, drawn as nothing but not default-ignorable). Kept as they are: tab, newline, and ZWJ/ZWNJ
-// (U+200D/U+200C), which join letters and emoji and cannot reorder text. Ordinary unicode (việt 🚀) is untouched.
+// plus U+2800 (braille blank, drawn as nothing but not default-ignorable). Kept as they are: tab, newline, ZWJ/ZWNJ
+// (U+200D/U+200C), which join letters and emoji, and VS16 (U+FE0F), which only selects emoji presentation (❤); none of
+// them can reorder or hide text. The other variation selectors (U+FE00-FE0E, U+E0100-E01EF) are escaped. Ordinary
+// unicode (việt 🚀) is untouched.
 const BS = String.fromCharCode(92);
 export const clean = (s: string) =>
   s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/gu, (c) => {
     const n = c.codePointAt(0)!;
-    if (n === 9 || n === 10 || n === 0x200c || n === 0x200d) return c;
+    if (n === 9 || n === 10 || n === 0x200c || n === 0x200d || n === 0xfe0f) return c;
     if (n === 13) return "␍";
     return n < 0x100 ? `${BS}x${n.toString(16).padStart(2, "0")}` : `${BS}u{${n.toString(16)}}`;
   });

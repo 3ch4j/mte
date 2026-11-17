@@ -881,14 +881,16 @@ describe("round 4 (owner re-review) – security", () => {
   const cp = (...n: number[]) => String.fromCodePoint(...n);
 
   test("L2: clean() escapes by Unicode property: hangul fillers, braille blank, variation selectors, CGJ", () => {
-    for (const n of [0x3164, 0x2800, 0xfe0f, 0xe0100, 0x34f, 0x115f, 0xffa0]) {
+    for (const n of [0x3164, 0x2800, 0xfe00, 0xe0100, 0x34f, 0x115f, 0xffa0]) { // FE00 and E0100: variation selectors (VS16, U+FE0F, is exempt, see below)
       expect(clean(`a${cp(n)}b`)).toBe(`a\\u{${n.toString(16)}}b`); // visible form, nothing raw left
     }
   });
 
-  test("L2: clean() leaves ordinary text alone: Vietnamese, emoji without VS16, tab/newline, and the ZWJ/ZWNJ joiners", () => {
+  test("L2: clean() leaves ordinary text alone: Vietnamese, emoji (with and without VS16), tab/newline, and the ZWJ/ZWNJ joiners", () => {
     const ok = `việt ${cp(0x1f680)} café ${cp(0x2764)} tab\there\nnext line`;
     expect(clean(ok)).toBe(ok);
+    const vs16 = `${cp(0x2764, 0xfe0f)} ${cp(0x263a, 0xfe0f)}`; // heart and smiling face with emoji presentation selected
+    expect(clean(vs16)).toBe(vs16);
     const family = cp(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467); // ZWJ sequence
     const persian = cp(0x6cc, 0x200c, 0x6cc); // ZWNJ
     expect(clean(`${family} ${persian}`)).toBe(`${family} ${persian}`);
