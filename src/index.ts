@@ -10,12 +10,14 @@ import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
 import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeBlock, routeInput } from "./ui.ts";
+import { createTerm, isTui, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
 
 const isHttpUrl = (s: string) => /^https?:$/.test(URL.parse(s)?.protocol ?? "");
 
-const out = (s: string) => process.stdout.write(s);
+// In the TTY mode the bar owns the screen, so this is replaced by its one write path right after the config is read.
+let out: (s: string) => void = (s) => void process.stdout.write(s);
 
 // A startup failure: one line on stderr (the text may come from a file or a router, so it is cleaned), no stack, exit 1.
 const die = (e: unknown, where = ""): never => {
@@ -173,11 +175,14 @@ async function main() {
   const flags = parseFlags();
   const cwd = process.cwd(); // the one working directory: the agent's tools, the write approval and the banner all use it
   const gitCheck = checkGit(cwd); // runs while config loads; raced against 2 s before the first prompt (a slow git must not hold it up)
-  const rl = createInterface({ input: process.stdin });
-  const lines = rl[Symbol.asyncIterator](); // created now so lines typed during startup are kept
+  // readline is created only where a line is really read: the wizard, or the line mode. It swallows a half-typed line when it
+  // is closed, so in TUI mode it must not exist while the config loads: those bytes belong to the bar (see reader() below).
+  let rl: ReturnType<typeof createInterface> | undefined;
+  let lines: AsyncIterator<string> | undefined;
+  const reader = () => (lines ??= (rl = createInterface({ input: process.stdin }))[Symbol.asyncIterator]());
   const ask = async (q: string) => {
     out(q);
-    const r = await lines.next();
+    const r = await reader().next();
     if (r.done) throw new Error("stdin closed during setup");
     return r.value.trim();
   };
@@ -190,10 +195,12 @@ async function main() {
 
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
+  let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
   // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
   const flush = () => { if (held) { out(clean(held)); held = ""; } };
-  const print = (s: string) => { flush(); out(s); };
+  // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x").
+  const print = (s: string) => { flush(); if (term) term.writeLine(s); else out(s); };
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
@@ -203,11 +210,14 @@ async function main() {
     new Promise<Approval>((resolve) => {
       askAlways = tool.alwaysable !== false;
       askText = askFor(tool);
-      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${askText}`);
+      // the box goes to the scroll area; the question itself is shown (and answered) in the bar
+      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${term ? "" : askText}`);
+      term?.ask(askText);
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
         pending = undefined;
+        term?.ask(undefined);
         resolve(a);
       };
       pending = done;
@@ -234,12 +244,14 @@ async function main() {
       case "tool_end":
         out(`${styleText(e.error ? "red" : "dim", formatToolEnd(e.result, e.error))}\n`);
         break;
-      case "error": // one line, no stack
-        console.error(styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`));
+      case "error": { // one line, no stack; in the TTY it belongs to the scroll area like everything else
+        const msg = styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`);
+        if (term) print(`${msg}\n`); else console.error(msg);
         break;
+      }
       case "end":
         busy = false;
-        out("\n› ");
+        if (term) term.setBusy(false); else out("\n› ");
         break;
     }
   }
@@ -259,29 +271,61 @@ async function main() {
   };
   // a run still going when stdin closes or a signal arrives is cut short: a failure, and it says why; idle, it is a normal end
   const stop = (why: string) => {
-    if (busy && !closing) console.error(`\n${why}: the running turn was aborted`);
+    if (busy && !closing) {
+      if (term) print(`\n${why}: the running turn was aborted\n`);
+      else console.error(`\n${why}: the running turn was aborted`);
+    }
     return shutdown(busy ? 1 : 0);
   };
   process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
   for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void stop(s));
-  // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). Bun does not route a rejection to uncaughtException.
+  // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). The terminal comes back first: the stack
+  // would otherwise be printed over the bar, unreadable. Bun does not route a rejection to uncaughtException.
   const crash = (e: unknown) => {
-    console.error(clean(e instanceof Error ? (e.stack ?? e.message) : String(e)));
+    const msg = clean(e instanceof Error ? (e.stack ?? e.message) : String(e));
+    if (term) { term.close(); term = undefined; out = (s) => void process.stdout.write(s); }
+    console.error(msg);
     void shutdown(1);
   };
   process.on("uncaughtException", crash);
   process.on("unhandledRejection", crash);
 
+  // A TTY gets the pinned bar: readline is done, and every byte the harness prints now goes through the bar's writer.
+  if (isTui()) {
+    if (rl) { // a wizard ran: readline is done, and the bar owns stdin from here
+      rl.close();
+      process.stdin.removeAllListeners(); // Bun leaves stdin silent after readline's close until its own listeners are gone
+    }
+    const t = (term = createTerm({
+      model: cfg.model,
+      cwd,
+      // Ctrl+C is a byte in raw mode, not a signal: same rules as the SIGINT handler (stop the turn, or leave)
+      onCtrlC: () => (busy ? agent.abort() : void shutdown(0)),
+      onExit: () => void shutdown(0),
+    }));
+    out = (s) => t.write(s);
+    process.stdin.resume(); // raw mode reads its own bytes; say so instead of relying on the listener alone
+    // a wizard's leftover whole lines are taken in as submissions, not dropped
+    if (lines) {
+      const it = lines;
+      for (let r = await it.next(); !r.done; r = await it.next()) t.send(r.value);
+    }
+  }
+
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
   out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c dừng lượt\n`);
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
   if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
-  out("\n› ");
+  if (!term) out("\n› ");
 
   // One read in flight; a race that loses must keep it, or the line it holds is dropped and the next read starts after it.
   let inFlight: Promise<IteratorResult<string>> | undefined;
-  const read = async () => {
-    const p = (inFlight ??= lines.next());
+  const read = async (): Promise<IteratorResult<string>> => {
+    if (term) { // one bar submission is one block: the editor already handled the keys, so there is nothing to gather
+      const v = await term.read();
+      return v === undefined ? { done: true, value: undefined } : { done: false, value: v };
+    }
+    const p = (inFlight ??= reader().next());
     try {
       return await p;
     } finally {
@@ -307,18 +351,28 @@ async function main() {
     if (r.done) break;
     if (pending) { // the next line answers the approval; it is never a steer
       const a = parseApproval(r.value);
+      const reask = () => (term ? term.ask(askText) : print(askText));
       // `a` where it is not offered is not an answer (it means "this once" for a write, never a silent denial): ask again
-      if (a && a === "always" && !askAlways) print(askText);
+      if (a && a === "always" && !askAlways) reask();
       else if (a) pending(a);
-      else print(askText);
+      else reask();
       continue;
     }
-    const g = await gather(r.value);
-    eof = Boolean(g.eof);
-    const m = routeBlock(g.block, busy);
-    if (!m) { if (!busy) print("› "); continue; } // a blank block: the prompt is shown again
+    let block: string[];
+    if (term) block = r.value.split("\n"); // the bar submits its whole text: several lines are never a command
+    else {
+      const g = await gather(r.value);
+      eof = Boolean(g.eof);
+      block = g.block;
+    }
+    const m = routeBlock(block, busy);
+    if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
+      if (term) { // raw mode does not echo: the sent line goes back to the scroll area
+        term.setBusy(true);
+        print(`\n› ${clean(m.text)}\n`);
+      }
       last = agent.prompt(m.text);
     } else if (m.kind === "steer") agent.steer(m.text);
     else if (m.kind === "followUp") agent.followUp(m.text);
@@ -330,12 +384,13 @@ async function main() {
         case "model": // this session only: the file is never rewritten
           if (m.args) cfg.model = m.args;
           print(`model: ${clean(cfg.model)}\n`);
+          term?.setModel(cfg.model);
           break;
         default: {
           const _: never = m.name; // a new command in routeInput needs its own branch here, or this fails to compile
         }
       }
-      if (!busy) print("› ");
+      if (!busy && !term) print("› ");
     }
   }
   await stop("stdin closed"); // EOF during a turn is a failure; EOF while idle is a normal end
