@@ -175,11 +175,14 @@ async function main() {
   const flags = parseFlags();
   const cwd = process.cwd(); // the one working directory: the agent's tools, the write approval and the banner all use it
   const gitCheck = checkGit(cwd); // runs while config loads; raced against 2 s before the first prompt (a slow git must not hold it up)
-  const rl = createInterface({ input: process.stdin });
-  const lines = rl[Symbol.asyncIterator](); // created now so lines typed during startup are kept
+  // readline is created only where a line is really read: the wizard, or the line mode. It swallows a half-typed line when it
+  // is closed, so in TUI mode it must not exist while the config loads: those bytes belong to the bar (see reader() below).
+  let rl: ReturnType<typeof createInterface> | undefined;
+  let lines: AsyncIterator<string> | undefined;
+  const reader = () => (lines ??= (rl = createInterface({ input: process.stdin }))[Symbol.asyncIterator]());
   const ask = async (q: string) => {
     out(q);
-    const r = await lines.next();
+    const r = await reader().next();
     if (r.done) throw new Error("stdin closed during setup");
     return r.value.trim();
   };
@@ -289,8 +292,10 @@ async function main() {
 
   // A TTY gets the pinned bar: readline is done, and every byte the harness prints now goes through the bar's writer.
   if (isTui()) {
-    rl.close();
-    process.stdin.removeAllListeners(); // Bun leaves stdin silent after readline's close until its own listeners are gone
+    if (rl) { // a wizard ran: readline is done, and the bar owns stdin from here
+      rl.close();
+      process.stdin.removeAllListeners(); // Bun leaves stdin silent after readline's close until its own listeners are gone
+    }
     const t = (term = createTerm({
       model: cfg.model,
       cwd,
@@ -300,8 +305,11 @@ async function main() {
     }));
     out = (s) => t.write(s);
     process.stdin.resume(); // raw mode reads its own bytes; say so instead of relying on the listener alone
-    // lines typed while the config was being read were buffered by readline: they are taken in as submissions, not dropped
-    for (let r = await lines.next(); !r.done; r = await lines.next()) t.send(r.value);
+    // a wizard's leftover whole lines are taken in as submissions, not dropped
+    if (lines) {
+      const it = lines;
+      for (let r = await it.next(); !r.done; r = await it.next()) t.send(r.value);
+    }
   }
 
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
@@ -317,7 +325,7 @@ async function main() {
       const v = await term.read();
       return v === undefined ? { done: true, value: undefined } : { done: false, value: v };
     }
-    const p = (inFlight ??= lines.next());
+    const p = (inFlight ??= reader().next());
     try {
       return await p;
     } finally {

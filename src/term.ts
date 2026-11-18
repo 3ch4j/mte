@@ -318,6 +318,14 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(s + barPos());
   }
 
+  // A spinner frame redraws the status row alone: the input rows are the same, and rewriting the whole bar ten times a
+  // second flickers on a big draft and repaints every row over SSH. Everything else goes through draw().
+  function drawStatus() {
+    if (closed || !barTop) return;
+    const { cols } = size();
+    raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd }) + barPos());
+  }
+
   const write = (s: string) => {
     if (closed || (!s && !held)) return;
     const h = held;
@@ -433,7 +441,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(`${wipe}${ESC}r${ESC}?2004l${ESC}?25h${ESC}${size().rows};1H\n`);
   };
 
-  const spin = () => { frame++; draw(); };
+  const spin = () => { frame++; drawStatus(); };
   const setBusy = (b: boolean) => {
     busy = b;
     if (b && !timer) timer = setInterval(spin, 100); // at most 10 frames a second; nothing runs while idle
