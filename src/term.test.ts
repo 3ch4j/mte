@@ -10,7 +10,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { edit, initEditor, isTui, parseKeys, renderBar } from "./term.ts";
+import { EventEmitter } from "node:events";
+import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "./term.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
 type Editor = ReturnType<typeof initEditor>;
@@ -1356,5 +1357,61 @@ describe("L4 real-world edges (review round 2)", () => {
       }
       if (saved.noTui === undefined) delete process.env.NO_TUI; else process.env.NO_TUI = saved.noTui;
     }
+  });
+});
+
+// The bar through its own Term API (createTerm: send / read), in this process with a fake stdin and a captured stdout. Used for
+// what a PTY cannot show: chunk timing below ConPTY's coalescing, and stdin ending.
+async function inProcessTerm(body: (t: Term, feed: (s: string) => void, end: () => void) => Promise<void>) {
+  const fake = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() { return fake; }, resume() { return fake; }, pause() { return fake; } });
+  const stdinDesc = Object.getOwnPropertyDescriptor(process, "stdin")!;
+  const write = process.stdout.write;
+  Object.defineProperty(process, "stdin", { value: fake, configurable: true });
+  (process.stdout as any).write = () => true;
+  let t: Term | undefined;
+  try {
+    t = createTerm({ model: "m", cwd: "C:\\p", onCtrlC() {}, onExit() {} });
+    await body(t, (s) => fake.emit("data", Buffer.from(s)), () => fake.emit("end"));
+  } finally {
+    t?.close();
+    (process.stdout as any).write = write;
+    Object.defineProperty(process, "stdin", stdinDesc);
+  }
+}
+const readOr = (t: Term, ms = 300) => Promise.race([t.read(), Bun.sleep(ms).then(() => "(nothing)")]);
+
+describe("L3 errors (review round 2, in-process)", () => {
+  test("[R8] when stdin ends, submissions already queued are still read, then read() reports the end", async () => {
+    await inProcessTerm(async (t, _feed, end) => {
+      t.send("first");
+      t.send("second");
+      end();
+      expect(await readOr(t)).toBe("first");
+      expect(await readOr(t)).toBe("second");
+      expect(await readOr(t)).toBeUndefined();
+    });
+  });
+});
+
+describe("L4 real-world edges (review round 2, in-process)", () => {
+  test("[R6] an Enter at the END of one chunk with more text arriving inside 15 ms is a line break, not a send", async () => {
+    await inProcessTerm(async (t, feed) => {
+      const next = t.read(); // one reader for the whole test: a timed-out read() would still be waiting and take the line
+      let got: string | undefined | null = null;
+      void next.then((v) => { got = v; });
+      feed("line1\r"); // a paste cut by the terminal right after a CR...
+      feed("line2"); // ...and the rest a moment later (well inside 15 ms)
+      await Bun.sleep(100);
+      expect(got).toBeNull(); // nothing sent: that CR was a line break
+      feed("\r");
+      expect(await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")])).toBe("line1\nline2");
+    });
+  });
+
+  test("[R6] a lone Enter with nothing after it still sends, after the short wait", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("solo\r");
+      expect(await readOr(t)).toBe("solo");
+    });
   });
 });
