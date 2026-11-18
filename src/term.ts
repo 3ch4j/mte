@@ -161,6 +161,7 @@ function prevCp(s: string, i: number) {
 // jamo, an emoji right after a ZWJ, or an odd-numbered regional indicator all continue it. A window that starts mid-cluster pairs
 // flags and joins marks wrongly, so `near` walks back to a proven boundary (printable ASCII and \n are the fast, always-safe ones).
 const EXTEND = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}]/u;
+const JAMO = /[\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff]/u; // the L/V/T jamo blocks, the same ones JOIN names: a neighbour jamo joins them
 const EP = /\p{Extended_Pictographic}/u;
 function opens(s: string, p: number) {
   if (p <= 0) return true;
@@ -169,7 +170,7 @@ function opens(s: string, p: number) {
   if (cp >= 0x20 && cp <= 0x7e) return true;
   if (cp >= 0xdc00 && cp <= 0xdfff) return false; // the middle of a surrogate pair
   const c = String.fromCodePoint(cp);
-  if (EXTEND.test(c) || cp === 0x200d || (cp >= 0x1100 && cp <= 0x11ff)) return false;
+  if (EXTEND.test(c) || cp === 0x200d || JAMO.test(c)) return false;
   if (RI.test(c)) { // GB12/13: RI pairs, so the run before it has to be even
     let n = 0;
     for (let q = p; q > 0; ) {
