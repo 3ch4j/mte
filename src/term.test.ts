@@ -1821,6 +1821,8 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
     for (let cp = 0x80; cp <= 0x10ffff; cp++) {
       if (cp >= 0xd800 && cp <= 0xdfff) continue;
       const c = String.fromCodePoint(cp);
+      // Private Use has no standard clustering: Apple's ICU (macOS CI) joins its own U+F870-F8FF marks, other runtimes do not
+      if (/\p{Co}/u.test(c)) continue;
       const cluster = one("a" + c) ? "a" + c : one(c + "a") ? c + "a" : undefined;
       if (!cluster) continue;
       n++;
@@ -1833,7 +1835,7 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
       if (l !== 2 || r !== end || !whole) bad.push(cp.toString(16));
     }
     expect(n).toBeGreaterThan(1000); // the probe found the joiners (marks alone are thousands)
-    expect(bad.slice(0, 20)).toEqual([]);
+    expect(bad).toEqual([]);
   }, 60_000);
 
   test("[C2] a crash while text streams (no tool pending) still says the running turn was aborted, under the stack", async () => {
