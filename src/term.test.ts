@@ -1262,12 +1262,12 @@ describe("L3 errors (review round 2)", () => {
     try {
       // the crash fires when the test says so (a flag file), so it lands while the turn is running
       const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
-      writeFileSync(boom, `const { existsSync } = require("node:fs");\nconst t = setInterval(() => { if (existsSync(${JSON.stringify(flag)})) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
+      await Bun.write(boom, `const t = setInterval(() => { if (Bun.file(${JSON.stringify(flag)}).size > 0) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
       const s = tty(r.url, { bunArgs: ["--preload", boom] });
       await ready(s);
       await s.type("go" + ENTER);
       await s.waitScreen(/tick 3\b/);
-      writeFileSync(flag, "");
+      await Bun.write(flag, "1");
       expect(await s.exit()).toBe(1);
       await Bun.sleep(150);
       expect(s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"))).not.toContain("›");
@@ -1390,7 +1390,7 @@ async function inProcessTerm(body: (t: Term, feed: (s: string) => void, end: () 
     for (const l of process.listeners("exit")) if (!exitListeners.includes(l)) process.off("exit", l);
   }
 }
-const readOr = (t: Term, ms = 300) => Promise.race([t.read(), Bun.sleep(ms).then(() => "(nothing)")]);
+const readOr = (t: Term, ms = 300) => Promise.race([t.read().then((s) => s?.text), Bun.sleep(ms).then(() => "(nothing)")]);
 
 describe("L3 errors (review round 2, in-process)", () => {
   test("[R8] when stdin ends, submissions already queued are still read, then read() reports the end", async () => {
@@ -1408,7 +1408,7 @@ describe("L3 errors (review round 2, in-process)", () => {
 describe("L4 real-world edges (review round 2, in-process)", () => {
   test("[R6] an Enter at the END of one chunk with more text arriving inside 15 ms is a line break, not a send", async () => {
     await inProcessTerm(async (t, feed) => {
-      const next = t.read(); // one reader for the whole test: a timed-out read() would still be waiting and take the line
+      const next = t.read().then((s) => s?.text); // one reader for the whole test: a timed-out read() would still be waiting and take the line
       let got: string | undefined | null = null;
       void next.then((v) => { got = v; });
       feed("line1\r"); // a paste cut by the terminal right after a CR...
@@ -1477,7 +1477,7 @@ describe("L4 real-world edges (PR 8 round 1, in-process)", () => {
 
   test("[P8 #3] Enter then a paste that opens in the same chunk: a line break before the paste, in order, and nothing sent early", async () => {
     await inProcessTerm(async (t, feed) => {
-      const next = t.read();
+      const next = t.read().then((s) => s?.text);
       let got: string | undefined | null = null;
       void next.then((v) => { got = v; });
       feed("one\r\x1b[200~two");
@@ -1603,7 +1603,7 @@ describe("L2 format (PR 8 round 2)", () => {
 describe("L4 real-world edges (PR 8 round 2, in-process)", () => {
   test("[B1] a second paste right after a broken one is whole: its start is not lost and its body never becomes keys", async () => {
     await inProcessTerm(async (t, feed) => {
-      const next = t.read();
+      const next = t.read().then((s) => s?.text);
       let got: string | undefined | null = null;
       void next.then((v) => { got = v; });
       feed("\x1b[200~" + "a".repeat(1024 * 1024 + 10)); // over the cap: the rest is dropped
@@ -1629,7 +1629,7 @@ describe("L4 real-world edges (PR 8 round 2, in-process)", () => {
 
   test("[B3] Alt+Enter whose CR and LF arrive in two chunks is one line break and sends nothing", async () => {
     await inProcessTerm(async (t, feed) => {
-      const next = t.read();
+      const next = t.read().then((s) => s?.text);
       let got: string | undefined | null = null;
       void next.then((v) => { got = v; });
       feed("\x1b\r");
@@ -1647,12 +1647,12 @@ describe("L4 real-world edges (PR 8 round 2)", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "c.txt", content: "x" } } }]);
     try {
       const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
-      writeFileSync(boom, `const { existsSync } = require("node:fs");\nconst t = setInterval(() => { if (existsSync(${JSON.stringify(flag)})) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
+      await Bun.write(boom, `const t = setInterval(() => { if (Bun.file(${JSON.stringify(flag)}).size > 0) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
       const s = tty(r.url, { bunArgs: ["--preload", boom] });
       await ready(s);
       await s.type("write it" + ENTER);
       await s.waitScreen(/cho phép\?/);
-      writeFileSync(flag, "");
+      await Bun.write(flag, "1");
       expect(await s.exit()).toBe(1);
       const after = s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"));
       expect(after).toContain("aborted"); // the turn's last word is printed, not dropped by a closed bar
