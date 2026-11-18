@@ -1022,3 +1022,87 @@ describe("L4 real-world edges (review fixes)", () => {
     } finally { r.stop(); }
   }, 30_000);
 });
+
+// =====================================================================================================================
+// Esc followed by a control key in the same chunk (found by pi after PR 7's simplify pass). §7b: ESC then a byte below
+// 0x20 or 0x7f is a lone Escape, and that byte is still its own key.
+// =====================================================================================================================
+const kinds = (s: string) => parseKeys(s).events.map((e) => ("text" in e ? `${e.kind}:${e.text}` : e.kind));
+
+describe("L1 contract basics (Esc + control key)", () => {
+  test("Esc then Ctrl+C in one chunk is still Ctrl+C; Esc then Enter is still Enter", () => {
+    expect(kinds("\x1b\x03")).toEqual(["ctrlC"]);
+    expect(kinds("\x1b\r")).toEqual(["enter"]);
+    expect(parseKeys("\x1b\x03").rest).toBe("");
+  });
+});
+
+describe("L2 format (Esc + control key)", () => {
+  test("every mapped control key survives a preceding Esc: Backspace (both bytes), Ctrl+D, Ctrl+A/E, LF", () => {
+    expect(kinds("\x1b\x7f")).toEqual(["backspace"]);
+    expect(kinds("\x1b\b")).toEqual(["backspace"]);
+    expect(kinds("\x1b\x04")).toEqual(["ctrlD"]);
+    expect(kinds("\x1b\x01")).toEqual(["home"]);
+    expect(kinds("\x1b\x05")).toEqual(["end"]);
+    expect(kinds("\x1b\n")).toEqual(["enter"]);
+  });
+
+  test("a Tab after Esc is text, as a typed Tab is", () => {
+    expect(kinds("\x1b\t")).toEqual(["text:\t"]);
+  });
+
+  test("the same holds when Esc ends one chunk and the key starts the next (the caller prepends rest)", () => {
+    const first = parseKeys("ab\x1b");
+    expect(first.rest).toBe("\x1b");
+    expect(kinds(first.rest + "\x03")).toEqual(["ctrlC"]);
+  });
+
+  test("keys around it are untouched: text, Esc+Ctrl+C, more text, Esc+Enter", () => {
+    expect(kinds("hi\x1b\x03yo\x1b\r")).toEqual(["text:hi", "ctrlC", "text:yo", "enter"]);
+  });
+});
+
+describe("L3 errors (Esc + control key)", () => {
+  test("Esc then an unmapped control byte gives no event and no stray text, and does not eat what follows", () => {
+    expect(kinds("\x1b\x02")).toEqual([]);
+    expect(kinds("\x1b\x02z")).toEqual(["text:z"]);
+  });
+
+  test("the escape sequences that do start with ESC still parse: arrows, ESC ESC, Delete, a paste", () => {
+    expect(kinds("\x1b[D")).toEqual(["left"]);
+    expect(kinds("\x1b\x1b[C")).toEqual(["right"]);
+    expect(kinds("\x1b[3~")).toEqual(["delete"]);
+    expect(kinds("\x1b[200~a\rb\x1b[201~")).toEqual(["paste:a\nb"]);
+  });
+});
+
+describe("L4 real-world edges (Esc + control key)", () => {
+  test("a terminal that batches Esc and Ctrl+C into one write: the idle harness still exits 0", async () => {
+    const r = fakeRouter([]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("\x1b\x03");
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("Esc and Ctrl+C batched mid-turn stop the turn; text then Esc+Enter batched sends the text", async () => {
+    const slow = Array.from({ length: 200 }, (_, i) => `tick ${i} `);
+    const r = fakeRouter([{ texts: slow, delay: 50 }, { texts: ["sent after esc"] }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("long" + ENTER);
+      await s.waitScreen(/tick 5\b/);
+      await s.type("\x1b\x03");
+      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle after Esc+Ctrl+C");
+      expect(s.proc.exitCode).toBeNull();
+      await s.type("again\x1b\r");
+      await s.waitScreen(/sent after esc/);
+      expect(r.bodies[1].messages.at(-1)).toEqual({ role: "user", content: "again" });
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 40_000);
+});
