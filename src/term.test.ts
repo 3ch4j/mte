@@ -11,6 +11,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
+import { clean } from "./ui.ts";
 import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "./term.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
@@ -1557,4 +1558,106 @@ describe("L4 real-world edges (PR 8 round 1, in-process)", () => {
       t.setBusy(false);
     });
   });
+});
+
+// =====================================================================================================================
+// PR 8 review round 2 (owner's second /code-review of PR 8, bugs B1-B7 in plan/2026-11-18_pr8-review1-simplify.md).
+// B2 (a flushed steer read as the approval answer) needs the main loop: its test follows pi's chosen fix.
+// =====================================================================================================================
+// Where the cursor lands after the whole draft when every grapheme is laid out in one piece: the reference renderBar must match.
+const refEnd = (text: string, cols: number) => {
+  let row = 0, used = 2;
+  for (const g of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)) {
+    if (g.segment === "\n") { row++; used = 2; continue; }
+    const w = Bun.stringWidth(clean(g.segment));
+    if (used + w > cols) { row++; used = 2; }
+    used += w;
+  }
+  return { row, col: used };
+};
+// the column renderBar puts the cursor at, with the cursor at the end of the draft
+const endOf = (text: string, cols: number) => renderBar({ ...initEditor(), text, cursor: text.length }, { ...opts, cols, rows: 200 }).cursor.col;
+
+describe("L2 format (PR 8 round 2)", () => {
+  test("[B4] DEL and C1 controls in a draft are shown escaped, never raw, and the cursor column matches the row's width", () => {
+    const text = "a\x9bb\x7fc\x9dd";
+    const out = renderBar({ ...initEditor(), text, cursor: text.length }, opts);
+    const row = out.lines[1]!;
+    expect(row).not.toMatch(/[\x7f-\x9f]/);
+    expect(out.cursor.col).toBe(width(row));
+  });
+
+  test("[B5] a draft longer than one layout window with emoji at the cut: the cursor lands where whole graphemes put it", () => {
+    for (const text of ["漢" + "👨‍👩‍👧".repeat(40), "漢" + "👍🏽".repeat(80), "漢" + "🇻🇳".repeat(90)]) {
+      expect({ text: text.slice(0, 4), at: endOf(text, 200) }).toEqual({ text: text.slice(0, 4), at: refEnd(text, 200).col });
+    }
+  });
+
+  test("[B6] prepend characters and Hangul jamo cluster with what follows them, as the segmenter says", () => {
+    for (const text of ["\u{110BD}漢字".repeat(30), "\u{11A84}\u{11A85}漢".repeat(30), "ᄀힰ漢".repeat(30)]) {
+      expect({ text: text.slice(0, 4), at: endOf(text, 40) }).toEqual({ text: text.slice(0, 4), at: refEnd(text, 40).col });
+    }
+  });
+});
+
+describe("L4 real-world edges (PR 8 round 2, in-process)", () => {
+  test("[B1] a second paste right after a broken one is whole: its start is not lost and its body never becomes keys", async () => {
+    await inProcessTerm(async (t, feed) => {
+      const next = t.read();
+      let got: string | undefined | null = null;
+      void next.then((v) => { got = v; });
+      feed("\x1b[200~" + "a".repeat(1024 * 1024 + 10)); // over the cap: the rest is dropped
+      feed("\x1b[201~"); // the broken paste does end, with its marker
+      feed("\x1b[200~rm -rf /tmp/x\r"); // a second paste opens within 100 ms...
+      await Bun.sleep(200); // ...and takes longer than the old quiet timer
+      feed("echo hi\r\x1b[201~");
+      await Bun.sleep(50);
+      expect(got).toBeNull(); // nothing sent: both pastes only fill the bar
+      feed("\r");
+      const v = await Promise.race([next, Bun.sleep(500).then(() => "(nothing)")]);
+      expect(typeof v === "string" && v.endsWith("rm -rf /tmp/x\necho hi\n")).toBe(true);
+    });
+  });
+
+  test("[B3] the same bytes cut in two give the same result: an Enter then an unknown ESC x still sends", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("\n");
+      feed("\x1ba"); // yields no key at all: it is not input behind the Enter
+      expect(await readOr(t)).toBe("");
+    });
+  });
+
+  test("[B3] Alt+Enter whose CR and LF arrive in two chunks is one line break and sends nothing", async () => {
+    await inProcessTerm(async (t, feed) => {
+      const next = t.read();
+      let got: string | undefined | null = null;
+      void next.then((v) => { got = v; });
+      feed("\x1b\r");
+      feed("\n");
+      await Bun.sleep(100);
+      expect(got).toBeNull();
+      feed("z\r");
+      expect(await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")])).toBe("\nz");
+    });
+  });
+});
+
+describe("L4 real-world edges (PR 8 round 2)", () => {
+  test("[B7] a crash while a tool waits for approval: the stack is readable and the turn's own 'aborted' line still shows under it", async () => {
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "c.txt", content: "x" } } }]);
+    try {
+      const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
+      writeFileSync(boom, `const { existsSync } = require("node:fs");\nconst t = setInterval(() => { if (existsSync(${JSON.stringify(flag)})) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
+      const s = tty(r.url, { bunArgs: ["--preload", boom] });
+      await ready(s);
+      await s.type("write it" + ENTER);
+      await s.waitScreen(/cho phép\?/);
+      writeFileSync(flag, "");
+      expect(await s.exit()).toBe(1);
+      const after = s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"));
+      expect(after).toContain("aborted"); // the turn's last word is printed, not dropped by a closed bar
+      expect(after).not.toContain("›");
+      expect(await Bun.file(join(dir, "c.txt")).exists()).toBe(false);
+    } finally { r.stop(); }
+  }, 30_000);
 });
