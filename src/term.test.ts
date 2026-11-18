@@ -451,10 +451,9 @@ describe("L3 errors", () => {
       await ready(s);
       await s.type("\x03");
       expect(await s.exit()).toBe(0);
-      if (process.platform !== "win32") { // ConPTY swallows these; POSIX PTYs pass the app's bytes through
-        expect(s.raw()).toContain("\x1b[r");
-        expect(s.raw()).toContain("\x1b[?2004l");
-      }
+      // ConPTY forwards the paste-mode switch but swallows DECSTBM; POSIX PTYs pass every byte through
+      expect(s.raw().lastIndexOf("\x1b[?2004l")).toBeGreaterThan(s.raw().lastIndexOf("\x1b[?2004h"));
+      if (process.platform !== "win32") expect(s.raw()).toContain("\x1b[r");
     } finally { r.stop(); }
   }, 20_000);
 
@@ -646,15 +645,33 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test("an idle bar does not keep redrawing: no output at all while nothing happens", async () => {
+  test("an idle bar does not keep redrawing: no output at all while nothing happens, before AND after a turn", async () => {
+    const r = fakeRouter([{ texts: ["turn over"], delay: 150 }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      const quiet = async (when: string) => {
+        await Bun.sleep(400);
+        const before = s.raw().length;
+        await Bun.sleep(800);
+        expect({ when, grew: s.raw().length - before }).toEqual({ when, grew: 0 });
+      };
+      await quiet("before any turn");
+      await s.type("go" + ENTER); // the spinner runs during the turn...
+      await s.waitScreen(/turn over/);
+      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle after the turn");
+      await quiet("after a turn"); // ...and must stop when it ends
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("the harness turns bracketed paste on, so a real terminal wraps a paste in markers", async () => {
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
       await ready(s);
-      await Bun.sleep(400);
-      const before = s.raw().length;
-      await Bun.sleep(800);
-      expect(s.raw().length).toBe(before);
+      expect(s.raw()).toContain("\x1b[?2004h"); // ConPTY forwards this switch, so it is checked on every OS
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
