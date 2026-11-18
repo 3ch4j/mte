@@ -399,15 +399,17 @@ describe("L3 errors", () => {
     expect(a).toEqual(snap);
   });
 
-  test("renderBar on a tiny screen: never more than rows-1 lines, no rules below 5 rows, and never wider than cols", () => {
+  // contract changed in review round 2 of PR 7: a scroll region needs 2 rows (a 1-row DECSTBM is ignored by xterm/VTE/tmux)
+  test("renderBar on a tiny screen: never more than rows-2 lines, no rules below 6 rows, and never wider than cols", () => {
     const s = run([typeText("x".repeat(500))]).s;
-    for (const [cols, rows] of [[20, 4], [20, 3], [12, 10], [80, 6], [80, 40]] as const) {
+    for (const [cols, rows] of [[20, 4], [20, 5], [20, 6], [12, 10], [80, 6], [80, 9], [80, 40]] as const) {
       const out = renderBar(s, { ...opts, cols, rows, cwd: "C:\\a\\very\\long\\path\\to\\the\\project\\folder" });
-      expect({ cols, rows, n: out.lines.length <= rows - 1 }).toEqual({ cols, rows, n: true });
+      expect({ cols, rows, n: out.lines.length <= rows - 2 }).toEqual({ cols, rows, n: true });
       for (const l of out.lines) expect({ cols, rows, w: width(l) <= cols }).toEqual({ cols, rows, w: true });
       expect(out.cursor.row).toBeLessThan(out.lines.length);
       expect(out.cursor.col).toBeLessThan(cols);
-      if (rows - 1 < 4) expect(out.lines.some(isRule)).toBe(false);
+      if (rows - 2 < 4) expect(out.lines.some(isRule)).toBe(false);
+      else expect(out.lines.filter(isRule).length).toBe(2);
       const inputRows = out.lines.length - (out.lines.some(isRule) ? 3 : 1);
       expect(inputRows).toBeLessThanOrEqual(5);
       expect(inputRows).toBeGreaterThanOrEqual(1);
