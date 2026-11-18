@@ -789,6 +789,22 @@ describe("L3 errors (review fixes)", () => {
     expect(rest).toContain("c".repeat(1000));
   });
 
+  test("[#13] in a real terminal, a paste whose end marker never comes stops holding the bar past 1 MiB: Ctrl+C works again", async () => {
+    // ConPTY parses bracketed paste in its own input layer and holds an unterminated one itself: the harness never sees it
+    if (process.platform === "win32") return;
+    const r = fakeRouter([]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("\x1b[200~"); // then the body in many chunks, as a terminal sends it
+      const chunk = "a".repeat(32 * 1024);
+      for (let sent = 0; sent < 1024 * 1024 + 64 * 1024; sent += chunk.length) await s.type(chunk);
+      await Bun.sleep(500);
+      await s.type("\x03"); // idle Ctrl+C exits 0, unless it was swallowed into a paste that never ends
+      expect(await Promise.race([s.proc.exited, Bun.sleep(15_000).then(() => "hung" as const)])).toBe(0);
+    } finally { r.stop(); }
+  }, 60_000);
+
   test("[#3] a command right after an answer that ended mid-line starts on its own line", async () => {
     const r = fakeRouter([{ texts: ["Hello from the model"] }]);
     try {
@@ -809,7 +825,11 @@ describe("L3 errors (review fixes)", () => {
     const r = fakeRouter([{ texts: ["early ok"] }]);
     try {
       const s = tty(r.url);
-      await s.type("early" + ENTER); // no ready(): written right after spawn
+      // no ready(): written right after spawn, and the Enter comes a moment later, as a person types it. A half line held by a
+      // startup reader that is then closed is exactly what got lost.
+      await s.type("early");
+      await Bun.sleep(300);
+      await s.type(ENTER);
       await s.waitScreen(/early ok/, 15_000);
       expect(r.bodies.length).toBe(1);
       expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "early" });
@@ -831,7 +851,7 @@ describe("L4 real-world edges (review fixes)", () => {
       await s.type("y"); // a draft, no Enter: must not become the answer
       await s.waitScreen(/cho phép\?/, 15_000);
       expect(s.bar().input).not.toMatch(/\by\s*$/); // the question row starts empty
-      await s.type(ENTER); // empty Enter = no
+      await s.type("n" + ENTER); // a real typed answer (an empty one would never reach history anyway)
       await s.waitScreen(/after deny/);
       expect(await Bun.file(join(dir, "out.txt")).exists()).toBe(false);
       await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
@@ -889,6 +909,10 @@ describe("L4 real-world edges (review fixes)", () => {
       let blank = 0, worst = 0;
       for (const l of L.slice(a, b)) { blank = l.trim() === "" ? blank + 1 : 0; worst = Math.max(worst, blank); }
       expect(worst).toBeLessThan(2); // at most one spacer row, never the 4 rows the bar gave back
+      // ...and nothing left of the tall bar in between: no rule, no second copy of the pasted rows
+      expect(L.slice(a, b).filter(isRule)).toEqual([]);
+      expect(L.filter((l) => l.includes("l1")).length).toBe(1);
+      expect(b - a).toBeLessThanOrEqual(8); // answer, spacer, the 5 echoed rows, next answer
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
