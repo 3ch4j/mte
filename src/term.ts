@@ -74,6 +74,9 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
     const kind = CSI[c2];
     return { key: kind ? ({ kind } as Key) : undefined, len: 3 };
   }
+  // ESC then a control byte: a terminal batches keys into one chunk, so this is Esc pressed on its own and then that key.
+  // The byte must stay a key of its own (Ctrl+C right after Esc must never be lost); only the ESC is dropped.
+  if (c1 < " " || c1 === "\x7f") return { len: 1 };
   return { len: 2 }; // ESC x we do not know: dropped, never typed
 }
 
@@ -326,6 +329,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd }) + barPos());
   }
 
+  // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
+  // so no CR reaches this loop. A CR here would move the real cursor to column 0 while col keeps counting: if a caller ever
+  // sends one, it must reset col (raw mode has no ONLCR and no CR handling below).
   const write = (s: string) => {
     if (closed || (!s && !held)) return;
     const h = held;
