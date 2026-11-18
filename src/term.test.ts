@@ -132,7 +132,7 @@ function vt(cols: number, rows: number) {
 }
 
 // ---------- fake router (streams with an optional delay between chunks) ----------
-type Reply = { texts?: string[]; delay?: number; tool?: { name: string; args: object } };
+type Reply = { texts?: string[]; delay?: number; tool?: { name: string; args: object }; gate?: Promise<unknown> }; // gate: the reply waits for it
 function fakeRouter(replies: Reply[]) {
   const bodies: any[] = [];
   const server = Bun.serve({
@@ -148,6 +148,7 @@ function fakeRouter(replies: Reply[]) {
       chunks.push("data: [DONE]\n\n");
       const stream = new ReadableStream({
         async start(ctl) {
+          await rep.gate;
           for (const ch of chunks) { ctl.enqueue(new TextEncoder().encode(ch)); if (rep.delay) await Bun.sleep(rep.delay); }
           ctl.close();
         },
@@ -1658,6 +1659,247 @@ describe("L4 real-world edges (PR 8 round 2)", () => {
       expect(after).toContain("aborted"); // the turn's last word is printed, not dropped by a closed bar
       expect(after).not.toContain("›");
       expect(await Bun.file(join(dir, "c.txt")).exists()).toBe(false);
+    } finally { r.stop(); }
+  }, 30_000);
+});
+
+// =====================================================================================================================
+// PR 8 review round 3 (owner's third /code-review of PR 8, findings A1-A5, B, C1-C3, D1-D2, E). Black-box from §7b as amended
+// for this round and from the repros in the round-3 handoff; no implementation read.
+// =====================================================================================================================
+const graphemes = (s: string) => [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(s)].length;
+// the input rows of a one-off bar (between the top rule and the bottom rule + status)
+const inputRows = (text: string, cols: number) => renderBar({ ...initEditor(), text, cursor: text.length }, { ...opts, cols, rows: 50 }).lines.slice(1, -2).map(plain);
+
+describe("L1 contract basics (PR 8 round 3)", () => {
+  test("[B] every submission says whether it answered a question: a steer flushed by ask() is not an answer, a reply typed under it is", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("steer\r");
+      t.ask("allow? ");
+      expect(await Promise.race([t.read(), Bun.sleep(300).then(() => "(nothing)")])).toEqual({ text: "steer", answer: false });
+      feed("y\r");
+      expect(await Promise.race([t.read(), Bun.sleep(300).then(() => "(nothing)")])).toEqual({ text: "y", answer: true });
+      t.ask(undefined);
+      feed("after\r");
+      expect(await Promise.race([t.read(), Bun.sleep(300).then(() => "(nothing)")])).toEqual({ text: "after", answer: false });
+      t.ask("again? ");
+      t.send("typed before the bar"); // a line the wizard read before the bar existed is text for the agent, question or not
+      expect(await Promise.race([t.read(), Bun.sleep(300).then(() => "(nothing)")])).toEqual({ text: "typed before the bar", answer: false });
+      t.ask(undefined);
+    });
+  });
+});
+
+describe("L2 format (PR 8 round 3)", () => {
+  test("[A2] Enter then an ESC x that yields no key: every cut of the same bytes sends", async () => {
+    for (const cuts of [["\r\x1bx"], ["\r\x1b", "x"], ["\r", "\x1bx"], ["\r", "\x1b", "x"]]) {
+      await inProcessTerm(async (t, feed) => {
+        feed("hi");
+        for (const c of cuts) feed(c);
+        expect({ cuts, got: await readOr(t) }).toEqual({ cuts, got: "hi" });
+      });
+    }
+  });
+
+  test("[A2] Enter then an escape that completes to a key: every cut is a line break first, then the key, in order", async () => {
+    for (const cuts of [["\r\x1b[C"], ["\r\x1b", "[C"], ["\r", "\x1b[C"], ["\r", "\x1b", "[C"], ["\r\x1b[", "C"]]) {
+      await inProcessTerm(async (t, feed) => {
+        for (const c of cuts) feed(c);
+        await Bun.sleep(40);
+        feed("Z\r");
+        expect({ cuts, got: await readOr(t) }).toEqual({ cuts, got: "\nZ" });
+      });
+    }
+  });
+
+  test("[D1] Thai and Lao SARA AM stay with their consonant: a cluster is never split across rows", () => {
+    for (const word of ["กำ", "ทำ", "นำ", "ຄຳ"]) {
+      for (const cols of [4, 5, 6]) {
+        const text = "x" + word;
+        const rows = inputRows(text, cols);
+        expect({ word, cols, whole: rows.some((r) => r.includes(word)) }).toEqual({ word, cols, whole: true });
+      }
+    }
+  });
+
+  test("[D2] left over an Extended-A jamo + syllable cluster lands before the whole cluster", () => {
+    const text = "x".repeat(31) + "ꥠ가";
+    expect(graphemes("ꥠ가")).toBe(1); // the segmenter's view: one cluster
+    expect(edit({ ...initEditor(), text, cursor: 33 }, k("left")).state.cursor).toBe(31);
+    expect(edit({ ...initEditor(), text, cursor: 31 }, k("right")).state.cursor).toBe(33);
+  });
+});
+
+describe("L3 errors (PR 8 round 3)", () => {
+  test("[A3] a CRLF cut around ask(): the LF half is not a second (empty) submission that would answer the question", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("steer text\r");
+      t.ask("ok? ");
+      feed("\n"); // the other half of that Enter, inside 15 ms
+      expect(await Promise.race([t.read(), Bun.sleep(300).then(() => "(nothing)")])).toEqual({ text: "steer text", answer: false });
+      expect(await readOr(t, 150)).toBe("(nothing)"); // nothing else, least of all an empty answer
+      t.ask(undefined);
+    });
+  });
+
+  test("[C3] a grapheme the bar was still holding is written out when the bar closes", async () => {
+    let shown = "";
+    await inProcessTerm(async (t, _feed, _end, out) => {
+      t.setBusy(true);
+      t.write("Done 👍"); // the emoji may be held, waiting to see if the next delta joins it
+      t.close();
+      shown = visible(out());
+    });
+    expect(shown).toContain("Done 👍");
+  });
+});
+
+describe("L4 real-world edges (PR 8 round 3, in-process)", () => {
+  test("[A1] a Ctrl+J long after an Alt+Enter is an Enter of its own, not the second half of a CRLF", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("abc");
+      feed("\x1b\r"); // Alt+Enter: a line break
+      await Bun.sleep(200);
+      feed("\n"); // well past 15 ms: this LF is a key, an Enter
+      expect(await readOr(t)).toBe("abc\n");
+    });
+  });
+
+  test("[A2] Enter then an escape cut across a pause longer than the Enter's window: the Enter waits for it, a line break before the key", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("\r\x1b");
+      await Bun.sleep(30); // past 15 ms, inside the escape's own wait: the escape is still open, so nothing is decided yet
+      feed("[C");
+      await Bun.sleep(40);
+      feed("Z\r");
+      expect(await readOr(t)).toBe("\nZ");
+    });
+  });
+
+  test("[A2] Esc alone pressed right after Enter does not turn the send into a line break", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("hi\r");
+      feed("\x1b"); // a lone ESC, dropped after its own wait
+      expect(await readOr(t, 400)).toBe("hi");
+    });
+  });
+
+  test("[A4] chunks that yield no key keep arriving after Enter: the send still happens on time, not when they stop", async () => {
+    await inProcessTerm(async (t, feed) => {
+      const tick = setInterval(() => feed("\x1b[I"), 10); // focus-in reports, dropped
+      try {
+        const t0 = performance.now();
+        feed("hi\r");
+        const got = await readOr(t, 200);
+        expect(got).toBe("hi");
+        expect(performance.now() - t0).toBeLessThan(150);
+      } finally { clearInterval(tick); }
+    });
+  });
+
+  test("[A1] a CRLF Enter whose LF comes inside the window is still one send, after an Alt+Enter too", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("a\x1b\r"); // Alt+Enter
+      await Bun.sleep(100);
+      feed("b\r");
+      feed("\n"); // the LF of this CRLF Enter
+      expect(await readOr(t)).toBe("a\nb");
+      expect(await readOr(t, 100)).toBe("(nothing)");
+    });
+  });
+});
+
+describe("L4 real-world edges (PR 8 round 3)", () => {
+  // A probe of the runtime's segmenter: every code point that joins the one before it (Extend, SpacingMark, ZWJ) or after it
+  // (Prepend). The editor and the layout must agree with the segmenter on each of them, so a Bun/ICU upgrade that adds a
+  // joiner the bar does not know fails here instead of splitting clusters on screen.
+  test("[D1] every joiner the segmenter knows: left/right step over the whole cluster and the layout never splits it", () => {
+    const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+    const one = (s: string) => { const it = seg.segment(s)[Symbol.iterator](); const a = it.next(); return !a.done && a.value.segment === s; };
+    const bad: string[] = [];
+    let n = 0;
+    for (let cp = 0x80; cp <= 0x10ffff; cp++) {
+      if (cp >= 0xd800 && cp <= 0xdfff) continue;
+      const c = String.fromCodePoint(cp);
+      const cluster = one("a" + c) ? "a" + c : one(c + "a") ? c + "a" : undefined;
+      if (!cluster) continue;
+      n++;
+      const text = "漢漢" + cluster + "漢";
+      const end = 4 + cluster.length - 2; // 漢 is one UTF-16 unit each
+      const l = edit({ ...initEditor(), text, cursor: end }, k("left")).state.cursor;
+      const r = edit({ ...initEditor(), text, cursor: 2 }, k("right")).state.cursor;
+      const wrapAt = "x".repeat(37) + cluster; // one column left on the row: a split cluster would leave its first half there
+      const whole = inputRows(wrapAt, 40).some((row) => row.includes(clean(cluster)));
+      if (l !== 2 || r !== end || !whole) bad.push(cp.toString(16));
+    }
+    expect(n).toBeGreaterThan(1000); // the probe found the joiners (marks alone are thousands)
+    expect(bad.slice(0, 20)).toEqual([]);
+  }, 60_000);
+
+  test("[C2] a crash while text streams (no tool pending) still says the running turn was aborted, under the stack", async () => {
+    const r = fakeRouter([{ texts: Array.from({ length: 80 }, (_, i) => `part${i} `), delay: 100 }]);
+    try {
+      const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
+      await Bun.write(boom, `const t = setInterval(() => { if (Bun.file(${JSON.stringify(flag)}).size > 0) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
+      const s = tty(r.url, { bunArgs: ["--preload", boom] });
+      await ready(s);
+      await s.type("stream please" + ENTER);
+      await s.waitScreen(/part3/);
+      await Bun.write(flag, "1");
+      expect(await s.exit()).toBe(1);
+      const after = s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"));
+      expect(after).toContain("crash: the running turn was aborted");
+      expect(after).not.toContain("›");
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("[B] a steer typed just before an approval question comes up reaches the model as a steer, never as the answer", async () => {
+    // the tool call is held until the steer's Enter has been typed, so the question comes up while that Enter may still be
+    // waiting out its window: the steer is then flushed by the question, and must stay a steer
+    let release!: () => void;
+    const gate = new Promise<void>((res) => { release = res; });
+    const r = fakeRouter([{ tool: { name: "write", args: { path: "s.txt", content: "x" } }, gate }, { texts: ["after the tool"] }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("write it" + ENTER);
+      await s.waitFor(() => r.bodies.length === 1, "the first request");
+      (s as any).proc.terminal.write("steer marker" + ENTER);
+      release();
+      await s.waitScreen(/cho phép\?/);
+      await s.type("y" + ENTER);
+      await s.waitScreen(/after the tool/, 15_000);
+      const msgs = r.bodies[1].messages as any[];
+      expect(msgs.some((m) => m.role === "user" && String(m.content).includes("steer marker"))).toBe(true);
+      expect(await Bun.file(join(dir, "s.txt")).exists()).toBe(true); // "y" was the answer, not "steer marker"
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("[C1] a crash right after a submission resolved: no new turn starts and nothing is prompted under the stack", async () => {
+    const r = fakeRouter([{ texts: ["first answer"] }, { texts: ["must never be asked"] }]);
+    try {
+      const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
+      // once the flag is set, the next Enter arms a throw in the first screen write after the Enter's own wait: the bar's
+      // redraw right after it queued the submission
+      await Bun.write(boom, [
+        `const FLAG = ${JSON.stringify(flag)}; let armed = false;`,
+        `process.stdin.on("data", (d) => { if (Bun.file(FLAG).size > 0 && String(d).includes("\\r")) setTimeout(() => { armed = true; }, 5); });`,
+        `const w = process.stdout.write.bind(process.stdout);`,
+        `process.stdout.write = (...a) => { if (armed) { armed = false; throw new Error("boom-crash-marker"); } return w(...a); };`,
+      ].join("\n"));
+      const s = tty(r.url, { bunArgs: ["--preload", boom] });
+      await ready(s);
+      await s.type("one" + ENTER);
+      await s.waitScreen(/first answer/);
+      await s.waitScreen(/rảnh/);
+      await Bun.write(flag, "1");
+      await s.type("two" + ENTER);
+      expect(await s.exit()).toBe(1);
+      await Bun.sleep(300);
+      expect(r.bodies.length).toBe(1); // "two" never became a turn after the crash
+      const after = s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"));
+      expect(after).toContain("boom-crash-marker");
+      expect(after).not.toContain("›");
     } finally { r.stop(); }
   }, 30_000);
 });
