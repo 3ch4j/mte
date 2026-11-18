@@ -283,7 +283,9 @@ async function main() {
   // would otherwise be printed over the bar, unreadable. Bun does not route a rejection to uncaughtException.
   const crash = (e: unknown) => {
     const msg = clean(e instanceof Error ? (e.stack ?? e.message) : String(e));
-    if (term) { term.close(); term = undefined; out = (s) => void process.stdout.write(s); }
+    // The terminal comes back first, or the stack is printed over the bar and unreadable. The bar stays the writer — closed, it
+    // writes nothing — so the turn ending under it cannot print the line mode's "› " below the stack.
+    term?.close();
     console.error(msg);
     void shutdown(1);
   };
