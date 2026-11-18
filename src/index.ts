@@ -196,7 +196,8 @@ async function main() {
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
   // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
   const flush = () => { if (held) { out(clean(held)); held = ""; } };
-  const print = (s: string) => { flush(); out(s); };
+  // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x").
+  const print = (s: string) => { flush(); if (term) term.writeLine(s); else out(s); };
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
@@ -275,9 +276,12 @@ async function main() {
   };
   process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
   for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void stop(s));
-  // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). Bun does not route a rejection to uncaughtException.
+  // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). The terminal comes back first: the stack
+  // would otherwise be printed over the bar, unreadable. Bun does not route a rejection to uncaughtException.
   const crash = (e: unknown) => {
-    console.error(clean(e instanceof Error ? (e.stack ?? e.message) : String(e)));
+    const msg = clean(e instanceof Error ? (e.stack ?? e.message) : String(e));
+    if (term) { term.close(); term = undefined; out = (s) => void process.stdout.write(s); }
+    console.error(msg);
     void shutdown(1);
   };
   process.on("uncaughtException", crash);
@@ -295,6 +299,9 @@ async function main() {
       onExit: () => void shutdown(0),
     }));
     out = (s) => t.write(s);
+    process.stdin.resume(); // raw mode reads its own bytes; say so instead of relying on the listener alone
+    // lines typed while the config was being read were buffered by readline: they are taken in as submissions, not dropped
+    for (let r = await lines.next(); !r.done; r = await lines.next()) t.send(r.value);
   }
 
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
