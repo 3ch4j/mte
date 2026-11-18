@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { edit, initEditor, parseKeys, renderBar } from "./term.ts";
+import { edit, initEditor, isTui, parseKeys, renderBar } from "./term.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
 type Editor = ReturnType<typeof initEditor>;
@@ -42,11 +42,21 @@ function vt(cols: number, rows: number) {
   const up = (t: number, b: number, n = 1) => { for (let i = 0; i < n; i++) { g.splice(t, 1); g.splice(b, 0, blank()); } };
   const down = (t: number, b: number, n = 1) => { for (let i = 0; i < n; i++) { g.splice(b, 1); g.splice(t, 0, blank()); } };
   const lf = () => { if (r === bot) up(top, bot); else if (r < rows - 1) r++; };
+  // A ZWJ joins the next glyph into the cell before it (one 👨‍👩 cluster is one 2-column cell), the width model §7b uses
+  // (Bun.stringWidth per grapheme). Without this the emulator drew a family as 4 columns and wrapped a line the harness
+  // correctly sent as one row.
+  let last: { r: number; c: number } | undefined, joinNext = false;
   const put = (ch: string) => {
+    if (joinNext && last) { g[last.r]![last.c] += ch; joinNext = false; return; }
     const w = Bun.stringWidth(ch);
-    if (w === 0) { if (c > 0) g[r]![c - 1] += ch; return; }
+    if (w === 0) {
+      if (last) g[last.r]![last.c] += ch; else if (c > 0) g[r]![c - 1] += ch;
+      if (ch === "‍") joinNext = true;
+      return;
+    }
     if (wrap || c + w > cols) { c = 0; lf(); wrap = false; }
     g[r]![c] = ch;
+    last = { r, c };
     if (w === 2 && c + 1 < cols) g[r]![c + 1] = "";
     c += w;
     if (c >= cols) { c = cols - 1; wrap = true; }
@@ -99,6 +109,7 @@ function vt(cols: number, rows: number) {
         esc = "";
         continue;
       }
+      if (ch === "\x1b" || ch < " " || ch === "\x7f") { last = undefined; joinNext = false; } // a cursor move ends a cluster
       if (ch === "\x1b") { esc = ch; continue; }
       if (ch === "\r") { c = 0; wrap = false; continue; }
       if (ch === "\n") { lf(); wrap = false; continue; }
@@ -1238,13 +1249,17 @@ describe("L3 errors (review round 2)", () => {
     } finally { r.stop(); }
   }, 60_000);
 
-  test("[R15] after a crash nothing is printed below the stack (no stray line-mode '›')", async () => {
-    const r = fakeRouter([]);
+  test("[R15] a crash MID-TURN prints nothing below the stack (no stray line-mode '›' when the turn ends)", async () => {
+    const r = fakeRouter([{ texts: Array.from({ length: 200 }, (_, i) => `tick ${i} `), delay: 50 }]);
     try {
-      const boom = join(cfgDir, "boom.ts");
-      writeFileSync(boom, `setTimeout(() => { throw new Error("boom-crash-marker"); }, 1500);\n`);
+      // the crash fires when the test says so (a flag file), so it lands while the turn is running
+      const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
+      writeFileSync(boom, `const { existsSync } = require("node:fs");\nconst t = setInterval(() => { if (existsSync(${JSON.stringify(flag)})) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);
       const s = tty(r.url, { bunArgs: ["--preload", boom] });
       await ready(s);
+      await s.type("go" + ENTER);
+      await s.waitScreen(/tick 3\b/);
+      writeFileSync(flag, "");
       expect(await s.exit()).toBe(1);
       await Bun.sleep(150);
       expect(s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"))).not.toContain("›");
@@ -1319,18 +1334,27 @@ describe("L4 real-world edges (review round 2)", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test("[R7] a terminal that reports 0 columns and 0 rows gets the line mode, not a 4x3 bar", async () => {
-    if (process.platform === "win32") return; // ConPTY reports a 0x0 terminal as 80x24 to the child
-    const r = fakeRouter([{ texts: ["line mode ok"] }]);
+  // A PTY cannot be made to report 0x0 (ConPTY and Bun's POSIX PTY both give the child 80x24), so this checks isTui() itself
+  // against a stubbed TTY, as §7b names it.
+  test("[R7] isTui() is false for a TTY that reports 0 columns or 0 rows (or none), true for a real size", () => {
+    const keep = (o: object, k: string) => Object.getOwnPropertyDescriptor(o, k);
+    const saved = { inTTY: keep(process.stdin, "isTTY"), outTTY: keep(process.stdout, "isTTY"), cols: keep(process.stdout, "columns"), rows: keep(process.stdout, "rows"), noTui: process.env.NO_TUI };
+    const set = (o: object, k: string, value: unknown) => Object.defineProperty(o, k, { value, configurable: true, writable: true });
     try {
-      const s = tty(r.url, { cols: 0, rows: 0 });
-      await Bun.sleep(1500);
-      expect(s.raw()).not.toContain("rảnh ·"); // no status row
-      expect(s.raw()).not.toContain("\x1b[?2004h"); // no bracketed paste switch: the bar never came up
-      await s.type("hi" + ENTER);
-      await s.waitFor(() => s.raw().includes("line mode ok"), "the answer in line mode");
-      await s.type("/exit" + ENTER);
-      expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
-  }, 30_000);
+      delete process.env.NO_TUI;
+      set(process.stdin, "isTTY", true);
+      set(process.stdout, "isTTY", true);
+      const at = (cols: unknown, rows: unknown) => { set(process.stdout, "columns", cols); set(process.stdout, "rows", rows); return isTui(); };
+      expect(at(80, 24)).toBe(true);
+      expect(at(0, 0)).toBe(false);
+      expect(at(0, 24)).toBe(false);
+      expect(at(80, 0)).toBe(false);
+      expect(at(undefined, undefined)).toBe(false);
+    } finally {
+      for (const [o, k, d] of [[process.stdin, "isTTY", saved.inTTY], [process.stdout, "isTTY", saved.outTTY], [process.stdout, "columns", saved.cols], [process.stdout, "rows", saved.rows]] as const) {
+        if (d) Object.defineProperty(o, k, d); else delete (o as any)[k];
+      }
+      if (saved.noTui === undefined) delete process.env.NO_TUI; else process.env.NO_TUI = saved.noTui;
+    }
+  });
 });
