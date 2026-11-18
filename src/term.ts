@@ -27,6 +27,10 @@ const PLAIN = /[\x20-\x7e -¬®-ɏḀ-ỿ]+(?![\p{M}\p{Grapheme_Extend}\p{Emoji_
 // A window in which clean() changes something: a control/format/blank char other than the few it keeps (tab, LF, ZWNJ, ZWJ,
 // VS16). Clean windows skip clean() per grapheme, which is what a big CJK or tab-heavy draft needs to stay in budget.
 const DIRTY = /(?![\t\n\u200c\u200d\ufe0f])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/u;
+// A window in which some character can join its neighbour: a mark, a ZWJ, a flag half, an emoji (a ZWJ can join it), a Hangul
+// jamo, a prepend character (joins the one after it) or a CR. Without any of them every code point is a cluster of its own, so
+// the segmenter can be skipped — that is what keeps a 1 MB CJK or Latin draft inside its budget.
+const JOIN = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Extended_Pictographic}\u200d\u{1F1E6}-\u{1F1FF}\u1100-\u11ff\r\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u110bd\u110cd\u111c2-\u111c3\u1193f\u11941\u11a3a\u11a84-\u11a89\u11d46\u11f02]/u;
 const RI = /^[\u{1F1E6}-\u{1F1FF}]$/u; // one half of a flag, which the next delta may complete
 const PICTO = /\p{Emoji_Presentation}/u; // an emoji shown as emoji, which a ZWJ in the next delta can still join (©/™/✔ are not)
 // A tail the next delta may still join: it ends in a ZWJ or a VS16, it is one half of a flag, or it is an emoji a leading ZWJ
@@ -318,28 +322,35 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     // anything else: segment a window of it once, and leave a cluster the window may have cut for the next round
     const end = Math.min(text.length, i + 256);
     const win = text.slice(i, end);
-    let parts = graphemes(win);
-    let whole = end === text.length ? parts.length : Math.max(0, parts.length - 1);
-    if (whole === 0) { parts = [{ index: 0, segment: cluster(text, i) } as Intl.SegmentData]; whole = 1; }
     const dirty = DIRTY.test(win);
-    for (let p = 0; p < whole; p++) {
-      const g = parts[p]!;
-      // A newline in the window is a new row like any other; only a tab becomes a space (the row is one line tall).
-      if (g.segment === "\n") {
-        if (i + g.index === cursor) cur = { row, col: used };
-        fresh();
-        continue;
-      }
-      const piece = g.segment === "\t" ? " " : dirty ? clean(g.segment) : g.segment;
+    // A cluster, in one place: on every paragraph except the last the window may have cut it, so it waits for the next round.
+    const emit = (s: string, at: number) => {
+      if (s === "\n") { if (at === cursor) cur = { row, col: used }; fresh(); return; } // a newline is a row, whatever follows it
+      const piece = s === "\t" ? " " : dirty ? clean(s) : s;
       const w = width(piece);
       if (used + w > cols) {
         if (used > padW) fresh();
-        if (used + w > cols) continue; // wider than a whole row (a few columns of emoji): not shown, and never wider than cols
+        if (used + w > cols) return; // wider than a whole row (a few columns of emoji): not shown, and never wider than cols
       }
-      if (i + g.index === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
+      if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
       put(piece);
       used += w;
+    };
+    if (!JOIN.test(win)) { // every code point here is a cluster of its own: no need for the segmenter (a 1 MB CJK draft's cost)
+      let from = 0;
+      let held = "";
+      for (const ch of win) {
+        if (held) { emit(held, i + from); from += held.length; }
+        held = ch;
+      }
+      if (held && end === text.length) { emit(held, i + from); from += held.length; }
+      i += from;
+      continue;
     }
+    let parts = graphemes(win);
+    let whole = end === text.length ? parts.length : Math.max(0, parts.length - 1);
+    if (whole === 0) { parts = [{ index: 0, segment: cluster(text, i) } as Intl.SegmentData]; whole = 1; }
+    for (let p = 0; p < whole; p++) { const g = parts[p]!; emit(g.segment, i + g.index); }
     i += parts[whole - 1]!.index + parts[whole - 1]!.segment.length;
   }
   return { rows, total: row + 1, cur: cur ?? { row, col: used } };
