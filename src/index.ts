@@ -195,6 +195,7 @@ async function main() {
 
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
+  let crashed = false; // a crash closed the bar: output goes back to the terminal, and no prompt is printed under it
   let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
   // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
@@ -220,7 +221,10 @@ async function main() {
         term?.ask(undefined);
         resolve(a);
       };
-      pending = done;
+      // ask() hands a pending Enter (the user's steer) to the loop through submit(), and the loop resumes in the microtask that
+      // resolves its read. `pending` therefore appears a macrotask later: that steer is then routed as a steer and never read as
+      // the answer to this question (docs §7b).
+      setImmediate(() => { if (!signal.aborted) pending = done; });
       signal.addEventListener("abort", onAbort, { once: true });
       if (signal.aborted) onAbort();
     });
@@ -251,7 +255,7 @@ async function main() {
       }
       case "end":
         busy = false;
-        if (term) term.setBusy(false); else out("\n› ");
+        if (term) term.setBusy(false); else if (!crashed) out("\n› ");
         break;
     }
   }
@@ -283,9 +287,13 @@ async function main() {
   // would otherwise be printed over the bar, unreadable. Bun does not route a rejection to uncaughtException.
   const crash = (e: unknown) => {
     const msg = clean(e instanceof Error ? (e.stack ?? e.message) : String(e));
-    // The terminal comes back first, or the stack is printed over the bar and unreadable. The bar stays the writer — closed, it
-    // writes nothing — so the turn ending under it cannot print the line mode's "› " below the stack.
+    // The terminal comes back first, or the stack is printed over the bar and unreadable. The bar is then gone as a writer too: a
+    // closed Term.write drops everything, and the turn being aborted under the stack still has its error and tool lines to print.
+    // `crashed` keeps the line mode's "› " out instead: nothing is waiting for input, the process is exiting.
     term?.close();
+    term = undefined;
+    out = (s) => void process.stdout.write(s);
+    crashed = true;
     console.error(msg);
     void shutdown(1);
   };

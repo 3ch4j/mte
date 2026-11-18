@@ -2,6 +2,7 @@
 // See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
 // Everything the harness prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { clean } from "./ui.ts";
+import { cutAt } from "./tools/guard.ts";
 
 const ESC = "\x1b[";
 const SGR = /(\x1b\[[0-9;:?]*[@-~])/; // a colour/mode sequence (styleText): no columns, goes through untouched
@@ -22,15 +23,21 @@ const flat = (s: string) => s.replace(/[\t\n]/g, " "); // nothing in the bar may
 // A run of plain single-column characters, laid out in one step, never grapheme by grapheme: ASCII and the Latin letters
 // (precomposed Vietnamese included; every one is one column and one UTF-16 unit, and clean() leaves it as is). A letter that any
 // grapheme extender follows — a combining or spacing mark (all four mark blocks included), ZWJ, ZWNJ, a variation selector, an
-// emoji modifier — is left out, so its cluster goes the grapheme way. The soft hyphen (U+00AD, 0 columns) is not in it.
-const PLAIN = /[\x20-\x7e -¬®-ɏḀ-ỿ]+(?![\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200d])/uy;
+// emoji modifier — is left out, so its cluster goes the grapheme way. The soft hyphen (U+00AD, 0 columns) is not in it, and
+// neither are DEL and C1 (U+007F-009F): they are 0 columns, and a C1 byte is a whole control sequence on a terminal that reads
+// 8-bit controls. Written with escapes and never as literals: one stray space turns the range around it into U+0020- and pulls
+// both of those back in.
+const PLAIN = /[\x20-\x7e\xa0-\xac\xae-\u024f\u1e00-\u1eff]+(?![\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200d])/uy;
 // A window in which clean() changes something: a control/format/blank char other than the few it keeps (tab, LF, ZWNJ, ZWJ,
 // VS16). Clean windows skip clean() per grapheme, which is what a big CJK or tab-heavy draft needs to stay in budget.
 const DIRTY = /(?![\t\n\u200c\u200d\ufe0f])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/u;
 // A window in which some character can join its neighbour: a mark, a ZWJ, a flag half, an emoji (a ZWJ can join it), a Hangul
 // jamo, a prepend character (joins the one after it) or a CR. Without any of them every code point is a cluster of its own, so
 // the segmenter can be skipped — that is what keeps a 1 MB CJK or Latin draft inside its budget.
-const JOIN = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Extended_Pictographic}\u200d\u{1F1E6}-\u{1F1FF}\u1100-\u11ff\r\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u110bd\u110cd\u111c2-\u111c3\u1193f\u11941\u11a3a\u11a84-\u11a89\u11d46\u11f02]/u;
+// Every code point past U+FFFF needs the braced form (\uXXXXX is a 4-digit escape plus a literal): written short, "\u110bd"
+// read as U+110B and a "d", and the class ended up matching Latin letters and the digits 2-9, which cost the fast path below
+// half its windows.
+const JOIN = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Extended_Pictographic}\u200d\u{1F1E6}-\u{1F1FF}\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff\r\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u{110bd}\u{110cd}\u{111c2}-\u{111c3}\u{1193f}\u{11941}\u{11a3a}\u{11a84}-\u{11a89}\u{11d46}\u{11f02}]/u;
 const RI = /^[\u{1F1E6}-\u{1F1FF}]$/u; // one half of a flag, which the next delta may complete
 const PICTO = /\p{Emoji_Presentation}/u; // an emoji shown as emoji, which a ZWJ in the next delta can still join (©/™/✔ are not)
 // A tail the next delta may still join: it ends in a ZWJ or a VS16, it is one half of a flag, or it is an emoji a leading ZWJ
@@ -132,11 +139,19 @@ export function parseKeys(text: string): { events: Key[]; rest: string } {
 // One cluster, read from a window instead of segmenting the whole draft (on a 1 MB draft that cost 170 ms per key press).
 function cluster(text: string, i: number) {
   for (let n = 32; ; n *= 2) {
-    const w = text.slice(i, Math.min(text.length, i + n));
+    const end = winEnd(text, i, n);
+    const w = text.slice(i, end);
     const g = SEG.segment(w)[Symbol.iterator]().next().value?.segment ?? "";
-    if (g.length < w.length || i + n >= text.length) return g; // the window held the whole cluster
+    if (g.length < w.length || end >= text.length) return g; // the window held the whole cluster
   }
 }
+// The end of a window that starts at i and wants n code units: never inside a surrogate pair, or its second half is a cluster of
+// its own and the cluster before it is cut in two (flags pair shifted, a ZWJ family or an emoji with its skin tone measured as
+// two glyphs).
+const winEnd = (text: string, i: number, n: number) => {
+  const end = Math.min(text.length, i + n);
+  return end < text.length ? cutAt(text, end) : end;
+};
 // The code point before code unit i (a low surrogate is only half of one).
 function prevCp(s: string, i: number) {
   const lo = s.charCodeAt(i - 1);
@@ -320,7 +335,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
       continue;
     }
     // anything else: segment a window of it once, and leave a cluster the window may have cut for the next round
-    const end = Math.min(text.length, i + 256);
+    const end = winEnd(text, i, 256);
     const win = text.slice(i, end);
     const dirty = DIRTY.test(win);
     // A cluster, in one place: on every paragraph except the last the window may have cut it, so it waits for the next round.
@@ -536,6 +551,14 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     if (r.submit !== undefined) submit(r.submit);
   };
 
+  // An Enter with nothing behind it for ENTER_WAIT is a send; anything that arrives first turns it into a line break.
+  const armEnter = () => {
+    enterTimer = setTimeout(() => { enterTimer = undefined; crLF = false; press({ kind: "enter" }); draw(); }, ENTER_WAIT);
+  };
+  // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
+  // scanner is still in discard, and every way out of discard clears the timer first.
+  const quietEnd = () => { quietTimer = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
+
   // One scanner for the whole input stream, with an explicit mode: keys, an open paste, or a broken paste's leftovers. Chunk
   // boundaries are the terminal's choice, so every rule (CRLF, an Enter pending across chunks, an escape cut in two) is state
   // here, never a guess from one chunk. parseKeys stays pure; this only strips whole keys and pastes off the stream.
@@ -551,7 +574,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     }
     escTimer = stop(escTimer);
     // An Enter pending from the previous chunk is a line break in the box when anything follows it, and it stays first in line.
-    if (enterTimer) { enterTimer = stop(enterTimer); events.push(NL); }
+    // A chunk that leaves nothing behind (an unknown ESC x is dropped) is not input: the Enter is still a send, or where the
+    // terminal cut the bytes would decide whether the draft goes out.
+    const pendingEnter = enterTimer !== undefined;
+    if (pendingEnter) enterTimer = stop(enterTimer);
+    // Whether the stream still holds something after this chunk: an open paste, a broken paste's leftovers, an unfinished escape.
+    const moreInput = () => mode !== "keys" || buf !== "";
     while (raw) {
       if (mode === "discard") { // what follows a broken paste: dropped, never keys, so a `/exit` line inside it cannot run
         buf += raw;
@@ -560,10 +588,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         if (end < 0) {
           buf = buf.slice(Math.max(0, buf.length - (CLOSE.length - 1)));
           quietTimer = stop(quietTimer);
-          quietTimer = setTimeout(() => { quietTimer = undefined; mode = "keys"; buf = ""; }, PASTE_QUIET); // quiet: keys again
+          quietTimer = setTimeout(quietEnd, PASTE_QUIET); // quiet: keys again
           raw = "";
           break;
         }
+        quietTimer = stop(quietTimer); // its real end marker came: the quiet rule must not fire into the next paste
         mode = "keys";
         raw = buf.slice(end + CLOSE.length);
         buf = "";
@@ -582,7 +611,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
             scan = 0;
             said = false;
             quietTimer = stop(quietTimer);
-            quietTimer = setTimeout(() => { quietTimer = undefined; mode = "keys"; buf = ""; }, PASTE_QUIET);
+            quietTimer = setTimeout(quietEnd, PASTE_QUIET);
           }
           raw = "";
           break;
@@ -611,7 +640,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
           mode = "discard";
           said = false;
           quietTimer = stop(quietTimer);
-          quietTimer = setTimeout(() => { quietTimer = undefined; mode = "keys"; buf = ""; }, PASTE_QUIET);
+          quietTimer = setTimeout(quietEnd, PASTE_QUIET);
         } else {
           mode = "paste";
           buf = body;
@@ -622,21 +651,27 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       const keysText = text.replace(/\r\n/g, "\n"); // CRLF is one line break (CR alone is an Enter too)
       const r = parseKeys(keysText);
       events.push(...r.events);
-      // A CR at the very end of the keys stream may get its LF in the next chunk: that LF is dropped, not a new key.
-      crLF = !r.rest && text.endsWith("\r") && r.events.at(-1)?.kind === "enter";
+      // A CR at the very end of the keys stream may get its LF in the next chunk: that LF is dropped, not a new key. Both CR
+      // keys count: a bare CR (Enter) and ESC CR (Alt+Enter, a line break in the box).
+      crLF = !r.rest && text.endsWith("\r");
       if (r.rest) { // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
         buf = r.rest;
         escTimer = setTimeout(() => { escTimer = undefined; buf = ""; }, KEY_WAIT);
       }
       break;
     }
+    // The pending Enter is a line break only when this chunk really brought something after it (the same rule as the Enter
+    // below); with nothing behind it, it goes back to waiting out its 15 ms as a send.
+    if (pendingEnter) {
+      if (events.length || moreInput()) events.unshift(NL);
+      else armEnter();
+    }
     events.forEach((k, n) => {
       // Enter is a line break when anything follows it in this chunk — another event, an open paste or an unfinished escape — and
       // a send only when it is the last thing the stream has held for 15 ms. Either way the bar is asked for a whole block.
       if (k.kind === "enter") {
-        const more = n < events.length - 1 || mode !== "keys" || buf !== "";
-        if (more) { press(NL); return; }
-        enterTimer = setTimeout(() => { enterTimer = undefined; crLF = false; press({ kind: "enter" }); draw(); }, ENTER_WAIT);
+        if (n < events.length - 1 || moreInput()) press(NL);
+        else armEnter();
         return;
       }
       press(k);
