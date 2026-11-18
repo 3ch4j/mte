@@ -162,7 +162,7 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
   writeFileSync(envFile, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
   const os: Record<string, string> = {};
   for (const key of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
-  const screen = vt(cols, rows);
+  const screen = vt(Math.max(1, cols), Math.max(1, rows)); // a 0x0 PTY (R7) still needs a screen to draw into
   const dec = new TextDecoder();
   let raw = "";
   const proc = Bun.spawn([process.execPath, "--no-env-file", ...(o.bunArgs ?? []), join(import.meta.dir, "index.ts"), "--config", envFile], {
@@ -1107,4 +1107,230 @@ describe("L4 real-world edges (Esc + control key)", () => {
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
   }, 40_000);
+});
+
+// =====================================================================================================================
+// PR 7 review round 2 (owner's second /code-review, folded into PR 8). Black-box from §7b as updated in 323c0ad.
+// Finding numbers in [R#n].
+// =====================================================================================================================
+const fastest = (f: () => void, n = 3) => { let best = Infinity; for (let i = 0; i < n; i++) { const t0 = performance.now(); f(); best = Math.min(best, performance.now() - t0); } return best; };
+
+describe("L1 contract basics (review round 2)", () => {
+  test("[R11] a whitespace-only line is submitted but never becomes history", () => {
+    const { s, submits } = run([typeText("  "), k("enter"), typeText("\t "), k("enter")]);
+    expect(submits).toEqual(["  ", "\t "]);
+    expect(s.history).toEqual([]);
+    expect(run([typeText(" x "), k("enter")]).s.history).toEqual([" x "]); // real text keeps its spaces
+  });
+
+  test("[R5] the bar always leaves a 2-row scroll region; rules only from 6 rows; at least 1 input row", () => {
+    const s = run([k("paste", "a\nb\nc\nd\ne\nf")]).s;
+    for (const rows of [4, 5, 6, 7, 9, 12]) {
+      const out = renderBar(s, { ...opts, rows });
+      expect({ rows, n: out.lines.length <= rows - 2 }).toEqual({ rows, n: true });
+      const rules = out.lines.filter(isRule).length;
+      expect({ rows, rules }).toEqual({ rows, rules: rows - 2 < 4 ? 0 : 2 });
+      expect(out.lines.length - (rules ? 3 : 1)).toBeGreaterThanOrEqual(1);
+    }
+    expect(renderBar(s, { ...opts, rows: 9 }).lines.length).toBe(7); // 9 - 2: rules, status and 4 of the 6 draft rows
+  });
+});
+
+describe("L2 format (review round 2)", () => {
+  test("[R2] backspace that merges two halves of a flag leaves the cursor past the whole flag, and editing still works", () => {
+    // "🇻a🇳": deleting the "a" between the two regional indicators joins them into one flag
+    let s: Editor = { ...initEditor(), text: "🇻a🇳", cursor: 3 };
+    s = edit(s, k("backspace")).state;
+    expect(s.text).toBe("🇻🇳");
+    expect(s.cursor).toBe(4);
+    s = edit(s, k("left")).state;
+    expect(s.cursor).toBe(0); // one step over the flag: the cursor is on a boundary again
+  });
+
+  test("[R2] delete that merges graphemes snaps forward too", () => {
+    let s: Editor = { ...initEditor(), text: "🇻a🇳", cursor: 2 }; // before the "a"
+    s = edit(s, k("delete")).state;
+    expect(s.text).toBe("🇻🇳");
+    expect(s.cursor).toBe(4);
+    s = edit(s, k("backspace")).state;
+    expect(s.text).toBe("");
+    // a base letter and an orphan combining mark joined by deleting the newline between them
+    let t: Editor = { ...initEditor(), text: "e\ńx", cursor: 2 };
+    t = edit(t, k("backspace")).state;
+    expect(t.text).toBe("éx");
+    expect(t.cursor).toBe(2);
+  });
+
+  test("[R14] a broken paste after some typed text: the text and the whole paste body both arrive, nothing doubled or cut", () => {
+    const body = "p".repeat(1024 * 1024 + 100);
+    const { events, rest } = parseKeys("ab\x1b[200~" + body);
+    expect(events[0]).toEqual({ kind: "text", text: "ab" });
+    expect(events.some((e) => e.kind === "paste")).toBe(true);
+    expect(allText(events) + rest).toBe("ab" + body);
+  });
+
+  test("[R9] an unfinished CSI or SS3 stays in rest (the caller waits 50 ms before dropping it)", () => {
+    expect(parseKeys("x\x1b[").rest).toBe("\x1b[");
+    expect(parseKeys("x\x1b[1;").rest).toBe("\x1b[1;");
+    expect(parseKeys("x\x1bO").rest).toBe("\x1bO");
+  });
+});
+
+describe("L3 errors (review round 2)", () => {
+  test("[R12] a 1 MB draft: an arrow or a delete takes under 20 ms, and drawing the bar under 50 ms", () => {
+    const text = "lorem ipsum dolor sit amet, ".repeat(37450); // ~1 MB of one long line that wraps a lot
+    const mid = { ...initEditor(), text, cursor: 524_288 };
+    expect(fastest(() => edit(mid, k("left")))).toBeLessThan(20);
+    expect(fastest(() => edit(mid, k("backspace")))).toBeLessThan(20);
+    expect(fastest(() => edit(mid, k("delete")))).toBeLessThan(20);
+    expect(fastest(() => renderBar(mid, opts))).toBeLessThan(50);
+    expect(fastest(() => renderBar({ ...mid, cursor: text.length }, opts))).toBeLessThan(50);
+  });
+
+  test("[R12] the windowed renderBar still puts the cursor where the full layout would", () => {
+    // rows of 58 columns after "› "/indent: cursor at the start of the 3rd wrapped row of a long line
+    const cols = 60, text = "a".repeat(58) + "b".repeat(58) + "c".repeat(58) + "d".repeat(5000);
+    const out = renderBar({ ...initEditor(), text, cursor: 116 }, { ...opts, cols });
+    const row = plain(out.lines[out.cursor.row]!);
+    expect(out.cursor.col).toBe(2);
+    expect(row.trim().startsWith("c")).toBe(true);
+    const end = renderBar({ ...initEditor(), text, cursor: text.length }, { ...opts, cols });
+    expect(plain(end.lines[end.cursor.row]!)).toContain("d");
+  });
+
+  test("[R9] an unfinished CSI times out: ESC [ then 'hello' a moment later sends 'hello'", async () => {
+    const r = fakeRouter([{ texts: ["got hello"] }, { texts: ["got world"] }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("\x1b[");
+      await Bun.sleep(200);
+      await s.type("hello" + ENTER);
+      await s.waitScreen(/got hello/);
+      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hello" });
+      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.type("\x1bO");
+      await Bun.sleep(200);
+      await s.type("world" + ENTER);
+      await s.waitScreen(/got world/);
+      expect(r.bodies[1].messages.at(-1)).toEqual({ role: "user", content: "world" });
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("[R4] past the 1 MiB cap a broken paste never turns into keys: no submission, no /exit, then Ctrl+C works (POSIX)", async () => {
+    if (process.platform === "win32") return; // ConPTY holds an unterminated bracketed paste itself
+    const r = fakeRouter([{ texts: ["must not be asked"] }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("\x1b[200~");
+      const chunk = "a".repeat(32 * 1024);
+      for (let sent = 0; sent < 1024 * 1024 + 32 * 1024; sent += chunk.length) await s.type(chunk);
+      for (let i = 0; i < 20; i++) await s.type(`\r/exit\rline ${i}\r`); // the broken paste goes on: CRs and /exit lines
+      await Bun.sleep(400); // input goes quiet: back to keys
+      expect(s.proc.exitCode).toBeNull();
+      expect(r.bodies.length).toBe(0);
+      expect(s.lines().join("\n")).toContain("paste quá 1 MiB: phần sau bị bỏ");
+      await s.type("\x03");
+      expect(await Promise.race([s.proc.exited, Bun.sleep(15_000).then(() => "hung" as const)])).toBe(0);
+    } finally { r.stop(); }
+  }, 60_000);
+
+  test("[R15] after a crash nothing is printed below the stack (no stray line-mode '›')", async () => {
+    const r = fakeRouter([]);
+    try {
+      const boom = join(cfgDir, "boom.ts");
+      writeFileSync(boom, `setTimeout(() => { throw new Error("boom-crash-marker"); }, 1500);\n`);
+      const s = tty(r.url, { bunArgs: ["--preload", boom] });
+      await ready(s);
+      expect(await s.exit()).toBe(1);
+      await Bun.sleep(150);
+      expect(s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"))).not.toContain("›");
+    } finally { r.stop(); }
+  }, 20_000);
+});
+
+describe("L4 real-world edges (review round 2)", () => {
+  test("[R6] a paste from a terminal without bracketed paste (text and CRs in one write) fills the bar; one Enter sends it all", async () => {
+    const r = fakeRouter([{ texts: ["one block"] }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("line1\rline2\r\nline3");
+      await Bun.sleep(300);
+      expect(r.bodies.length).toBe(0); // nothing sent yet: the CRs were followed by more input
+      await s.type(ENTER);
+      await s.waitScreen(/one block/);
+      expect(r.bodies.length).toBe(1);
+      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "line1\nline2\nline3" });
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("[R6] a pasted block ending in a newline is sent once, as one prompt", async () => {
+    const r = fakeRouter([{ texts: ["block sent"] }]);
+    try {
+      const s = tty(r.url);
+      await ready(s);
+      await s.type("alpha\rbeta\r");
+      await s.waitScreen(/block sent/);
+      expect(r.bodies.length).toBe(1);
+      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "alpha\nbeta" });
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("[R1] a streamed line keeps its column when the bar grows and shrinks between deltas", async () => {
+    const r = fakeRouter([{ texts: ["part one ", "part two ", "part three"], delay: 1200 }]);
+    try {
+      const s = tty(r.url, { rows: 24 });
+      await ready(s);
+      await s.type("go" + ENTER);
+      await s.waitScreen(/part one/);
+      await s.type(paste("d1\nd2\nd3\nd4")); // the bar grows by 3 rows before "part two"
+      await s.waitScreen(/part two/, 5_000);
+      for (let i = 0; i < 11; i++) await s.type(BS); // the draft goes away: the bar shrinks before "part three"
+      await s.waitScreen(/part three/, 5_000);
+      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      expect(s.lines().some((l) => l.includes("part one part two part three"))).toBe(true);
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 40_000);
+
+  test("[R3] a cut just BEFORE a ZWJ is still one grapheme for the line width (POSIX raw bytes)", async () => {
+    if (process.platform === "win32") return; // ConPTY re-renders cells by its own width rules
+    const cols = 40;
+    const r = fakeRouter([{ texts: ["x".repeat(36) + "👨", "‍👩", "y"] }]);
+    try {
+      const s = tty(r.url, { cols });
+      await ready(s);
+      await s.type("go" + ENTER);
+      await s.waitFor(() => s.bar().status.includes("rảnh") && s.raw().includes("👩"), "the answer and idle");
+      await Bun.sleep(100);
+      expect(s.raw()).not.toMatch(/👩(\x1b\[[0-9;]*H)?\r\ny/); // counted twice, the harness would break before "y"
+      expect(s.lines().find((l) => l.includes("xxxx")) ?? "").toContain("y");
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("[R7] a terminal that reports 0 columns and 0 rows gets the line mode, not a 4x3 bar", async () => {
+    if (process.platform === "win32") return; // ConPTY reports a 0x0 terminal as 80x24 to the child
+    const r = fakeRouter([{ texts: ["line mode ok"] }]);
+    try {
+      const s = tty(r.url, { cols: 0, rows: 0 });
+      await Bun.sleep(1500);
+      expect(s.raw()).not.toContain("rảnh ·"); // no status row
+      expect(s.raw()).not.toContain("\x1b[?2004h"); // no bracketed paste switch: the bar never came up
+      await s.type("hi" + ENTER);
+      await s.waitFor(() => s.raw().includes("line mode ok"), "the answer in line mode");
+      await s.type("/exit" + ENTER);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 30_000);
 });
