@@ -72,6 +72,10 @@ function vt(cols: number, rows: number) {
     const ps = body.slice(priv ? 1 : 0, -1).split(";").map((x) => (x === "" ? NaN : Number(x)));
     const p = (i: number, d: number) => (Number.isNaN(ps[i]!) || ps[i] === undefined ? d : ps[i]!);
     if (priv) return;
+    // SGR changes attributes only: like xterm and conhost, it keeps a pending wrap. ConPTY re-renders a full-width row as
+    // text, an SGR, then the next row's text with no cursor move, relying on that wrap; cancelling it here drew the next
+    // row's first character over the last cell (the PR 10 Windows off-by-one was this emulator, not the harness).
+    if (final === "m") return;
     wrap = false;
     switch (final) {
       case "H": case "f": r = p(0, 1) - 1; c = p(1, 1) - 1; clamp(); break;
