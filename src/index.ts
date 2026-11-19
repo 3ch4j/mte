@@ -9,7 +9,7 @@ import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts
 import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { blockRows, clean, formatApproval, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput } from "./ui.ts";
+import { blockRows, clean, formatApproval, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
@@ -141,11 +141,6 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   }
 }
 
-// `always` is offered only for a tool that may be remembered, and it names what it covers: on every later call of THIS tool
-// (by name), for the rest of the session. `write` is never offered it (a link can move the next write somewhere else).
-const askFor = (tool: Tool) =>
-  `└ allow? [y]es / [n]o ${tool.alwaysable === false ? "" : `[a]lways = every ${tool.name} call, for the rest of the session `}`;
-
 // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
 function parseFlags() {
   try {
@@ -242,10 +237,17 @@ async function main() {
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
       askAlways = tool.alwaysable !== false;
-      askText = askFor(tool);
-      // the box goes to the scroll area; the question itself is shown (and answered) in the bar
-      print(`\n┌ ${call.function.name} wants to run: ${formatApproval(call, cwd)}\n${term ? "" : askText}`);
+      askText = formatAsk(call, askAlways, cwd);
+      // The head and details are one tool block in the scroll area, printed once: the approved call's tool_start must not print
+      // the head again (§7c). The question itself only ever lives in the bar, so it cannot land under or inside it; it is cut
+      // to cols - 4, so it never fills the row and leaves a pending wrap row that would grow the bar after this block.
+      shown.add(call.id);
+      const always = askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
+      printBlock(`${formatToolHead(call, cwd)}\n${formatApproval(call, cwd)}${always}`);
+      lastWasBlock = true;
+      openParagraph = true;
       term?.ask(askText);
+      if (!term) print(`${askText} `); // line mode: the question on its own row, the answer typed after the space
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
@@ -433,7 +435,7 @@ async function main() {
     if (r.value.answer) { // typed while the question was showing: an answer, never a steer
       if (!pending) continue; // the question went away before this was read (abort): it is not a command either
       const a = parseApproval(r.value.text);
-      const reask = () => (term ? term.ask(askText) : print(askText));
+      const reask = () => (term ? term.ask(askText) : print(`${askText} `)); // line mode: the answer follows the space
       // `a` where it is not offered is not an answer (it means "this once" for a write, never a silent denial): ask again
       if (a && a === "always" && !askAlways) reask();
       else if (a) pending(a);

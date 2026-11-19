@@ -574,7 +574,9 @@ export function renderBar(
 ) {
   const cols = Math.max(4, o.cols);
   const rows = Math.max(4, o.rows); // below four rows a bar and a scroll region cannot both fit: not supported
-  const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", cols);
+  // §7c: the question is cut to cols - 4 so the answer still fits on its row; without that, a question that fills the row
+  // leaves a pending wrap row and the bar grows (the old approval-prompt overlap).
+  const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", o.ask !== undefined ? Math.max(1, cols - 4) : cols);
   const pad = " ".repeat(Math.min(2, cols - 1));
   const rules = rows >= 6; // too low for both rules and an input row: drop the rules
   const maxIn = Math.min(5, Math.max(1, Math.floor(rows / 4))); // §7c ladder: 24→5, 10→2, 6–7→1, 4–5→1

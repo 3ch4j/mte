@@ -1,7 +1,7 @@
 // Implementer-owned tests for PR 10 (docs/architecture.md §7c). The coordinator's suite is separate; this file only pins
 // the strings this PR owns that are already final (the English table) so a later edit cannot silently drift from §7c.
 import { describe, expect, test } from "bun:test";
-import { blockRows, formatApproval, formatToolEnd, formatToolHead } from "../src/ui.ts";
+import { blockRows, formatApproval, formatAsk, formatToolEnd, formatToolHead } from "../src/ui.ts";
 import { initEditor, renderBar } from "../src/term.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
@@ -87,6 +87,27 @@ const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
   test("home is shortened only at a path boundary", () => {
     expect(plain(bar({ cwd: "/home/a" }).lines[3]!).startsWith("~ ")).toBe(true);
     expect(plain(bar({ cwd: "/home/ab/x" }).lines[3]!).startsWith("/home/ab/x")).toBe(true);
+  });
+});
+
+describe("L1 §7c approval question", () => {
+  test("the compact question names the tool and its main arg, with [a]lways only when offered", () => {
+    expect(formatAsk(call("shell", { command: "bun test" }), true, cwd)).toBe("Allow shell: bun test?  [y]es [n]o [a]lways");
+    expect(formatAsk(call("write", { path: "out.txt", content: "x" }), false, cwd)).toBe("Allow write: out.txt?  [y]es [n]o");
+    expect(formatAsk(call("write", { path: "one.txt" }), false, cwd)).toBe("Allow write: one.txt?  [y]es [n]o");
+  });
+
+  test("a huge arg is cut to 40 columns with …; the question stays one line and cleaned", () => {
+    const q = formatAsk(call("shell", { command: "x".repeat(200) }), true, cwd);
+    expect(q.startsWith("Allow shell: ")).toBe(true);
+    expect(q).toContain("…?  [y]es [n]o [a]lways");
+    expect(q).not.toContain("\x1b");
+  });
+
+  test("the bar clips the question to cols - 4, leaving room for the answer on its row", () => {
+    const { lines, cursor } = renderBar(initEditor(), { cols: 20, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x", ask: "Allow write: one.txt?  [y]es [n]o" });
+    expect(Bun.stringWidth(plain(lines[1]!))).toBe(16);
+    expect(cursor.col).toBe(16);
   });
 });
 

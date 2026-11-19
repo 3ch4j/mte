@@ -206,6 +206,13 @@ export function blockRows(text: string, width: number): string[] {
   return rows;
 }
 
+// §7c compact approval question: the tool and its main argument (write: the real target), one row, arg cut to 40 columns.
+// `[a]lways` is offered only for a tool that may be remembered.
+export function formatAsk(call: ToolCall, alwaysable: boolean, cwd = process.cwd()): string {
+  const arg = shorten(argText(call, cwd).replace(/\s+/g, " ").trim(), 40);
+  return `Allow ${call.function.name}: ${arg}?  [y]es [n]o${alwaysable ? " [a]lways" : ""}`;
+}
+
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and first lines of a
 // write. `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
 export function formatApproval(call: ToolCall, cwd: string): string {
