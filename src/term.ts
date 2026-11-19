@@ -505,6 +505,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let timer: ReturnType<typeof setInterval> | undefined;
   let escTimer: ReturnType<typeof setTimeout> | undefined; // an unfinished escape sequence is dropped once nothing follows it
   let enterTimer: ReturnType<typeof setTimeout> | undefined; // an Enter waits this long to see whether more input follows it
+  // Every short window here (the Enter's 15 ms, the CRLF pairing) uses performance.now(), not Date.now(): a wall-clock step
+  // (NTP) must not flip a decision.
   let enterAt = 0; // when the Enter's chunk was fully handled (after its draw): the deadline never moves after that, not even when a later chunk turns out to be nothing
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
@@ -663,11 +665,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const waitEnter = () => {
     enterTimer = stop(enterTimer);
     if (!enterAt || escOpen()) return;
-    const left = enterAt + ENTER_WAIT - Date.now();
+    const left = enterAt + ENTER_WAIT - performance.now();
     if (left <= 0) fireEnter();
     else enterTimer = setTimeout(fireEnter, left);
   };
-  const armEnter = () => { enterAt = Date.now(); waitEnter(); };
+  const armEnter = () => { enterAt = performance.now(); waitEnter(); };
   // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
   // scanner is still in discard, and every way out of discard clears the timer first.
   const quietEnd = () => { quietTimer = undefined; notice = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
@@ -709,7 +711,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     let escKey = false; // an escape open at this chunk's start that completed to a key: that key is input behind the Enter
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
     if (crLFAt) {
-      if (input.startsWith("\n") && Date.now() - crLFAt <= ENTER_WAIT) input = input.slice(1);
+      if (input.startsWith("\n") && performance.now() - crLFAt <= ENTER_WAIT) input = input.slice(1);
       crLFAt = 0;
       if (!input) return;
     }
@@ -795,7 +797,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       events.push(...r.events);
       // A CR at the very end of the keys stream may get its LF in the next chunk (a terminal can map Enter to CRLF, Alt+Enter's
       // CR included): within the window that LF is its other half, not a key. After it, a lone LF is an Enter of its own.
-      crLFAt = text.endsWith("\r") ? Date.now() : 0;
+      crLFAt = text.endsWith("\r") ? performance.now() : 0;
       if (r.rest) { // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
         buf = r.rest;
         escTimer = setTimeout(() => { escTimer = undefined; buf = ""; waitEnter(); }, KEY_WAIT);
@@ -809,7 +811,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // key is not input, so the decision falls back to the Enter's own deadline.
     let flushed = false;
     if (enterAt && (events.length || mode !== "keys")) {
-      if (escKey || Date.now() - enterAt < ENTER_WAIT) {
+      if (escKey || performance.now() - enterAt < ENTER_WAIT) {
         events.unshift(NL);
         enterTimer = stop(enterTimer);
         enterAt = 0;
