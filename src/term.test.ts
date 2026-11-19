@@ -1372,7 +1372,7 @@ describe("L4 real-world edges (review round 2)", () => {
 
 // The bar through its own Term API (createTerm: send / read), in this process with a fake stdin and a captured stdout. Used for
 // what a PTY cannot show: chunk timing below ConPTY's coalescing, and stdin ending.
-async function inProcessTerm(body: (t: Term, feed: (s: string) => void, end: () => void, out: () => string) => Promise<void>) {
+async function inProcessTerm(body: (t: Term, feed: (s: string) => void, end: () => void, out: () => string) => Promise<void>, o: { onCtrlC?: () => void } = {}) {
   let written = "";
   const fake = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() { return fake; }, resume() { return fake; }, pause() { return fake; } });
   const stdinDesc = Object.getOwnPropertyDescriptor(process, "stdin")!;
@@ -1382,7 +1382,7 @@ async function inProcessTerm(body: (t: Term, feed: (s: string) => void, end: () 
   const exitListeners = process.listeners("exit");
   let t: Term | undefined;
   try {
-    t = createTerm({ model: "m", cwd: "C:\\p", onCtrlC() {}, onExit() {} });
+    t = createTerm({ model: "m", cwd: "C:\\p", onCtrlC: o.onCtrlC ?? (() => {}), onExit() {} });
     await body(t, (s) => fake.emit("data", Buffer.from(s)), () => fake.emit("end"), () => written);
   } finally {
     t?.close();
@@ -1915,4 +1915,249 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
       expect(after).not.toContain("›");
     } finally { r.stop(); }
   }, 30_000);
+});
+
+// =====================================================================================================================
+// PR 9 (PR 8 follow-up) review round 1: findings A1-A3, B1, C1-C2, D1, E1, F1, G1 in pr9-review-r1.md. Black-box from §7b
+// and the implementer's repros; no implementation read.
+// =====================================================================================================================
+const LONE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+// the keys a stream gives when the terminal cuts it into these chunks: each chunk is parsed after what the last one left over
+const chained = (parts: string[]) => {
+  const events: Key[] = [];
+  let rest = "";
+  for (const p of parts) { const r = parseKeys(rest + p); events.push(...r.events); rest = r.rest; }
+  return { events, rest };
+};
+const cuts = (s: string) => { // every cut into two and into three pieces, never inside a surrogate pair
+  const ok = (i: number) => !(s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff);
+  const out: string[][] = [];
+  for (let i = 1; i < s.length; i++) if (ok(i)) {
+    out.push([s.slice(0, i), s.slice(i)]);
+    for (let j = i + 1; j < s.length; j++) if (ok(j)) out.push([s.slice(0, i), s.slice(i, j), s.slice(j)]);
+  }
+  return out;
+};
+const subOr = (t: Term, ms = 300) => Promise.race([t.read(), Bun.sleep(ms).then(() => "(nothing)" as const)]);
+
+describe("L1 contract basics (PR 9 round 1)", () => {
+  test("[A1] Esc then an emoji drops the whole emoji: no half of a surrogate pair is ever typed", () => {
+    for (const s of ["\x1b😀", "\x1bO😀", "\x1b👍🏽", "\x1b🇻🇳", "\x1b\u{20000}"]) {
+      const { events } = parseKeys(s);
+      const typed = events.filter((e) => e.kind === "text" || e.kind === "paste").map((e) => (e as any).text).join("");
+      expect({ s, lone: LONE.test(typed) }).toEqual({ s, lone: false });
+    }
+    expect(parseKeys("\x1b😀").events).toEqual([]);
+  });
+
+  test("[A2/A3] a control byte after ESC [ or ESC O is its own key: Ctrl+C and Enter are never swallowed", () => {
+    const kinds = (s: string) => parseKeys(s).events.map((e) => e.kind);
+    expect(kinds("\x1b[\x03")).toContain("ctrlC");
+    expect(kinds("\x1bO\x03")).toContain("ctrlC");
+    expect(kinds("\x1bO\r")).toContain("enter");
+    expect(kinds("\x1b[\x04")).toContain("ctrlD");
+  });
+
+  test("[F1] a cursor at the end of a row that is exactly full sits on the next row, after the indent", () => {
+    const at = (text: string, cursor: number) => renderBar({ ...initEditor(), text, cursor }, { ...opts, cols: 6 });
+    const a = at("abcd", 4);
+    expect(a.cursor).toEqual({ row: 2, col: 2 });
+    expect(plain(a.lines[2]!).trimEnd()).toBe("");
+    expect(at("abcd\n", 4).cursor).toEqual({ row: 2, col: 2 });
+    expect(at("abc", 3).cursor).toEqual({ row: 1, col: 5 }); // one column left: the cursor stays on the row
+  });
+});
+
+describe("L2 format (PR 9 round 1)", () => {
+  test("[A2/A3] escape sequences followed by controls, ESC or a paste: every cut of the bytes gives the same keys", () => {
+    for (const s of ["\x1b[\x1b[200~\x04b~b", "\x1bO\x1b[200~x\x1b[201~", "\x1b[\x03a", "\x1bO\ra", "\x1b[1;\x1b[Cz", "\x1bO\x1b[D"]) {
+      const whole = parseKeys(s);
+      for (const parts of cuts(s)) {
+        expect({ parts, got: chained(parts) }).toEqual({ parts, got: { events: whole.events, rest: whole.rest } });
+      }
+    }
+  });
+
+  test("[C1] a paste with CR CR LF endings is the same text in one chunk or cut anywhere", async () => {
+    const bytes = "\x1b[200~a\r\r\nb\x1b[201~";
+    expect(parseKeys(bytes).events).toEqual([{ kind: "paste", text: "a\n\nb" }]);
+    for (const parts of [[bytes], ["\x1b[200~a", "\r\r\nb\x1b[201~"], ["\x1b[200~a\r", "\r\nb\x1b[201~"], ["\x1b[200~a\r\r", "\nb\x1b[201~"]]) {
+      await inProcessTerm(async (t, feed) => {
+        for (const p of parts) feed(p);
+        await Bun.sleep(30);
+        feed("\r");
+        expect({ parts, got: await readOr(t) }).toEqual({ parts, got: "a\n\nb" });
+      });
+    }
+  });
+
+  test("[C1] keys around a paste in the same chunk keep their own CRLF rule: CRLF is one Enter, Alt+Enter + LF one line break", () => {
+    expect(parseKeys("a\r\nb").events).toEqual([k("text", "a"), k("enter"), k("text", "b")]);
+    const alt = parseKeys("\x1b\r\n").events;
+    expect(alt.filter((e) => e.kind === "enter")).toEqual([]);
+    expect(alt.map((e) => (e as any).text ?? "").join("")).toBe("\n");
+  });
+
+  test("[E1] an Indic conjunct (consonant + virama + consonant) is one cluster for Backspace, Left and the layout", () => {
+    const text = "क" + "्ष".repeat(20);
+    expect(graphemes(text)).toBe(1); // the segmenter's view
+    expect(edit({ ...initEditor(), text, cursor: text.length }, k("backspace")).state.text).toBe("");
+    expect(edit({ ...initEditor(), text, cursor: text.length }, k("left")).state.cursor).toBe(0);
+    expect(edit({ ...initEditor(), text, cursor: 0 }, k("right")).state.cursor).toBe(text.length);
+    const marked = "x" + "क\u094d\u0301क"; // a mark between the virama and the next consonant still links them
+    expect(graphemes(marked.slice(1))).toBe(1);
+    expect(edit({ ...initEditor(), text: marked, cursor: marked.length }, k("backspace")).state.text).toBe("x");
+  });
+});
+
+describe("L3 errors (PR 9 round 1)", () => {
+  test("[B1] a draft that starts with a lone low surrogate never throws, at every cursor and for every key", () => {
+    const text = "\udE00" + "a".repeat(40);
+    for (let cursor = 0; cursor <= text.length; cursor++) {
+      for (const kind of ["left", "right", "backspace", "delete", "home", "end"]) {
+        expect(() => edit({ ...initEditor(), text, cursor }, k(kind))).not.toThrow();
+      }
+      expect(() => renderBar({ ...initEditor(), text, cursor }, opts)).not.toThrow();
+    }
+  });
+
+  test("[B1] Esc + emoji then a long line typed into the bar: no crash while moving the cursor, and nothing broken is sent", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("\x1b😀" + "a".repeat(40));
+      for (const key of ["\x1b[H", "\x1b[F", "\x1b[D", "\x1b[C", "\x1b[H", "\x1b[C".repeat(35)]) feed(key);
+      feed("\r");
+      const got = await readOr(t);
+      expect(got).toBe("a".repeat(40));
+      expect(LONE.test(String(got))).toBe(false);
+    });
+  });
+
+  test("[A2/A3] in the bar: Ctrl+C right after Alt+[ or Alt+O still stops, and Enter after Alt+O still sends", async () => {
+    for (const seq of ["\x1b[\x03", "\x1bO\x03"]) {
+      let n = 0;
+      await inProcessTerm(async (_t, feed) => { feed(seq); await Bun.sleep(80); }, { onCtrlC: () => { n++; } });
+      expect({ seq, n }).toEqual({ seq, n: 1 });
+    }
+    await inProcessTerm(async (t, feed) => {
+      feed("hi\x1bO\r");
+      expect(await readOr(t)).toBe("hi");
+    });
+  });
+
+  test("[D1] a paste whose end marker never comes: after 2 s of silence the text is kept and Ctrl+C works again", async () => {
+    let n = 0;
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~abc");
+      await Bun.sleep(100);
+      feed("\x03"); // inside the open paste: data, not a key
+      expect(n).toBe(0);
+      await Bun.sleep(2300);
+      feed("\x03");
+      expect(n).toBe(1);
+      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+    }, { onCtrlC: () => { n++; } });
+  }, 10_000);
+
+  test("[D1] a tail that arrives after the 2 s timeout is dropped, never typed or sent, and says so exactly once", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      const next = t.read().then((s) => s?.text);
+      let got: string | undefined | null = null;
+      void next.then((v) => { got = v; });
+      feed("\x1b[200~abc");
+      await Bun.sleep(2050);
+      feed("TAIL\r/exit\r");
+      feed("more");
+      await Bun.sleep(40);
+      expect(got).toBeNull(); // nothing of the tail was sent
+      await Bun.sleep(150);
+      feed("\r");
+      expect(await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")])).toBe("abc");
+      expect(visible(out()).match(/paste bị ngắt/g)?.length).toBe(1);
+    });
+  }, 10_000);
+});
+
+describe("L4 real-world edges (PR 9 round 1)", () => {
+  test("[D1] a slow paste with gaps under 2 s is still one paste, with no notice", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~a");
+      await Bun.sleep(1500);
+      feed("b\r");
+      await Bun.sleep(1500);
+      feed("c\x1b[201~");
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await readOr(t)).toBe("ab\nc");
+      expect(visible(out())).not.toMatch(/paste bị ngắt/);
+    });
+  }, 10_000);
+
+  test("[D1] each chunk of a slow paste pushes the 2 s deadline out: 2.5 s after the paste opened it is still open", async () => {
+    let n = 0;
+    await inProcessTerm(async (t, feed) => {
+      feed("\x1b[200~a");
+      await Bun.sleep(1500);
+      feed("b");
+      await Bun.sleep(1000); // 2.5 s after the paste opened, 1 s after its last byte: still a paste
+      feed("\x03"); // pasted data, not a key
+      expect(n).toBe(0);
+      feed("c\x1b[201~");
+      await Bun.sleep(30);
+      feed("\r");
+      const got = await readOr(t);
+      expect(typeof got === "string" && got.startsWith("ab")).toBe(true);
+    }, { onCtrlC: () => { n++; } });
+  }, 10_000);
+
+  test("[D1] the end marker arriving just after the timeout drops nothing and prints nothing", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~abc");
+      await Bun.sleep(2050);
+      feed("\x1b[201~");
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await readOr(t)).toBe("abc");
+      expect(visible(out())).not.toMatch(/paste bị ngắt/);
+    });
+  }, 10_000);
+
+  test("[C2] a busy event loop past the Enter's deadline: the Enter still sends, and the next key starts a new draft", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("x\r");
+      const t0 = performance.now();
+      while (performance.now() - t0 < 120) { /* the loop is busy (a big redraw): the 15 ms timer cannot run */ }
+      feed("a\r");
+      expect(await subOr(t)).toEqual({ text: "x", answer: false });
+      expect(await subOr(t)).toEqual({ text: "a", answer: false });
+    });
+  });
+
+  test("[G1] a cursor moved on a draft already laid out lands where a fresh layout puts it, at every position", () => {
+    for (const [text, cols] of [["abcd\nefghij klmnop\n\nqr 中文字 st 👍🏽 uv", 8], ["x".repeat(30), 6], ["ab\ncd\nef", 10]] as const) {
+      const cold = (cursor: number) => { renderBar({ ...initEditor(), text: text + "#", cursor: 0 }, { ...opts, cols }); return renderBar({ ...initEditor(), text, cursor }, { ...opts, cols }); };
+      // the editor only ever puts the cursor on a grapheme boundary
+      const bounds = [0, ...[...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].map((g) => g.index + g.segment.length)];
+      const want = new Map(bounds.map((c) => [c, cold(c).cursor]));
+      renderBar({ ...initEditor(), text, cursor: 0 }, { ...opts, cols }); // lay it out once; every move below reuses that
+      for (const c of bounds) {
+        expect({ text, c, at: renderBar({ ...initEditor(), text, cursor: c }, { ...opts, cols }).cursor }).toEqual({ text, c, at: want.get(c) });
+      }
+    }
+  });
+
+  test("[G1] on a 1 MB draft a cursor move costs no full layout: 50 moves each draw in well under the edit budget", () => {
+    for (const unit of ["中文字符测试 ", "chào 👨‍👩‍👧 bạn ", "lorem ipsum dolor sit amet, "]) {
+      const text = unit.repeat(Math.ceil(1048576 / unit.length));
+      renderBar({ ...initEditor(), text, cursor: 1000 }, opts); // the one full layout for this text
+      let worst = 0;
+      for (let i = 0; i < 50; i++) {
+        const cursor = 1000 + i * 7919 % 500000;
+        const at = cursor - (text.charCodeAt(cursor) >= 0xdc00 && text.charCodeAt(cursor) <= 0xdfff ? 1 : 0);
+        const t0 = performance.now();
+        renderBar({ ...initEditor(), text, cursor: at }, opts);
+        worst = Math.max(worst, performance.now() - t0);
+      }
+      expect({ unit, fast: worst < 20 }).toEqual({ unit, fast: true });
+    }
+  });
 });
