@@ -10,7 +10,7 @@ import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
 import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeBlock, routeInput } from "./ui.ts";
-import { createTerm, isTui, type Term } from "./term.ts";
+import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
 
@@ -195,12 +195,13 @@ async function main() {
 
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
+  let crashed = false; // a crash closed the bar: output goes back to the terminal, and no prompt is printed under it
   let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
   // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
   const flush = () => { if (held) { out(clean(held)); held = ""; } };
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x").
-  const print = (s: string) => { flush(); if (term) term.writeLine(s); else out(s); };
+  const print = (s: string) => { flush(); if (term && !crashed) term.writeLine(s); else out(s); };
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
@@ -220,6 +221,8 @@ async function main() {
         term?.ask(undefined);
         resolve(a);
       };
+      // A submission typed before this question was asked is tagged as text for the agent (Term.submit), so it is never read as
+      // the answer here, whatever order the loop's read and this call resume in (docs §7b).
       pending = done;
       signal.addEventListener("abort", onAbort, { once: true });
       if (signal.aborted) onAbort();
@@ -251,7 +254,7 @@ async function main() {
       }
       case "end":
         busy = false;
-        if (term) term.setBusy(false); else out("\n› ");
+        if (term) term.setBusy(false); else if (!crashed) out("\n› ");
         break;
     }
   }
@@ -269,12 +272,15 @@ async function main() {
       process.exit(exitCode);
     })());
   };
+  // A turn cut short names its reason on one line, wherever output goes: the scroll area, or the plain terminal after a crash.
+  const aborted = (why: string) => {
+    if (!busy || closing) return;
+    if (term && !crashed) print(`\n${why}: the running turn was aborted\n`);
+    else console.error(`\n${why}: the running turn was aborted`);
+  };
   // a run still going when stdin closes or a signal arrives is cut short: a failure, and it says why; idle, it is a normal end
   const stop = (why: string) => {
-    if (busy && !closing) {
-      if (term) print(`\n${why}: the running turn was aborted\n`);
-      else console.error(`\n${why}: the running turn was aborted`);
-    }
+    aborted(why);
     return shutdown(busy ? 1 : 0);
   };
   process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
@@ -283,8 +289,16 @@ async function main() {
   // would otherwise be printed over the bar, unreadable. Bun does not route a rejection to uncaughtException.
   const crash = (e: unknown) => {
     const msg = clean(e instanceof Error ? (e.stack ?? e.message) : String(e));
-    if (term) { term.close(); term = undefined; out = (s) => void process.stdout.write(s); }
+    // The terminal comes back first, or the stack is printed over the bar and unreadable. The bar is then gone as a writer too: a
+    // closed Term.write drops everything, so output goes straight to the terminal (print checks `crashed`) and the turn being
+    // aborted under the stack still has its error, tool and reason lines to print. `crashed` keeps the line mode's "› " out too:
+    // nothing is waiting for input, the process is exiting. The closed bar stays in `term`: read() keeps blocking on it, so no
+    // line mode can start on the stdin it just gave back.
+    term?.close();
+    out = (s) => void process.stdout.write(s);
+    crashed = true;
     console.error(msg);
+    aborted("crash"); // its own line, under the stack
     void shutdown(1);
   };
   process.on("uncaughtException", crash);
@@ -320,14 +334,16 @@ async function main() {
 
   // One read in flight; a race that loses must keep it, or the line it holds is dropped and the next read starts after it.
   let inFlight: Promise<IteratorResult<string>> | undefined;
-  const read = async (): Promise<IteratorResult<string>> => {
+  const read = async (): Promise<IteratorResult<Submission>> => {
     if (term) { // one bar submission is one block: the editor already handled the keys, so there is nothing to gather
       const v = await term.read();
       return v === undefined ? { done: true, value: undefined } : { done: false, value: v };
     }
     const p = (inFlight ??= reader().next());
     try {
-      return await p;
+      const r = await p;
+      // a line read while an approval question is pending is its answer (the bar tags its own submissions instead)
+      return r.done ? r : { done: false, value: { text: r.value, answer: pending !== undefined } };
     } finally {
       if (inFlight === p) inFlight = undefined;
     }
@@ -341,7 +357,7 @@ async function main() {
       const r = await Promise.race([read(), new Promise<typeof PAUSE>((res) => setImmediate(() => res(PAUSE)))]);
       if (r === PAUSE) return { block };
       if (r.done) return { block, eof: true };
-      block.push(r.value);
+      block.push(r.value.text);
     }
   };
 
@@ -349,8 +365,10 @@ async function main() {
   while (!eof) {
     const r = await read();
     if (r.done) break;
-    if (pending) { // the next line answers the approval; it is never a steer
-      const a = parseApproval(r.value);
+    if (crashed) break; // the terminal is already back: never start a line mode (or a new turn) after the crash
+    if (r.value.answer) { // typed while the question was showing: an answer, never a steer
+      if (!pending) continue; // the question went away before this was read (abort): it is not a command either
+      const a = parseApproval(r.value.text);
       const reask = () => (term ? term.ask(askText) : print(askText));
       // `a` where it is not offered is not an answer (it means "this once" for a write, never a silent denial): ask again
       if (a && a === "always" && !askAlways) reask();
@@ -359,9 +377,9 @@ async function main() {
       continue;
     }
     let block: string[];
-    if (term) block = r.value.split("\n"); // the bar submits its whole text: several lines are never a command
+    if (term) block = r.value.text.split("\n"); // the bar submits its whole text: several lines are never a command
     else {
-      const g = await gather(r.value);
+      const g = await gather(r.value.text);
       eof = Boolean(g.eof);
       block = g.block;
     }

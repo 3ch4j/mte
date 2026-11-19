@@ -2,6 +2,7 @@
 // See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
 // Everything the harness prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { clean } from "./ui.ts";
+import { cutAt } from "./tools/guard.ts";
 
 const ESC = "\x1b[";
 const SGR = /(\x1b\[[0-9;:?]*[@-~])/; // a colour/mode sequence (styleText): no columns, goes through untouched
@@ -14,8 +15,42 @@ const CLOSE = "\x1b[201~"; // ...and its end
 // A paste whose end never arrives is text after this much: a broken terminal must not lock the bar (and hold memory) forever.
 // Real pastes are unaffected, because only an UNTERMINATED one ever grows past it.
 const PASTE_MAX = 1 << 20;
+const heldWhole = (body: string) => body.length <= PASTE_MAX; // an unterminated paste waits whole, but not past the cap
 const pasteText = (body: string) => body.replace(/\r\n?/g, "\n"); // CRLF and CR become LF
+const pasted = (body: string): Key => ({ kind: "paste", text: pasteText(body) });
+const NL: Key = { kind: "text", text: "\n" }; // a line break in the box (an Enter that was part of a paste)
 const flat = (s: string) => s.replace(/[\t\n]/g, " "); // nothing in the bar may break its own layout
+// A run of plain single-column characters, laid out in one step, never grapheme by grapheme: ASCII and the Latin letters
+// (precomposed Vietnamese included; every one is one column and one UTF-16 unit, and clean() leaves it as is). A letter that any
+// grapheme extender follows — a combining or spacing mark (all four mark blocks included), Thai or Lao SARA AM, ZWJ, ZWNJ, a
+// variation selector, an emoji modifier — is left out, so its cluster goes the grapheme way. The soft hyphen (U+00AD, 0 columns)
+// is not in it, and neither are DEL and C1 (U+007F-009F): they are 0 columns, and a C1 byte is a whole control sequence on a
+// terminal that reads 8-bit controls. Written with escapes and never as literals: one stray space turns the range around it
+// into U+0020- and pulls both of those back in.
+const PLAIN = /[\x20-\x7e\xa0-\xac\xae-\u024f\u1e00-\u1eff]+(?![\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200d\u0e33\u0eb3])/uy;
+// A window in which clean() changes something: a control/format/blank char other than the few it keeps (tab, LF, ZWNJ, ZWJ,
+// VS16). Clean windows skip clean() per grapheme, which is what a big CJK or tab-heavy draft needs to stay in budget.
+const DIRTY = /(?![\t\n\u200c\u200d\ufe0f])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/u;
+// A window in which some character can join its neighbour: a mark, Thai or Lao SARA AM (the two SpacingMarks that are not
+// marks), a ZWJ, a flag half, an emoji (a ZWJ can join it), a Hangul jamo or a CR (with its LF, one line break). Without any of
+// them every code point is a cluster of its own, so the segmenter can be skipped — that is what keeps a 1 MB CJK or Latin draft
+// inside its budget. Prepends (they join the one after them) are the list below, tested with it.
+// Every code point past U+FFFF needs the braced form (\uXXXXX is a 4-digit escape plus a literal): written short, "\u110bd"
+// read as U+110B and a "d", and the class ended up matching Latin letters and the digits 2-9, which cost the fast path below
+// half its windows.
+const JOIN = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Extended_Pictographic}\u200d\u{1F1E6}-\u{1F1FF}\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff\r\u0e33\u0eb3]/u;
+// GCB Prepend: a character that joins the one after it. The list is the one the segmenter knows (Unicode 16 adds 113D1,
+// 16D63 and 16D67-16D6A); a full sweep over every code point against Intl.Segmenter found nothing else missing.
+const PREPEND = /[\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u{110bd}\u{110cd}\u{111c2}-\u{111c3}\u{1193f}\u{11941}\u{11a3a}\u{11a84}-\u{11a89}\u{113d1}\u{11d46}\u{11f02}\u{16d63}\u{16d67}-\u{16d6a}]/u;
+const RI = /^[\u{1F1E6}-\u{1F1FF}]$/u; // one half of a flag, which the next delta may complete
+const PICTO = /\p{Emoji_Presentation}/u; // an emoji shown as emoji, which a ZWJ in the next delta can still join (©/™/✔ are not)
+// A tail the next delta may still join: it ends in a ZWJ or a VS16, it is one half of a flag, or it is an emoji a leading ZWJ
+// could attach to. Anything else is final and is written as it comes.
+const joinable = (g: string) => /[\u200d\ufe0f]$/u.test(g) || RI.test(g) || PICTO.test(g);
+const ENTER_WAIT = 15; // an Enter with nothing behind it for this long is a send; more input inside that window is a line break
+const PASTE_QUIET = 100; // leftovers of a broken paste: this much silence ends it, so keys work again
+const KEY_WAIT = 50; // an escape sequence nobody ever completes is dropped after this long
+const PASTE_OVER = "paste quá 1 MiB: phần sau bị bỏ"; // said once, on the first byte of a broken paste that is dropped
 
 export type Key =
   | { kind: "text" | "paste"; text: string }
@@ -50,15 +85,14 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
   const c1 = text[i + 1];
   if (c1 === undefined) return { len: 0, rest: true };
   if (c1 === "\x1b") return { len: 1 }; // ESC ESC: the first is a lone Escape, the second starts a new sequence
+  // Alt+Enter: a line break in the box, never a send (owner's call in PR 8: a half-written prompt must not go out by accident).
+  if (c1 === "\r" || c1 === "\n") return { key: { kind: "text", text: "\n" }, len: 2 };
   if (c1 === "[") {
     if (text.startsWith(OPEN, i)) { // bracketed paste: one block, CRLF and CR become LF, control bytes are text
       const body = text.slice(i + OPEN.length);
       const end = body.indexOf(CLOSE);
-      if (end < 0) {
-        if (body.length <= PASTE_MAX) return { len: 0, rest: true }; // an unfinished paste waits whole...
-        return { key: { kind: "paste", text: pasteText(body) }, len: text.length }; // ...up to the cap: then it is text
-      }
-      return { key: { kind: "paste", text: pasteText(body.slice(0, end)) }, len: OPEN.length + end + CLOSE.length };
+      if (end < 0) return heldWhole(body) ? { len: 0, rest: true } : { key: pasted(body), len: text.length - i };
+      return { key: pasted(body.slice(0, end)), len: OPEN.length + end + CLOSE.length };
     }
     let j = i + 2; // the sequence ends at a final byte 0x40-0x7e; anything else is a parameter or intermediate
     while (j < text.length && !(text[j]! >= "@" && text[j]! <= "~")) j++;
@@ -74,6 +108,9 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
     const kind = CSI[c2];
     return { key: kind ? ({ kind } as Key) : undefined, len: 3 };
   }
+  // ESC then a control byte: a terminal batches keys into one chunk, so this is Esc pressed on its own and then that key.
+  // The byte must stay a key of its own (Ctrl+C right after Esc must never be lost); only the ESC is dropped.
+  if (c1 < " " || c1 === "\x7f") return { len: 1 };
   return { len: 2 }; // ESC x we do not know: dropped, never typed
 }
 
@@ -103,18 +140,77 @@ export function parseKeys(text: string): { events: Key[]; rest: string } {
 }
 
 // Cursor moves and deletes go by grapheme cluster: a combining accent, a ZWJ emoji family or a Vietnamese letter is one step.
-const bounds = (text: string) => graphemes(text).map((g) => ({ start: g.index, end: g.index + g.segment.length }));
+// One cluster, read from a window instead of segmenting the whole draft (on a 1 MB draft that cost 170 ms per key press).
+function cluster(text: string, i: number) {
+  for (let n = 32; ; n *= 2) {
+    const end = winEnd(text, i, n);
+    const w = text.slice(i, end);
+    const g = SEG.segment(w)[Symbol.iterator]().next().value?.segment ?? "";
+    if (g.length < w.length || end >= text.length) return g; // the window held the whole cluster
+  }
+}
+// The end of a window that starts at i and wants n code units: never inside a surrogate pair, or its second half is a cluster of
+// its own and the cluster before it is cut in two (flags pair shifted, a ZWJ family or an emoji with its skin tone measured as
+// two glyphs).
+const winEnd = (text: string, i: number, n: number) => {
+  const end = Math.min(text.length, i + n);
+  return end < text.length ? cutAt(text, end) : end;
+};
+// The code point before code unit i (a low surrogate is only half of one).
+function prevCp(s: string, i: number) {
+  const lo = s.charCodeAt(i - 1);
+  return lo >= 0xdc00 && lo <= 0xdfff ? s.codePointAt(i - 2)! : lo;
+}
+// Whether a cluster may start at code unit p: the character there cannot continue the cluster before it, and the character
+// before it cannot join it forward. A mark, Thai or Lao SARA AM, a ZWJ, a Hangul jamo, an emoji right after a ZWJ, a Prepend or
+// an odd-numbered regional indicator all continue it. A window that starts mid-cluster pairs flags and joins marks wrongly, so
+// `near` walks back to a proven boundary (printable ASCII and \n are the fast, always-safe ones).
+const EXTEND = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3]/u; // continues the cluster before it
+const JAMO = /[\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff]/u; // the L/V/T jamo blocks, the same ones JOIN names: a neighbour jamo joins them
+const EP = /\p{Extended_Pictographic}/u;
+function opens(s: string, p: number) {
+  if (p <= 0) return true;
+  const cp = s.codePointAt(p)!;
+  if (cp === 10) return s.charCodeAt(p - 1) !== 13; // LF after CR is the second half of one line break
+  const prev = prevCp(s, p);
+  if (PREPEND.test(String.fromCodePoint(prev))) return false; // a Prepend joins what follows it
+  if (cp >= 0x20 && cp <= 0x7e) return true;
+  if (cp >= 0xdc00 && cp <= 0xdfff) return false; // the middle of a surrogate pair
+  const c = String.fromCodePoint(cp);
+  if (EXTEND.test(c) || cp === 0x200d || JAMO.test(c)) return false;
+  if (RI.test(c)) { // GB12/13: RI pairs, so the run before it has to be even
+    let n = 0;
+    for (let q = p; q > 0; ) {
+      const before = prevCp(s, q);
+      if (before < 0x1f1e6 || before > 0x1f1ff) break;
+      n++;
+      q -= before > 0xffff ? 2 : 1;
+    }
+    return n % 2 === 0;
+  }
+  if (EP.test(c) && prev === 0x200d) return false; // ZWJ joined to this emoji
+  if (cp >= 0xac00 && cp <= 0xd7a3 && JAMO.test(String.fromCodePoint(prev))) return false; // syllable after a jamo (L)
+  return true;
+}
+// The clusters from 32 code units before the cursor up to `to`: only the window around the cursor is ever segmented.
+function* near(text: string, cursor: number, to: number) {
+  let from = Math.max(0, cursor - 32);
+  while (from > 0 && !opens(text, from)) from--;
+  for (let i = from; i < to; ) {
+    const end = i + cluster(text, i).length;
+    yield { start: i, end };
+    i = end;
+  }
+}
+// The cluster that ends (end) or starts (!end) at the cursor.
 const at = (text: string, cursor: number, end: boolean) => {
-  for (const b of bounds(text)) if ((end ? b.end : b.start) === cursor) return b;
+  for (const b of near(text, cursor, Math.min(text.length, cursor + 32))) if ((end ? b.end : b.start) === cursor) return b;
   return undefined;
 };
-// Inserting next to a grapheme can merge two of them (a base and its accent, a ZWJ pair): the cursor snaps forward to the end of
-// what it just made, because a cursor in the middle of a grapheme has no step left and no key would do anything. Only a window
-// around the cursor is segmented, so a huge draft costs nothing here.
+// Inserting or deleting can merge two graphemes (a base and its accent, the two halves of a flag): the cursor snaps forward to the
+// end of what it just made, because a cursor in the middle of a grapheme has no step left and no key would do anything.
 const snap = (text: string, cursor: number) => {
-  const from = Math.max(0, cursor - 32);
-  const off = cursor - from;
-  for (const b of bounds(text.slice(from, Math.min(text.length, cursor + 32)))) if (b.start < off && off < b.end) return from + b.end;
+  for (const b of near(text, cursor, cursor)) if (cursor < b.end) return b.end;
   return cursor;
 };
 
@@ -126,17 +222,21 @@ export function edit(s: Editor, k: Key): { state: Editor; submit?: string } {
       const text = s.text.slice(0, s.cursor) + k.text + s.text.slice(s.cursor);
       return { state: state(text, snap(text, s.cursor + k.text.length), s.history, keep) };
     }
-    case "enter": { // the caller decides what an empty line means; an empty line is never history
-      const history = s.text && s.text !== s.history.at(-1) ? [...s.history, s.text] : s.history;
+    case "enter": { // the caller decides what an empty line means; a blank line is never history
+      const history = /\S/.test(s.text) && s.text !== s.history.at(-1) ? [...s.history, s.text] : s.history;
       return { state: state("", 0, history), submit: s.text };
     }
     case "backspace": {
       const b = at(s.text, s.cursor, true);
-      return b ? { state: state(s.text.slice(0, b.start) + s.text.slice(s.cursor), b.start, s.history, keep) } : { state: s };
+      if (!b) return { state: s };
+      const text = s.text.slice(0, b.start) + s.text.slice(s.cursor);
+      return { state: state(text, snap(text, b.start), s.history, keep) };
     }
     case "delete": {
       const b = at(s.text, s.cursor, false);
-      return b ? { state: state(s.text.slice(0, s.cursor) + s.text.slice(b.end), s.cursor, s.history, keep) } : { state: s };
+      if (!b) return { state: s };
+      const text = s.text.slice(0, s.cursor) + s.text.slice(b.end);
+      return { state: state(text, snap(text, s.cursor), s.history, keep) };
     }
     case "left": {
       const b = at(s.text, s.cursor, true);
@@ -202,60 +302,122 @@ function statusLine(o: { cols: number; busy: boolean; frame: number; model: stri
   return width(head) >= cols ? clip(head, cols) : width(cwd) <= room ? head + cwd : room >= 2 ? head + "…" + tail(cwd, room - 1) : clip(head, cols);
 }
 
-// lines: top rule, the input rows (1..5, cursor always visible), bottom rule, status row. `rows` is the whole screen, and the
-// bar never takes the last scroll row: lines.length <= rows - 1.
-export function renderBar(s: Editor, o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string }) {
-  const cols = Math.max(4, o.cols);
-  const rows = Math.max(3, o.rows);
-  const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", cols);
-  const pad = " ".repeat(Math.min(2, cols - 1));
+// The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
+// single-column letters is laid out by arithmetic, because a 1 MB draft must not cost a grapheme at a time (that was 270 ms per
+// frame). Every row is built: the caller slices the window that shows the cursor.
+function layout(text: string, o: { cols: number; prefix: string; pad: string; cursor: number }) {
+  const { cols, prefix, pad, cursor } = o;
   const padW = width(pad);
-  const text: string[] = [prefix];
+  const rows: string[] = [];
   let row = 0;
   let used = width(prefix);
   let cur: { row: number; col: number } | undefined;
-  for (const g of SEG.segment(s.text)) {
-    if (g.segment === "\n") {
-      if (g.index === s.cursor) cur = { row, col: used }; // a cursor before a newline stays at the end of the line above
-      text.push(pad);
-      row++;
-      used = padW;
+  const open = () => { rows[row] = row === 0 ? prefix : pad; };
+  const put = (s: string) => { rows[row] = rows[row]! + s; };
+  const fresh = () => { row++; used = padW; open(); };
+  open();
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\n") {
+      if (i === cursor) cur = { row, col: used }; // a cursor before a newline stays at the end of the row above
+      i++;
+      fresh();
       continue;
     }
-    const piece = clean(g.segment).replace(/\t/g, " ");
-    const w = width(piece);
-    if (used + w > cols) {
-      if (used > padW) { text.push(pad); row++; used = padW; }
-      if (used + w > cols) continue; // wider than a whole row (a few columns wide): not shown, and never wider than cols
+    PLAIN.lastIndex = i;
+    const run = PLAIN.exec(text);
+    if (run) { // single-column characters: a row holds (cols - used) of them, so each row is one slice
+      let from = i;
+      let n = run[0].length;
+      while (n > 0) {
+        if (used >= cols) { fresh(); continue; }
+        const take = Math.min(n, cols - used);
+        if (cursor >= from && cursor < from + take) cur = { row, col: used + (cursor - from) };
+        put(text.slice(from, from + take));
+        used += take;
+        from += take;
+        n -= take;
+        if (n > 0) fresh();
+      }
+      i = from;
+      continue;
     }
-    if (g.index === s.cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
-    text[row] = text[row]! + piece;
-    used += w;
+    // anything else: segment a window of it once, and leave a cluster the window may have cut for the next round
+    const end = winEnd(text, i, 256);
+    const win = text.slice(i, end);
+    const dirty = DIRTY.test(win);
+    // A cluster, in one place: on every paragraph except the last the window may have cut it, so it waits for the next round.
+    const emit = (s: string, at: number) => {
+      if (s === "\n") { if (at === cursor) cur = { row, col: used }; fresh(); return; } // a newline is a row, whatever follows it
+      const piece = s === "\t" ? " " : dirty ? clean(s) : s;
+      const w = width(piece);
+      if (used + w > cols) {
+        if (used > padW) fresh();
+        if (used + w > cols) return; // wider than a whole row (a few columns of emoji): not shown, and never wider than cols
+      }
+      if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
+      put(piece);
+      used += w;
+    };
+    if (!JOIN.test(win) && !PREPEND.test(win)) { // every code point here is a cluster of its own: no segmenter (a 1 MB CJK draft's cost)
+      let from = 0;
+      let held = "";
+      for (const ch of win) {
+        if (held) { emit(held, i + from); from += held.length; }
+        held = ch;
+      }
+      if (held && end === text.length) { emit(held, i + from); from += held.length; }
+      i += from;
+      continue;
+    }
+    let parts = graphemes(win);
+    let whole = end === text.length ? parts.length : Math.max(0, parts.length - 1);
+    if (whole === 0) { parts = [{ index: 0, segment: cluster(text, i) } as Intl.SegmentData]; whole = 1; }
+    for (let p = 0; p < whole; p++) { const g = parts[p]!; emit(g.segment, i + g.index); }
+    i += parts[whole - 1]!.index + parts[whole - 1]!.segment.length;
   }
-  cur ??= { row, col: used };
-  const rules = rows - 1 >= 4;
-  const maxIn = Math.min(5, Math.max(1, rows - 1 - (rules ? 3 : 1)));
-  const first = Math.max(0, Math.min(cur.row, text.length - maxIn));
+  return { rows, total: row + 1, cur: cur ?? { row, col: used } };
+}
+
+// lines: top rule, the input rows (1..5, cursor always visible), bottom rule, status row. `rows` is the whole screen, and the
+// bar always leaves two rows of scroll region above it (a one-row DECSTBM is ignored by xterm, VTE and tmux).
+export function renderBar(s: Editor, o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string }) {
+  const cols = Math.max(4, o.cols);
+  const rows = Math.max(4, o.rows); // below four rows a bar and a scroll region cannot both fit: not supported
+  const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", cols);
+  const pad = " ".repeat(Math.min(2, cols - 1));
+  const h = rows - 2; // the bar's rows at most
+  const rules = h >= 4; // too low for both rules and an input row: drop the rules
+  const maxIn = Math.min(5, Math.max(1, h - (rules ? 3 : 1)));
+  // one pass: every row, where the cursor lands and how many rows the draft takes; then the window that shows the cursor
+  const g = layout(s.text, { cols, prefix, pad, cursor: s.cursor });
+  const first = Math.max(0, Math.min(g.cur.row, g.total - maxIn));
   const lines = rules ? ["─".repeat(cols)] : [];
-  for (let i = 0; i < maxIn && first + i < text.length; i++) lines.push(text[first + i]!);
+  lines.push(...g.rows.slice(first, first + maxIn));
   if (rules) lines.push("─".repeat(cols));
   lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd }));
-  return { lines, cursor: { row: (rules ? 1 : 0) + cur.row - first, col: Math.min(cur.col, cols - 1) } };
+  return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) } };
 }
+
+export type Submission = { text: string; answer: boolean }; // typed while an approval question showed (an answer) or not (text for the agent)
 
 export type Term = {
   write(s: string): void;
   writeLine(s: string): void; // command output: on a line of its own, even when a streamed answer ended mid-line
   send(text: string): void; // a line typed before the bar existed: taken in as if it had been submitted
-  read(): Promise<string | undefined>;
+  read(): Promise<Submission | undefined>; // the next submission, and whether it was typed as an answer to the question showing
   setBusy(busy: boolean): void;
   setModel(model: string): void;
   ask(q: string | undefined): void;
   close(): void;
 };
 
-// A TTY with a usable screen; NO_TUI=1 is the way out when a terminal draws the bar wrong.
-export const isTui = () => Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.env.NO_TUI !== "1";
+// A TTY with a usable screen; NO_TUI=1 is the way out when a terminal draws the bar wrong. A terminal that reports no size yet
+// (a PTY from `docker exec -t`, `script`, some CI) would get a 4x3 bar, and under four rows the bar and a scroll region cannot
+// both fit: it waits in line mode instead.
+export const isTui = () =>
+  Boolean(process.stdin.isTTY && process.stdout.isTTY && process.stdout.columns > 0 && process.stdout.rows >= 4) &&
+  process.env.NO_TUI !== "1";
 
 // The screen itself. Everything written here is one string per call: positioning, the bar and the cursor are moved with
 // absolute escape sequences, and output always starts at the bottom row of the scroll region (bar top - 1).
@@ -266,9 +428,15 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let model = o.model;
   let frame = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let escTimer: ReturnType<typeof setTimeout> | undefined; // a lone ESC is the Escape key once nothing follows it
-  let keys = ""; // an incomplete key sequence carried to the next chunk
-  let paste: { body: string; at: number } | undefined; // an open bracketed paste: its body, and how much of it was searched
+  let escTimer: ReturnType<typeof setTimeout> | undefined; // an unfinished escape sequence is dropped once nothing follows it
+  let enterTimer: ReturnType<typeof setTimeout> | undefined; // an Enter waits this long to see whether more input follows it
+  let enterAt = 0; // when that Enter arrived: its deadline never moves, not even when a chunk turns out to be nothing
+  let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
+  let mode: "keys" | "paste" | "discard" = "keys"; // the input scanner: keys, an open paste, or a broken paste's leftovers
+  let buf = ""; // keys: an unfinished escape sequence; paste: the body so far; discard: the tail searched for the end marker
+  let scan = 0; // paste/discard: how much of buf was already searched for the end marker (never scan it twice)
+  let said = false; // discard: the one-line notice has been printed
+  let crLFAt = 0; // when the last byte was a CR: an LF within ENTER_WAIT of it is that Enter's other half, not a key
   let held = ""; // the tail grapheme of the last delta, which the next one may still join (a ZWJ family, a flag)
   let stash: Editor | undefined; // the draft set aside while the bar answers an approval question
   let barTop = 0; // first row of the bar; 0 before the first draw and right after a resize
@@ -279,11 +447,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; lines: string[]; at: { row: number; col: number } } | undefined;
   let closed = false;
   let eof = false;
-  const queued: string[] = [];
-  const waiting: ((v: string | undefined) => void)[] = [];
+  const queued: Submission[] = [];
+  const waiting: ((v: Submission | undefined) => void)[] = [];
   const decoder = new TextDecoder();
   const raw = (s: string) => { if (s) process.stdout.write(s); };
-  const size = () => ({ cols: Math.max(4, process.stdout.columns ?? 80), rows: Math.max(3, process.stdout.rows ?? 24) });
+  const stop = (t: ReturnType<typeof setTimeout> | undefined) => { clearTimeout(t); return undefined; }; // usage: t = stop(t)
+  const size = () => ({ cols: Math.max(4, process.stdout.columns || 80), rows: Math.max(4, process.stdout.rows || 24) }); // || : a 0 is no size either
   const barPos = () => `${ESC}${barTop + cur.row};${cur.col + 1}H`;
 
   function draw() {
@@ -304,8 +473,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       // After a resize the old bar was already wiped, so nothing moves.
       if (!started) { s += `${ESC}${rows};1H` + "\n".repeat(lines.length); started = true; }
     } else if (top !== barTop) {
-      if (top < barTop) s += `${ESC}${barTop - 1};1H` + "\n".repeat(barTop - top); // taller bar: the last output line stays above it
-      col = 0; // the bar changed height: never resume an output line mid-column
+      // Taller bar: its new rows push the last output line up, and that line keeps its column (only a resize starts a new one).
+      if (top < barTop) s += `${ESC}${barTop - 1};1H` + "\n".repeat(barTop - top);
     }
     s += `${ESC}1;${top - 1}r`; // the scroll region
     // A shorter bar hands rows back to the scroll area: its content scrolls down to sit on the bar again, never leaving a gap.
@@ -326,15 +495,18 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd }) + barPos());
   }
 
+  // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
+  // so no CR reaches this loop. A CR here would move the real cursor to column 0 while col keeps counting: if a caller ever
+  // sends one, it must reset col (raw mode has no ONLCR and no CR handling below).
   const write = (s: string) => {
     if (closed || (!s && !held)) return;
     const h = held;
     held = "";
     s = h + s;
-    // A grapheme can be cut between two deltas (an emoji family, a base and its VS16): its tail waits for the rest, so col
-    // counts the joined grapheme once. It is shown as soon as the next write does not extend it (see write("")).
+    // A grapheme can be cut between two deltas (an emoji family, a flag, a base and its VS16): its tail waits for the rest, so
+    // col counts the joined grapheme once. It is shown as soon as the next write does not extend it (see write("")).
     const tail = graphemes(s.length > 32 ? s.slice(-32) : s).at(-1)?.segment ?? "";
-    if (tail !== h && /[\u200d\ufe0f]$/u.test(tail)) {
+    if (s.length > h.length && joinable(tail)) { // a held tail alone is a flush, not a hold (a second 👨 must still be held)
       held = tail;
       s = s.slice(0, s.length - tail.length);
     }
@@ -367,50 +539,182 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(bottom > 0 ? out + barPos() : out);
   };
 
-  function submit(text: string) {
+  // Term knows at submit time whether a question was showing: an answer is read as one wherever the main loop is, never as a
+  // steer, and a steer typed before the question came up never answers it.
+  function submit(text: string, answer: boolean) {
+    const s = { text, answer };
     const w = waiting.shift();
-    if (w) w(text); else queued.push(text);
+    if (w) w(s); else queued.push(s);
   }
+  // A submission already queued when stdin ended still runs: only an empty queue means there is nothing left to read.
+  const next = (): Promise<Submission | undefined> =>
+    queued.length ? Promise.resolve(queued.shift()) : eof ? Promise.resolve(undefined) : new Promise((res) => waiting.push(res));
 
-  function onData(chunk: Uint8Array) {
-    let text = keys + decoder.decode(chunk, { stream: true });
-    keys = "";
-    if (escTimer) { clearTimeout(escTimer); escTimer = undefined; }
-    const events: Key[] = [];
-    if (paste) { // an open paste is searched where it stopped last time, never from its start again
-      const body = paste.body + text;
-      const end = body.indexOf(CLOSE, Math.max(0, paste.at - (CLOSE.length - 1))); // its end marker can be split too
-      if (end < 0 && body.length <= PASTE_MAX) { paste = { body, at: body.length }; return; }
-      events.push({ kind: "paste", text: pasteText(end < 0 ? body : body.slice(0, end)) });
-      text = end < 0 ? "" : body.slice(end + CLOSE.length);
-      paste = undefined;
+  // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x"),
+  // and a grapheme held back from the last delta is still part of that line.
+  const writeLine = (s: string) => { if (col > 0 || held) write("\n"); write(s); };
+
+  // One key, applied to the editor. Ctrl+C and Ctrl+D are the caller's: they never change the bar.
+  const press = (k: Key) => {
+    if (k.kind === "ctrlC") { o.onCtrlC(); return; }
+    if (k.kind === "ctrlD") { // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
+      if (!ed.text && !busy) o.onExit();
+      return;
     }
-    const r = parseKeys(text);
-    events.push(...r.events);
-    keys = r.rest;
-    if (keys.startsWith(OPEN)) { // a long paste is held here: leaving it in `keys` would re-scan it on every chunk
-      paste = { body: keys.slice(OPEN.length), at: keys.length - OPEN.length };
-      keys = "";
-    } else if (keys === "\x1b") escTimer = setTimeout(() => { escTimer = undefined; keys = ""; }, 50); // a lone Esc waits briefly, never forever
-    let changed = false;
-    for (const k of events) {
-      if (k.kind === "ctrlC") { o.onCtrlC(); continue; }
-      if (k.kind === "ctrlD") { // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
-        if (!ed.text && !busy) o.onExit();
+    const was = ed;
+    const r = edit(ed, k);
+    // an answer to an approval question is not a command: ↑ must not offer it again
+    ed = askText !== undefined && r.submit !== undefined ? state("", 0, was.history) : r.state;
+    if (r.submit !== undefined) submit(r.submit, askText !== undefined);
+  };
+
+  // The pending Enter, applied now: stdin ended, or a question came up before its window ran out. It is the user's own send.
+  const flushEnter = () => {
+    if (!enterAt) return;
+    enterTimer = stop(enterTimer);
+    enterAt = 0;
+    press({ kind: "enter" });
+  };
+  const fireEnter = () => { flushEnter(); draw(); };
+  // An Enter with nothing behind it for ENTER_WAIT is a send; anything that arrives first turns it into a line break. Its
+  // deadline is fixed at the moment it arrived, so a chunk that turns out to be nothing never delays the send. While an
+  // escape is unfinished the decision waits: the next chunk may still complete a key behind the Enter (and if it completes
+  // to nothing, the Enter is still a send, at its original deadline).
+  const waitEnter = () => {
+    enterTimer = stop(enterTimer);
+    if (!enterAt || buf !== "") return;
+    const left = enterAt + ENTER_WAIT - Date.now();
+    if (left <= 0) fireEnter();
+    else enterTimer = setTimeout(fireEnter, left);
+  };
+  const armEnter = () => { enterAt = Date.now(); waitEnter(); };
+  // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
+  // scanner is still in discard, and every way out of discard clears the timer first.
+  const quietEnd = () => { quietTimer = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
+
+  // One scanner for the whole input stream, with an explicit mode: keys, an open paste, or a broken paste's leftovers. Chunk
+  // boundaries are the terminal's choice, so every rule (CRLF, an Enter pending across chunks, an escape cut in two) is state
+  // here, never a guess from one chunk. parseKeys stays pure; this only strips whole keys and pastes off the stream.
+  function onData(chunk: Uint8Array) {
+    let raw = decoder.decode(chunk, { stream: true });
+    if (!raw) return; // half a UTF-8 character: nothing has arrived yet, so timers keep their meaning
+    const events: Key[] = [];
+    // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
+    if (crLFAt) {
+      if (raw.startsWith("\n") && Date.now() - crLFAt <= ENTER_WAIT) raw = raw.slice(1);
+      crLFAt = 0;
+      if (!raw) return;
+    }
+    escTimer = stop(escTimer);
+    // Whether the stream really holds more input after this chunk: an open paste or a broken paste's leftovers. An unfinished
+    // escape is not that yet: it may complete to a key (input behind the Enter) or to nothing (not input at all).
+    const moreInput = () => mode !== "keys";
+    while (raw) {
+      if (mode === "discard") { // what follows a broken paste: dropped, never keys, so a `/exit` line inside it cannot run
+        buf += raw;
+        const end = buf.indexOf(CLOSE); // its end marker can be split across two chunks too
+        if (end !== 0 && !said) { said = true; writeLine(`${PASTE_OVER}\n`); } // the first dropped byte gets the notice
+        if (end < 0) {
+          buf = buf.slice(Math.max(0, buf.length - (CLOSE.length - 1)));
+          quietTimer = stop(quietTimer);
+          quietTimer = setTimeout(quietEnd, PASTE_QUIET); // quiet: keys again
+          raw = "";
+          break;
+        }
+        quietTimer = stop(quietTimer); // its real end marker came: the quiet rule must not fire into the next paste
+        mode = "keys";
+        raw = buf.slice(end + CLOSE.length);
+        buf = "";
         continue;
       }
-      const was = ed;
-      const r = edit(ed, k);
-      // an answer to an approval question is not a command: ↑ must not offer it again
-      ed = askText !== undefined && r.submit !== undefined ? state("", 0, was.history) : r.state;
-      changed = true;
-      if (r.submit !== undefined) submit(r.submit);
+      if (mode === "paste") { // an open paste is followed here, not re-scanned from its start, so a long one stays cheap
+        buf += raw;
+        const from = Math.max(0, scan - (CLOSE.length - 1)); // where it stopped last time, less a marker cut in two
+        const end = buf.indexOf(CLOSE, from);
+        if (end < 0) {
+          scan = buf.length;
+          if (buf.length > PASTE_MAX) { // over the cap: the bytes so far are text, the rest belongs to the broken paste
+            events.push(pasted(buf));
+            mode = "discard";
+            buf = "";
+            scan = 0;
+            said = false;
+            quietTimer = stop(quietTimer);
+            quietTimer = setTimeout(quietEnd, PASTE_QUIET);
+          }
+          raw = "";
+          break;
+        }
+        events.push(pasted(buf.slice(0, end)));
+        raw = buf.slice(end + CLOSE.length);
+        mode = "keys";
+        buf = "";
+        scan = 0;
+        continue;
+      }
+      // keys: a bracketed paste that opens here owns everything after the marker (CRLF inside it only becomes LF at the end)
+      const text = buf + raw;
+      buf = "";
+      raw = "";
+      // The first OPEN after the last CLOSE can have no CLOSE after it: a paste the terminal cut short (a body or an earlier
+      // complete paste may contain markers of its own, so searching from the last CLOSE is what keeps two pastes apart).
+      const lastClose = text.lastIndexOf(CLOSE);
+      const op = text.indexOf(OPEN, lastClose < 0 ? 0 : lastClose + CLOSE.length);
+      if (op >= 0) {
+        const body = text.slice(op + OPEN.length);
+        // keys typed before the marker still land, in order; an unfinished escape right before it is dropped, never pasted
+        events.push(...parseKeys(text.slice(0, op).replace(/\r\n/g, "\n")).events);
+        if (body.length > PASTE_MAX) {
+          events.push(pasted(body));
+          mode = "discard";
+          said = false;
+          quietTimer = stop(quietTimer);
+          quietTimer = setTimeout(quietEnd, PASTE_QUIET);
+        } else {
+          mode = "paste";
+          buf = body;
+          scan = body.length;
+        }
+        break;
+      }
+      const keysText = text.replace(/\r\n/g, "\n"); // CRLF is one line break (CR alone is an Enter too)
+      const r = parseKeys(keysText);
+      events.push(...r.events);
+      // A CR at the very end of the keys stream may get its LF in the next chunk (a terminal can map Enter to CRLF, Alt+Enter's
+      // CR included): within the window that LF is its other half, not a key. After it, a lone LF is an Enter of its own.
+      crLFAt = text.endsWith("\r") ? Date.now() : 0;
+      if (r.rest) { // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
+        buf = r.rest;
+        escTimer = setTimeout(() => { escTimer = undefined; buf = ""; waitEnter(); }, KEY_WAIT);
+      }
+      break;
     }
-    if (changed) draw();
+    // An Enter pending from the previous chunk is a line break when this one brought anything behind it, and it stays first in
+    // line. A chunk that yielded nothing (an unknown ESC x is dropped) is not input: the Enter keeps waiting out its deadline.
+    if (enterAt && (events.length || mode !== "keys")) {
+      events.unshift(NL);
+      enterTimer = stop(enterTimer);
+      enterAt = 0;
+    }
+    events.forEach((k, n) => {
+      // Enter is a line break when another key or an open paste follows it in this chunk, and a send only when it is the last
+      // thing the stream has held for 15 ms (an unfinished escape waits for its own resolution first). Either way the bar is
+      // asked for a whole block, and the line break comes before whatever followed it.
+      if (k.kind === "enter") {
+        if (n < events.length - 1 || moreInput()) press(NL);
+        else armEnter();
+        return;
+      }
+      press(k);
+    });
+    if (enterAt) waitEnter(); // nothing came behind it: still a send, on the deadline it arrived with
+    if (events.length) draw();
   }
 
   const onEnd = () => {
     eof = true;
+    // An Enter typed just before stdin ended is a send: the draft it was written on is submitted, not lost.
+    flushEnter();
     for (const w of waiting.splice(0)) w(undefined);
   };
   const onResize = () => {
@@ -426,11 +730,14 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // Every way out (a normal exit, Ctrl+C, Ctrl+D, EOF, SIGTERM, a crash) lands here: the terminal goes back as it was.
   const restore = () => {
     if (closed) return;
+    if (held) write(""); // a grapheme still waiting for its pair is the last piece of the line it was streamed on
     closed = true;
     if (timer) clearInterval(timer);
     timer = undefined;
-    if (escTimer) clearTimeout(escTimer);
-    escTimer = undefined;
+    escTimer = stop(escTimer);
+    enterTimer = stop(enterTimer);
+    enterAt = 0;
+    quietTimer = stop(quietTimer);
     process.stdin.off("data", onData);
     process.stdin.off("end", onEnd);
     process.stdout.off("resize", onResize);
@@ -460,13 +767,16 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
 
   return {
     write,
-    writeLine: (s: string) => { if (col > 0) write("\n"); write(s); }, // command output starts on a fresh line
-    send: submit,
-    read: () => (eof ? Promise.resolve(undefined) : queued.length ? Promise.resolve(queued.shift()) : new Promise((res) => waiting.push(res))),
+    writeLine,
+    send: (text: string) => submit(text, false),
+    // a submission already queued when stdin ended still runs: only an empty queue means there is nothing left to read
+    read: next,
     setBusy,
     setModel: (m: string) => { model = m; draw(); },
-    // A question takes over the input row, and the draft being typed is set aside (never answered as if it were `y`).
+    // A question takes over the input row, and the draft being typed is set aside (never answered as if it were `y`). A pending
+    // Enter is the user's own send: it is applied first, so a steer never turns into an empty "no" for the question.
     ask: (q: string | undefined) => {
+      if (q !== undefined) flushEnter(); // the user's own Enter, applied before the question: a steer, never an answer
       if (q !== undefined && askText === undefined) { stash = ed; ed = state("", 0, ed.history); }
       else if (q === undefined && stash) { ed = stash; stash = undefined; }
       askText = q;
