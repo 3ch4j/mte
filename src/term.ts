@@ -417,19 +417,19 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   return { rows, starts, total: row + 1, cur };
 }
 
-// The last layout, kept because a cursor move is far more common than a text or size change: an arrow key in a 1 MB draft used
-// to lay the whole text out again (up to 250 ms). The key is everything layout() reads besides the cursor.
-let cached: { text: string; cols: number; prefix: string; pad: string; g: Layout } | undefined;
+// The previous layout of one draft: renderBar is pure, so the memo goes in and comes back out, and the screen owns it; nothing is
+// kept at module scope, and a closed Term drops a 1 MB draft's rows.
+export type BarMemo = { text: string; cols: number; prefix: string; pad: string; g: Layout };
 
-// layout() for this draft, with the cursor found in the cached rows: its row from the row starts, its column by laying out just
-// that row's text before the cursor (one row's worth, never the whole draft).
-function place(text: string, o: { cols: number; prefix: string; pad: string; cursor: number }): Layout {
-  if (!cached || cached.text !== text || cached.cols !== o.cols || cached.prefix !== o.prefix || cached.pad !== o.pad) {
-    cached = { text, cols: o.cols, prefix: o.prefix, pad: o.pad, g: layout(text, o) };
-    return cached.g;
+// layout() for this draft, with the cursor found in a memo of the same text/cols/prefix/pad: its row from the row starts, its
+// column by laying out just that row's text before the cursor (one row's worth, never the whole draft).
+function place(text: string, o: { cols: number; prefix: string; pad: string; cursor: number }, memo: BarMemo | undefined): { g: Layout; memo: BarMemo } {
+  if (!memo || memo.text !== text || memo.cols !== o.cols || memo.prefix !== o.prefix || memo.pad !== o.pad) {
+    const g = layout(text, o);
+    return { g, memo: { text, cols: o.cols, prefix: o.prefix, pad: o.pad, g } };
   }
   // starts is non-decreasing (a wrap row can repeat an offset): upper bound for the last row at or before the cursor.
-  const g = cached.g;
+  const g = memo.g;
   let row = 0;
   for (let hi = g.starts.length; row + 1 < hi; ) {
     const mid = (row + hi) >> 1;
@@ -437,12 +437,16 @@ function place(text: string, o: { cols: number; prefix: string; pad: string; cur
   }
   const from = g.starts[row]!;
   const at = layout(text.slice(from, o.cursor), { cols: o.cols, prefix: row === 0 ? o.prefix : o.pad, pad: o.pad, cursor: o.cursor - from });
-  return { ...g, cur: { row: row + at.cur.row, col: at.cur.col } };
+  return { g: { ...g, cur: { row: row + at.cur.row, col: at.cur.col } }, memo };
 }
 
 // lines: top rule, the input rows (1..5, cursor always visible), bottom rule, status row. `rows` is the whole screen, and the
 // bar always leaves two rows of scroll region above it (a one-row DECSTBM is ignored by xterm, VTE and tmux).
-export function renderBar(s: Editor, o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string }) {
+export function renderBar(
+  s: Editor,
+  o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string },
+  memo?: BarMemo,
+) {
   const cols = Math.max(4, o.cols);
   const rows = Math.max(4, o.rows); // below four rows a bar and a scroll region cannot both fit: not supported
   const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", cols);
@@ -451,13 +455,14 @@ export function renderBar(s: Editor, o: { cols: number; rows: number; busy: bool
   const rules = h >= 4; // too low for both rules and an input row: drop the rules
   const maxIn = Math.min(5, Math.max(1, h - (rules ? 3 : 1)));
   // one pass: every row, where the cursor lands and how many rows the draft takes; then the window that shows the cursor
-  const g = place(s.text, { cols, prefix, pad, cursor: s.cursor });
+  const p = place(s.text, { cols, prefix, pad, cursor: s.cursor }, memo);
+  const g = p.g;
   const first = Math.max(0, Math.min(g.cur.row, g.total - maxIn));
   const lines = rules ? ["─".repeat(cols)] : [];
   lines.push(...g.rows.slice(first, first + maxIn));
   if (rules) lines.push("─".repeat(cols));
   lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd }));
-  return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) } };
+  return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
 }
 
 export type Submission = { text: string; answer: boolean }; // typed while an approval question showed (an answer) or not (text for the agent)
@@ -508,6 +513,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let col = 0; // output cursor column on the bar's row above (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw
   let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; lines: string[]; at: { row: number; col: number } } | undefined;
+  let barMemo: BarMemo | undefined; // the last layout, owned here: dropped when the screen closes so a 1 MB draft is not kept
   let closed = false;
   let eof = false;
   const queued: Submission[] = [];
@@ -524,8 +530,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // A spinner frame changes only the status row: the input rows are re-rendered only when the editor, the size or the
     // question changed (a 1 MB draft costs more than a spinner cycle).
     if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows)) {
-      const { lines, cursor } = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText });
-      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, lines, at: cursor };
+      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText }, barMemo);
+      barMemo = out.memo;
+      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, lines: out.lines, at: out.cursor };
     }
     const m = memo;
     const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd })];
@@ -828,6 +835,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     enterAt = 0;
     quietTimer = stop(quietTimer);
     pasteTimer = stop(pasteTimer);
+    barMemo = undefined;
     process.stdin.off("data", onData);
     process.stdin.off("end", onEnd);
     process.stdout.off("resize", onResize);
