@@ -56,13 +56,13 @@ export async function checkGit(cwd: string) {
     const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     if (code === 0 && stdout.trim() === "true") return { ok: true, message: "" };
-    if (code === 0) why = "đang đứng trong thư mục .git, không phải working tree";
-    else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ Thư mục này không phải git repo (git được dùng cho hoàn tác). Chạy `git init` để bật." };
-    else why = stderr.trim().split("\n")[0] || `git thoát với mã ${code}`;
+    if (code === 0) why = "inside the .git directory, not a working tree";
+    else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it." };
+    else why = stderr.trim().split("\n")[0] || `git exited with code ${code}`;
   } catch (e) {
     why = errText(e); // git is not installed
   }
-  return { ok: false, message: `⚠ Không kiểm tra được git: ${clean(why)}` };
+  return { ok: false, message: `⚠ Could not check git: ${clean(why)}` };
 }
 
 // The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
@@ -84,16 +84,16 @@ function ensureWritable(envFile: string) {
 }
 
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
-  out(`Cấu hình sẽ được ghi vào ${envFile}\n`);
+  out(`Config will be written to ${envFile}\n`);
   // An existing file keeps its other lines verbatim (blank lines, CRLF, a multi-line quoted value); only the wizard's own lines go.
   const old = await Bun.file(envFile).text().catch((e) => { if (e?.code === "ENOENT") return ""; throw e; });
   const before = parseEnv(old);
   const kept = old.match(/[^\n]*\n|[^\n]+$/g)?.filter((l) => !WIZARD_LINE.test(l)).join("") ?? "";
-  if (!sameOthers(before, parseEnv(kept))) throw new Error("file cũ có một giá trị nhiều dòng chứa tên biến của wizard; sửa tay hoặc xoá file rồi chạy lại --setup");
+  if (!sameOthers(before, parseEnv(kept))) throw new Error("the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again");
   // Each value is written in the first quote style (plain, ", ', `) that reads back as the same value.
   const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
   const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
-  const check = (ok: boolean, v: string) => (!ok ? "giá trị không hợp lệ, nhập lại" : fits(v) ? undefined : "giá trị này không thể lưu đúng trong file .env, hãy đổi giá trị và nhập lại");
+  const check = (ok: boolean, v: string) => (!ok ? "invalid value, try again" : fits(v) ? undefined : "this value cannot be saved correctly in a .env file, change it and try again");
   const field = async (q: string, validate: (v: string) => string | undefined) => {
     for (;;) {
       const v = await ask(q);
@@ -111,9 +111,9 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     }
   };
   for (;;) {
-    const url = await field("OPENAI_BASE_URL (vd http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
-    const key = await field("OPENAI_API_KEY (để trống nếu router local): ", (v) => check(true, v));
-    const model = await field("MODEL (tên model trên router): ", (v) => check(Boolean(v), v));
+    const url = await field("OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
+    const key = await field("OPENAI_API_KEY (leave empty for a local router): ", (v) => check(true, v));
+    const model = await field("MODEL (model name on the router): ", (v) => check(Boolean(v), v));
     const text = render(url, key, model);
     if (text) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
@@ -130,14 +130,14 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
       }
       return;
     }
-    out("  các giá trị này không ghi được cùng nhau vào file .env (ảnh hưởng qua dấu nháy của nhau), nhập lại từ đầu\n");
+    out("  these values cannot be written together to the .env file (their quotes interfere), start again\n");
   }
 }
 
 // `always` is offered only for a tool that may be remembered, and it names what it covers: on every later call of THIS tool
 // (by name), for the rest of the session. `write` is never offered it (a link can move the next write somewhere else).
 const askFor = (tool: Tool) =>
-  `└ cho phép? [y]es / [n]o ${tool.alwaysable === false ? "" : `[a]lways: mọi lần gọi ${tool.name} từ giờ, cả phiên `}`;
+  `└ allow? [y]es / [n]o ${tool.alwaysable === false ? "" : `[a]lways = every ${tool.name} call, for the rest of the session `}`;
 
 // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
 function parseFlags() {
@@ -159,8 +159,8 @@ async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: stri
     const st = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
     if (st && !st.isFile()) throw new Error("config path is not a file"); // not even --setup can write there
     // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
-    if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; dùng --setup để tạo");
-    if (st && flags.setup && parseApproval(await ask(`ghi đè ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
+    if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; use --setup to create it");
+    if (st && flags.setup && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
     if (flags.setup || !st) {
       ensureWritable(envFile);
       await setup(envFile, ask);
@@ -212,7 +212,7 @@ async function main() {
       askAlways = tool.alwaysable !== false;
       askText = askFor(tool);
       // the box goes to the scroll area; the question itself is shown (and answered) in the bar
-      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${term ? "" : askText}`);
+      print(`\n┌ ${call.function.name} wants to run: ${formatApproval(call, cwd)}\n${term ? "" : askText}`);
       term?.ask(askText);
       const onAbort = () => done("no");
       const done = (a: Approval) => {
@@ -327,7 +327,7 @@ async function main() {
   }
 
   // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
-  out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c dừng lượt\n`);
+  out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c stops the turn\n`);
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
   if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
   if (!term) out("\n› ");

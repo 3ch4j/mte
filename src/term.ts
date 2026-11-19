@@ -59,8 +59,8 @@ const ENTER_WAIT = 15; // an Enter with nothing behind it for this long is a sen
 const PASTE_QUIET = 100; // an over-cap paste's leftovers: this much silence ends the discard, so keys work again
 const PASTE_STALE = 2000; // an open paste with no byte for this long is broken: keep it as text, and what follows too
 const KEY_WAIT = 50; // an escape sequence nobody ever completes is dropped after this long
-const PASTE_OVER = "paste quá 1 MiB: phần sau bị bỏ"; // said once, on the first byte of an over-cap paste that is dropped
-const PASTE_LATE = "paste chưa đóng: Enter là xuống dòng · Esc để thoát"; // the status row while a stale paste's tail is still text
+const PASTE_OVER = "paste over 1 MiB: the rest was dropped"; // said once, on the first byte of an over-cap paste that is dropped
+const PASTE_LATE = "paste not closed: Enter adds a line · Esc to leave"; // the status row while a stale paste's tail is still text
 
 export type Key =
   | { kind: "text" | "paste"; text: string }
@@ -358,10 +358,10 @@ function tail(s: string, n: number) {
   return out;
 }
 
-// The status row: spinner (or "rảnh"), model, cwd. Its own function because the spinner only redraws this row.
+// The status row: spinner (or "idle"), model, cwd. Its own function because the spinner only redraws this row.
 function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; late?: boolean }) {
   const cols = Math.max(4, o.cols);
-  const state = o.late ? PASTE_LATE : o.busy ? `${FRAMES[((o.frame % 10) + 10) % 10]} đang chạy` : "rảnh";
+  const state = o.late ? PASTE_LATE : o.busy ? `${FRAMES[((o.frame % 10) + 10) % 10]} running` : "idle";
   const head = `${state} · ${flat(clean(o.model))} · `;
   const cwd = flat(clean(o.cwd));
   const room = cols - width(head);
