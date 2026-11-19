@@ -3,9 +3,9 @@
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
 // All providers here are scripted fakes; nothing talks to a real router.
 import { describe, expect, test } from "bun:test";
-import { createAgent, type AgentEvent } from "./agent.ts";
-import type { AssistantMessage, Message, Provider, ToolCall, ToolSchema } from "./provider.ts";
-import type { Tool } from "./tools/index.ts";
+import { createAgent, type AgentEvent } from "../src/agent.ts";
+import type { AssistantMessage, Message, Provider, ToolCall, ToolSchema } from "../src/provider.ts";
+import type { Tool } from "../src/tools/index.ts";
 
 // ---------- scripted fake provider ----------
 type Chunk = { type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null };

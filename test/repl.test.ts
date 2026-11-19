@@ -7,8 +7,8 @@ import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, syml
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
-import { checkGit, loadConfig } from "./index.ts";
-import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "./ui.ts";
+import { checkGit, loadConfig } from "../src/index.ts";
+import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "../src/ui.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
@@ -255,7 +255,7 @@ const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, 
 function repl(harness: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}, args?: (envFile: string) => string[]) {
   const envFile = join(cfgDir, ".env");
   if (harness) writeFileSync(envFile, envText(harness));
-  const entry = join(import.meta.dir, "index.ts");
+  const entry = join(import.meta.dir, "..", "src", "index.ts");
   // a minimal OS environment (so the user's real .env / OPENAI_* never leak in), plus the test's variables
   const os: Record<string, string> = {};
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
@@ -280,7 +280,7 @@ describe("L1 contract basics (packaging)", () => {
     const pkg = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
     expect(pkg.bin?.harness).toMatch(/^(\.\/)?src\/index\.ts$/);
     // round 1: the project .env must never load into the harness. (A project bunfig.toml preload is a known risk: no --config value works on all OSes, see architecture 'Rủi ro đã biết'.)
-    const first = (await Bun.file(join(import.meta.dir, "index.ts")).text()).split("\n")[0]!;
+    const first = (await Bun.file(join(import.meta.dir, "..", "src", "index.ts")).text()).split("\n")[0]!;
     expect(first).toMatch(/^#!\/usr\/bin\/env -S bun /);
     expect(first).toContain("--no-env-file");
     expect(pkg.scripts?.start).toContain("--no-env-file");
@@ -635,12 +635,12 @@ describe("L4 real-world edges", () => {
   // ---------- round 2 additions ----------
   test("the harness really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)", async () => {
     gitInit(dir);
-    const first = (await Bun.file(join(import.meta.dir, "index.ts")).text()).split("\n")[0]!.trim();
+    const first = (await Bun.file(join(import.meta.dir, "..", "src", "index.ts")).text()).split("\n")[0]!.trim();
     const flags = first.replace(/^#!\/usr\/bin\/env -S bun\s*/, "").split(/\s+/).filter(Boolean);
     const r = fakeRouter([{ text: "clean start" }]);
     try {
       writeFileSync(join(cfgDir, ".env"), envText(cfg(r.url)));
-      const proc = Bun.spawn([process.execPath, ...flags, join(import.meta.dir, "index.ts"), "--config", join(cfgDir, ".env")], { cwd: dir, env: { ...process.env, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const proc = Bun.spawn([process.execPath, ...flags, join(import.meta.dir, "..", "src", "index.ts"), "--config", join(cfgDir, ".env")], { cwd: dir, env: { ...process.env, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       procs.push(proc);
       let out = "";
       (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
@@ -1236,10 +1236,10 @@ describe("L3 errors (round 6)", () => {
     // plan contract (round 6, C): the key-safe env is the only path, so a new spawn site cannot forget it.
     // Every source file, so a new file cannot slip past; only whole-line comments are skipped, so a "//" inside a string
     // (a URL) cannot hide a real call on the same line (agreed with the implementer, round 6).
-    const files = [...new Bun.Glob("**/*.ts").scanSync(import.meta.dir)].filter((f) => !f.endsWith(".test.ts") && f.replaceAll("\\", "/") !== "tools/guard.ts");
+    const files = [...new Bun.Glob("**/*.ts").scanSync(join(import.meta.dir, "..", "src"))].filter((f) => !f.endsWith(".test.ts") && f.replaceAll("\\", "/") !== "tools/guard.ts");
     expect(files.length).toBeGreaterThan(5);
     for (const f of files) {
-      const src = await Bun.file(join(import.meta.dir, f)).text();
+      const src = await Bun.file(join(import.meta.dir, "..", "src", f)).text();
       expect({ f, direct: /Bun\.spawn(Sync)?\s*\(/.test(src.replace(/^\s*\/\/.*$/gm, "")) }).toEqual({ f, direct: false });
     }
   });
@@ -1391,7 +1391,7 @@ describe("L3 errors (round 6, batch 2)", () => {
   const failingRename = (to: string) => {
     const fault = join(cfgDir, "fault.ts");
     writeFileSync(fault, `import { mock } from "bun:test";\nimport * as real from "node:fs";\nmock.module("node:fs", () => ({ ...real, renameSync: () => { throw Object.assign(new Error("injected rename failure"), { code: "EIO" }); } }));\n`);
-    const entry = join(import.meta.dir, "index.ts");
+    const entry = join(import.meta.dir, "..", "src", "index.ts");
     const os: Record<string, string> = {};
     for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
     const proc = Bun.spawn([process.execPath, "--preload", fault, entry, "--config", to, "--setup"], { cwd: dir, env: { ...os, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });

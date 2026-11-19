@@ -11,9 +11,9 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
-import { clean } from "./ui.ts";
-import { isLow } from "./tools/guard.ts";
-import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "./term.ts";
+import { clean } from "../src/ui.ts";
+import { isLow } from "../src/tools/guard.ts";
+import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "../src/term.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
 type Editor = ReturnType<typeof initEditor>;
@@ -182,7 +182,7 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
   const screen = vt(Math.max(1, cols), Math.max(1, rows)); // a 0x0 PTY (R7) still needs a screen to draw into
   const dec = new TextDecoder();
   let raw = "";
-  const proc = Bun.spawn([process.execPath, "--no-env-file", ...(o.bunArgs ?? []), join(import.meta.dir, "index.ts"), "--config", envFile], {
+  const proc = Bun.spawn([process.execPath, "--no-env-file", ...(o.bunArgs ?? []), join(import.meta.dir, "..", "src", "index.ts"), "--config", envFile], {
     cwd: dir,
     env: { ...os, NO_COLOR: "1", ...o.env },
     terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { const s = dec.decode(d, { stream: true }); raw += s; screen.feed(s); } },
@@ -945,7 +945,7 @@ describe("L4 real-world edges (review fixes)", () => {
       // a "shell" that prints a screenful, then hands the same terminal to the harness
       writeFileSync(wrapper, [
         `for (let i = 1; i <= 30; i++) console.log("old-line-" + i);`,
-        `const p = Bun.spawn([process.execPath, "--no-env-file", ${JSON.stringify(join(import.meta.dir, "index.ts"))}, "--config", ${JSON.stringify(envFile)}], { stdio: ["inherit", "inherit", "inherit"] });`,
+        `const p = Bun.spawn([process.execPath, "--no-env-file", ${JSON.stringify(join(import.meta.dir, "..", "src", "index.ts"))}, "--config", ${JSON.stringify(envFile)}], { stdio: ["inherit", "inherit", "inherit"] });`,
         `process.exit(await p.exited);`,
       ].join("\n"));
       const cols = 80, rows = 20, screen = vt(cols, rows), dec = new TextDecoder();
