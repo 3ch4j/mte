@@ -119,11 +119,16 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
     return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
   }
   if (c1 === "O") {
-    const cp = text.codePointAt(i + 2);
-    if (cp === undefined) return { len: 0, rest: true };
-    if (!isFinal(cp)) return { len: 2 }; // not SS3's final byte: ESC O ends here and that byte is its own key
-    const kind = CSI[String.fromCodePoint(cp)];
-    return { key: kind ? ({ kind } as Key) : undefined, len: 3 };
+    // SS3 reads parameter bytes like CSI, then one final byte: Shift+F1 sends ESC O 2 P on Konsole and old VTE/xterm, and a
+    // modified arrow ESC O 1;5A. A parameterised SS3 is no key we know, so it is dropped whole and never leaves "2P" as text.
+    let j = i + 2;
+    while (j < text.length && isParam(text.charCodeAt(j))) j++;
+    if (j >= text.length) return { len: 0, rest: true }; // cut inside the sequence: wait for its final byte
+    const cp = text.codePointAt(j)!;
+    if (!isFinal(cp)) return { len: j - i }; // not a final byte: ESC O ends here and that byte is its own key
+    const params = text.slice(i + 2, j);
+    const kind = params === "" ? CSI[String.fromCodePoint(cp)] : undefined;
+    return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
   }
   // ESC then a control byte: a terminal batches keys into one chunk, so this is Esc pressed on its own and then that key.
   // The byte must stay a key of its own (Ctrl+C right after Esc must never be lost); only the ESC is dropped.
