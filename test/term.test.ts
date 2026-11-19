@@ -12,7 +12,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { clean } from "../src/ui.ts";
-import { isLow } from "../src/tools/guard.ts";
 import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "../src/term.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
@@ -1926,6 +1925,7 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
 // and the implementer's repros; no implementation read.
 // =====================================================================================================================
 const LONE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+const isLow = (n: number) => n >= 0xdc00 && n <= 0xdfff; // the second half of a surrogate pair
 // the keys a stream gives when the terminal cuts it into these chunks: each chunk is parsed after what the last one left over
 const chained = (parts: string[]) => {
   const events: Key[] = [];
