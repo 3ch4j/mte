@@ -689,8 +689,14 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
   // scanner is still in discard, and every way out of discard clears the timer first.
   const quietEnd = () => { quietTimer = undefined; notice = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
+  // A broken paste's body is text; up to 5 trailing bytes that could start ESC[201~ are not: they stay in buf for the marker.
+  const cutPaste = (s: string) => {
+    const n = markerTail(s);
+    buf = s.slice(s.length - n);
+    return pasted(s.slice(0, s.length - n));
+  };
   // An over-cap paste's bytes are dropped (never keys) until its end marker or a quiet gap, so a `/exit` line inside it cannot
-  // run.
+  // run. The marker tail cutPaste kept is already in buf; nothing of it is dropped or reported.
   const toDiscard = (line: string) => {
     pasteTimer = stop(pasteTimer);
     mode = "discard";
@@ -723,12 +729,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const staleEnd = () => {
     if (mode !== "paste") return; // defensive: only an open paste may go stale
     pasteTimer = stop(pasteTimer);
-    const n = markerTail(buf);
-    const tail = buf.slice(buf.length - n);
-    const body = buf.slice(0, buf.length - n);
     mode = "late";
-    buf = tail; // the body becomes text; a marker cut across the transition stays in buf
-    press(pasted(body));
+    press(cutPaste(buf)); // the body becomes text; a marker cut across the transition stays in buf
     armLate();
     draw();
   };
@@ -764,10 +766,10 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         buf += input;
         const end = buf.indexOf(CLOSE); // its end marker can be split across two chunks too
         if (end >= 0) {
-          if (end > 0 && notice !== undefined) { writeLine(`${notice}\n`); notice = undefined; } // only real bytes get the one line
+          if (end > 0 && notice !== undefined) writeLine(`${notice}\n`); // only real bytes get the one line
+          notice = undefined;
           quietTimer = stop(quietTimer); // its real end marker came: the quiet rule must not fire into the next paste
           mode = "keys";
-          notice = undefined;
           input = buf.slice(end + CLOSE.length);
           buf = "";
           continue;
@@ -787,11 +789,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         if (end < 0) {
           scan = buf.length;
           if (buf.length > PASTE_MAX) { // over the cap: the bytes so far are text, the rest belongs to the broken paste
-            const n = markerTail(buf);
-            const tail = buf.slice(buf.length - n);
-            events.push(pasted(buf.slice(0, buf.length - n)));
+            events.push(cutPaste(buf));
             toDiscard(PASTE_OVER);
-            buf = tail;
           } else armPaste(); // every chunk pushes the deadline out: a real slow paste is never cut
           input = "";
           break;
@@ -847,11 +846,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         // keys typed before the marker still land, in order; an unfinished escape right before it is dropped, never pasted
         events.push(...parseKeys(text.slice(0, op)).events);
         if (body.length > PASTE_MAX) {
-          const n = markerTail(body);
-          const tail = body.slice(body.length - n);
-          events.push(pasted(body.slice(0, body.length - n)));
+          events.push(cutPaste(body));
           toDiscard(PASTE_OVER);
-          buf = tail;
         } else {
           mode = "paste";
           buf = body;
