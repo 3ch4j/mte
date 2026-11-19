@@ -163,6 +163,7 @@ const gate = () => { let open!: () => void; const p = new Promise<void>((r) => (
 const procs: { kill(): void }[] = [];
 const routers: { stop(): void }[] = [];
 let dir: string, cfgDir: string;
+const extraDirs: string[] = [];
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "pr10-")));
   cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "pr10-cfg-")));
@@ -171,7 +172,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const p of procs.splice(0)) try { p.kill(); } catch {}
   for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  for (const d of [dir, cfgDir]) try { rmSync(d, { recursive: true, force: true }); } catch {}
+  for (const d of [dir, cfgDir, ...extraDirs.splice(0)]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 const router = (replies: Reply[]) => { const r = fakeRouter(replies); routers.push(r); return r; };
 const baseEnv = () => {
@@ -489,11 +490,10 @@ describe("L4 real-world edges", () => {
   test("not a git repo: the English warning", async () => {
     const r = router([]);
     const bare = realpathSync(mkdtempSync(join(tmpdir(), "pr10-nogit-")));
-    try {
-      const s = tty(r.url, { cwd: bare });
-      await ready(s);
-      await s.waitFor(() => s.text().replace(/\n/g, "").includes("⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it."), "the git warning");
-    } finally { rmSync(bare, { recursive: true, force: true }); }
+    extraDirs.push(bare); // removed in afterEach, AFTER the harness is killed (Windows keeps a running process's cwd busy)
+    const s = tty(r.url, { cwd: bare });
+    await ready(s);
+    await s.waitFor(() => s.text().replace(/\n/g, "").includes("⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it."), "the git warning");
   });
 
   test("--config to a missing file: English error", async () => {
