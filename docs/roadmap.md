@@ -10,7 +10,7 @@ Build theo thứ tự, mỗi bước chạy được và test tay được trư�
 - [x] `index.ts` + `ui.ts`: REPL tối thiểu, kiểm tra git khi khởi động, xác nhận `[y/n/a]`
 - [x] Test: provider giả theo kịch bản (loop, steering, follow-up, abort); server SSE giả (tool_calls chia mảnh)
 - [x] `term.ts`: thanh prompt ghim đáy (vùng cuộn, sửa dòng, lịch sử, paste, dòng trạng thái); chế độ dòng giữ nguyên khi không phải TTY (PR 7)
-- [ ] Định dạng dễ đọc: header gọn, `◆` cho câu trả lời của model, khối tool cùng lề (PR 8)
+- [x] Định dạng dễ đọc: header gọn, `◆` cho câu trả lời của model, khối tool cùng lề (PR 10)
 
 ## Bước 2: System prompt và memory dài hạn
 
