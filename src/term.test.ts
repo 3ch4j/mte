@@ -2140,7 +2140,7 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
       const want = new Map(bounds.map((c) => [c, cold(c).cursor]));
       renderBar({ ...initEditor(), text, cursor: 0 }, { ...opts, cols }); // lay it out once; every move below reuses that
       for (const c of bounds) {
-        expect({ text, c, at: renderBar({ ...initEditor(), text, cursor: c }, { ...opts, cols }).cursor }).toEqual({ text, c, at: want.get(c) });
+        expect({ text, c, at: renderBar({ ...initEditor(), text, cursor: c }, { ...opts, cols }).cursor }).toEqual({ text, c, at: want.get(c)! });
       }
     }
   });
