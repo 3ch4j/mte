@@ -89,3 +89,24 @@ const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
     expect(plain(bar({ cwd: "/home/ab/x" }).lines[3]!).startsWith("/home/ab/x")).toBe(true);
   });
 });
+
+describe("L2 §7c input rows", () => {
+  test("the empty wrap row after a full row is not shown when the cursor is elsewhere", () => {
+    // cols 4, draft `abcd`: row 0 `› ab`, row 1 `  cd` (full), plus a pending row 2. Cursor 2 is on row 1, not on the pending row.
+    const out = renderBar({ text: "abcd", cursor: 2, history: [] }, { cols: 4, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x" });
+    expect(plain(out.lines[1]!)).toBe("› ab");
+    expect(plain(out.lines[2]!)).toBe("  cd");
+    expect(out.lines.slice(1, -2).some((l) => plain(l).trim() === "")).toBe(false); // input rows only
+  });
+
+  test("the cursor at the end of a full row takes the pending row", () => {
+    const out = renderBar({ text: "abcd", cursor: 4, history: [] }, { cols: 4, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x" });
+    expect(out.cursor).toEqual({ row: 2, col: 2 });
+  });
+
+  test("cursor 4 (before the newline) and 5 (after it) never draw in the same cell, even when the row is full", () => {
+    const at = (cursor: number) => renderBar({ text: "abcd\nef", cursor, history: [] }, { cols: 4, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x" }).cursor;
+    expect(at(4)).toEqual({ row: 1, col: 3 });
+    expect(at(5)).toEqual({ row: 2, col: 2 });
+  });
+});
