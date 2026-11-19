@@ -729,7 +729,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // follow are pasted as text too (a late paste) until its end marker or a key a paste cannot contain. Nothing is dropped, so
   // there is no notice.
   const staleEnd = () => {
-    if (mode !== "paste") return; // defensive: only an open paste may go stale
+    if (mode !== "paste" || eof) return; // only an open paste may go stale, and not after stdin ended
     pasteTimer = stop(pasteTimer);
     mode = "late";
     press(cutPaste(buf)); // the body becomes text; a marker cut across the transition stays in buf
@@ -908,6 +908,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     eof = true;
     // An Enter typed just before stdin ended is a send: the draft it was written on is submitted, not lost.
     flushEnter();
+    pasteTimer = stop(pasteTimer);
+    quietTimer = stop(quietTimer);
     for (const w of waiting.splice(0)) w(undefined);
   };
   const onResize = () => {
