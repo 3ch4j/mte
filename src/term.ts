@@ -819,6 +819,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
           const e = escape(text, i);
           if (e.rest) { stop = { kind: "hold", at: i, hold: text.slice(i) }; break; }
           if (e.key && ENDS.has(e.key.kind)) { stop = { kind: "key", at: i, key: e.key, len: e.len }; break; }
+          if (e.key?.kind === "paste") { run += e.key.text; i += e.len; continue; } // a nested paste's body is text too
           if (e.key?.kind === "text") run += e.key.text; // Alt+Enter: a line break in the box, never a send
           i += e.len; // an escape that is not a key (an unknown one, SGR, ESC x): dropped, exactly as in keys mode
         }
