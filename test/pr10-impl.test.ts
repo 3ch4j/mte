@@ -104,9 +104,13 @@ describe("L2 §7c input rows", () => {
     expect(out.cursor).toEqual({ row: 2, col: 2 });
   });
 
-  test("cursor 4 (before the newline) and 5 (after it) never draw in the same cell, even when the row is full", () => {
-    const at = (cursor: number) => renderBar({ text: "abcd\nef", cursor, history: [] }, { cols: 4, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x" }).cursor;
-    expect(at(4)).toEqual({ row: 1, col: 3 });
-    expect(at(5)).toEqual({ row: 2, col: 2 });
+  test("a cursor before a newline on a full row gets its own wrap row; no two positions share a cell", () => {
+    const at4 = (cursor: number) => renderBar({ text: "abcd\nef", cursor, history: [] }, { cols: 4, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x" }).cursor;
+    expect(at4(4)).toEqual({ row: 1, col: 2 }); // the wrap row before the newline
+    expect(at4(5)).toEqual({ row: 2, col: 2 }); // the next line, one row below
+    const at6 = (cursor: number) => renderBar({ text: "abcd\nef", cursor, history: [] }, { cols: 6, rows: 20, busy: false, frame: 0, model: "m", cwd: "/x" }).cursor;
+    expect(at6(3)).toEqual({ row: 1, col: 5 }); // before 'd'
+    expect(at6(4)).toEqual({ row: 2, col: 2 }); // before the newline: its own row
+    expect(at6(5)).toEqual({ row: 3, col: 2 }); // after it: one row lower
   });
 });

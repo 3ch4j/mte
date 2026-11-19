@@ -424,8 +424,8 @@ function statusLine(o: { cols: number; busy: boolean; frame: number; model: stri
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
 // single-column letters is laid out by arithmetic, because a 1 MB draft must not cost a grapheme at a time (that was 270 ms per
 // frame). The pass records, per row, the draft spans it shows and where it starts; only the rows in the window are built (§7c),
-// so a 1 MB draft costs numbers, not 18k strings. `pending` is the empty wrap row a full row leaves: it exists so the cursor can
-// land after the last character, but it takes a visible row only when the cursor is on it.
+// so a 1 MB draft costs numbers, not 18k strings. `pending` is the trailing wrap row a full last row leaves: it exists so the
+// cursor can land after the last character, but it takes a visible row only when the cursor is on it.
 type Span = [number, number];
 type Layout = { spans: Span[][]; starts: number[]; total: number; cur: { row: number; col: number }; pending: boolean };
 function layout(text: string, o: { cols: number; prefix: string; pad: string; cursor: number }): Layout {
@@ -440,11 +440,19 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   const put = (from: number, n: number) => { spans[row]!.push([from, from + n]); };
   const fresh = (at: number) => { row++; used = padW; open(at); };
   // One newline rule for the outer loop and for a cluster that is a newline (#13). A cursor before it stays at the end of the
-  // row above; on a full row it sits in the last cell, and the first cell of the next row belongs to the cursor after the
-  // newline (§7c: two cursor positions never draw in the same cell).
+  // row above; after an exactly full row it gets a wrap row of its own and the next line starts below it (§7c: two cursor
+  // positions never draw in the same cell, so the cursor before the newline cannot share the last cell with the character
+  // before it). Unlike the trailing wrap row at the end of the text, this one is part of the text's rows: it is always shown,
+  // or every cursor position below it would move by one.
   const nl = (at: number) => {
-    if (at === cursor) cur = { row, col: Math.min(used, cols - 1) };
-    fresh(at + 1);
+    if (used >= cols) {
+      fresh(at);
+      if (at === cursor) cur = { row, col: padW };
+      fresh(at + 1);
+    } else {
+      if (at === cursor) cur = { row, col: used };
+      fresh(at + 1);
+    }
   };
   open(0);
   let i = 0;
@@ -509,9 +517,14 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     i = wholeEnd;
   }
   if (!cur) cur = { row, col: used };
+  // A full last row leaves a trailing wrap row: the next character takes it, and the cursor at the end lands there. It is not
+  // part of the visible text otherwise (there is no text below it, so hiding it moves no cursor), and renderBar leaves it out
+  // unless the cursor is on it.
   const pending = used >= cols;
-  if (pending) fresh(text.length);
-  if (cur.col >= cols) cur = { row: cur.row + 1, col: padW };
+  if (pending) {
+    fresh(text.length);
+    if (cursor >= text.length) cur = { row, col: padW };
+  }
   return { spans, starts, total: row + 1, cur, pending };
 }
 
@@ -535,9 +548,6 @@ function place(text: string, o: { cols: number; prefix: string; pad: string; cur
   }
   const from = g.starts[row]!;
   const at = layout(text.slice(from, o.cursor), { cols: o.cols, prefix: row === 0 ? o.prefix : o.pad, pad: o.pad, cursor: o.cursor - from });
-  // The slice ends at the cursor, so a cursor just before a newline on a full row looks like it is on a pending row; the
-  // newline itself says it stays in the last cell of the row above (§7c).
-  if (text[o.cursor] === "\n" && at.cur.row === 1) return { g: { ...g, cur: { row, col: o.cols - 1 } }, memo };
   return { g: { ...g, cur: { row: row + at.cur.row, col: at.cur.col } }, memo };
 }
 
