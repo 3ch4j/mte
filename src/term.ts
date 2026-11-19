@@ -250,6 +250,8 @@ function opens(s: string, p: number) {
 }
 // The clusters from 32 code units before the cursor up to `to`: only the window around the cursor is ever segmented.
 function* near(text: string, cursor: number, to: number) {
+  cursor = Math.min(cursor, text.length); // a cursor past the end is the end: opens() would read past the text
+  to = Math.min(to, text.length); // the window never runs past it either (snap passes the same cursor as `to`)
   let from = Math.max(0, cursor - 32);
   // Any proven boundary is as good as the nearest one: segmenting from it yields the same clusters from there on, so a long
   // cluster costs O(log n) opens() calls in growing strides instead of one per code unit.
