@@ -499,7 +499,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let enterAt = 0; // when that Enter arrived: its deadline never moves, not even when a chunk turns out to be nothing
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
-  let pasteAt = 0; // when its last byte arrived: a queued stale callback that a later chunk outran must not fire early
   let mode: "keys" | "paste" | "discard" = "keys"; // the input scanner: keys, an open paste, or a broken paste's leftovers
   let buf = ""; // keys: an unfinished escape sequence; paste: the body so far; discard: the tail searched for the end marker
   let scan = 0; // paste/discard: how much of buf was already searched for the end marker (never scan it twice)
@@ -674,11 +673,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     quietTimer = stop(quietTimer);
     quietTimer = setTimeout(quietEnd, PASTE_QUIET);
   };
-  const armPaste = () => { pasteTimer = stop(pasteTimer); pasteAt = Date.now(); pasteTimer = setTimeout(staleEnd, PASTE_STALE); };
+  const armPaste = () => { pasteTimer = stop(pasteTimer); pasteTimer = setTimeout(staleEnd, PASTE_STALE); };
   // A paste that stalls for PASTE_STALE is broken, not slow: the bytes that came are kept as typed text, and the bytes that
   // follow are the tail of a broken paste (dropped until its end marker or quiet, so they can never become keys).
   const staleEnd = () => {
-    if (mode !== "paste" || Date.now() - pasteAt < PASTE_STALE) return; // a chunk re-armed it after this callback was queued
+    if (mode !== "paste") return; // defensive: only an open paste may enter discard
     const body = buf;
     toDiscard(PASTE_STALE_OVER);
     press(pasted(body));
