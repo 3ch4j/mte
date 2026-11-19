@@ -36,12 +36,12 @@ const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
   renderBar(initEditor(), { cols: 80, rows: 24, busy: false, frame: 0, model: "deepseek-flash", cwd: "/home/a/proj", home: "/home/a", ...o });
 
  describe("L1 §7c bar", () => {
-  test("idle: dim ▁ / ▔ rules, cwd left and model flush right, no state word", () => {
+  test("idle: dim ─ / ─ rules, cwd left and model flush right, no state word", () => {
     const { lines } = bar();
     expect(lines.length).toBe(4);
     expect(lines[0]).toContain("\x1b[2m"); // dim
-    expect(plain(lines[0]!)).toBe("▁".repeat(80));
-    expect(plain(lines[2]!)).toBe("▔".repeat(80));
+    expect(plain(lines[0]!)).toBe("─".repeat(80));
+    expect(plain(lines[2]!)).toBe("─".repeat(80));
     const status = plain(lines[3]!);
     expect(status.startsWith("~/proj")).toBe(true);
     expect(status.endsWith("deepseek-flash")).toBe(true);
@@ -59,7 +59,7 @@ const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
 
   test("cols < 12 while busy: the rule keeps a spinner, no 'running' word", () => {
     const { lines } = bar({ cols: 10, busy: true, frame: 0 });
-    expect(plain(lines[0]!)).toBe("▁▁▁▁▁▁▁▁ ⠋");
+    expect(plain(lines[0]!)).toBe("──────── ⠋");
     expect(plain(lines[0]!)).not.toContain("running");
   });
 

@@ -377,12 +377,12 @@ const BLOCK_BG = "\x1b[48;5;236m"; // §7c: one constant; ESC[K paints the rest 
 const dim = (s: string) => `${DIM}${s}${RESET}`;
 const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
 
-// The top rule (§7c): all ▁ when idle; busy ends at the right edge with the spinner and " running", or just the
+// The top rule (§7c): all ─ when idle; busy ends at the right edge with the spinner and " running", or just the
 // spinner when cols < 12 (the rule still fills, and the state is visible without a chopped word).
 function topRule(cols: number, busy: boolean, frame: number) {
-  if (!busy) return dim("▁".repeat(cols));
+  if (!busy) return dim("─".repeat(cols));
   const word = cols < 12 ? ` ${frameOf(frame)}` : ` ${frameOf(frame)} running`;
-  return width(word) > cols ? dim("▁".repeat(cols)) : dim("▁".repeat(cols - width(word)) + word);
+  return width(word) > cols ? dim("─".repeat(cols)) : dim("─".repeat(cols - width(word)) + word);
 }
 
 // The status row (§7c): cwd left (home as ~, cut from the left when short of room), model flush right, both dim.
@@ -585,7 +585,7 @@ export function renderBar(
   const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
   const lines = rules ? [topRule(cols, o.busy, o.frame)] : [];
   for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
-  if (rules) lines.push(dim("▔".repeat(cols)));
+  if (rules) lines.push(dim("─".repeat(cols)));
   lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, rules }));
   return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
 }
