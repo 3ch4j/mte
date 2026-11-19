@@ -31,8 +31,8 @@ function run(keys: Key[], s: Editor = initEditor()) {
 const typeText = (text: string) => k("text", text);
 const opts = { cols: 60, rows: 20, busy: false, frame: 0, model: "fake-model", cwd: "C:\\proj" };
 const width = (s: string) => Bun.stringWidth(s);
-// §7c: top rule `▁` (busy: ends with " <spinner> running"), bottom rule `▔`
-const isRule = (s: string) => /^(▁+( [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running)?|▔+)$/.test(Bun.stripANSI(s).trim());
+// §7c: top rule `⎼` (busy: ends with " <spinner> running"), bottom rule `⎻`
+const isRule = (s: string) => /^(⎼+( [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running)?|⎻+)$/.test(Bun.stripANSI(s).trim());
 const plain = (s: string) => Bun.stripANSI(s);
 const SPINNER = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
 
@@ -234,13 +234,13 @@ describe("L1 contract basics", () => {
     expect(initEditor()).toEqual({ text: "", cursor: 0, history: [] });
   });
 
-  test("renderBar (idle): ▁ rule, '› ' input row, ▔ rule, status with cwd left and model right; cursor after the text", () => {
+  test("renderBar (idle): ⎼ rule, '› ' input row, ⎻ rule, status with cwd left and model right; cursor after the text", () => {
     const s = run([typeText("hi")]).s;
     const { lines, cursor } = renderBar(s, opts);
     expect(lines.length).toBe(4);
-    expect(plain(lines[0]!)).toBe("▁".repeat(60)); // idle: no word on the top rule
+    expect(plain(lines[0]!)).toBe("⎼".repeat(60)); // idle: no word on the top rule
     expect(plain(lines[1]!).startsWith("› hi")).toBe(true);
-    expect(plain(lines[2]!)).toBe("▔".repeat(60));
+    expect(plain(lines[2]!)).toBe("⎻".repeat(60));
     const status = plain(lines[3]!);
     expect(status.startsWith("C:\\proj")).toBe(true);
     expect(status.endsWith("fake-model")).toBe(true);
@@ -2239,7 +2239,7 @@ describe("L4 real-world edges (PR 9 round 2)", () => {
       feed("\x1b[200~ab"); // no key event, and the pending Enter is now past its deadline
       const after = visible(out().slice(cut));
       expect(await subOr(t)).toEqual({ text: "x", answer: false });
-      expect(after).toContain("› ▔"); // a fresh draw in this chunk, its input row empty before the bottom rule
+      expect(after).toContain("› ⎻"); // a fresh draw in this chunk, its input row empty before the bottom rule
       expect(after).toContain("C:\\p"); // the bar's status row (cwd at its left), not just an echo of the sent prompt
     });
   });

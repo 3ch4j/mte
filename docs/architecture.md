@@ -262,9 +262,9 @@ Spinner động và thanh cố định dưới đáy được tự viết bằng
 ```
 ◆ … output cuộn ở đây (banner, câu trả lời, khối tool, box duyệt) …
 
-▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ⠋ running
+⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼ ⠋ running
 › dừng lại, làm cách khác▌
-▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻
 C:\harness-try                    deepseek-flash
 ```
 
@@ -310,7 +310,7 @@ export function renderBar(s: Editor, o: { cols: number; rows: number; busy: bool
   : { lines: string[]; cursor: { row: number; col: number }; memo: BarMemo };   // row: chỉ số trong lines; col: cột hiển thị, đều từ 0; memo: truyền lại ở lần vẽ sau
 ```
 
-`lines` theo thứ tự từ trên xuống: `lines[0]` là viền trên, sau đó là các hàng nhập, rồi viền dưới, cuối cùng là dòng trạng thái. Viền trên là chuỗi `▁`, viền dưới là chuỗi `▔` (§7c). Hàng nhập đầu tiên mở đầu bằng `› ` (hoặc bằng `ask` khi đang chờ duyệt); các hàng nối tiếp thụt 2 cột. `lines` có thể chứa mã màu SGR; độ rộng được đo bằng `Bun.stringWidth`, hàm này bỏ qua mã màu. `rows` là chiều cao màn hình: `lines.length` không bao giờ vượt `rows - 2`, để vùng cuộn luôn còn ít nhất 2 hàng. Số hàng nhập bị giới hạn bởi chỗ còn lại, và luôn có ít nhất 1. Khi `rows < 6` thì bỏ cả hai viền: thanh chỉ còn các hàng nhập và dòng trạng thái; số hàng nhập tối đa theo thang ở §7c. Màn hình thấp hơn 4 hàng không được hỗ trợ.
+`lines` theo thứ tự từ trên xuống: `lines[0]` là viền trên, sau đó là các hàng nhập, rồi viền dưới, cuối cùng là dòng trạng thái. Viền trên là chuỗi `⎼`, viền dưới là chuỗi `⎻` (§7c). Hàng nhập đầu tiên mở đầu bằng `› ` (hoặc bằng `ask` khi đang chờ duyệt); các hàng nối tiếp thụt 2 cột. `lines` có thể chứa mã màu SGR; độ rộng được đo bằng `Bun.stringWidth`, hàm này bỏ qua mã màu. `rows` là chiều cao màn hình: `lines.length` không bao giờ vượt `rows - 2`, để vùng cuộn luôn còn ít nhất 2 hàng. Số hàng nhập bị giới hạn bởi chỗ còn lại, và luôn có ít nhất 1. Khi `rows < 6` thì bỏ cả hai viền: thanh chỉ còn các hàng nhập và dòng trạng thái; số hàng nhập tối đa theo thang ở §7c. Màn hình thấp hơn 4 hàng không được hỗ trợ.
 
 **Test.** Phần thuần có test đơn vị. E2E chạy trong PTY thật (`Bun.spawn({ terminal: { cols, rows, data } })`, có cả trên Windows qua ConPTY) với router giả: thanh nằm ở các hàng đáy; stream dài không đè lên thanh; chữ gõ trong lúc stream chỉ xuất hiện trong thanh và tới model dưới dạng steer; paste nhiều dòng là một prompt; duyệt `y`/`n` gõ trong thanh; đổi cỡ PTY thì thanh vẽ lại ở đáy mới; khi thoát, output cuối có `ESC[r` và mã thoát đúng; `NO_TUI=1` trong PTY thì chạy chế độ dòng.
 
@@ -334,9 +334,9 @@ hello guys !
   read src/term.ts                                       ← khối thứ hai, cách khối trước một hàng trống
   └ 997 lines
 
-▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁ ⠋ running
+⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼⎼ ⠋ running
 › also run the tests▌
-▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻⎻
 ~/agent-sdk                                                  deepseek-flash
 ```
 
@@ -350,8 +350,8 @@ Dòng đầu tiên harness in ra (cả TUI lẫn chế độ dòng) là đúng `
 
 Chữ ký mở rộng một trường tuỳ chọn: `renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home? }, memo?)`, kết quả như cũ. `lines` từ trên xuống: [viền trên], hàng nhập (≥ 1), [viền dưới], dòng trạng thái. `lines` có thể chứa SGR; mọi phép đo dưới đây là trên chữ đã bỏ SGR, độ rộng bằng `Bun.stringWidth`.
 
-- **Viền.** Viền trên là `▁` (U+2581), viền dưới là `▔` (U+2594), mỗi viền rộng đúng `cols` cột, vẽ mờ (dim). Không còn `─`.
-- **`running`.** Lúc `busy`, viền trên kết thúc bằng `" " + FRAMES[frame % 10] + " running"` sát mép phải (`▁` lấp phần còn lại, tổng vẫn đúng `cols`); spinner là `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. Khi `cols < 12` (chữ không vừa mà vẫn còn ít nhất 2 cột `▁`), chỉ còn `" " + spinner` sát mép phải, không có chữ `running`. Lúc rảnh viền trên chỉ có `▁`, không có chữ nào (`rảnh`/`idle` bị bỏ). Bật/tắt `busy` không đổi số hàng của thanh. Mỗi khung spinner chỉ ghi lại hàng chứa `running` (viền trên, hoặc dòng trạng thái khi không có viền).
+- **Viền.** Viền trên là `⎼` (U+23BC, nét mảnh ở khoảng ¾ chiều cao ô), viền dưới là `⎻` (U+23BB, khoảng ¼), nên hai viền mảnh và cách nhau khoảng 1,5 hàng (owner chốt 2026-11-20, thay cho `⎼`/`⎻`); mỗi viền rộng đúng `cols` cột, vẽ mờ (dim). Không còn `─`.
+- **`running`.** Lúc `busy`, viền trên kết thúc bằng `" " + FRAMES[frame % 10] + " running"` sát mép phải (`⎼` lấp phần còn lại, tổng vẫn đúng `cols`); spinner là `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. Khi `cols < 12` (chữ không vừa mà vẫn còn ít nhất 2 cột `⎼`), chỉ còn `" " + spinner` sát mép phải, không có chữ `running`. Lúc rảnh viền trên chỉ có `⎼`, không có chữ nào (`rảnh`/`idle` bị bỏ). Bật/tắt `busy` không đổi số hàng của thanh. Mỗi khung spinner chỉ ghi lại hàng chứa `running` (viền trên, hoặc dòng trạng thái khi không có viền).
 - **Thang kích thước** (theo `rows`, là chiều cao cả màn hình):
   - Có viền khi và chỉ khi `rows ≥ 6`.
   - Số hàng nhập tối đa `maxIn = clamp(⌊rows / 4⌋, 1, 5)` (24 hàng → 5, 10 → 2, 6–7 → 1, 4–5 → 1). Vùng cuộn luôn còn ít nhất `rows − (maxIn + 3)` ≥ 2 hàng.
