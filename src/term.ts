@@ -709,6 +709,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // escape's own outcome (a key behind the Enter, or nothing).
     const deferred = escOpen();
     let escKey = false; // an escape open at this chunk's start that completed to a key: that key is input behind the Enter
+    let crAtEnd = false; // the keys text ended with a CR: its LF half may arrive in the next chunk, after this chunk's draw
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
     if (crLFAt) {
       if (input.startsWith("\n") && performance.now() - crLFAt <= ENTER_WAIT) input = input.slice(1);
@@ -796,8 +797,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       const r = parseKeys(text);
       events.push(...r.events);
       // A CR at the very end of the keys stream may get its LF in the next chunk (a terminal can map Enter to CRLF, Alt+Enter's
-      // CR included): within the window that LF is its other half, not a key. After it, a lone LF is an Enter of its own.
-      crLFAt = text.endsWith("\r") ? performance.now() : 0;
+      // CR included): within the window that LF is its other half, not a key. After it, a lone LF is an Enter of its own. The
+      // window is stamped after the draw, like the Enter's: drawing is not time with no input.
+      crAtEnd = text.endsWith("\r");
       if (r.rest) { // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
         buf = r.rest;
         escTimer = setTimeout(() => { escTimer = undefined; buf = ""; waitEnter(); }, KEY_WAIT);
@@ -831,6 +833,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     });
     if (enterAt) waitEnter(); // nothing came behind it: still a send, on the deadline it arrived with
     if (events.length || flushed) draw();
+    if (crAtEnd) crLFAt = performance.now(); // the CRLF pairing window starts after the draw too
     if (armed) armEnter(); // the window starts after this chunk is fully handled, draw included
   }
 
