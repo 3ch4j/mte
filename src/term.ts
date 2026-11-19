@@ -428,9 +428,13 @@ function place(text: string, o: { cols: number; prefix: string; pad: string; cur
     cached = { text, cols: o.cols, prefix: o.prefix, pad: o.pad, g: layout(text, o) };
     return cached.g;
   }
+  // starts is non-decreasing (a wrap row can repeat an offset): upper bound for the last row at or before the cursor.
   const g = cached.g;
   let row = 0;
-  while (row + 1 < g.starts.length && g.starts[row + 1]! <= o.cursor) row++;
+  for (let hi = g.starts.length; row + 1 < hi; ) {
+    const mid = (row + hi) >> 1;
+    if (g.starts[mid]! <= o.cursor) row = mid; else hi = mid;
+  }
   const from = g.starts[row]!;
   const at = layout(text.slice(from, o.cursor), { cols: o.cols, prefix: row === 0 ? o.prefix : o.pad, pad: o.pad, cursor: o.cursor - from });
   return { ...g, cur: { row: row + at.cur.row, col: at.cur.col } };
