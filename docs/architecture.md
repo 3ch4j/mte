@@ -351,13 +351,14 @@ Dòng đầu tiên harness in ra (cả TUI lẫn chế độ dòng) là đúng `
 Chữ ký mở rộng một trường tuỳ chọn: `renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home? }, memo?)`, kết quả như cũ. `lines` từ trên xuống: [viền trên], hàng nhập (≥ 1), [viền dưới], dòng trạng thái. `lines` có thể chứa SGR; mọi phép đo dưới đây là trên chữ đã bỏ SGR, độ rộng bằng `Bun.stringWidth`.
 
 - **Viền.** Viền trên là `▁` (U+2581), viền dưới là `▔` (U+2594), mỗi viền rộng đúng `cols` cột, vẽ mờ (dim). Không còn `─`.
-- **`running`.** Lúc `busy`, viền trên kết thúc bằng `" " + FRAMES[frame % 10] + " running"` sát mép phải (`▁` lấp phần còn lại, tổng vẫn đúng `cols`); spinner là `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. Lúc rảnh viền trên chỉ có `▁`, không có chữ nào (`rảnh`/`idle` bị bỏ). Bật/tắt `busy` không đổi số hàng của thanh. Mỗi khung spinner chỉ ghi lại hàng chứa `running` (viền trên, hoặc dòng trạng thái khi không có viền).
+- **`running`.** Lúc `busy`, viền trên kết thúc bằng `" " + FRAMES[frame % 10] + " running"` sát mép phải (`▁` lấp phần còn lại, tổng vẫn đúng `cols`); spinner là `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. Khi `cols < 12` (chữ không vừa mà vẫn còn ít nhất 2 cột `▁`), chỉ còn `" " + spinner` sát mép phải, không có chữ `running`. Lúc rảnh viền trên chỉ có `▁`, không có chữ nào (`rảnh`/`idle` bị bỏ). Bật/tắt `busy` không đổi số hàng của thanh. Mỗi khung spinner chỉ ghi lại hàng chứa `running` (viền trên, hoặc dòng trạng thái khi không có viền).
 - **Thang kích thước** (theo `rows`, là chiều cao cả màn hình):
   - Có viền khi và chỉ khi `rows ≥ 6`.
   - Số hàng nhập tối đa `maxIn = clamp(⌊rows / 4⌋, 1, 5)` (24 hàng → 5, 10 → 2, 6–7 → 1, 4–5 → 1). Vùng cuộn luôn còn ít nhất `rows − (maxIn + 3)` ≥ 2 hàng.
   - Không có viền (`rows` 4–5): thanh là 1 hàng nhập + dòng trạng thái, và `running` chuyển về dòng trạng thái (xem dưới).
 - **Dòng trạng thái.** Trái là cwd, phải là model, cả hai mờ, độ rộng ≤ `cols`, không bao giờ xuống dòng. Khi có cả hai, model nằm sát mép phải (dòng rộng đúng `cols`) và cách cwd ít nhất 1 cột.
   - cwd hiển thị: nếu `home` có giá trị và cwd bằng `home` hoặc bắt đầu bằng `home` + dấu phân cách (`/` hoặc `\`) thì phần đó thành `~` (`/home/a` → `~`, `/home/a/x` → `~/x`, nhưng `/home/ab` giữ nguyên). Không đủ chỗ thì cắt từ bên trái bằng `…` (giữ đuôi, chỗ có tên thư mục).
+  - Model rộng hơn chỗ của nó thì bị cắt từ bên trái bằng `…` (giữ đuôi, như cwd); phần phải không bao giờ làm dòng vượt `cols`.
   - `cols < 40`: bỏ cwd, chỉ còn phần phải. `cols < 20`: bỏ luôn model.
   - Không có viền và `busy`: phần phải là `⠋ running · model` (hoặc chỉ `⠋ running` khi `cols < 20`).
   - Thông báo paste chưa đóng (`paste not closed: Enter adds a line · Esc to leave`) thay cho cwd ở bên trái.
