@@ -706,6 +706,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // An unfinished escape from the previous chunk defers a pending Enter's decision (§7b): not its deadline decides, but the
     // escape's own outcome (a key behind the Enter, or nothing).
     const deferred = escOpen();
+    let escKey = false; // an escape open at this chunk's start that completed to a key: that key is input behind the Enter
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
     if (crLFAt) {
       if (input.startsWith("\n") && Date.now() - crLFAt <= ENTER_WAIT) input = input.slice(1);
@@ -763,6 +764,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       }
       // keys: a bracketed paste that opens here owns everything after the marker (CRLF inside it only becomes LF at the end)
       const text = buf + input;
+      if (deferred) escKey = Boolean(escape(text, 0).key); // completing to no key is not input, so the deadline decides
       buf = "";
       input = "";
       // The first OPEN after the last CLOSE can have no CLOSE after it: a paste the terminal cut short (a body or an earlier
@@ -802,11 +804,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     }
     // An Enter pending from the previous chunk is a line break when this one brought anything behind it, and it stays first in
     // line. A chunk that yielded nothing (an unknown ESC x is dropped) is not input: the Enter keeps waiting out its deadline.
-    // The deadline is fixed: input that arrives after it is a send already, even when a busy loop made the timer run late. An
-    // escape that was already open is the one exception: its resolution is what the decision was waiting for.
+    // The deadline is fixed: input that arrives after it is a send already, even when a busy loop made the timer run late.
+    // An escape that was already open is the one exception: a key behind it is real input (a line break); completing to no
+    // key is not input, so the decision falls back to the Enter's own deadline.
     let flushed = false;
     if (enterAt && (events.length || mode !== "keys")) {
-      if (deferred || Date.now() - enterAt < ENTER_WAIT) {
+      if (escKey || Date.now() - enterAt < ENTER_WAIT) {
         events.unshift(NL);
         enterTimer = stop(enterTimer);
         enterAt = 0;
