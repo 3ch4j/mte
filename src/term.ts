@@ -374,15 +374,22 @@ function tail(s: string, n: number) {
 const DIM = "\x1b[2m";
 const RESET = "\x1b[0m";
 const BLOCK_BG = "\x1b[48;5;236m"; // §7c: one constant; ESC[K paints the rest of the row with it
-const dim = (s: string) => `${DIM}${s}${RESET}`;
+// A dim bar row that keeps a full-width row's last cell printable and leaves no SGR after it: ConPTY (conhost) resolves the
+// pending wrap at the last cell with the next printable char, and an SGR there cancels the wrap, so the next row's first char
+// overwrites that cell (the Windows off-by-one). First and last grapheme default, the middle dim, reset before the last.
+const dimRow = (s: string) => {
+  const g = graphemes(s);
+  if (g.length < 3) return s;
+  return g[0]!.segment + DIM + g.slice(1, -1).map((x) => x.segment).join("") + RESET + g.at(-1)!.segment;
+};
 const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
 
 // The top rule (§7c): all ─ when idle; busy ends at the right edge with the spinner and " running", or just the
 // spinner when cols < 12 (the rule still fills, and the state is visible without a chopped word).
 function topRule(cols: number, busy: boolean, frame: number) {
-  if (!busy) return dim("─".repeat(cols));
+  if (!busy) return dimRow("─".repeat(cols));
   const word = cols < 12 ? ` ${frameOf(frame)}` : ` ${frameOf(frame)} running`;
-  return width(word) > cols ? dim("─".repeat(cols)) : dim("─".repeat(cols - width(word)) + word);
+  return width(word) > cols ? dimRow("─".repeat(cols)) : dimRow("─".repeat(cols - width(word)) + word);
 }
 
 // The status row (§7c): cwd left (home as ~, cut from the left when short of room), model flush right, both dim.
@@ -419,7 +426,7 @@ function statusLine(o: { cols: number; busy: boolean; frame: number; model: stri
   if (right && width(right) > cols) right = "…" + tail(right, Math.max(0, cols - 1));
   if (left && !right && width(left) > cols) left = clip(left, Math.max(0, cols - 1)) + "…"; // only the notice can be alone here
   if (!left && !right) return "";
-  return dim(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
+  return dimRow(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
 }
 
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
@@ -587,7 +594,7 @@ export function renderBar(
   const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
   const lines = rules ? [topRule(cols, o.busy, o.frame)] : [];
   for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
-  if (rules) lines.push(dim("─".repeat(cols)));
+  if (rules) lines.push(dimRow("─".repeat(cols)));
   lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, rules }));
   return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
 }

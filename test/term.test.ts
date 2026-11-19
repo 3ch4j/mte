@@ -171,7 +171,6 @@ beforeEach(() => {
 });
 afterEach(() => { for (const d of [dir, cfgDir]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
 
-let diagBar = false; // TEMPORARY Windows CI diagnostic: one dump when a rule row holds the input's first char
 const BS = process.platform === "win32" ? "\b" : "\x7f"; // ConPTY drops a raw 0x7f written to its input; 0x08 reaches the app
 const ENTER = "\r";
 function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string, string>; bunArgs?: string[] } = {}) {
@@ -201,15 +200,7 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
     waitFor,
     resize: (c: number, r: number) => { term.resize(c, r); screen.resize(c, r); },
     // the bar's four rows at the bottom of an idle screen with one input row
-    bar: () => {
-      const L = screen.lines(), n = L.length;
-      const b = { rule1: L[n - 4]!, input: L[n - 3]!, rule2: L[n - 2]!, status: L[n - 1]! };
-      if (process.platform === "win32" && !diagBar && b.rule1.includes("A")) {
-        diagBar = true;
-        console.error("DIAGBAR", JSON.stringify({ bar: b, tail: L.slice(-6), raw: raw.slice(-4000) }));
-      }
-      return b;
-    },
+    bar: () => { const L = screen.lines(), n = L.length; return { rule1: L[n - 4]!, input: L[n - 3]!, rule2: L[n - 2]!, status: L[n - 1]! }; },
     exit: () => Promise.race([proc.exited, Bun.sleep(6_000).then(() => "hung" as const)]),
   };
 }
