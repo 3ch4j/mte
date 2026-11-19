@@ -95,6 +95,21 @@ const TILDE: Record<string, Key["kind"]> = { "1": "home", "3": "delete", "4": "e
 const isParam = (n: number) => n >= 0x20 && n <= 0x3f; // CSI parameter and intermediate bytes
 const isFinal = (n: number) => n >= 0x40 && n <= 0x7e; // the one byte that ends a CSI/SS3 sequence
 
+// CSI and SS3 are one read: parameter bytes 0x30-0x3f and intermediate bytes 0x20-0x2f, then one final byte 0x40-0x7e. The
+// first byte that is none of those -- a C0 control, DEL, a non-ASCII code unit -- ends the sequence unrecognised at that byte,
+// and that byte is parsed again as a key of its own. One rule for CSI, SS3 and ESC x: a sequence never swallows the key behind
+// it. `tilde` adds CSI's "~" key table (SS3 keys are only ever a bare letter); nothing else differs between the two.
+function sequence(text: string, i: number, tilde: boolean): { key?: Key; len: number; rest?: true } {
+  let j = i + 2;
+  while (j < text.length && isParam(text.charCodeAt(j))) j++; // parameters and intermediates
+  if (j >= text.length) return { len: 0, rest: true }; // cut inside the sequence: wait for its final byte
+  const cp = text.codePointAt(j)!;
+  if (!isFinal(cp)) return { len: j - i }; // not a final byte: the sequence ends here, unrecognised
+  const params = text.slice(i + 2, j);
+  const kind = params === "" ? CSI[String.fromCodePoint(cp)] : tilde && cp === 0x7e ? TILDE[params] : undefined; // arrows with modifiers are not ours
+  return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
+}
+
 function escape(text: string, i: number): { key?: Key; len: number; rest?: true } {
   const c1 = text[i + 1];
   if (c1 === undefined) return { len: 0, rest: true };
@@ -117,30 +132,11 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
       if (!isFinal(text.charCodeAt(i + 3))) return { len: 3 }; // no final byte: ESC [ [ ends here, that byte is its own key
       return { len: 4 }; // an unknown key: dropped whole
     }
-    // CSI: parameter bytes 0x30-0x3f and intermediate bytes 0x20-0x2f, then one final byte 0x40-0x7e. The first byte that is
-    // none of those -- a C0 control, DEL, a non-ASCII code unit -- ends the sequence unrecognised at that byte, and that byte
-    // is parsed again as a key of its own. One rule for CSI, SS3 and ESC x: a sequence never swallows the key behind it.
-    let j = i + 2;
-    while (j < text.length && isParam(text.charCodeAt(j))) j++; // parameters and intermediates
-    if (j >= text.length) return { len: 0, rest: true };
-    const f = text[j]!;
-    if (!isFinal(f.charCodeAt(0))) return { len: j - i }; // not a final byte: the sequence ends here, unrecognised
-    const params = text.slice(i + 2, j);
-    const kind = f === "~" ? TILDE[params] : params === "" ? CSI[f] : undefined; // arrows with modifiers are not ours
-    return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
+    return sequence(text, i, true);
   }
-  if (c1 === "O") {
-    // SS3 reads parameter bytes like CSI, then one final byte: Shift+F1 sends ESC O 2 P on Konsole and old VTE/xterm, and a
-    // modified arrow ESC O 1;5A. A parameterised SS3 is no key we know, so it is dropped whole and never leaves "2P" as text.
-    let j = i + 2;
-    while (j < text.length && isParam(text.charCodeAt(j))) j++;
-    if (j >= text.length) return { len: 0, rest: true }; // cut inside the sequence: wait for its final byte
-    const cp = text.codePointAt(j)!;
-    if (!isFinal(cp)) return { len: j - i }; // not a final byte: ESC O ends here and that byte is its own key
-    const params = text.slice(i + 2, j);
-    const kind = params === "" ? CSI[String.fromCodePoint(cp)] : undefined;
-    return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
-  }
+  // SS3 reads parameter bytes like CSI, then one final byte: Shift+F1 sends ESC O 2 P on Konsole and old VTE/xterm, and a
+  // modified arrow ESC O 1;5A. A parameterised SS3 is no key we know, so it is dropped whole and never leaves "2P" as text.
+  if (c1 === "O") return sequence(text, i, false);
   // ESC then a control byte: a terminal batches keys into one chunk, so this is Esc pressed on its own and then that key.
   // The byte must stay a key of its own (Ctrl+C right after Esc must never be lost); only the ESC is dropped.
   if (c1 < " " || c1 === "\x7f") return { len: 1 };
