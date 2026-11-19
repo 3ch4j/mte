@@ -12,6 +12,12 @@ const graphemes = (s: string) => [...SEG.segment(s)];
 const width = (s: string) => Bun.stringWidth(s);
 const OPEN = "\x1b[200~"; // bracketed paste: its start...
 const CLOSE = "\x1b[201~"; // ...and its end
+// The longest suffix of s that is a proper prefix of the end marker: a marker cut across chunks, never body bytes and never
+// dropped bytes. The stale/cap transitions keep it for discard, and discard only reports bytes this leaves out.
+const markerTail = (s: string) => {
+  for (let n = Math.min(CLOSE.length - 1, s.length); n > 0; n--) if (s.endsWith(CLOSE.slice(0, n))) return n;
+  return 0;
+};
 // A paste whose end never arrives is text after this much: a broken terminal must not lock the bar (and hold memory) forever.
 // Real pastes are unaffected, because only an UNTERMINATED one ever grows past it.
 const PASTE_MAX = 1 << 20;
@@ -678,8 +684,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // follow are the tail of a broken paste (dropped until its end marker or quiet, so they can never become keys).
   const staleEnd = () => {
     if (mode !== "paste") return; // defensive: only an open paste may enter discard
-    const body = buf;
+    const n = markerTail(buf);
+    const tail = buf.slice(buf.length - n);
+    const body = buf.slice(0, buf.length - n);
     toDiscard(PASTE_STALE_OVER);
+    buf = tail; // a marker cut across the stale transition completes in discard, never inside the body
     press(pasted(body));
     draw();
   };
@@ -708,20 +717,22 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       if (mode === "discard") { // what follows a broken paste: dropped, never keys, so a `/exit` line inside it cannot run
         buf += input;
         const end = buf.indexOf(CLOSE); // its end marker can be split across two chunks too
-        if (end !== 0 && notice !== undefined) { writeLine(`${notice}\n`); notice = undefined; } // the first dropped byte gets its one line
-        if (end < 0) {
-          buf = buf.slice(Math.max(0, buf.length - (CLOSE.length - 1)));
-          quietTimer = stop(quietTimer);
-          quietTimer = setTimeout(quietEnd, PASTE_QUIET); // quiet: keys again
-          input = "";
-          break;
+        if (end >= 0) {
+          if (end > 0 && notice !== undefined) { writeLine(`${notice}\n`); notice = undefined; } // only real bytes get the one line
+          quietTimer = stop(quietTimer); // its real end marker came: the quiet rule must not fire into the next paste
+          mode = "keys";
+          notice = undefined;
+          input = buf.slice(end + CLOSE.length);
+          buf = "";
+          continue;
         }
-        quietTimer = stop(quietTimer); // its real end marker came: the quiet rule must not fire into the next paste
-        mode = "keys";
-        notice = undefined;
-        input = buf.slice(end + CLOSE.length);
-        buf = "";
-        continue;
+        const keep = markerTail(buf); // bytes that could still become the end marker are not dropped yet
+        if (buf.length > keep && notice !== undefined) { writeLine(`${notice}\n`); notice = undefined; }
+        buf = buf.slice(buf.length - keep);
+        quietTimer = stop(quietTimer);
+        quietTimer = setTimeout(quietEnd, PASTE_QUIET); // quiet: keys again
+        input = "";
+        break;
       }
       if (mode === "paste") { // an open paste is followed here, not re-scanned from its start, so a long one stays cheap
         buf += input;
@@ -730,8 +741,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         if (end < 0) {
           scan = buf.length;
           if (buf.length > PASTE_MAX) { // over the cap: the bytes so far are text, the rest belongs to the broken paste
-            events.push(pasted(buf));
+            const n = markerTail(buf);
+            const tail = buf.slice(buf.length - n);
+            events.push(pasted(buf.slice(0, buf.length - n)));
             toDiscard(PASTE_OVER);
+            buf = tail;
           } else armPaste(); // every chunk pushes the deadline out: a real slow paste is never cut
           input = "";
           break;
@@ -757,8 +771,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         // keys typed before the marker still land, in order; an unfinished escape right before it is dropped, never pasted
         events.push(...parseKeys(text.slice(0, op)).events);
         if (body.length > PASTE_MAX) {
-          events.push(pasted(body));
+          const n = markerTail(body);
+          const tail = body.slice(body.length - n);
+          events.push(pasted(body.slice(0, body.length - n)));
           toDiscard(PASTE_OVER);
+          buf = tail;
         } else {
           mode = "paste";
           buf = body;
