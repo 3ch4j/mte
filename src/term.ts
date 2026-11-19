@@ -626,6 +626,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let enterAt = 0; // when the Enter's chunk was fully handled (after its draw): the deadline never moves after that, not even when a later chunk turns out to be nothing
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined; // a burst of resize events: one redraw after the noise stops
   let mode: "keys" | "paste" | "late" | "discard" = "keys"; // the input scanner: keys, an open paste, a late paste's text, or an over-cap paste's leftovers
   let buf = ""; // keys: an unfinished escape; paste: the body so far; late: an unfinished escape or a CR; discard: the tail searched for the marker
   let scan = 0; // paste: how much of buf was already searched for the end marker (never scan it twice)
@@ -634,7 +635,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let held = ""; // the tail grapheme of the last delta, which the next one may still join (a ZWJ family, a flag)
   let stash: Editor | undefined; // the draft set aside while the bar answers an approval question
   let barTop = 0; // first row of the bar; 0 before the first draw and right after a resize
-  let barRows = 0; // how many rows the bar took last time: the exit wipe needs them
+  let barRows = 0; // how many rows the bar took last time: the exit wipe and a resize wipe need them
+  let lastCols = 0; // the size the bar on screen was drawn at
+  let lastRows = 0;
   let started = false; // the screen was scrolled once to make room for the bar
   let col = 0; // output cursor column on the bar's row above (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw
@@ -651,7 +654,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const barPos = () => `${ESC}${barTop + cur.row};${cur.col + 1}H`;
 
   function draw() {
-    if (closed) return;
+    // A resize burst owns the screen until its one redraw: a half-drawn bar at a size that is already gone is worse than a
+    // bar that is 50 ms late, and the debounced draw renders the latest editor/question/busy state.
+    if (closed || resizeTimer) return;
     const { cols, rows } = size();
     // A spinner frame changes only the row that holds `running`: the input rows are re-rendered only when the editor, the size
     // or the question changed (a 1 MB draft costs more than a spinner cycle). The layout memo inside is still reused.
@@ -679,6 +684,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     cur = m.at;
     barTop = top;
     barRows = lines.length;
+    lastCols = cols;
+    lastRows = rows;
     raw(s + barPos());
   }
 
@@ -686,7 +693,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // rules): the input rows are the same, and rewriting the whole bar ten times a second flickers on a big draft and
   // repaints every row over SSH. Everything else goes through draw().
   function drawStatus() {
-    if (closed || !barTop) return;
+    if (closed || !barTop || resizeTimer) return;
     const { cols, rows } = size();
     const onRule = rows >= 6;
     const row = onRule ? barTop : barTop + barRows - 1;
@@ -1015,15 +1022,26 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     quietTimer = stop(quietTimer);
     for (const w of waiting.splice(0)) w(undefined);
   };
+  // A burst of resize events (an IDE panel dragged) redraws once, after the noise stops (§7c: 50 ms). The old bar may have
+  // reflowed into k rows per row when the window got narrower, so the wipe starts at the topmost row it can now occupy; ED
+  // then clears to the bottom, and the bar is drawn once on the new size.
   const onResize = () => {
-    let wipe = "";
-    if (barTop > 0) { // a taller window would leave the old bar in the middle of the screen: wipe it from its top down
-      for (let r = barTop; r <= size().rows; r++) wipe += `${ESC}${r};1H${ESC}2K`;
-      raw(wipe);
-    }
-    barTop = 0;
-    col = 0;
-    draw();
+    if (closed) return;
+    resizeTimer = stop(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = undefined;
+      const { cols, rows } = size();
+      const oldTop = barTop; // where the bar was before the drag: on a taller window it does not move to the new bottom
+      const k = cols < lastCols ? Math.ceil(lastCols / cols) : 1;
+      const formula = Math.min(rows, Math.max(1, rows - Math.min(rows, barRows * k) + 1));
+      // Clear the union of the reflow zone and the old bar's rows (only when they are still on screen): a grow leaves the
+      // old bar where it was, above the new bottom, and the formula alone would miss it.
+      const top = oldTop > 0 && oldTop <= rows ? Math.min(oldTop, formula) : formula;
+      raw(`${ESC}1;${rows}r${ESC}${top};1H${ESC}J`); // full-screen region first: ED is not left to old margins
+      barTop = 0;
+      col = 0;
+      draw();
+    }, 50);
   };
   // Every way out (a normal exit, Ctrl+C, Ctrl+D, EOF, SIGTERM, a crash) lands here: the terminal goes back as it was.
   const restore = () => {
@@ -1037,6 +1055,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     enterAt = 0;
     quietTimer = stop(quietTimer);
     pasteTimer = stop(pasteTimer);
+    resizeTimer = stop(resizeTimer);
     memo = undefined;
     process.stdin.off("data", onData);
     process.stdin.off("end", onEnd);
