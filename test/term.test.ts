@@ -994,9 +994,9 @@ describe("L4 real-world edges (review fixes)", () => {
 
   test.skipIf(process.platform === "win32")("[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules, the harness's breaks are not visible
     const cols = 40;
-    // 36 x + a 2-person ZWJ family (2 columns) + "y" = 39 columns: one row. Counted per delta it would be 36 + 2 + 2 = 40, and
-    // the harness would break the line before "y".
-    const r = fakeRouter([{ texts: ["x".repeat(36) + "👨‍", "👩", "y"] }]);
+    // "◆ " (2, §7c) + 34 x + a 2-person ZWJ family (2 columns) + "y" = 39 columns: one row. Counted per delta it would be
+    // 2 + 34 + 2 + 2 = 40, and the harness would break the line before "y".
+    const r = fakeRouter([{ texts: ["x".repeat(34) + "👨‍", "👩", "y"] }]);
     try {
       const s = tty(r.url, { cols });
       await ready(s);
@@ -1335,7 +1335,7 @@ describe("L4 real-world edges (review round 2)", () => {
 
   test.skipIf(process.platform === "win32")("[R3] a cut just BEFORE a ZWJ is still one grapheme for the line width (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules
     const cols = 40;
-    const r = fakeRouter([{ texts: ["x".repeat(36) + "👨", "‍👩", "y"] }]);
+    const r = fakeRouter([{ texts: ["x".repeat(34) + "👨", "‍👩", "y"] }]); // "◆ " opens the answer (§7c): 2 + 34 + 2 + 1 = 39
     try {
       const s = tty(r.url, { cols });
       await ready(s);

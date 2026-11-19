@@ -383,7 +383,7 @@ Mỗi đoạn text của model (đầu lượt, hoặc đoạn đầu tiên sau 
 
 Mọi dòng của một tool (đầu khối, chi tiết duyệt, kết quả) nằm trong một khối:
 
-- Mỗi hàng của khối là `"  " + chữ`, vẽ trên nền `ESC[48;5;236m`, rồi `ESC[K` (xoá tới cuối hàng bằng màu nền đó, nên nền phủ tới mép phải mà không có dấu cách đệm), rồi `ESC[0m`. Chữ màu mặc định, không cyan/dim/red. Chữ dài được bọc ở `cols − 2` lúc ghi, mỗi hàng bọc cũng có nền và thụt 2.
+- Mỗi hàng của khối: đặt nền `ESC[48;5;236m`, `ESC[K` (xoá cả hàng bằng màu nền đó, nên nền phủ tới mép phải mà không có dấu cách đệm), rồi mới ghi `"  " + chữ`, rồi `ESC[0m` trước khi xuống dòng. Xoá TRƯỚC chữ, vì một hàng rộng đúng `cols` để con trỏ ở ô chờ xuống dòng và `ESC[K` sau chữ sẽ xoá mất ký tự cuối (pi tìm ra ở bước 6). Chữ màu mặc định, không cyan/dim/red. Chữ dài được bọc ở `cols − 2` lúc ghi, mỗi hàng bọc cũng có nền và thụt 2.
 - **Đầu khối** (`formatToolHead(call, cwd)` trong ui.ts, một dòng, cắt ở 160 cột như `formatToolStart` cũ): `shell` → `$ <lệnh>`; `read` → `read <path>`; `write` → `write <đích thật>`; `search` → `search <pattern>`; tool khác → `<tên> <đối số>`. Gộp khoảng trắng, `clean()`.
 - **Kết quả**: như `formatToolEnd` cũ (3 dòng đầu, `… (+N hidden lines)`, dòng cuối; `✗` cho lỗi thay cho `└`), các hàng trong cùng khối với đầu khối, không có hàng trống ở giữa.
 - **Khoảng cách**: một hàng trống (không nền) trước mỗi khối và sau mỗi khối; ba tool liên tiếp là ba khối tách nhau.
