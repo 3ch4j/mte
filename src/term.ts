@@ -801,12 +801,13 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // line. A chunk that yielded nothing (an unknown ESC x is dropped) is not input: the Enter keeps waiting out its deadline.
     // The deadline is fixed: input that arrives after it is a send already, even when a busy loop made the timer run late. An
     // escape that was already open is the one exception: its resolution is what the decision was waiting for.
+    let flushed = false;
     if (enterAt && (events.length || mode !== "keys")) {
       if (deferred || Date.now() - enterAt < ENTER_WAIT) {
         events.unshift(NL);
         enterTimer = stop(enterTimer);
         enterAt = 0;
-      } else flushEnter();
+      } else { flushEnter(); flushed = true; } // a send changes the box even when this chunk produced no key
     }
     events.forEach((k, n) => {
       // Enter is a line break when another key or an open paste follows it in this chunk, and a send only when it is the last
@@ -820,7 +821,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       press(k);
     });
     if (enterAt) waitEnter(); // nothing came behind it: still a send, on the deadline it arrived with
-    if (events.length) draw();
+    if (events.length || flushed) draw();
   }
 
   const onEnd = () => {
