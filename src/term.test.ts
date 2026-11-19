@@ -256,6 +256,7 @@ describe("L1 contract basics", () => {
     try {
       const s = tty(r.url);
       await ready(s);
+      await s.waitScreen(/harness · model/); // the banner is its own write after the first draw: wait for it, not just /rảnh/
       let b = s.bar();
       expect(isRule(b.rule1)).toBe(true);
       expect(b.input.startsWith("›")).toBe(true);
