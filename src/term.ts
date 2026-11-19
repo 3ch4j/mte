@@ -361,7 +361,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   let i = 0;
   while (i < text.length) {
     if (text[i] === "\n") {
-      if (i === cursor) cur = { row, col: used }; // a cursor before a newline stays at the end of the row above
+      if (i === cursor) cur = { row, col: used }; // a cursor before a newline stays at the end of the row above, unless that row is exactly full: the wrap rule puts it on the next row
       i++;
       fresh(i);
       continue;
