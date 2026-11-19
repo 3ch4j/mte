@@ -1,7 +1,7 @@
 // Implementer-owned tests for PR 10 (docs/architecture.md §7c). The coordinator's suite is separate; this file only pins
 // the strings this PR owns that are already final (the English table) so a later edit cannot silently drift from §7c.
 import { describe, expect, test } from "bun:test";
-import { formatApproval, formatToolEnd } from "../src/ui.ts";
+import { blockRows, formatApproval, formatToolEnd, formatToolHead } from "../src/ui.ts";
 import { initEditor, renderBar } from "../src/term.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
@@ -87,6 +87,30 @@ const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
   test("home is shortened only at a path boundary", () => {
     expect(plain(bar({ cwd: "/home/a" }).lines[3]!).startsWith("~ ")).toBe(true);
     expect(plain(bar({ cwd: "/home/ab/x" }).lines[3]!).startsWith("/home/ab/x")).toBe(true);
+  });
+});
+
+describe("L1 §7c block text", () => {
+  test("the head names each tool the §7c way, on one line, cleaned", () => {
+    expect(formatToolHead(call("shell", { command: "bun test" }), cwd)).toBe("$ bun test");
+    expect(formatToolHead(call("read", { path: "src/a.ts" }), cwd)).toBe("read src/a.ts");
+    expect(formatToolHead(call("write", { path: "out.txt", content: "x" }), cwd)).toBe("write out.txt");
+    expect(formatToolHead(call("search", { pattern: "function chat" }), cwd)).toBe("search function chat");
+    expect(formatToolHead(call("other", { x: 1 }), cwd)).toBe('other {"x":1}');
+    expect(formatToolHead(call("shell", { command: "echo a\necho b" }), cwd)).toBe("$ echo a echo b");
+    expect(formatToolHead(call("shell", { command: "x\x1b[2K" }), cwd)).not.toContain("\x1b");
+  });
+
+  test("blockRows wraps by display width and a trailing newline starts no row", () => {
+    expect(blockRows("a".repeat(10), 4)).toEqual(["aaaa", "aaaa", "aa"]);
+    expect(blockRows("a\nb\n", 10)).toEqual(["a", "b"]);
+    expect(blockRows("", 10)).toEqual([""]);
+    expect(blockRows("日本", 2)).toEqual(["日", "本"]); // each 2-column glyph fills one row
+  });
+
+  test("a tool result row carries no block indent; the block writer adds the 2 columns", () => {
+    expect(formatToolEnd("ok", false).startsWith("└ ok")).toBe(true);
+    expect(formatToolEnd("bad", true).startsWith("✗ bad")).toBe(true);
   });
 });
 

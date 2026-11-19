@@ -89,16 +89,28 @@ const shortLine = (s: string) => shorten(s, W);
 // processing everything.
 // `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which the harness never
 // changes, so a caller that omits it still shows the real target instead of the path the model typed.
-export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
+// The one argument a head shows: the key argument for the four tools; write shows the real target, not the string the model
+// typed (`innocent/x` where `innocent` links to `.git/hooks` is a hook write); anything else shows its raw arguments.
+function argText(call: ToolCall, cwd: string): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
-  // write shows the real target, not the string the model typed: `innocent/x` where `innocent` links to `.git/hooks`
-  // is a hook write. The approval box shows the same path, so the two agree.
-  const text = call.function.name === "write" && typeof v === "string" ? writeTarget(v, cwd) : typeof v === "string" ? v : "";
+  return call.function.name === "write" && typeof v === "string" ? writeTarget(v, cwd) : typeof v === "string" ? v : call.function.arguments;
+}
+function oneLine(label: string, text: string): string {
   for (let n = W + 2; ; n *= 4) {
     const head = text.length > n ? text.slice(0, cutAt(text, n)) : text;
-    const line = clean(`● ${call.function.name} ${head}`).replace(/\s+/g, " ").trim();
+    const line = clean(`${label}${head}`).replace(/\s+/g, " ").trim();
     if (head === text || line.length > W) return short(line, W);
   }
+}
+// Old line-mode marker (§7 retired it for the block head); kept because the tool tests pin its shape.
+export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
+  return oneLine(`● ${call.function.name} `, argText(call, cwd));
+}
+// §7c block head: `$ command`, `read path`, `write real-target`, `search pattern`, else `name arguments`.
+export function formatToolHead(call: ToolCall, cwd = process.cwd()): string {
+  const name = call.function.name;
+  const label = name === "shell" ? "$ " : name === "write" ? "write " : name === "read" ? "read " : name === "search" ? "search " : `${name} `;
+  return oneLine(label, argText(call, cwd));
 }
 
 // First 3 lines and the LAST one (clip() keeps the tail because the exit code / failure is there), with the hidden count between.
@@ -109,7 +121,9 @@ export function formatToolEnd(result: string, error: boolean): string {
   // only the lines that are shown get cleaned (the result may be 30 KB); one hidden line costs as much room as its own marker,
   // so the marker appears from two hidden lines on
   const shown = hidden >= 2 ? [...lines.slice(0, 3).map(shortLine), `… (+${hidden} hidden lines)`, shortLine(lines.at(-1)!)] : lines.map(shortLine);
-  return `  ${error ? "✗" : "└"} ${shown.join("\n    ")}`;
+  // No block indent here: Term.block (and the line-mode block writer) adds the 2 columns to every row. Continuation lines
+  // sit two columns in from the └/✗ so a multi-line result reads as one block.
+  return `${error ? "✗" : "└"} ${shown.join("\n  ")}`;
 }
 
 // A command is shown whole, wrapped to W columns (cutting it would hide a tail the model chose), up to MAX_CMD_LINES lines;
@@ -167,6 +181,29 @@ function firstLines(text: string, max: number) {
     if (head.length < max) head.push(text.slice(from));
   }
   return { head, total };
+}
+
+// Rows for a tool block (§7c): every source line wrapped to `width` display columns, with no indent (the block writer adds the
+// 2-column indent). A trailing newline ends the last row; it does not start an empty one.
+const BLOCK_SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+export function blockRows(text: string, width: number): string[] {
+  const w = Math.max(1, width);
+  const lines = text.split("\n");
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+  const rows: string[] = [];
+  for (const line of lines) {
+    let row = "";
+    let used = 0;
+    for (const g of BLOCK_SEG.segment(line)) {
+      const s = g.segment;
+      const gw = Bun.stringWidth(s);
+      if (used > 0 && used + gw > w) { rows.push(row); row = ""; used = 0; }
+      row += s;
+      used += gw;
+    }
+    rows.push(row);
+  }
+  return rows;
 }
 
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and first lines of a

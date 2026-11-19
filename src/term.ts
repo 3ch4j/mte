@@ -2,7 +2,7 @@
 // See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
 // Everything the harness prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { homedir } from "node:os";
-import { clean } from "./ui.ts";
+import { blockRows, clean } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
 
 const ESC = "\x1b[";
@@ -373,6 +373,7 @@ function tail(s: string, n: number) {
 
 const DIM = "\x1b[2m";
 const RESET = "\x1b[0m";
+const BLOCK_BG = "\x1b[48;5;236m"; // §7c: one constant; ESC[K paints the rest of the row with it
 const dim = (s: string) => `${DIM}${s}${RESET}`;
 const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
 
@@ -594,6 +595,7 @@ export type Submission = { text: string; answer: boolean }; // typed while an ap
 export type Term = {
   write(s: string): void;
   writeLine(s: string): void; // command output: on a line of its own, even when a streamed answer ended mid-line
+  block(text: string, cont?: boolean): void; // a tool block: grey to the edge, 2-col indent, one blank row around it
   send(text: string): void; // a line typed before the bar existed: taken in as if it had been submitted
   read(): Promise<Submission | undefined>; // the next submission, and whether it was typed as an answer to the question showing
   setBusy(busy: boolean): void;
@@ -639,6 +641,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let lastCols = 0; // the size the bar on screen was drawn at
   let lastRows = 0;
   let started = false; // the screen was scrolled once to make room for the bar
+  let blockOpen = false; // a block row was written and its one blank row after it is not yet: the next output adds it
+  let inBlock = false; // Term.block's own rows must not close (or gap) the block they are part of
   let col = 0; // output cursor column on the bar's row above (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw
   // The one memo: the last bar lines and the layout they came from. Closing drops it, so a 1 MB draft is not kept (§7c).
@@ -709,6 +713,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     const h = held;
     held = "";
     s = h + s;
+    // A block is followed by exactly one blank row. The next output adds it, unless it already starts with a newline: that
+    // newline is the blank (a prompt's own leading newline, or the ◆ opener after a turn boundary), so it is never doubled.
+    if (!inBlock && blockOpen) {
+      blockOpen = false;
+      if (!s.startsWith("\n")) s = "\n" + s;
+    }
     // A grapheme can be cut between two deltas (an emoji family, a flag, a base and its VS16): its tail waits for the rest, so
     // col counts the joined grapheme once. It is shown as soon as the next write does not extend it (see write("")).
     const tail = graphemes(s.length > 32 ? s.slice(-32) : s).at(-1)?.segment ?? "";
@@ -759,6 +769,25 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x"),
   // and a grapheme held back from the last delta is still part of that line.
   const writeLine = (s: string) => { if (col > 0 || held) write("\n"); write(s); };
+
+  // One tool block (§7c): each row is 2-space indented, background to the right edge via ESC[K, default fg. `cont` appends
+  // to the block whose head is already on screen (tool_start then tool_end). The blank row before and after is written by the
+  // block's own rows on demand, so three tools in a row are three blocks with one blank row between them, not two.
+  const block = (text: string, cont = false) => {
+    if (closed) return;
+    inBlock = true;
+    if (cont && !blockOpen) cont = false;
+    if (!cont) {
+      if (blockOpen) { blockOpen = false; write("\n"); } // one blank row between blocks
+      else { writeLine(""); write("\n"); } // end a partial line, then the blank row before the block
+    }
+    const width = Math.max(1, size().cols - 2);
+    const bg = process.env.NO_COLOR ? "" : BLOCK_BG;
+    const end = bg ? `${ESC}K${RESET}` : "";
+    for (const row of blockRows(text, width)) write(`${bg}  ${row}${end}\n`);
+    blockOpen = true;
+    inBlock = false;
+  };
 
   // One key, applied to the editor. Ctrl+C and Ctrl+D are the caller's: they never change the bar.
   const press = (k: Key) => {
@@ -1087,6 +1116,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   return {
     write,
     writeLine,
+    block,
     send: (text: string) => submit(text, false),
     // a submission already queued when stdin ended still runs: only an empty queue means there is nothing left to read
     read: next,

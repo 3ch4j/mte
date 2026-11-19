@@ -9,15 +9,22 @@ import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts
 import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeBlock, routeInput } from "./ui.ts";
+import { blockRows, clean, formatApproval, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
 
 const isHttpUrl = (s: string) => /^https?:$/.test(URL.parse(s)?.protocol ?? "");
 
-// In the TTY mode the bar owns the screen, so this is replaced by its one write path right after the config is read.
-let out: (s: string) => void = (s) => void process.stdout.write(s);
+// In the TTY mode the bar owns the screen, so this is replaced by its one write path right after the config is read. In line
+// mode the wrapper also tracks the column, so a block can put exactly one blank row around itself, not two or none.
+let plainCol = 0;
+let out: (s: string) => void = (s) => {
+  const nl = s.lastIndexOf("\n");
+  const rest = Bun.stripANSI(nl >= 0 ? s.slice(nl + 1) : s);
+  plainCol = nl >= 0 ? Bun.stringWidth(rest) : plainCol + Bun.stringWidth(rest);
+  void process.stdout.write(s);
+};
 
 // A startup failure: one line on stderr (the text may come from a file or a router, so it is cleaned), no stack, exit 1.
 const die = (e: unknown, where = ""): never => {
@@ -198,10 +205,34 @@ async function main() {
   let crashed = false; // a crash closed the bar: output goes back to the terminal, and no prompt is printed under it
   let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
+  let plainOpen = false; // line mode: a block's rows are on screen and its one blank row after it is not written yet
+  let lastWasBlock = false; // the last output was a tool block: the next ◆ paragraph uses the block's trailing blank
+  let openParagraph = false; // the next non-empty model text starts a paragraph (turn start, or after a tool block)
   // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
   const flush = () => { if (held) { out(clean(held)); held = ""; } };
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x").
-  const print = (s: string) => { flush(); if (term && !crashed) term.writeLine(s); else out(s); };
+  const print = (s: string) => {
+    flush();
+    if (term && !crashed) term.writeLine(s);
+    else {
+      if (plainOpen) { plainOpen = false; if (!s.startsWith("\n")) out("\n"); }
+      out(s);
+    }
+  };
+  // One tool block, in the scroll area (or the same text with no background in line mode, §7c). `cont` appends to the block
+  // whose head is already shown.
+  const printBlock = (text: string, cont = false) => {
+    if (term && !crashed) { term.block(text, cont); return; }
+    if (cont && !plainOpen) cont = false;
+    if (!cont) { // one blank row before the block, on its own line
+      if (plainCol > 0) out("\n"); // end the partial line first
+      out("\n");
+    }
+    const rows = blockRows(text, Math.max(1, (process.stdout.columns || 80) - 2));
+    out(rows.map((r) => `  ${r}`).join("\n") + "\n");
+    plainOpen = true;
+  };
+  const shown = new Set<string>(); // call.ids whose block head was already printed: never print one twice
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
@@ -232,6 +263,14 @@ async function main() {
     if (e.type !== "text") flush(); // a held tail that never got its pair is written before any other output
     switch (e.type) {
       case "text": {
+        if (!e.delta) break; // an empty delta does not open a paragraph
+        if (openParagraph) {
+          openParagraph = false;
+          // A pipe does not echo the line it read, so the prompt bar's `› ` is still open: end it, then the blank row. In the
+          // TTY the echo already ended the line, and one newline is the blank; after a block its trailing blank is the one.
+          print(lastWasBlock ? "◆ " : !term && plainCol > 0 ? "\n\n◆ " : "\n◆ ");
+          lastWasBlock = false;
+        }
         const s = held + e.delta;
         const keep = s.endsWith("\r") ? s.length - 1 : cutAt(s, s.length); // cutAt backs off one unit when s ends in a lone high surrogate
         held = s.slice(keep);
@@ -239,22 +278,47 @@ async function main() {
         break;
       }
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
-        if (e.via !== "prompt") out(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
+        if (e.via !== "prompt") {
+          print(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
+          lastWasBlock = false;
+        }
         break;
       case "tool_start":
-        out(`\n${styleText("cyan", formatToolStart(e.call, cwd))}\n`);
+        if (!shown.has(e.call.id)) { // an approved call already had its head printed with the question (§7c)
+          shown.add(e.call.id);
+          printBlock(formatToolHead(e.call, cwd));
+          lastWasBlock = true;
+        }
+        openParagraph = true;
         break;
-      case "tool_end":
-        out(`${styleText(e.error ? "red" : "dim", formatToolEnd(e.result, e.error))}\n`);
+      case "tool_end": {
+        const body = formatToolEnd(e.result, e.error);
+        if (shown.has(e.call.id)) {
+          printBlock(body, true); // the head is already on screen: same block, no gap
+        } else {
+          shown.add(e.call.id);
+          printBlock(`${formatToolHead(e.call, cwd)}\n${body}`); // skipped/aborted/denied before any start head
+        }
+        shown.delete(e.call.id);
+        lastWasBlock = true;
+        openParagraph = true;
         break;
+      }
       case "error": { // one line, no stack; in the TTY it belongs to the scroll area like everything else
         const msg = styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`);
-        if (term) print(`${msg}\n`); else console.error(msg);
+        if (term) print(`${msg}\n`);
+        else {
+          if (plainOpen) { plainOpen = false; out("\n"); }
+          console.error(msg);
+        }
+        lastWasBlock = false;
         break;
       }
       case "end":
         busy = false;
-        if (term) term.setBusy(false); else if (!crashed) out("\n› ");
+        openParagraph = false;
+        if (term) term.setBusy(false);
+        else if (!crashed) { out("\n› "); plainOpen = false; lastWasBlock = false; }
         break;
     }
   }
@@ -386,6 +450,8 @@ async function main() {
     if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
+      openParagraph = true; // §7c: the turn's first model text opens with ◆ on a new line, a blank row above
+      lastWasBlock = false;
       if (term) { // raw mode does not echo: the sent line goes back to the scroll area
         term.setBusy(true);
         print(`\n› ${clean(m.text)}\n`);
