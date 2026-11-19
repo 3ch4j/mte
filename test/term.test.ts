@@ -2603,3 +2603,218 @@ describe("L4 real-world edges (PR 9 round 4: paste)", () => {
     });
   }, 30_000);
 });
+
+
+describe("L4 real-world edges (CSI/SS3 fold)", () => {
+  // The fold must not move a byte. `ref` is the pre-fold scanner, CSI and SS3 written out twice exactly as they were
+  // (one reading text.charCodeAt at the final byte, the other codePointAt): the fuzz below feeds both the same random
+  // ESC [ / ESC O sequences and compares events and rest. Generated bodies never start with "[" or "200~", so the Linux
+  // console and bracketed-paste branches are not in play -- only the scanner that was folded.
+  const P = (n: number) => n >= 0x20 && n <= 0x3f;
+  const F = (n: number) => n >= 0x40 && n <= 0x7e;
+  const CSI: Record<string, Key["kind"]> = { A: "up", B: "down", C: "right", D: "left", H: "home", F: "end" };
+  const TILDE: Record<string, Key["kind"]> = { "1": "home", "3": "delete", "4": "end", "7": "home", "8": "end" };
+  function ref(text: string, i: number): { key?: Key; len: number; rest?: true } {
+    const c1 = text[i + 1];
+    if (c1 === "[") {
+      let j = i + 2;
+      while (j < text.length && P(text.charCodeAt(j))) j++;
+      if (j >= text.length) return { len: 0, rest: true };
+      const f = text[j]!;
+      if (!F(f.charCodeAt(0))) return { len: j - i };
+      const params = text.slice(i + 2, j);
+      const kind = f === "~" ? TILDE[params] : params === "" ? CSI[f] : undefined;
+      return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
+    }
+    if (c1 === "O") {
+      let j = i + 2;
+      while (j < text.length && P(text.charCodeAt(j))) j++;
+      if (j >= text.length) return { len: 0, rest: true };
+      const cp = text.codePointAt(j)!;
+      if (!F(cp)) return { len: j - i };
+      const params = text.slice(i + 2, j);
+      const kind = params === "" ? CSI[String.fromCodePoint(cp)] : undefined;
+      return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
+    }
+    throw new Error(`ref: the fuzz only generates ESC [ and ESC O, got ${JSON.stringify(text.slice(i))}`);
+  }
+  // Reference parse for one generated sequence: the scanner's verdict, then the tail (which holds no ESC) through parseKeys.
+  function refParse(s: string) {
+    const e = ref(s, 0);
+    if (e.rest) return { events: [] as Key[], rest: s };
+    const rest = s.slice(e.len);
+    const tail = rest ? parseKeys(rest) : { events: [] as Key[], rest: "" };
+    return { events: [...(e.key ? [e.key] : []), ...tail.events], rest: tail.rest };
+  }
+  const merge = (evs: Key[]) => evs.reduce<Key[]>((out, ev) => {
+    const last = out[out.length - 1];
+    if (ev.kind === "text" && last?.kind === "text") out[out.length - 1] = { kind: "text", text: last.text + ev.text };
+    else out.push(ev);
+    return out;
+  }, []);
+  const prng = (seed: number) => () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+
+  test("[N1] 5000 random ESC [ / ESC O sequences: the folded scanner gives the reference's events and rest", () => {
+    const rnd = prng(0x8badf00d);
+    const pool = [..."0123456789;:<=>?!~ABCDHFPQRZabcxyz\\]^_`{|}\"'é😀\t\x01\x7f"];
+    const pick = () => pool[Math.floor(rnd() * pool.length)]!;
+    for (let n = 0; n < 5000; n++) {
+      const intro = rnd() < 0.5 ? "[" : "O";
+      let body = "";
+      for (let len = Math.floor(rnd() * 13); body.length < len;) body += pick();
+      const s = "\x1b" + intro + body;
+      if (body.startsWith("[") || body.startsWith("200~")) continue; // the other two branches, out of scope here
+      expect({ s, got: parseKeys(s) }).toEqual({ s, got: refParse(s) });
+    }
+  });
+
+  test("[N2] every cut of those sequences: the chunked parse joins the whole one, same events and rest", () => {
+    const rnd = prng(0x5eed1234);
+    const pool = [..."0123456789;<=>?~ABCDHabc\\é😀\x01\x7f"];
+    const pick = () => pool[Math.floor(rnd() * pool.length)]!;
+    for (let n = 0; n < 2000; n++) {
+      const intro = rnd() < 0.5 ? "[" : "O";
+      let body = "";
+      for (let len = Math.floor(rnd() * 10); body.length < len;) body += pick();
+      const s = "\x1b" + intro + body;
+      if (body.startsWith("[") || body.startsWith("200~")) continue;
+      const whole = parseKeys(s);
+      for (let c = 0; c <= s.length; c++) {
+        const left = parseKeys(s.slice(0, c));
+        const right = parseKeys(left.rest + s.slice(c));
+        expect({ s, c, got: { events: merge([...left.events, ...right.events]), rest: right.rest } })
+          .toEqual({ s, c, got: { events: merge(whole.events), rest: whole.rest } });
+      }
+    }
+  });
+});
+
+// =====================================================================================================================
+// PR 9 review round 4, the Enter timing (R2, R3, R7, the CRLF stamp after the draw) and D. Black-box from §7b and the
+// coordinator's repros; t4 owns the fixes, so these are written without reading them.
+// =====================================================================================================================
+const cjk = (n: number) => "中".repeat(n);
+
+describe("L1 contract basics (PR 9 round 4: Enter timing)", () => {
+  test("[R2] a chunk right after the Enter's own draw is still inside the 15 ms window: it is one submission", async () => {
+    await inProcessTerm(async (t, feed) => {
+      const draft = "中文".repeat(100_000); // a ~70 ms draw: the window must start after it, not before
+      feed(draft + "\r");
+      feed("second line\r"); // arrives immediately, so the first CR is a line break
+      const got = (await readOr(t, 1000))!;
+      expect({ len: got.length, tail: got.slice(-12) }).toEqual({ len: 200_012, tail: "\nsecond line" });
+      expect(await readOr(t, 150)).toBe("(nothing)");
+    });
+  }, 20_000);
+});
+
+describe("L2 format (PR 9 round 4: Enter timing)", () => {
+  test("[CRLF] the LF half right after a big draw is the CR's other half, not a second Enter", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed(cjk(340_000)); // in the bar already: every draw below costs ~25-30 ms
+      feed("x\r");
+      feed("\n"); // CRLF cut across the CR's chunk: one line break, and the Enter still sends
+      const got = (await readOr(t, 1000))!;
+      expect({ len: got.length, tail: got.slice(-1) }).toEqual({ len: 340_001, tail: "x" }); // no LF at the end
+      expect(await readOr(t, 150)).toBe("(nothing)");
+    });
+  }, 20_000);
+
+  test("[CRLF] an Alt+Enter's LF half right after a big draw is not a send", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed(cjk(340_000));
+      feed("\x1b\r"); // Alt+Enter: a line break in the box
+      feed("\n"); // its LF half, after a ~25-30 ms draw: must be swallowed, not a Ctrl+J
+      const next = t.read().then((s) => s?.text); // one reader for the whole test: an abandoned read() would take the line
+      let early: string | undefined | null = null;
+      void next.then((v) => { early = v; });
+      await Bun.sleep(200);
+      expect(early).toBeNull(); // nothing sent
+      feed("Z\r");
+      const got = (await Promise.race([next, Bun.sleep(1000).then(() => "(nothing)")]))!;
+      expect({ len: got.length, tail: got.slice(-2) }).toEqual({ len: 340_002, tail: "\nZ" });
+      expect(await readOr(t, 150)).toBe("(nothing)");
+    });
+  }, 20_000);
+});
+
+describe("L3 errors (PR 9 round 4: Enter timing)", () => {
+  test("[R3] an escape that completes to no key falls back to the Enter's deadline, at every cut", async () => {
+    for (const cuts of [["x\r\x1b", "[Zabc"], ["x\r\x1b", "[Z", "abc"]]) {
+      await inProcessTerm(async (t, feed) => {
+        feed(cuts[0]!);
+        await Bun.sleep(30); // past the 15 ms window, inside the 50 ms the open escape is held
+        for (const c of cuts.slice(1)) feed(c);
+        expect({ cuts, first: await readOr(t) }).toEqual({ cuts, first: "x" }); // sent at its deadline
+        feed("\r");
+        expect({ cuts, second: await readOr(t) }).toEqual({ cuts, second: "abc" }); // the escape left no text
+      });
+    }
+  }, 20_000);
+});
+
+describe("L4 real-world edges (PR 9 round 4: Enter timing)", () => {
+  test("[R3] an escape that completes to a key is still input behind the Enter: a line break before that key", async () => {
+    for (const cuts of [["x\r\x1b", "[Dabc"], ["x\r\x1b", "[D", "abc"]]) {
+      await inProcessTerm(async (t, feed) => {
+        feed(cuts[0]!);
+        await Bun.sleep(30);
+        for (const c of cuts.slice(1)) feed(c);
+        const next = t.read().then((s) => s?.text); // one reader for the whole test: an abandoned read() would take the line
+        let early: string | undefined | null = null;
+        void next.then((v) => { early = v; });
+        await Bun.sleep(150);
+        expect({ cuts, early }).toEqual({ cuts, early: null }); // a line break, no send
+        feed("\r");
+        // the line break is applied first, then Left puts the cursor before it, so "abc" lands before the newline
+        expect({ cuts, got: await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")]) }).toEqual({ cuts, got: "xabc\n" });
+      });
+    }
+  }, 20_000);
+
+  test("[R7] a busy loop past the window does not flip the decision, either way", async () => {
+    // the chunk that decides is already handled: blocking the timer must not turn its line break into a send
+    await inProcessTerm(async (t, feed) => {
+      feed("one\r");
+      feed("two\r"); // inside the window: a line break
+      const t0 = performance.now();
+      while (performance.now() - t0 < 60) { /* the 15 ms timer cannot run */ }
+      expect(await readOr(t, 1000)).toBe("one\ntwo");
+      expect(await readOr(t, 150)).toBe("(nothing)");
+    });
+    // and 60 ms of real time between the chunks is past the window: two submissions, the first not lost to the loop
+    await inProcessTerm(async (t, feed) => {
+      feed("one\r");
+      const t0 = performance.now();
+      while (performance.now() - t0 < 60) { /* past the window, timer still blocked */ }
+      feed("two\r");
+      expect(await readOr(t, 1000)).toBe("one");
+      expect(await readOr(t, 1000)).toBe("two");
+    });
+  }, 20_000);
+
+  test("[D] every cut of the resumed paste gives the same single draft, never a split send", async () => {
+    const tail = "[200~bar\x1b[201~"; // the ESC of "foo\r\x1b" resumes here; the paste is input behind the Enter
+    for (let c = 1; c <= tail.length; c++) {
+      await inProcessTerm(async (t, feed) => {
+        feed("foo\r\x1b");
+        await Bun.sleep(30); // inside the 50 ms the open escape is held
+        feed(tail.slice(0, c));
+        if (c < tail.length) feed(tail.slice(c));
+        const next = t.read().then((s) => s?.text); // one reader for the whole test: an abandoned read() would take the line
+        let early: string | undefined | null = null;
+        void next.then((v) => { early = v; });
+        await Bun.sleep(150);
+        expect({ c, early }).toEqual({ c, early: null }); // nothing sent: the Enter is a line break
+        feed("\r");
+        expect({ c, got: await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")]) }).toEqual({ c, got: "foo\nbar" });
+        expect({ c, more: await readOr(t, 150) }).toEqual({ c, more: "(nothing)" });
+      });
+    }
+  }, 30_000);
+});
