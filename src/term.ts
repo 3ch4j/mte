@@ -150,18 +150,22 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
   return { len: 1 + cluster(text, i + 1).length };
 }
 
-export function parseKeys(text: string): { events: Key[]; rest: string } {
+// One pass over a chunk. `first` says whether the sequence at the very start became a key (a paste counts): an Enter waiting on
+// an unfinished escape is input behind the Enter only then, and it has to be read from this same pass (a split paste marker can
+// carry a 1 MiB body, which a second scan would copy again).
+function scanKeys(text: string): { events: Key[]; rest: string; first: boolean } {
   const events: Key[] = [];
   let run = "";
+  let first = false;
   const flush = () => { if (run) { events.push({ kind: "text", text: run }); run = ""; } };
   let i = 0;
   while (i < text.length) {
     const ch = text[i]!;
     if (ch === "\x1b") {
       const e = escape(text, i);
-      if (e.rest) { flush(); return { events, rest: text.slice(i) }; }
+      if (e.rest) { flush(); return { events, rest: text.slice(i), first }; }
       flush();
-      if (e.key) events.push(e.key);
+      if (e.key) { events.push(e.key); if (i === 0) first = true; }
       i += e.len;
       continue;
     }
@@ -174,7 +178,12 @@ export function parseKeys(text: string): { events: Key[]; rest: string } {
     i++;
   }
   flush();
-  return { events, rest: "" };
+  return { events, rest: "", first };
+}
+
+export function parseKeys(text: string): { events: Key[]; rest: string } {
+  const { events, rest } = scanKeys(text);
+  return { events, rest };
 }
 
 // Cursor moves and deletes go by grapheme cluster: a combining accent, a ZWJ emoji family or a Vietnamese letter is one step.
@@ -752,9 +761,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // An unfinished escape from the previous chunk defers a pending Enter's decision (§7b): not its deadline decides, but the
     // escape's own outcome (a key behind the Enter, or nothing).
     const deferred = escOpen();
-    let escKey = false; // an escape open at this chunk's start that completed to a key: that key is input behind the Enter
-    // Only an Enter decision reads this, so probe the resumed escape only then (a split paste marker can carry a 1 MiB body).
-    if (deferred && enterAt) escKey = Boolean(escape(buf + input, 0).key); // completing to no key is not input, so the deadline decides
+    let escKey = false; // an escape open at this chunk's start that completed to a key or a paste: that is input behind the Enter
+    // The answer comes from the key parse below, not from a second scan of the resumed escape: a held paste marker must not copy
+    // its body twice. Completing to no key is not input, so the Enter's own deadline decides.
     let crAtEnd = false; // the keys text ended with a CR: its LF half may arrive in the next chunk, after this chunk's draw
     let redraw = false; // the late paste ended: the status row loses its hint even when no key was pressed
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
@@ -850,8 +859,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       const op = text.indexOf(OPEN, lastClose < 0 ? 0 : lastClose + CLOSE.length);
       if (op >= 0) {
         const body = text.slice(op + OPEN.length);
+        const before = scanKeys(text.slice(0, op));
         // keys typed before the marker still land, in order; an unfinished escape right before it is dropped, never pasted
-        events.push(...parseKeys(text.slice(0, op)).events);
+        events.push(...before.events);
+        // A paste that starts where the held escape left off is that escape's outcome, so it is input behind the Enter too.
+        if (deferred && enterAt) escKey = before.first || op === 0;
         if (body.length > PASTE_MAX) {
           events.push(cutPaste(body));
           toDiscard(PASTE_OVER);
@@ -865,8 +877,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       }
       // CRLF is one line break (CR alone is an Enter too) and parseKeys owns that rule, so a complete paste in this chunk keeps
       // its own body intact: pasteText normalises it once, never twice (a CR CR LF lost a line when both ran).
-      const r = parseKeys(text);
+      const r = scanKeys(text);
       events.push(...r.events);
+      if (deferred && enterAt) escKey = r.first;
       // A CR at the very end of the keys stream may get its LF in the next chunk (a terminal can map Enter to CRLF, Alt+Enter's
       // CR included): within the window that LF is its other half, not a key. After it, a lone LF is an Enter of its own. The
       // window is stamped after the draw, like the Enter's: drawing is not time with no input.
