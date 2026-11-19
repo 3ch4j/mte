@@ -374,27 +374,15 @@ function tail(s: string, n: number) {
 const DIM = "\x1b[2m";
 const RESET = "\x1b[0m";
 const BLOCK_BG = "\x1b[48;5;236m"; // §7c: one constant; ESC[K paints the rest of the row with it
-// A dim bar row that never puts an SGR on a full-width wrap boundary: ConPTY (conhost) resolves the pending wrap at the last
-// cell with the next printable char, and an SGR there cancels the wrap, so the next row's first char overwrites that cell
-// (the Windows off-by-one). The first grapheme is printable/default and the dim SGR starts after it; the row ends with a
-// printable char and no SGR after it. The dim state is cleared after the bar cursor is restored.
-const dimRow = (s: string) => {
-  const g = graphemes(s);
-  return g.length < 2 ? s : g[0]!.segment + DIM + g.slice(1).map((x) => x.segment).join("");
-};
-// The first row after a dim row starts dim (the state is still active); reset right after its first printable grapheme.
-const resetFirst = (s: string) => {
-  const g = graphemes(s);
-  return g.length < 2 ? s + RESET : g[0]!.segment + RESET + g.slice(1).map((x) => x.segment).join("");
-};
+const dim = (s: string) => `${DIM}${s}${RESET}`;
 const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
 
 // The top rule (§7c): all ─ when idle; busy ends at the right edge with the spinner and " running", or just the
 // spinner when cols < 12 (the rule still fills, and the state is visible without a chopped word).
 function topRule(cols: number, busy: boolean, frame: number) {
-  if (!busy) return dimRow("─".repeat(cols));
+  if (!busy) return dim("─".repeat(cols));
   const word = cols < 12 ? ` ${frameOf(frame)}` : ` ${frameOf(frame)} running`;
-  return width(word) > cols ? dimRow("─".repeat(cols)) : dimRow("─".repeat(cols - width(word)) + word);
+  return width(word) > cols ? dim("─".repeat(cols)) : dim("─".repeat(cols - width(word)) + word);
 }
 
 // The status row (§7c): cwd left (home as ~, cut from the left when short of room), model flush right, both dim.
@@ -431,7 +419,7 @@ function statusLine(o: { cols: number; busy: boolean; frame: number; model: stri
   if (right && width(right) > cols) right = "…" + tail(right, Math.max(0, cols - 1));
   if (left && !right && width(left) > cols) left = clip(left, Math.max(0, cols - 1)) + "…"; // only the notice can be alone here
   if (!left && !right) return "";
-  return dimRow(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
+  return dim(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
 }
 
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
@@ -598,11 +586,8 @@ export function renderBar(
   const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
   const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
   const lines = rules ? [topRule(cols, o.busy, o.frame)] : [];
-  const body: string[] = [];
-  for (let i = first; i < Math.min(first + maxIn, total); i++) body.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
-  if (rules && body.length) body[0] = resetFirst(body[0]!); // the top rule left the dim state on
-  lines.push(...body);
-  if (rules) lines.push(dimRow("─".repeat(cols)));
+  for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
+  if (rules) lines.push(dim("─".repeat(cols)));
   lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, rules }));
   return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
 }
@@ -707,7 +692,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     barRows = lines.length;
     lastCols = cols;
     lastRows = rows;
-    raw(s + barPos() + RESET);
+    raw(s + barPos());
   }
 
   // A spinner frame redraws the one row that holds `running` alone (§7c: the top rule, or the status row when there are no
@@ -719,7 +704,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     const onRule = rows >= 6;
     const row = onRule ? barTop : barTop + barRows - 1;
     const text = onRule ? topRule(cols, busy, frame) : statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: false });
-    raw(`${ESC}${row};1H${ESC}2K${text}${barPos()}${RESET}`);
+    raw(`${ESC}${row};1H${ESC}2K${text}${barPos()}`);
   }
 
   // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
