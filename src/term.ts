@@ -649,19 +649,24 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
   // scanner is still in discard, and every way out of discard clears the timer first.
   const quietEnd = () => { quietTimer = undefined; notice = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
+  // A broken paste's bytes are dropped (never keys) until its end marker or a quiet gap: one transition for the stale and
+  // over-cap cases.
+  const toDiscard = (line: string) => {
+    pasteTimer = stop(pasteTimer);
+    mode = "discard";
+    buf = "";
+    scan = 0;
+    notice = line;
+    quietTimer = stop(quietTimer);
+    quietTimer = setTimeout(quietEnd, PASTE_QUIET);
+  };
   const armPaste = () => { pasteTimer = stop(pasteTimer); pasteAt = Date.now(); pasteTimer = setTimeout(staleEnd, PASTE_STALE); };
   // A paste that stalls for PASTE_STALE is broken, not slow: the bytes that came are kept as typed text, and the bytes that
   // follow are the tail of a broken paste (dropped until its end marker or quiet, so they can never become keys).
   const staleEnd = () => {
     if (mode !== "paste" || Date.now() - pasteAt < PASTE_STALE) return; // a chunk re-armed it after this callback was queued
-    pasteTimer = stop(pasteTimer);
     const body = buf;
-    buf = "";
-    scan = 0;
-    mode = "discard";
-    notice = PASTE_STALE_OVER;
-    quietTimer = stop(quietTimer);
-    quietTimer = setTimeout(quietEnd, PASTE_QUIET);
+    toDiscard(PASTE_STALE_OVER);
     press(pasted(body));
     draw();
   };
@@ -713,13 +718,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
           scan = buf.length;
           if (buf.length > PASTE_MAX) { // over the cap: the bytes so far are text, the rest belongs to the broken paste
             events.push(pasted(buf));
-            pasteTimer = stop(pasteTimer);
-            mode = "discard";
-            buf = "";
-            scan = 0;
-            notice = PASTE_OVER;
-            quietTimer = stop(quietTimer);
-            quietTimer = setTimeout(quietEnd, PASTE_QUIET);
+            toDiscard(PASTE_OVER);
           } else armPaste(); // every chunk pushes the deadline out: a real slow paste is never cut
           input = "";
           break;
@@ -746,10 +745,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         events.push(...parseKeys(text.slice(0, op)).events);
         if (body.length > PASTE_MAX) {
           events.push(pasted(body));
-          mode = "discard";
-          notice = PASTE_OVER;
-          quietTimer = stop(quietTimer);
-          quietTimer = setTimeout(quietEnd, PASTE_QUIET);
+          toDiscard(PASTE_OVER);
         } else {
           mode = "paste";
           buf = body;
