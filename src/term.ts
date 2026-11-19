@@ -106,6 +106,13 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
       if (end < 0) return heldWhole(body) ? { len: 0, rest: true } : { key: pasted(body), len: text.length - i };
       return { key: pasted(body.slice(0, end)), len: OPEN.length + end + CLOSE.length };
     }
+    // Linux console F1-F5: ESC [ [ X is one unknown sequence. Read as plain CSI, the second [ would be the final byte and the
+    // letter behind it would be typed as text.
+    if (text[i + 2] === "[") {
+      if (i + 3 >= text.length) return { len: 0, rest: true }; // cut before its final byte: wait for it
+      if (!isFinal(text.charCodeAt(i + 3))) return { len: 3 }; // no final byte: ESC [ [ ends here, that byte is its own key
+      return { len: 4 }; // an unknown key: dropped whole
+    }
     // CSI: parameter bytes 0x30-0x3f and intermediate bytes 0x20-0x2f, then one final byte 0x40-0x7e. The first byte that is
     // none of those -- a C0 control, DEL, a non-ASCII code unit -- ends the sequence unrecognised at that byte, and that byte
     // is parsed again as a key of its own. One rule for CSI, SS3 and ESC x: a sequence never swallows the key behind it.
