@@ -227,6 +227,19 @@ export function formatAsk(call: ToolCall, alwaysable: boolean, cwd = process.cwd
   return `Allow ${call.function.name}: ${arg}?  [y]es [n]o${alwaysable ? " [a]lways" : ""}`;
 }
 
+// §7c approval block text: the argument appears ONCE. shell: `$ ` + the whole wrapped command (no short repeat); write:
+// `write <real target>` (wrapped by the block writer, never cut) then the `+` lines; other tools: the head alone, args cut 500.
+// `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
+export function formatApprovalBlock(call: ToolCall, cwd = process.cwd()): string {
+  const a = argsOf(call);
+  if (call.function.name === "shell" && typeof a?.command === "string") return `$ ${wrap(a.command)}`;
+  if (call.function.name === "write" && typeof a?.path === "string") {
+    const { head, total } = firstLines(String(a.content ?? ""), 5);
+    return `write ${writeTarget(a.path, cwd)}` + head.map((l) => `\n  + ${shortLine(l)}`).join("") + (total > 5 ? `\n  (+${total - 5} more lines)` : "");
+  }
+  return short(clean(`${call.function.name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500);
+}
+
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and first lines of a
 // write. `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
 export function formatApproval(call: ToolCall, cwd: string): string {

@@ -9,7 +9,7 @@ import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts
 import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { blockRows, clean, formatApproval, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput } from "./ui.ts";
+import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
@@ -243,7 +243,7 @@ async function main() {
       // to cols - 4, so it never fills the row and leaves a pending wrap row that would grow the bar after this block.
       shown.add(call.id);
       const always = askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
-      printBlock(`${formatToolHead(call, cwd)}\n${formatApproval(call, cwd)}${always}`);
+      printBlock(`${formatApprovalBlock(call, cwd)}${always}`);
       lastWasBlock = true;
       openParagraph = true;
       term?.ask(askText);

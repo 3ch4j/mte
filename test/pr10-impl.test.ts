@@ -1,7 +1,7 @@
 // Implementer-owned tests for PR 10 (docs/architecture.md §7c). The coordinator's suite is separate; this file only pins
 // the strings this PR owns that are already final (the English table) so a later edit cannot silently drift from §7c.
 import { describe, expect, test } from "bun:test";
-import { blockRows, formatApproval, formatAsk, formatToolEnd, formatToolHead } from "../src/ui.ts";
+import { blockRows, formatApproval, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead } from "../src/ui.ts";
 import { initEditor, renderBar } from "../src/term.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
@@ -112,6 +112,29 @@ describe("L1 §7c approval question", () => {
     const { lines, cursor } = renderBar(initEditor(), { cols: 20, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x", ask: "Allow write: one.txt?  [y]es [n]o" });
     expect(Bun.stringWidth(plain(lines[1]!))).toBe(16);
     expect(cursor.col).toBe(16);
+  });
+});
+
+describe("L1 §7c approval block", () => {
+  test("shell: one '$ ' head over the whole command, no repeated short copy", () => {
+    expect(formatApprovalBlock(call("shell", { command: "echo x" }), cwd)).toBe("$ echo x");
+    const long = formatApprovalBlock(call("shell", { command: "x".repeat(5_000) }), cwd);
+    expect(long.startsWith("$ ")).toBe(true);
+    expect(long).toContain("hidden lines: command too long, deny if unsure");
+    expect((long.match(/\$ /g) ?? []).length).toBe(1);
+  });
+
+  test("write: 'write <real target>' wrapped, then the + lines and the count", () => {
+    const b = formatApprovalBlock(call("write", { path: "out.txt", content: "a\nb\nc\nd\ne\nf\ng" }), cwd);
+    expect(b.startsWith("write out.txt")).toBe(true);
+    expect(b).toContain("  + a");
+    expect(b).toContain("(+2 more lines)");
+  });
+
+  test("other tools: the head alone, arg cut at 500", () => {
+    expect(formatApprovalBlock(call("other", { x: 1 }), cwd)).toBe('other {"x":1}');
+    const b = formatApprovalBlock(call("other", { x: "y".repeat(1_000) }), cwd);
+    expect(b.length).toBeLessThanOrEqual(500 + "other ".length);
   });
 });
 
