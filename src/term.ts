@@ -392,7 +392,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
       const w = width(piece);
       if (used + w > cols) {
         if (used > padW) fresh(at);
-        if (used + w > cols) return; // wider than a whole row (a few columns of emoji): not shown, and never wider than cols
+        if (used + w > cols) { if (at === cursor) cur = { row, col: used }; return; } // wider than a row: not shown, but the cursor starts here
       }
       if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
       put(piece);
