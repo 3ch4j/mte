@@ -1135,7 +1135,7 @@ describe("L4 real-world edges (Esc + control key)", () => {
 // PR 7 review round 2 (owner's second /code-review, folded into PR 8). Black-box from §7b as updated in 323c0ad.
 // Finding numbers in [R#n].
 // =====================================================================================================================
-// each timed run is a COLD layout: the layout cache is keyed by cols, so passing a different cols per run misses it
+// each timed run is a COLD layout: no memo is passed, so every run builds the whole layout again (the caller varies cols)
 const fastest = (f: (i: number) => void, n = 3) => { let best = Infinity; for (let i = 0; i < n; i++) { const t0 = performance.now(); f(i); best = Math.min(best, performance.now() - t0); } return best; };
 
 describe("L1 contract basics (review round 2)", () => {
@@ -2058,25 +2058,9 @@ describe("L3 errors (PR 9 round 1)", () => {
       feed("\x03");
       expect(n).toBe(1);
       expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+      feed("\r"); // Ctrl+C ended the late state; it did not touch the kept text
+      expect(await readOr(t)).toBe("abc\x03"); // the first Ctrl+C was paste data, so the kept body carries it
     }, { onCtrlC: () => { n++; } });
-  }, 10_000);
-
-  test("[D1] a tail that arrives after the 2 s timeout is dropped, never typed or sent, and says so exactly once", async () => {
-    await inProcessTerm(async (t, feed, _end, out) => {
-      const next = t.read().then((s) => s?.text);
-      let got: string | undefined | null = null;
-      void next.then((v) => { got = v; });
-      feed("\x1b[200~abc");
-      await Bun.sleep(2050);
-      feed("TAIL\r/exit\r");
-      feed("more");
-      await Bun.sleep(40);
-      expect(got).toBeNull(); // nothing of the tail was sent
-      await Bun.sleep(150);
-      feed("\r");
-      expect(await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")])).toBe("abc");
-      expect(visible(out()).match(/paste bị ngắt/g)?.length).toBe(1);
-    });
   }, 10_000);
 });
 
@@ -2407,3 +2391,215 @@ describe("L4 real-world edges (PR 9 round 4: parser, in-process)", () => {
   });
 });
 
+// =====================================================================================================================
+// PR 9 review round 4: t4's black-box tests for t3's work (R1, R8, A, B, C) from pr9-review-r4.md and pr9-final-split.md.
+// From §7b as amended for the owner's option (b) on a stale paste, and the implementer's repros; no implementation read.
+// The old "[D1] … dropped … says so exactly once" test was replaced here: a stale paste's tail is no longer dropped.
+// =====================================================================================================================
+const LATE = "paste chưa đóng: Enter là xuống dòng · Esc để thoát"; // the status row while a broken paste's tail is still text
+
+describe("L1 contract basics (PR 9 round 4: paste)", () => {
+  test("[R1] a stale paste's tail is pasted text: the reviewer's /exit line never runs and nothing sends until the user's Enter", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      const next = t.read().then((s) => s?.text);
+      let got: string | undefined | null = null;
+      void next.then((v) => { got = v; });
+      feed("\x1b[200~line0");
+      await Bun.sleep(2400); // 2 s of silence: the paste is broken, its text stays as text
+      feed("line1\r"); // a CR in the tail is a line break, not a send
+      await Bun.sleep(40);
+      feed("/exit\r"); // and a command line in the tail is text too
+      await Bun.sleep(60);
+      expect(got).toBeNull(); // nothing of the tail or the /exit line was sent
+      expect(visible(out())).toContain(LATE); // the bar says why Enter is a line break
+      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/); // nothing was dropped, so no drop notice
+      feed("\x1b[201~"); // the real end marker: swallowed, never typed
+      await Bun.sleep(30);
+      expect(got).toBeNull();
+      feed("\r"); // the user's own Enter, now that the state is over
+      expect(await Promise.race([next, Bun.sleep(300).then(() => "(nothing)")])).toBe("line0line1\n/exit\n");
+    });
+  }, 10_000);
+
+  test("[R1] the end marker ends the state, whole or cut in two, types nothing, and the hint goes away", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~abc");
+      await Bun.sleep(2050);
+      const cut = out().length; // everything up to and including the stale draw
+      feed("\x1b[20"); // half the end marker
+      await Bun.sleep(30);
+      feed("1~"); // its other half: the marker completes
+      await Bun.sleep(30);
+      const after = visible(out().slice(cut));
+      expect(after).not.toContain(LATE); // the state is over: the status row lost its hint
+      expect(after).toContain("rảnh"); // and an idle status row was drawn
+      expect(after).not.toMatch(/\[20|1~/); // no half of the marker was ever typed
+      feed("\r");
+      expect(await readOr(t)).toBe("abc");
+    });
+  }, 10_000);
+});
+
+describe("L2 format (PR 9 round 4: paste)", () => {
+  test("[R1] a late CR or CRLF is one line break, even when a held CR is split from its LF by 80 ms", async () => {
+    const tail = async (steps: [string, number][]) => {
+      let sent: string | undefined | "(nothing)";
+      await inProcessTerm(async (t, feed) => {
+        feed("\x1b[200~x");
+        await Bun.sleep(2050);
+        for (const [s, ms] of steps) { feed(s); if (ms) await Bun.sleep(ms); }
+        feed("\x1b[201~");
+        await Bun.sleep(20);
+        feed("\r");
+        sent = await readOr(t);
+      });
+      return sent;
+    };
+    expect(await tail([["a\r", 80], ["\nb", 0]])).toBe("xa\nb"); // CRLF split by 80 ms: still one line break
+    expect(await tail([["a\r", 80], ["b", 0]])).toBe("xa\nb"); // a CR with no LF behind it is a line break too
+  }, 20_000);
+
+  test("[R8] a nested bracketed paste inside a late tail is text: its body is kept and its markers never end the state", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~abc");
+      await Bun.sleep(2050);
+      feed("\x1b[200~xyz\x1b[201~"); // a complete paste inside the tail
+      await Bun.sleep(30);
+      expect(visible(out())).toContain(LATE); // a nested paste is not a key a paste cannot contain: the state goes on
+      feed("\x1b[201~"); // only the outer marker ends it
+      await Bun.sleep(20);
+      feed("\r");
+      expect(await readOr(t)).toBe("abcxyz");
+    });
+  }, 10_000);
+});
+
+describe("L3 errors (PR 9 round 4: paste)", () => {
+  test("[A] stdin ends while a paste is open: no stale press and no draw after EOF", async () => {
+    await inProcessTerm(async (t, feed, end, out) => {
+      feed("\x1b[200~" + "a".repeat(1000)); // an open paste: its 2 s stale timer is armed
+      await Bun.sleep(100);
+      end();
+      const after = out(); // whatever EOF wrote, if anything
+      await Bun.sleep(2200); // the old PASTE_STALE would fire here: press the body and draw onto a closed bar
+      expect(out()).toBe(after);
+      expect(await Promise.race([t.read(), Bun.sleep(100).then(() => "(nothing)")])).toBeUndefined();
+    });
+  }, 10_000);
+
+  test("[R1] the keys a paste cannot contain end the late state and act as themselves", async () => {
+    const at = async (key: string, ms: number, typed: string) => {
+      let n = 0;
+      let sent: string | undefined | "(nothing)";
+      await inProcessTerm(async (t, feed) => {
+        feed("\x1b[200~abc");
+        await Bun.sleep(2050);
+        feed(key);
+        await Bun.sleep(ms);
+        if (typed) feed(typed);
+        await Bun.sleep(20);
+        feed("\r");
+        sent = await readOr(t);
+      }, { onCtrlC: () => { n++; } });
+      return { sent, n };
+    };
+    expect(await at("\x03", 30, "")).toEqual({ sent: "abc", n: 1 }); // Ctrl+C works; the kept text is still the draft
+    expect(await at("\x04", 30, "")).toEqual({ sent: "abc", n: 0 }); // Ctrl+D on a non-empty bar just ends the state
+    expect(await at("\x1b", 120, "")).toEqual({ sent: "abc", n: 0 }); // Esc on its own, after its 50 ms wait
+    expect(await at("\x1b[D", 30, "X")).toEqual({ sent: "abXc", n: 0 }); // the arrow moved the cursor before the X
+  }, 25_000);
+
+  test("[C] a cursor past the end of the draft never throws or hangs, and no key loses text", () => {
+    // The contract only defines a cursor that is a grapheme boundary of the draft. A caller that hands in a stale one must still
+    // get an answer in bounded time, and editing from it must not drop the draft.
+    const nav = ["left", "right", "backspace", "delete", "home", "end"] as const;
+    for (const text of ["", "abc", "e\u0301x", "👨‍👩‍👧ab", "क्x"]) {
+      for (const cursor of [text.length + 1, text.length + 2, text.length * 2 + 1, text.length + 64]) { // the last is past the 32-unit window
+        for (const kind of nav) {
+          const s = edit({ ...initEditor(), text, cursor }, k(kind)).state;
+          expect({ text, cursor, kind, same: s.text === text }).toEqual({ text, cursor, kind, same: true });
+          expect({ kind, valid: Number.isInteger(s.cursor) && s.cursor >= 0 }).toEqual({ kind, valid: true });
+        }
+        expect(edit({ ...initEditor(), text, cursor }, k("home")).state.cursor).toBe(0);
+        for (const kind of ["text", "paste"] as const) { // an insert at a stale cursor: slice clamps it, snap must not hunt for it
+          const s = edit({ ...initEditor(), text, cursor }, k(kind, "Z")).state;
+          expect({ text, cursor, kind, kept: s.text.startsWith(text) && s.text.endsWith("Z") }).toEqual({ text, cursor, kind, kept: true });
+        }
+        expect(() => renderBar({ ...initEditor(), text, cursor }, opts)).not.toThrow();
+      }
+    }
+  });
+});
+
+describe("L4 real-world edges (PR 9 round 4: paste)", () => {
+  test("[B] the strided walk back to a boundary matches segmenting the whole draft, at every boundary (fuzz)", () => {
+    const atoms = ["a", "é", "e\u0301", "👨‍👩‍👧", "🇻🇳", "👍🏽", "क्", "ष", "\n", "中", "\u0600", "x"];
+    let seed = 20240611;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const fuzz = Array.from({ length: 160 }, () => atoms[Math.floor(rnd() * atoms.length)]).join("");
+    const texts = [
+      "e\u0301".repeat(40) + "x",
+      "🇻" + "🇻🇳".repeat(30), // an odd indicator first: a window that starts mid-run pairs them wrongly
+      "👨‍👩‍👧".repeat(20) + "a",
+      "क्" + "ष".repeat(30) + "a",
+      "e\u0301\nx\n" + "中".repeat(10),
+      "\u0600ab".repeat(12), // a Prepend: segmenting from before it differs from after it
+      fuzz,
+    ];
+    const bad: string[] = [];
+    for (const [n, text] of texts.entries()) {
+      const bs = bounds(text);
+      for (let j = 1; j < bs.length; j++) {
+        const a = bs[j - 1]!, b = bs[j]!, cut = text.slice(0, a) + text.slice(b);
+        const after = bounds(cut); // deleting can merge the neighbours: the cursor then snaps forward, as §7b says
+        const snap = after.find((x) => x >= a)!;
+        const left = edit({ ...initEditor(), text, cursor: b }, k("left")).state;
+        if (left.text !== text || left.cursor !== a) bad.push(`${n}: left from ${b} -> ${left.cursor}, want ${a}`);
+        const right = edit({ ...initEditor(), text, cursor: a }, k("right")).state;
+        if (right.text !== text || right.cursor !== b) bad.push(`${n}: right from ${a} -> ${right.cursor}, want ${b}`);
+        const back = edit({ ...initEditor(), text, cursor: b }, k("backspace")).state;
+        if (back.text !== cut || back.cursor !== snap) bad.push(`${n}: backspace at ${b} -> ${back.cursor}, want ${snap}`);
+        const del = edit({ ...initEditor(), text, cursor: a }, k("delete")).state;
+        if (del.text !== cut || del.cursor !== snap) bad.push(`${n}: delete at ${a} -> ${del.cursor}, want ${snap}`);
+      }
+    }
+    expect(bad.slice(0, 5)).toEqual([]);
+  });
+
+  test("[B] a 1 MB draft that is a single cluster: an arrow or a delete is under 20 ms", () => {
+    const text = "क्".repeat(524288); // one 1 MB Indic conjunct: the walk back must stride, not step
+    const end = { ...initEditor(), text, cursor: text.length };
+    const start = { ...initEditor(), text, cursor: 0 };
+    expect(fastest(() => edit(end, k("left")))).toBeLessThan(20);
+    expect(fastest(() => edit(end, k("backspace")))).toBeLessThan(20);
+    expect(fastest(() => edit(start, k("right")))).toBeLessThan(20);
+    expect(fastest(() => edit(start, k("delete")))).toBeLessThan(20);
+  });
+
+  test("[R8] at the 1 MiB cap the end-marker tail belongs to the marker in both over-cap paths: not typed, not a drop", async () => {
+    const cap = 1024 * 1024;
+    const body = (n: number) => "a".repeat(n);
+    // the keys path: the chunk already holds OPEN + a body over the cap, its last 4 bytes half the end marker
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~" + body(cap) + "\x1b[20");
+      await Bun.sleep(50);
+      feed("1~"); // the other half: the marker is whole, so no byte is dropped and no notice is printed
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await readOr(t, 1000)).toBe(body(cap));
+      expect(visible(out())).not.toMatch(/paste quá 1 MiB/);
+    });
+    // the paste path: the body grows past the cap with half the marker at the boundary; what arrived is kept whole
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~" + body(cap - 10));
+      await Bun.sleep(30);
+      feed(body(20) + "\x1b[20");
+      await Bun.sleep(30);
+      feed("1~");
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await readOr(t, 1000)).toBe(body(cap + 10));
+      expect(visible(out())).not.toMatch(/paste quá 1 MiB/);
+    });
+  }, 30_000);
+});
