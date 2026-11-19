@@ -392,7 +392,7 @@ Mọi dòng của một tool (đầu khối, chi tiết duyệt, kết quả) n�
 
 ### Approval
 
-- **Trong vùng cuộn**: một khối tool có đầu khối, rồi chi tiết như §8 (`shell`: cả lệnh bọc theo độ rộng tối đa 20 dòng + `… (+N hidden lines: command too long, deny if unsure)`; `write`: đích thật + 5 dòng `+` + `(+N more lines)`; khác: đối số cắt 500), và với tool nhớ được thì một hàng cuối `[a]lways = every <tool> call, for the rest of the session`. Không còn `┌`/`└ cho phép?`.
+- **Trong vùng cuộn**: một khối tool, và đối số chỉ hiện **một lần**. `shell`: đầu khối là `$ ` + cả lệnh, bọc theo độ rộng tối đa 20 dòng + `… (+N hidden lines: command too long, deny if unsure)` (không có thêm dòng `$ …` cắt ngắn rồi lặp lại lệnh); `write`: đầu khối `write <đích thật>` (bọc, không cắt), rồi 5 dòng `+` + `(+N more lines)`; tool khác: đầu khối `<tên> <đối số>`, đối số cắt 500. Với tool nhớ được thì thêm một hàng cuối `[a]lways = every <tool> call, for the rest of the session`. Không còn `┌`/`└ cho phép?`.
 - **Câu hỏi** (`formatAsk(call, alwaysable, cwd)` trong ui.ts): `Allow <tool>: <arg>?  [y]es [n]o [a]lways`, bỏ ` [a]lways` khi `alwaysable === false`. `<arg>` là đối số chính (giống đầu khối nhưng không có `$`/tên tool), gộp khoảng trắng, `clean()`, cắt còn 40 cột bằng `…`; `write` dùng đích thật.
 - TUI: câu hỏi nằm ở hàng nhập (`term.ask`). Chế độ dòng: câu hỏi in trên một dòng riêng ngay sau khối, theo sau là một dấu cách, câu trả lời gõ tiếp trên dòng đó.
 - Khối duyệt và câu hỏi không bao giờ đè lên thanh hay bị thanh che: khối nằm trọn trong vùng cuộn, câu hỏi chỉ ở hàng nhập.

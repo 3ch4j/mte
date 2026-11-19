@@ -787,23 +787,16 @@ describe("L4 real-world edges", () => {
       await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
+      // §7c: the approval block runs from its head ("  $ …") to the question line ("Allow shell: …")
       const lines = s.out.split("\n");
-      let block: string[] = [];
-      let blocks = 0;
-      for (const line of lines) {
-        const t = line.trimStart();
-        if (t.startsWith("┌")) { block = [line]; continue; }
-        if (!block.length) continue;
-        block.push(line);
-        if (t.startsWith("└")) {
-          for (const b of block) expect(b.length).toBeLessThanOrEqual(200);
-          const joined = block.join("\n");
-          expect(joined.includes("rm -rf ~") || /…|\.\.\./.test(joined)).toBe(true); // visible text or a truncation marker
-          blocks++;
-          block = [];
-        }
-      }
-      expect(blocks).toBeGreaterThan(0);
+      const from = lines.findIndex((l) => l.startsWith("  $ "));
+      const to = lines.findIndex((l, i) => i > from && l.startsWith("Allow shell"));
+      expect(from).toBeGreaterThanOrEqual(0);
+      expect(to).toBeGreaterThan(from);
+      const block = lines.slice(from, to + 1);
+      for (const b of block) expect(b.length).toBeLessThanOrEqual(200);
+      const joined = block.join("\n");
+      expect(joined.includes("rm -rf ~") || /…|\.\.\./.test(joined)).toBe(true); // visible text or a truncation marker
       s.send("n");
       await s.waitFor(/done/);
       await s.exit();
@@ -1289,7 +1282,7 @@ describe("L4 real-world edges (round 6)", () => {
       await s.waitFor(/\[y\]es \[n\]o/);
       s.send("y");
       await s.waitFor(/done/);
-      const line = s.out.split("\n").find((l) => /● write/.test(l)) ?? "";
+      const line = s.out.split("\n").find((l) => /^  write /.test(l)) ?? ""; // §7c block head
       expect(line).toContain("landed.txt");
       expect(line).not.toContain("sub/..");
       await s.exit();
