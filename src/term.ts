@@ -54,15 +54,17 @@ const PICTO = /\p{Emoji_Presentation}/u; // an emoji shown as emoji, which a ZWJ
 // could attach to. Anything else is final and is written as it comes.
 const joinable = (g: string) => /[\u200d\ufe0f]$/u.test(g) || RI.test(g) || PICTO.test(g);
 const ENTER_WAIT = 15; // an Enter with nothing behind it for this long is a send; more input inside that window is a line break
-const PASTE_QUIET = 100; // leftovers of a broken paste: this much silence ends it, so keys work again
-const PASTE_STALE = 2000; // an open paste with no byte for this long is broken: keep what came, drop what follows
+const PASTE_QUIET = 100; // an over-cap paste's leftovers: this much silence ends the discard, so keys work again
+const PASTE_STALE = 2000; // an open paste with no byte for this long is broken: keep it as text, and what follows too
 const KEY_WAIT = 50; // an escape sequence nobody ever completes is dropped after this long
-const PASTE_OVER = "paste quá 1 MiB: phần sau bị bỏ"; // said once, on the first byte of a broken paste that is dropped
-const PASTE_STALE_OVER = `paste bị ngắt: phần đến sau ${PASTE_STALE / 1000} giây đã bị bỏ`; // said once, on the first byte dropped after a stale paste
+const PASTE_OVER = "paste quá 1 MiB: phần sau bị bỏ"; // said once, on the first byte of an over-cap paste that is dropped
+const PASTE_LATE = "paste chưa đóng: Enter là xuống dòng · Esc để thoát"; // the status row while a stale paste's tail is still text
 
 export type Key =
   | { kind: "text" | "paste"; text: string }
   | { kind: "enter" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "ctrlC" | "ctrlD" };
+// Keys a paste cannot contain: one of them ends a late paste and acts as itself. A printable char or Enter is text (Enter a line).
+const ENDS = new Set<Key["kind"]>(["ctrlC", "ctrlD", "left", "right", "up", "down", "home", "end", "delete"]);
 
 export type Editor = { text: string; cursor: number; history: string[] };
 
@@ -346,9 +348,10 @@ function tail(s: string, n: number) {
 }
 
 // The status row: spinner (or "rảnh"), model, cwd. Its own function because the spinner only redraws this row.
-function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string }) {
+function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; late?: boolean }) {
   const cols = Math.max(4, o.cols);
-  const head = `${o.busy ? `${FRAMES[((o.frame % 10) + 10) % 10]} đang chạy` : "rảnh"} · ${flat(clean(o.model))} · `;
+  const state = o.late ? PASTE_LATE : o.busy ? `${FRAMES[((o.frame % 10) + 10) % 10]} đang chạy` : "rảnh";
+  const head = `${state} · ${flat(clean(o.model))} · `;
   const cwd = flat(clean(o.cwd));
   const room = cols - width(head);
   return width(head) >= cols ? clip(head, cols) : width(cwd) <= room ? head + cwd : room >= 2 ? head + "…" + tail(cwd, room - 1) : clip(head, cols);
@@ -523,8 +526,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let enterAt = 0; // when the Enter's chunk was fully handled (after its draw): the deadline never moves after that, not even when a later chunk turns out to be nothing
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
-  let mode: "keys" | "paste" | "discard" = "keys"; // the input scanner: keys, an open paste, or a broken paste's leftovers
-  let buf = ""; // keys: an unfinished escape sequence; paste: the body so far; discard: the tail searched for the end marker
+  let mode: "keys" | "paste" | "late" | "discard" = "keys"; // the input scanner: keys, an open paste, a late paste's text, or an over-cap paste's leftovers
+  let buf = ""; // keys: an unfinished escape; paste: the body so far; late: an unfinished escape or a CR; discard: the tail searched for the marker
   let scan = 0; // paste/discard: how much of buf was already searched for the end marker (never scan it twice)
   let notice: string | undefined; // discard: the one line to print on the first dropped byte (none if no byte is dropped)
   let crLFAt = 0; // when the last byte was a CR: an LF within ENTER_WAIT of it is that Enter's other half, not a key
@@ -558,7 +561,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, lines: out.lines, at: out.cursor };
     }
     const m = memo;
-    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd })];
+    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd, late: mode === "late" })];
     const top = rows - lines.length + 1;
     let s = "";
     if (!barTop) {
@@ -585,7 +588,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   function drawStatus() {
     if (closed || !barTop) return;
     const { cols } = size();
-    raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd }) + barPos());
+    raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd, late: mode === "late" }) + barPos());
   }
 
   // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
@@ -686,32 +689,52 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
   // scanner is still in discard, and every way out of discard clears the timer first.
   const quietEnd = () => { quietTimer = undefined; notice = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
-  // A broken paste's bytes are dropped (never keys) until its end marker or a quiet gap: one transition for the stale and
-  // over-cap cases.
+  // An over-cap paste's bytes are dropped (never keys) until its end marker or a quiet gap, so a `/exit` line inside it cannot
+  // run.
   const toDiscard = (line: string) => {
     pasteTimer = stop(pasteTimer);
     mode = "discard";
-    buf = "";
     scan = 0;
     notice = line;
     quietTimer = stop(quietTimer);
     quietTimer = setTimeout(quietEnd, PASTE_QUIET);
   };
   const armPaste = () => { pasteTimer = stop(pasteTimer); pasteTimer = setTimeout(staleEnd, PASTE_STALE); };
+  // An unfinished escape nobody completed: keys mode drops it; a late paste does too, except a lone ESC, which is the user's Esc
+  // and ends the state. In a late paste, a prefix that could still be the end marker waits for it instead.
+  const escTimeout = () => {
+    escTimer = undefined;
+    if (mode !== "late") { buf = ""; waitEnter(); return; }
+    if (buf !== "\x1b" && markerTail(buf) === buf.length) return; // it can still be the end marker: keep waiting for it
+    const esc = buf === "\x1b";
+    buf = "";
+    if (esc) { mode = "keys"; draw(); }
+  };
+  // The escape timer in a late paste: a lone ESC is the Esc key, a prefix that could still be the end marker waits for it, and
+  // any other unfinished escape is dropped after KEY_WAIT, as in keys mode.
+  const armLate = () => {
+    escTimer = stop(escTimer);
+    if (!buf || (buf !== "\x1b" && markerTail(buf) === buf.length)) return;
+    escTimer = setTimeout(escTimeout, KEY_WAIT);
+  };
   // A paste that stalls for PASTE_STALE is broken, not slow: the bytes that came are kept as typed text, and the bytes that
-  // follow are the tail of a broken paste (dropped until its end marker or quiet, so they can never become keys).
+  // follow are pasted as text too (a late paste) until its end marker or a key a paste cannot contain. Nothing is dropped, so
+  // there is no notice.
   const staleEnd = () => {
-    if (mode !== "paste") return; // defensive: only an open paste may enter discard
+    if (mode !== "paste") return; // defensive: only an open paste may go stale
+    pasteTimer = stop(pasteTimer);
     const n = markerTail(buf);
     const tail = buf.slice(buf.length - n);
     const body = buf.slice(0, buf.length - n);
-    toDiscard(PASTE_STALE_OVER);
-    buf = tail; // a marker cut across the stale transition completes in discard, never inside the body
+    mode = "late";
+    buf = tail; // the body becomes text; a marker cut across the transition stays in buf
     press(pasted(body));
+    armLate();
     draw();
   };
 
-  // One scanner for the whole input stream, with an explicit mode: keys, an open paste, or a broken paste's leftovers. Chunk
+  // One scanner for the whole input stream, with an explicit mode: keys, an open paste, a late paste's text, or an over-cap
+  // paste's leftovers. Chunk
   // boundaries are the terminal's choice, so every rule (CRLF, an Enter pending across chunks, an escape cut in two) is state
   // here, never a guess from one chunk. parseKeys stays pure; this only strips whole keys and pastes off the stream.
   function onData(chunk: Uint8Array) {
@@ -725,6 +748,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // Only an Enter decision reads this, so probe the resumed escape only then (a split paste marker can carry a 1 MiB body).
     if (deferred && enterAt) escKey = Boolean(escape(buf + input, 0).key); // completing to no key is not input, so the deadline decides
     let crAtEnd = false; // the keys text ended with a CR: its LF half may arrive in the next chunk, after this chunk's draw
+    let redraw = false; // the late paste ended: the status row loses its hint even when no key was pressed
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
     if (crLFAt) {
       if (input.startsWith("\n") && performance.now() - crLFAt <= ENTER_WAIT) input = input.slice(1);
@@ -780,6 +804,36 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         scan = 0;
         continue;
       }
+      if (mode === "late") { // a stale paste: what follows is pasted text until the end marker or a key a paste cannot contain
+        const text = buf + input;
+        buf = "";
+        input = "";
+        let run = ""; // the text before the marker/key: one paste block, so CRLF and CR become LF in pasted()
+        let stop: { kind: "marker" | "key" | "hold"; at: number; key?: Key; len?: number; hold?: string } | undefined;
+        for (let i = 0; i < text.length; ) {
+          const ch = text[i]!;
+          if (ch === "\x03" || ch === "\x04") { stop = { kind: "key", at: i, key: { kind: ch === "\x03" ? "ctrlC" : "ctrlD" }, len: 1 }; break; }
+          if (ch !== "\x1b") { run += ch; i++; continue; }
+          if (text.startsWith(CLOSE, i)) { stop = { kind: "marker", at: i, len: CLOSE.length }; break; }
+          const e = escape(text, i);
+          if (e.rest) { stop = { kind: "hold", at: i, hold: text.slice(i) }; break; }
+          if (e.key && ENDS.has(e.key.kind)) { stop = { kind: "key", at: i, key: e.key, len: e.len }; break; }
+          if (e.key?.kind === "text") run += e.key.text; // Alt+Enter: a line break in the box, never a send
+          i += e.len; // an escape that is not a key (an unknown one, SGR, ESC x): dropped, exactly as in keys mode
+        }
+        // A CR at the very end may get its LF in the next chunk: hold it, so CRLF stays one line break.
+        if (!stop && text.endsWith("\r") && run.endsWith("\r")) { run = run.slice(0, -1); stop = { kind: "hold", at: text.length - 1, hold: "\r" }; }
+        if (run) events.push(pasted(run));
+        if (stop?.kind === "hold") { buf = stop.hold!; armLate(); break; } // the next chunk (or the escape timer) decides
+        if (stop) { // the marker or a key ends the state; the rest of this chunk is read as keys again
+          mode = "keys";
+          input = text.slice(stop.at + stop.len!);
+          redraw = true;
+          if (stop.kind === "key") events.push(stop.key!);
+          if (input) continue;
+        }
+        break;
+      }
       // keys: a bracketed paste that opens here owns everything after the marker (CRLF inside it only becomes LF at the end)
       const text = buf + input;
       buf = "";
@@ -816,7 +870,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       crAtEnd = text.endsWith("\r");
       if (r.rest) { // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
         buf = r.rest;
-        escTimer = setTimeout(() => { escTimer = undefined; buf = ""; waitEnter(); }, KEY_WAIT);
+        escTimer = setTimeout(escTimeout, KEY_WAIT);
       }
       break;
     }
@@ -846,7 +900,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       press(k);
     });
     if (enterAt) waitEnter(); // nothing came behind it: still a send, on the deadline it arrived with
-    if (events.length || flushed) draw();
+    if (events.length || flushed || redraw) draw();
     if (crAtEnd) crLFAt = performance.now(); // the CRLF pairing window starts after the draw too
     if (armed) armEnter(); // the window starts after this chunk is fully handled, draw included
   }
