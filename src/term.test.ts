@@ -1866,7 +1866,9 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
       await ready(s);
       await s.type("write it" + ENTER);
       await s.waitFor(() => r.bodies.length === 1, "the first request");
-      (s as any).proc.terminal.write("steer marker" + ENTER);
+      await s.type("steer marker");
+      await s.waitScreen(/› steer marker/); // the draft is in the bar before the question can exist: it is not typed into it
+      (s as any).proc.terminal.write(ENTER);
       release();
       await s.waitScreen(/cho phép\?/);
       await s.type("y" + ENTER);
