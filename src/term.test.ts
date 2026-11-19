@@ -1702,12 +1702,15 @@ describe("L2 format (PR 8 round 3)", () => {
   });
 
   test("[A2] Enter then an escape that completes to a key: every cut is a line break first, then the key, in order", async () => {
-    for (const cuts of [["\r\x1b[C"], ["\r\x1b", "[C"], ["\r", "\x1b[C"], ["\r", "\x1b", "[C"], ["\r\x1b[", "C"]]) {
+    // a draft makes the key's order visible: the line break goes at the end, then Left puts the cursor before it, so Z lands
+    // before the newline; if the key were dropped or applied before the line break, the submitted text would differ
+    for (const cuts of [["\r\x1b[D"], ["\r\x1b", "[D"], ["\r", "\x1b[D"], ["\r", "\x1b", "[D"], ["\r\x1b[", "D"]]) {
       await inProcessTerm(async (t, feed) => {
+        feed("hi");
         for (const c of cuts) feed(c);
         await Bun.sleep(40);
         feed("Z\r");
-        expect({ cuts, got: await readOr(t) }).toEqual({ cuts, got: "\nZ" });
+        expect({ cuts, got: await readOr(t) }).toEqual({ cuts, got: "hiZ\n" });
       });
     }
   });
@@ -1722,7 +1725,10 @@ describe("L2 format (PR 8 round 3)", () => {
     }
   });
 
-  test("[D2] left over an Extended-A jamo + syllable cluster lands before the whole cluster", () => {
+  test("[D2] a jamo + syllable cluster is one step left and right (behaviour test; D2's opens() change is not observable)", () => {
+    // Not a regression test for D2: the opens() change (JAMO for the syllable-after-L check) cannot be observed through
+    // edit()/renderBar - near() only asks opens() at positions <= cursor-32, and a wrong boundary there only starts a leading
+    // fragment whose end is a real boundary. Mutant M19 (hard-coded L range) is therefore equivalent.
     const text = "x".repeat(31) + "ꥠ가";
     expect(graphemes("ꥠ가")).toBe(1); // the segmenter's view: one cluster
     expect(edit({ ...initEditor(), text, cursor: 33 }, k("left")).state.cursor).toBe(31);
@@ -1743,14 +1749,17 @@ describe("L3 errors (PR 8 round 3)", () => {
   });
 
   test("[C3] a grapheme the bar was still holding is written out when the bar closes", async () => {
-    let shown = "";
+    let before = "", after = "";
     await inProcessTerm(async (t, _feed, _end, out) => {
       t.setBusy(true);
       t.write("Done 👍"); // the emoji may be held, waiting to see if the next delta joins it
+      before = visible(out());
+      const cut = out().length;
       t.close();
-      shown = visible(out());
+      after = visible(out().slice(cut)); // only what close() itself wrote
     });
-    expect(shown).toContain("Done 👍");
+    expect(before).not.toContain("👍"); // it really was held...
+    expect(after).toContain("👍"); // ...and close() wrote it out
   });
 });
 
@@ -1788,11 +1797,8 @@ describe("L4 real-world edges (PR 8 round 3, in-process)", () => {
     await inProcessTerm(async (t, feed) => {
       const tick = setInterval(() => feed("\x1b[I"), 10); // focus-in reports, dropped
       try {
-        const t0 = performance.now();
         feed("hi\r");
-        const got = await readOr(t, 200);
-        expect(got).toBe("hi");
-        expect(performance.now() - t0).toBeLessThan(150);
+        expect(await readOr(t, 200)).toBe("hi"); // the read timeout is the "on time" bound: the chunks never stop
       } finally { clearInterval(tick); }
     });
   });
@@ -1810,10 +1816,11 @@ describe("L4 real-world edges (PR 8 round 3, in-process)", () => {
 });
 
 describe("L4 real-world edges (PR 8 round 3)", () => {
-  // A probe of the runtime's segmenter: every code point that joins the one before it (Extend, SpacingMark, ZWJ) or after it
-  // (Prepend). The editor and the layout must agree with the segmenter on each of them, so a Bun/ICU upgrade that adds a
-  // joiner the bar does not know fails here instead of splitting clusters on screen.
-  test("[D1] every joiner the segmenter knows: left/right step over the whole cluster and the layout never splits it", () => {
+  // A probe of the runtime's segmenter: every code point that joins a Latin base (Extend, SpacingMark, ZWJ) or prepends one.
+  // The editor and the layout must agree with the segmenter on each of them, so a Bun/ICU upgrade that adds such a joiner fails
+  // here instead of splitting clusters on screen. Gap: a code point that only joins jamo/RI/EP contexts is never probed (this
+  // runtime's U+16D63 joins a V/T jamo but not a base letter); the jamo blocks are covered by the round-2 Hangul test (B6).
+  test("[D1] every joiner that pairs with a base letter or prepends one: left/right step over the whole cluster and the layout never splits it", () => {
     const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
     const one = (s: string) => { const it = seg.segment(s)[Symbol.iterator](); const a = it.next(); return !a.done && a.value.segment === s; };
     const bad: string[] = [];
@@ -1869,6 +1876,7 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
       await s.type("steer marker");
       await s.waitScreen(/› steer marker/); // the draft is in the bar before the question can exist: it is not typed into it
       (s as any).proc.terminal.write(ENTER);
+      await Bun.sleep(5); // let the app take the Enter (still pending) before the question can come up
       release();
       await s.waitScreen(/cho phép\?/);
       await s.type("y" + ENTER);
