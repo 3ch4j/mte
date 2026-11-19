@@ -2,7 +2,7 @@
 // Implementer: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 framing → L3 errors → L4 real-world edges.
 import { afterEach, describe, expect, test } from "bun:test";
-import { createProvider, type Message } from "./provider.ts";
+import { createProvider, type Message } from "../src/provider.ts";
 
 type Captured = { method: string; path: string; headers: Headers; body: any };
 let server: ReturnType<typeof Bun.serve> | undefined;

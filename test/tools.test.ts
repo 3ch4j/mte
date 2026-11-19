@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clip, resolveIn, tools } from "./index.ts";
+import { clip, resolveIn, tools } from "../src/tools/index.ts";
 
 let cwd: string; // fresh real (symlink-free) temp dir per test, not inside any git repo
 let outside: string; // sibling temp dir the tools must never touch
