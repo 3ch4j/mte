@@ -133,9 +133,10 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
   // ESC then a control byte: a terminal batches keys into one chunk, so this is Esc pressed on its own and then that key.
   // The byte must stay a key of its own (Ctrl+C right after Esc must never be lost); only the ESC is dropped.
   if (c1 < " " || c1 === "\x7f") return { len: 1 };
-  // ESC x we do not know: dropped whole. A code point, not a UTF-16 unit: an emoji must never leave half of itself behind.
-  const cp = text.codePointAt(i + 1)!;
-  return { len: 1 + (cp > 0xffff ? 2 : 1) };
+  // ESC x we do not know: dropped whole, as one grapheme cluster, never one code point: an emoji with its skin tone, a flag,
+  // a ZWJ family or a letter with a combining mark must not leave its tail behind as typed text. A cluster the terminal cuts
+  // across two chunks is a known limit (§7b): its second half arrives alone and is then text.
+  return { len: 1 + cluster(text, i + 1).length };
 }
 
 export function parseKeys(text: string): { events: Key[]; rest: string } {
