@@ -2251,3 +2251,159 @@ describe("L4 real-world edges (PR 9 round 2)", () => {
     });
   });
 });
+
+// =====================================================================================================================
+// PR 9 review round 4: the escape parser (R4 SS3 parameters, R5 ESC + a whole cluster, R6 Linux-console F1-F5).
+// Black-box from §7b and t6's handoff repros (pr9-r4-t6-handoff.md); no implementation read.
+// =====================================================================================================================
+// Cuts only at grapheme boundaries: an ESC + cluster cut inside the cluster is the documented §7b limit, not a rule here.
+const gcuts = (s: string) => {
+  const bs = bounds(s).slice(1, -1);
+  const out: string[][] = [];
+  for (let i = 0; i < bs.length; i++) {
+    out.push([s.slice(0, bs[i]!), s.slice(bs[i]!)]);
+    for (let j = i + 1; j < bs.length; j++) out.push([s.slice(0, bs[i]!), s.slice(bs[i]!, bs[j]!), s.slice(bs[j]!)]);
+  }
+  return out;
+};
+// An emoji with its skin tone, a flag, a ZWJ family, a letter with its mark, an Indic conjunct, a rainbow flag, a bare mark.
+const clusterCases = ["👍🏽", "🇻🇳", "👨‍👩‍👧", "e\u0301", "क\u094d\u0937", "🏳️‍🌈", "\u0301"];
+
+describe("L1 contract basics (PR 9 round 4: parser)", () => {
+  test("[R4] a parameterised SS3 is one unknown sequence, not the text behind it; a bare SS3 still maps", () => {
+    expect(parseKeys("\x1bO2P").events).toEqual([]); // Shift+F1 on Konsole / old VTE / xterm
+    expect(parseKeys("\x1bO1;5A").events).toEqual([]); // a modified arrow (not one of ours)
+    expect(parseKeys("\x1bO2Px").events).toEqual([k("text", "x")]);
+    expect(parseKeys("\x1bO1;5Ax").events).toEqual([k("text", "x")]);
+    expect(parseKeys("\x1bOA").events).toEqual([k("up")]);
+    expect(parseKeys("\x1bOH").events).toEqual([k("home")]);
+    expect(parseKeys("\x1bOF").events).toEqual([k("end")]);
+  });
+
+  test("[R5] ESC + a multi-code-point cluster drops the whole cluster, never its tail", () => {
+    for (const c of clusterCases) {
+      expect({ c, got: parseKeys("\x1b" + c).events }).toEqual({ c, got: [] });
+      expect({ c, got: parseKeys("\x1b" + c + "x").events }).toEqual({ c, got: [k("text", "x")] });
+    }
+    expect(LONE.test(allText(parseKeys("\x1b👍🏽").events))).toBe(false); // and no half of a surrogate pair is typed
+  });
+
+  test("[R6] Linux-console F1-F5 (ESC [ [ A-E) is one unknown sequence, never the letter as text", () => {
+    for (const f of ["A", "B", "C", "D", "E"]) {
+      expect({ f, got: parseKeys("\x1b[[" + f).events }).toEqual({ f, got: [] });
+      expect({ f, got: parseKeys("\x1b[[" + f + "x").events }).toEqual({ f, got: [k("text", "x")] });
+    }
+  });
+});
+
+describe("L2 format (PR 9 round 4: parser)", () => {
+  test("[R4] every cut of a parameterised SS3 gives the same keys, alone or with a key, a control or a paste behind it", () => {
+    for (const s of ["\x1bO2P", "\x1bO1;5A", "\x1bO2Px", "\x1bOA", "\x1bO1;5Ax", "\x1bO2P\x1b[200~x\x1b[201~", "\x1bO1;\x03"]) {
+      const whole = parseKeys(s);
+      for (const parts of cuts(s)) expect({ s, parts, got: chained(parts) }).toEqual({ s, parts, got: whole });
+    }
+  });
+
+  test("[R5] every cut at a cluster boundary of ESC + cluster + text or a key gives the same keys", () => {
+    for (const c of clusterCases) {
+      for (const s of ["\x1b" + c + "x", "\x1b" + c + "\x03"]) {
+        const whole = parseKeys(s);
+        for (const parts of gcuts(s)) expect({ c, parts, got: chained(parts) }).toEqual({ c, parts, got: whole });
+      }
+    }
+  });
+
+  test("[R6] every cut of ESC [ [ X gives the same keys, alone or with a key, a control or a paste behind it", () => {
+    for (const s of ["\x1b[[A", "\x1b[[E", "\x1b[[Ax", "\x1b[[\x1b[D", "\x1b[[A\x1b[200~x\x1b[201~"]) {
+      const whole = parseKeys(s);
+      for (const parts of cuts(s)) expect({ s, parts, got: chained(parts) }).toEqual({ s, parts, got: whole });
+    }
+  });
+});
+
+describe("L3 errors (PR 9 round 4: parser)", () => {
+  test("[R4] an SS3 cut before its final byte waits; a control or the next key behind it is never swallowed", () => {
+    expect(parseKeys("\x1bO2").rest).toBe("\x1bO2");
+    expect(chained(["\x1bO2", "P"]).events).toEqual([]);
+    expect(chained(["\x1bO1;", "5A"]).events).toEqual([]);
+    expect(chained(["\x1bO1;", "x"]).events).toEqual([]); // x is a final byte: the sequence is unknown, dropped whole
+    expect(kinds("\x1bO1;\x03")).toEqual(["ctrlC"]);
+    expect(kinds("\x1bO1;\r")).toEqual(["enter"]);
+    expect(kinds("\x1bO1;\x7f")).toEqual(["backspace"]);
+    expect(kinds("\x1bO1;\x1b[D")).toEqual(["left"]);
+  });
+
+  test("[R5] a dropped cluster never leaves a lone surrogate or a bare mark, and the key behind it works", () => {
+    for (const c of clusterCases) {
+      expect(allText(parseKeys("\x1b" + c + "\x03").events)).toBe("");
+      expect(parseKeys("\x1b" + c + "\x03").events).toEqual([k("ctrlC")]);
+      expect(LONE.test(allText(parseKeys("\x1b" + c + "abc").events))).toBe(false);
+    }
+    expect(parseKeys("\x1b😀\x1b[D").events).toEqual([k("left")]);
+  });
+
+  test("[R6] an ESC [ [ cut before its final byte waits; a control or the next key behind it is never swallowed", () => {
+    expect(parseKeys("\x1b[[").rest).toBe("\x1b[[");
+    expect(chained(["\x1b[[", "A"]).events).toEqual([]);
+    expect(chained(["\x1b[[", "x"]).events).toEqual([]);
+    expect(kinds("\x1b[[\x03")).toEqual(["ctrlC"]);
+    expect(kinds("\x1b[[\r")).toEqual(["enter"]);
+    expect(kinds("\x1b[[\x7f")).toEqual(["backspace"]);
+    expect(kinds("\x1b[[\x1b[D")).toEqual(["left"]);
+  });
+});
+
+describe("L4 real-world edges (PR 9 round 4: parser, in-process)", () => {
+  test("[R4] Shift+F1 and a modified arrow on the bar leave no '2P'/'1;5A' text, and a real key behind them works", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("abc");
+      feed("\x1bO2P"); // Shift+F1
+      feed("\x1bO1;5A"); // Ctrl+Up style, not ours
+      feed("\x1bO");
+      feed("5P"); // the same sequence cut in two
+      feed("\x1b[D"); // Left after the dropped sequences
+      feed("X\r");
+      expect(await readOr(t)).toBe("abXc");
+    });
+  });
+
+  test("[R5] ESC + a cluster typed into the bar leaves no tail; every cluster is dropped whole", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("a");
+      for (const c of clusterCases) { feed("\x1b"); feed(c); }
+      feed("b\r");
+      const got = await readOr(t);
+      expect(got).toBe("ab");
+      expect(LONE.test(String(got))).toBe(false);
+    });
+  });
+
+  test("[R6] Linux-console F1-F5 one byte at a time in the bar type no A-E, and an arrow after them moves", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("ab");
+      for (const f of ["A", "B", "C", "D", "E"]) for (const ch of "\x1b[[" + f) feed(ch);
+      feed("\x1b[D");
+      feed("X\r");
+      expect(await readOr(t)).toBe("aXb");
+    });
+  });
+
+  test("[R6] ESC [ [ split across chunks then Ctrl+C still stops", async () => {
+    let n = 0;
+    await inProcessTerm(async (_t, feed) => {
+      feed("\x1b[");
+      feed("[");
+      feed("\x03"); // a control byte ends the unknown sequence and is its own key
+      await Bun.sleep(30);
+    }, { onCtrlC: () => { n++; } });
+    expect(n).toBe(1);
+  });
+
+  test("[R4/R6] a non-ASCII key right after an unknown SS3 or F1-F5 prefix is typed as itself", async () => {
+    await inProcessTerm(async (t, feed) => {
+      feed("a\x1bO😀b\x1b[[中c\r");
+      expect(await readOr(t)).toBe("a😀b中c");
+    });
+  });
+});
+
