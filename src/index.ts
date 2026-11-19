@@ -326,8 +326,7 @@ async function main() {
     }
   }
 
-  // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
-  out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c stops the turn\n`);
+  out("hello guys !\n"); // §7c: the one startup line; the blank row after it comes from the cursor's row (bar) or the prompt's leading newline
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
   if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
   if (!term) out("\n› ");
