@@ -372,7 +372,7 @@ Chữ ký mở rộng một trường tuỳ chọn: `renderBar(s, { cols, rows, 
 ### Đổi cỡ
 
 - Các sự kiện `resize` dồn dập (IDE bắn liên tục khi kéo panel) được gom: thanh chỉ vẽ lại sau khi không có `resize` mới trong 50 ms, và vẽ đúng một lần cho cả loạt.
-- Vẽ lại sau đổi cỡ: đặt lại DECSTBM theo kích thước mới; xoá từ hàng `top = max(1, rows_mới − min(rows_mới, h_cũ × k) + 1)` tới đáy (`ESC[top;1H` + `ESC[J`), với `h_cũ` là số hàng thanh cũ và `k = ⌈cols_cũ / cols_mới⌉` khi hẹp lại (terminal reflow làm mỗi hàng đầy thành `k` hàng), `k = 1` khi rộng ra; rồi vẽ thanh mới. Sau mọi chuỗi đổi cỡ, màn hình chỉ có một thanh, ở đáy, bản nháp và câu hỏi duyệt còn nguyên.
+- Vẽ lại sau đổi cỡ: đặt lại DECSTBM theo kích thước mới; xoá từ hàng `top = max(1, rows_mới − min(rows_mới, h_cũ × k) + 1)` tới đáy (`ESC[top;1H` + `ESC[J`), với `h_cũ` là số hàng thanh cũ và `k = ⌈cols_cũ / cols_mới⌉` khi hẹp lại (terminal reflow làm mỗi hàng đầy thành `k` hàng), `k = 1` khi rộng ra. Khi hàng đầu của thanh cũ vẫn còn trên màn hình mới và nằm cao hơn `top` (cửa sổ cao thêm: thanh cũ nằm lại ở hàng cũ, phía trên đáy mới), vùng xoá bắt đầu từ hàng đó thay cho `top`; khi thu nhỏ thì luật này trùng với công thức. Rồi vẽ thanh mới. Sau mọi chuỗi đổi cỡ, màn hình chỉ có một thanh, ở đáy, bản nháp và câu hỏi duyệt còn nguyên.
 - Output đã ở vùng cuộn không vẽ lại. Khối tool dùng `ESC[K` (dưới) nên reflow không đẻ thêm hàng xám.
 
 ### Câu trả lời của model
