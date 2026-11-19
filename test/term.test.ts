@@ -31,7 +31,8 @@ function run(keys: Key[], s: Editor = initEditor()) {
 const typeText = (text: string) => k("text", text);
 const opts = { cols: 60, rows: 20, busy: false, frame: 0, model: "fake-model", cwd: "C:\\proj" };
 const width = (s: string) => Bun.stringWidth(s);
-const isRule = (s: string) => /^─+$/.test(Bun.stripANSI(s).trim());
+// §7c: top rule `▁` (busy: ends with " <spinner> running"), bottom rule `▔`
+const isRule = (s: string) => /^(▁+( [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running)?|▔+)$/.test(Bun.stripANSI(s).trim());
 const plain = (s: string) => Bun.stripANSI(s);
 const SPINNER = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
 
@@ -203,7 +204,12 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
     exit: () => Promise.race([proc.exited, Bun.sleep(6_000).then(() => "hung" as const)]),
   };
 }
-const ready = async (s: ReturnType<typeof tty>) => s.waitScreen(/rảnh/); // the status row says idle once the bar is up
+// Idle (§7c): the status row (bottom row) names the model and no bar row says `running`.
+const idleRows = (L: string[]) => /fake-model/.test(L.at(-1) ?? "") && !/running/.test(L.slice(-4).join("\n"));
+const idle = (s: ReturnType<typeof tty>) => idleRows(s.lines());
+const ready = async (s: ReturnType<typeof tty>) => s.waitFor(() => idle(s), "the idle bar");
+// a status row on screen (§7c: the model flush right)
+const STATUS = /fake-model$/;
 
 // =====================================================================================================================
 describe("L1 contract basics", () => {
@@ -228,25 +234,24 @@ describe("L1 contract basics", () => {
     expect(initEditor()).toEqual({ text: "", cursor: 0, history: [] });
   });
 
-  test("renderBar (idle): rule, '› ' input row, rule, status with 'rảnh', model and cwd; cursor after the text", () => {
+  test("renderBar (idle): ▁ rule, '› ' input row, ▔ rule, status with cwd left and model right; cursor after the text", () => {
     const s = run([typeText("hi")]).s;
     const { lines, cursor } = renderBar(s, opts);
     expect(lines.length).toBe(4);
-    expect(isRule(lines[0]!)).toBe(true);
+    expect(plain(lines[0]!)).toBe("▁".repeat(60)); // idle: no word on the top rule
     expect(plain(lines[1]!).startsWith("› hi")).toBe(true);
-    expect(isRule(lines[2]!)).toBe(true);
+    expect(plain(lines[2]!)).toBe("▔".repeat(60));
     const status = plain(lines[3]!);
-    expect(status).toContain("rảnh");
-    expect(status).toContain("fake-model");
-    expect(status).toContain("C:\\proj");
+    expect(status.startsWith("C:\\proj")).toBe(true);
+    expect(status.endsWith("fake-model")).toBe(true);
     expect(status).not.toMatch(SPINNER);
     expect(cursor).toEqual({ row: 1, col: 4 }); // "› " is 2 columns, "hi" is 2
   });
 
-  test("renderBar (busy): the status says 'đang chạy' with a spinner that changes with the frame", () => {
-    const a = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 0 }).lines.at(-1)!);
-    const b = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 1 }).lines.at(-1)!);
-    expect(a).toContain("đang chạy");
+  test("renderBar (busy): the top rule ends with a spinner + 'running' that changes with the frame", () => {
+    const a = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 0 }).lines[0]!);
+    const b = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 1 }).lines[0]!);
+    expect(a.endsWith("running")).toBe(true);
     expect(a).toMatch(SPINNER);
     expect(a).not.toBe(b);
   });
@@ -256,18 +261,18 @@ describe("L1 contract basics", () => {
     try {
       const s = tty(r.url);
       await ready(s);
-      await s.waitScreen(/harness · model/); // the banner is its own write after the first draw: wait for it, not just /rảnh/
+      await s.waitScreen(/hello guys !/); // the header is its own write after the first draw: wait for it, not just the idle bar
       let b = s.bar();
       expect(isRule(b.rule1)).toBe(true);
       expect(b.input.startsWith("›")).toBe(true);
       expect(isRule(b.rule2)).toBe(true);
       expect(b.status).toContain("fake-model");
-      expect(s.lines().slice(0, -4).join("\n")).toContain("fake-model"); // the banner is in the scroll area
+      expect(s.lines().slice(0, -4).join("\n")).toContain("hello guys !"); // the header is in the scroll area
       await s.type("hi" + ENTER);
       await s.waitScreen(/Hello from the model/);
-      await s.waitScreen(/rảnh/);
+      await ready(s);
       b = s.bar();
-      expect(b.status).toContain("rảnh");
+      expect(b.status).toMatch(STATUS);
       expect(s.lines().slice(0, -4).join("\n")).toContain("Hello from the model");
       expect(s.lines().slice(0, -4).join("\n")).toMatch(/› hi/); // the sent prompt is echoed into the scroll area
       expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hi" });
@@ -370,7 +375,7 @@ describe("L2 format", () => {
       const L = s.lines();
       expect(L.slice(0, -4).join("\n")).not.toContain("zqx"); // not mixed into the output
       expect(s.bar().input).toContain("zqx typed mid stream");
-      expect(s.bar().status).toContain("đang chạy");
+      expect(s.bar().rule1).toMatch(/running$/);
       await s.type(ENTER);
       await s.waitScreen(/↳ steer: zqx typed mid stream/, 15_000);
       await s.waitScreen(/steer seen/, 15_000);
@@ -437,14 +442,14 @@ describe("L3 errors", () => {
     const status = plain(renderBar(initEditor(), { ...opts, cols: 40, cwd: "C:\\Users\\someone\\work\\clients\\acme\\my-project" }).lines.at(-1)!);
     expect(width(status)).toBeLessThanOrEqual(40);
     expect(status).toContain("…");
-    expect(status).toMatch(/my-project\s*$/);
+    expect(status).toMatch(/my-project\s+fake-model$/); // §7c: cwd cut from the left, model flush right
   });
 
   test("renderBar with ask: the first input row starts with the approval question instead of '› '", () => {
     const s = run([typeText("y")]).s;
-    const out = renderBar(s, { ...opts, ask: "cho phép? [y]es / [n]o" });
+    const out = renderBar(s, { ...opts, ask: "Allow shell: ls?  [y]es [n]o" });
     const first = plain(out.lines[1]!);
-    expect(first.startsWith("cho phép? [y]es / [n]o")).toBe(true);
+    expect(first.startsWith("Allow shell: ls?  [y]es [n]o")).toBe(true);
     expect(first).toContain("y");
     expect(first.startsWith("›")).toBe(false);
   });
@@ -453,10 +458,10 @@ describe("L3 errors", () => {
     const r = fakeRouter([{ texts: ["line mode answer"] }]);
     try {
       const s = tty(r.url, { env: { NO_TUI: "1" } });
-      await s.waitScreen(/fake-model/);
+      await s.waitScreen(/hello guys !/);
       await s.type("hi" + ENTER);
       await s.waitScreen(/line mode answer/);
-      expect(s.lines().join("\n")).not.toMatch(/rảnh/);
+      expect(s.lines().some((l) => STATUS.test(l))).toBe(false);
       expect(s.lines().some(isRule)).toBe(false);
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
@@ -513,9 +518,9 @@ describe("L4 real-world edges", () => {
       const s = tty(r.url);
       await ready(s);
       await s.type("write it" + ENTER);
-      await s.waitScreen(/cho phép\?/);
-      expect(s.bar().input).toMatch(/cho phép\? \[y\]es \/ \[n\]o/);
-      expect(s.lines().slice(0, -4).join("\n")).toMatch(/write muốn chạy: out\.txt/); // the box is above the bar
+      await s.waitScreen(/\[y\]es \[n\]o/);
+      expect(s.bar().input).toMatch(/^Allow write: out\.txt\?  \[y\]es \[n\]o/);
+      expect(s.lines().slice(0, -4).join("\n")).toMatch(/^  write out\.txt$/m); // the approval block is above the bar
       await s.type("y" + ENTER);
       await s.waitScreen(/written/);
       expect(await Bun.file(join(dir, "out.txt")).text()).toBe("from the bar");
@@ -533,7 +538,7 @@ describe("L4 real-world edges", () => {
       await s.type("long" + ENTER);
       await s.waitScreen(/chunk 5\b/);
       await s.type("\x03");
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle after Ctrl+C");
+      await s.waitFor(() => idle(s), "idle after Ctrl+C");
       expect(s.proc.exitCode).toBeNull();
       await s.type("again" + ENTER);
       await s.waitScreen(/after the stop/);
@@ -551,7 +556,7 @@ describe("L4 real-world edges", () => {
       await s.waitScreen(/part 3\b/);
       await s.type("\x04");
       await s.waitScreen(/part 29\b/, 15_000);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle after the turn");
+      await s.waitFor(() => idle(s), "idle after the turn");
       expect(s.proc.exitCode).toBeNull();
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
@@ -564,11 +569,11 @@ describe("L4 real-world edges", () => {
       const s = tty(r.url, { cols: 80, rows: 20 });
       await ready(s);
       s.resize(60, 30);
-      await s.waitFor(() => s.bar().status.includes("rảnh") && isRule(s.bar().rule1), "the bar at the bottom of 60x30");
+      await s.waitFor(() => idle(s) && isRule(s.bar().rule1), "the bar at the bottom of 60x30");
       for (const l of s.lines()) expect(width(l)).toBeLessThanOrEqual(60);
       await s.type("ok" + ENTER);
       await s.waitScreen(/after resize/);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       expect(s.lines().length).toBe(30);
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
@@ -581,10 +586,10 @@ describe("L4 real-world edges", () => {
       const s = tty(r.url, { cols: 80, rows: 15 });
       await ready(s);
       s.resize(80, 30);
-      await s.waitFor(() => s.bar().status.includes("rảnh") && isRule(s.bar().rule1), "the bar at the bottom of 80x30");
+      await s.waitFor(() => idle(s) && isRule(s.bar().rule1), "the bar at the bottom of 80x30");
       await Bun.sleep(300);
       expect(s.lines().filter(isRule).length).toBe(2); // only the live bar's two rules
-      expect(s.lines().filter((l) => /rảnh ·/.test(l)).length).toBe(1);
+      expect(s.lines().filter((l) => STATUS.test(l)).length).toBe(1);
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -616,7 +621,7 @@ describe("L4 real-world edges", () => {
       await ready(s);
       await s.type("many" + ENTER);
       await s.waitScreen(/answer row 60\b/);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       const b = s.bar();
       expect(isRule(b.rule1) && isRule(b.rule2)).toBe(true);
       expect(b.input.startsWith("›")).toBe(true);
@@ -652,7 +657,7 @@ describe("L4 real-world edges", () => {
       await s.type("l" + ENTER);
       await s.waitScreen(/first ok/);
       expect(r.bodies[0].messages.at(-1).content).toBe("hello");
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       await s.type("\x1b[A"); // recall
       await s.waitFor(() => s.bar().input.includes("hello"), "history recall in the bar");
       await s.type(ENTER);
@@ -677,7 +682,7 @@ describe("L4 real-world edges", () => {
       await quiet("before any turn");
       await s.type("go" + ENTER); // the spinner runs during the turn...
       await s.waitScreen(/turn over/);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle after the turn");
+      await s.waitFor(() => idle(s), "idle after the turn");
       await quiet("after a turn"); // ...and must stop when it ends
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
@@ -829,7 +834,7 @@ describe("L3 errors (review fixes)", () => {
       await ready(s);
       await s.type("hi" + ENTER);
       await s.waitScreen(/Hello from the model/);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       await s.type("/model foo" + ENTER);
       await s.waitScreen(/model: foo/);
       for (const l of s.lines()) if (l.includes("Hello from the model")) expect(l).not.toContain("model: foo");
@@ -866,12 +871,12 @@ describe("L4 real-world edges (review fixes)", () => {
       await s.type("write it" + ENTER);
       await s.waitScreen(/think 2\b/);
       await s.type("y"); // a draft, no Enter: must not become the answer
-      await s.waitScreen(/cho phép\?/, 15_000);
+      await s.waitScreen(/\[y\]es \[n\]o/, 15_000);
       expect(s.bar().input).not.toMatch(/\by\s*$/); // the question row starts empty
       await s.type("n" + ENTER); // a real typed answer (an empty one would never reach history anyway)
       await s.waitScreen(/after deny/);
       expect(await Bun.file(join(dir, "out.txt")).exists()).toBe(false);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       expect(s.bar().input).toMatch(/^›\s*y\s*$/); // the draft came back
       await s.type(BS);
       await s.waitFor(() => /^›\s*$/.test(s.bar().input), "the bar to empty");
@@ -896,11 +901,11 @@ describe("L4 real-world edges (review fixes)", () => {
       await s.type("go" + ENTER);
       await s.waitScreen(/step 2\b/);
       await s.type("a");
-      await s.waitScreen(/cho phép\?/, 15_000);
+      await s.waitScreen(/\[y\]es \[n\]o/, 15_000);
       await s.type("n" + ENTER); // with the draft kept, the answer would read "an": unclear, asked again
       await s.waitScreen(/denied ok/);
       expect(await Bun.file(join(dir, "o2.txt")).exists()).toBe(false);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       await s.type("\x03");
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -913,11 +918,11 @@ describe("L4 real-world edges (review fixes)", () => {
       await ready(s);
       await s.type("one" + ENTER);
       await s.waitScreen(/first answer/);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       await s.type(paste("l1\nl2\nl3\nl4\nl5"));
       await s.type(ENTER);
       await s.waitScreen(/second answer/);
-      await s.waitFor(() => s.bar().status.includes("rảnh") && isRule(s.bar().rule1), "idle with a 1-row bar");
+      await s.waitFor(() => idle(s) && isRule(s.bar().rule1), "idle with a 1-row bar");
       await Bun.sleep(200);
       const L = s.lines();
       const a = L.findIndex((l) => l.includes("first answer")), b = L.findIndex((l) => l.includes("second answer"));
@@ -956,7 +961,7 @@ describe("L4 real-world edges (review fixes)", () => {
       } as any);
       procs.push(proc);
       const t = (proc as any).terminal as { write(s: string): void };
-      for (const t0 = Date.now(); !screen.lines().some((l) => /rảnh/.test(l)); await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error("bar never came up:\n" + screen.lines().join("\n"));
+      for (const t0 = Date.now(); !idleRows(screen.lines()); await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error("bar never came up:\n" + screen.lines().join("\n"));
       await Bun.sleep(200);
       expect(screen.lines().join("\n")).toContain("old-line-30"); // the shell's last lines are still on screen
       expect(screen.lines().join("\n")).toContain("old-line-29");
@@ -965,7 +970,7 @@ describe("L4 real-world edges (review fixes)", () => {
       await Bun.sleep(100);
       const after = screen.lines();
       expect(after.filter(isRule).length).toBe(0); // the bar's rows are wiped on exit
-      expect(after.some((l) => /rảnh ·/.test(l))).toBe(false);
+      expect(after.some((l) => STATUS.test(l))).toBe(false);
       expect(after.join("\n")).toContain("old-line-30");
     } finally { r.stop(); }
   }, 30_000);
@@ -983,7 +988,7 @@ describe("L4 real-world edges (review fixes)", () => {
       const L = s.lines();
       expect(L.join("\n")).toContain("boom-crash-marker"); // not painted over or wiped with the bar's rows
       expect(L.filter(isRule).length).toBe(0);
-      expect(L.some((l) => /rảnh ·/.test(l))).toBe(false);
+      expect(L.some((l) => STATUS.test(l))).toBe(false);
     } finally { r.stop(); }
   }, 20_000);
 
@@ -996,7 +1001,7 @@ describe("L4 real-world edges (review fixes)", () => {
       const s = tty(r.url, { cols });
       await ready(s);
       await s.type("go" + ENTER);
-      await s.waitFor(() => s.bar().status.includes("rảnh") && s.raw().includes("👩"), "the answer and idle");
+      await s.waitFor(() => idle(s) && s.raw().includes("👩"), "the answer and idle");
       await Bun.sleep(100);
       const row = s.lines().find((l) => l.includes("xxxx")) ?? "";
       expect(row).toContain("y");
@@ -1015,7 +1020,7 @@ describe("L4 real-world edges (review fixes)", () => {
       expect(await s.exit()).toBe(0);
       await Bun.sleep(100);
       expect(s.lines().filter(isRule).length).toBe(0);
-      expect(s.lines().some((l) => /rảnh ·/.test(l))).toBe(false);
+      expect(s.lines().some((l) => STATUS.test(l))).toBe(false);
     } finally { r.stop(); }
   }, 20_000);
 
@@ -1117,7 +1122,7 @@ describe("L4 real-world edges (Esc + control key)", () => {
       await s.type("long" + ENTER);
       await s.waitScreen(/tick 5\b/);
       await s.type("\x1b\x03");
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle after Esc+Ctrl+C");
+      await s.waitFor(() => idle(s), "idle after Esc+Ctrl+C");
       expect(s.proc.exitCode).toBeNull();
       await s.type("again\x1b\r");
       await Bun.sleep(300);
@@ -1155,7 +1160,7 @@ describe("L1 contract basics (review round 2)", () => {
       expect({ rows, rules }).toEqual({ rows, rules: rows - 2 < 4 ? 0 : 2 });
       expect(out.lines.length - (rules ? 3 : 1)).toBeGreaterThanOrEqual(1);
     }
-    expect(renderBar(s, { ...opts, rows: 9 }).lines.length).toBe(7); // 9 - 2: rules, status and 4 of the 6 draft rows
+    expect(renderBar(s, { ...opts, rows: 9 }).lines.length).toBe(5); // §7c ladder: floor(9/4) = 2 input rows + rules + status
   });
 });
 
@@ -1231,7 +1236,7 @@ describe("L3 errors (review round 2)", () => {
       await s.type("hello" + ENTER);
       await s.waitScreen(/got hello/);
       expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hello" });
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       await s.type("\x1bO");
       await Bun.sleep(200);
       await s.type("world" + ENTER);
@@ -1254,7 +1259,7 @@ describe("L3 errors (review round 2)", () => {
       await Bun.sleep(400); // input goes quiet: back to keys
       expect(s.proc.exitCode).toBeNull();
       expect(r.bodies.length).toBe(0);
-      expect(s.lines().join("\n")).toContain("paste quá 1 MiB: phần sau bị bỏ");
+      expect(s.lines().join("\n")).toContain("paste over 1 MiB: the rest was dropped");
       await s.type("\x03");
       expect(await Promise.race([s.proc.exited, Bun.sleep(15_000).then(() => "hung" as const)])).toBe(0);
     } finally { r.stop(); }
@@ -1321,7 +1326,7 @@ describe("L4 real-world edges (review round 2)", () => {
       await s.waitScreen(/part two/, 5_000);
       for (let i = 0; i < 11; i++) await s.type(BS); // the draft goes away: the bar shrinks before "part three"
       await s.waitScreen(/part three/, 5_000);
-      await s.waitFor(() => s.bar().status.includes("rảnh"), "idle");
+      await s.waitFor(() => idle(s), "idle");
       expect(s.lines().some((l) => l.includes("part one part two part three"))).toBe(true);
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
@@ -1335,7 +1340,7 @@ describe("L4 real-world edges (review round 2)", () => {
       const s = tty(r.url, { cols });
       await ready(s);
       await s.type("go" + ENTER);
-      await s.waitFor(() => s.bar().status.includes("rảnh") && s.raw().includes("👩"), "the answer and idle");
+      await s.waitFor(() => idle(s) && s.raw().includes("👩"), "the answer and idle");
       await Bun.sleep(100);
       expect(s.raw()).not.toMatch(/👩(\x1b\[[0-9;]*H)?\r\ny/); // counted twice, the harness would break before "y"
       expect(s.lines().find((l) => l.includes("xxxx")) ?? "").toContain("y");
@@ -1656,7 +1661,7 @@ describe("L4 real-world edges (PR 8 round 2)", () => {
       const s = tty(r.url, { bunArgs: ["--preload", boom] });
       await ready(s);
       await s.type("write it" + ENTER);
-      await s.waitScreen(/cho phép\?/);
+      await s.waitScreen(/\[y\]es \[n\]o/);
       await Bun.write(flag, "1");
       expect(await s.exit()).toBe(1);
       const after = s.raw().slice(s.raw().lastIndexOf("boom-crash-marker"));
@@ -1882,7 +1887,7 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
       (s as any).proc.terminal.write(ENTER);
       await Bun.sleep(5); // let the app take the Enter (still pending) before the question can come up
       release();
-      await s.waitScreen(/cho phép\?/);
+      await s.waitScreen(/\[y\]es \[n\]o/);
       await s.type("y" + ENTER);
       await s.waitScreen(/after the tool/, 15_000);
       const msgs = r.bodies[1].messages as any[];
@@ -1907,7 +1912,7 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
       await ready(s);
       await s.type("one" + ENTER);
       await s.waitScreen(/first answer/);
-      await s.waitScreen(/rảnh/);
+      await ready(s);
       await Bun.write(flag, "1");
       await s.type("two" + ENTER);
       expect(await s.exit()).toBe(1);
@@ -2057,7 +2062,7 @@ describe("L3 errors (PR 9 round 1)", () => {
       await Bun.sleep(2300);
       feed("\x03");
       expect(n).toBe(1);
-      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+      expect(visible(out())).not.toMatch(/paste over/);
       feed("\r"); // Ctrl+C ended the late state; it did not touch the kept text
       expect(await readOr(t)).toBe("abc\x03"); // the first Ctrl+C was paste data, so the kept body carries it
     }, { onCtrlC: () => { n++; } });
@@ -2075,7 +2080,7 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
       await Bun.sleep(30);
       feed("\r");
       expect(await readOr(t)).toBe("ab\nc");
-      expect(visible(out())).not.toMatch(/paste bị ngắt/);
+      expect(visible(out())).not.toMatch(/paste over/);
     });
   }, 10_000);
 
@@ -2104,7 +2109,7 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
       await Bun.sleep(30);
       feed("\r");
       expect(await readOr(t)).toBe("abc");
-      expect(visible(out())).not.toMatch(/paste bị ngắt/);
+      expect(visible(out())).not.toMatch(/paste over/);
     });
   }, 10_000);
 
@@ -2190,7 +2195,7 @@ describe("L3 errors (PR 9 round 2)", () => {
       await Bun.sleep(30);
       feed("\r");
       expect(await readOr(t)).toBe("abc"); // no ESC and no half marker in the draft or the submission
-      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+      expect(visible(out())).not.toMatch(/paste over/);
     });
   }, 10_000);
 
@@ -2205,7 +2210,7 @@ describe("L3 errors (PR 9 round 2)", () => {
       await Bun.sleep(30);
       feed("\r");
       expect(await readOr(t, 1000)).toBe(body); // nothing lost, and the marker itself never becomes text
-      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+      expect(visible(out())).not.toMatch(/paste over/);
     });
   }, 20_000);
 
@@ -2215,7 +2220,7 @@ describe("L3 errors (PR 9 round 2)", () => {
       await Bun.sleep(20);
       feed("TAIL"); // cannot be the start of the end marker: dropped
       await Bun.sleep(30);
-      expect(visible(out()).match(/paste quá 1 MiB/g)?.length).toBe(1);
+      expect(visible(out()).match(/paste over 1 MiB/g)?.length).toBe(1);
     });
   }, 20_000);
 });
@@ -2230,8 +2235,8 @@ describe("L4 real-world edges (PR 9 round 2)", () => {
       feed("\x1b[200~ab"); // no key event, and the pending Enter is now past its deadline
       const after = visible(out().slice(cut));
       expect(await subOr(t)).toEqual({ text: "x", answer: false });
-      expect(after).toContain("› ─"); // a fresh draw in this chunk, its input row empty before the bottom rule
-      expect(after).toContain("rảnh"); // the bar's status row, not just an echo of the sent prompt
+      expect(after).toContain("› ▔"); // a fresh draw in this chunk, its input row empty before the bottom rule
+      expect(after).toContain("C:\\p"); // the bar's status row (cwd at its left), not just an echo of the sent prompt
     });
   });
 });
@@ -2396,7 +2401,7 @@ describe("L4 real-world edges (PR 9 round 4: parser, in-process)", () => {
 // From §7b as amended for the owner's option (b) on a stale paste, and the implementer's repros; no implementation read.
 // The old "[D1] … dropped … says so exactly once" test was replaced here: a stale paste's tail is no longer dropped.
 // =====================================================================================================================
-const LATE = "paste chưa đóng: Enter là xuống dòng · Esc để thoát"; // the status row while a broken paste's tail is still text
+const LATE = "paste not closed: Enter adds a line · Esc to leave"; // the status row while a broken paste's tail is still text
 
 describe("L1 contract basics (PR 9 round 4: paste)", () => {
   test("[R1] a stale paste's tail is pasted text: the reviewer's /exit line never runs and nothing sends until the user's Enter", async () => {
@@ -2412,7 +2417,7 @@ describe("L1 contract basics (PR 9 round 4: paste)", () => {
       await Bun.sleep(60);
       expect(got).toBeNull(); // nothing of the tail or the /exit line was sent
       expect(visible(out())).toContain(LATE); // the bar says why Enter is a line break
-      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/); // nothing was dropped, so no drop notice
+      expect(visible(out())).not.toMatch(/paste over/); // nothing was dropped, so no drop notice
       feed("\x1b[201~"); // the real end marker: swallowed, never typed
       await Bun.sleep(30);
       expect(got).toBeNull();
@@ -2432,7 +2437,7 @@ describe("L1 contract basics (PR 9 round 4: paste)", () => {
       await Bun.sleep(30);
       const after = visible(out().slice(cut));
       expect(after).not.toContain(LATE); // the state is over: the status row lost its hint
-      expect(after).toContain("rảnh"); // and an idle status row was drawn
+      expect(after).toContain("C:\\p"); // and an idle status row was drawn (cwd at its left)
       expect(after).not.toMatch(/\[20|1~/); // no half of the marker was ever typed
       feed("\r");
       expect(await readOr(t)).toBe("abc");
@@ -2587,7 +2592,7 @@ describe("L4 real-world edges (PR 9 round 4: paste)", () => {
       await Bun.sleep(30);
       feed("\r");
       expect(await readOr(t, 1000)).toBe(body(cap));
-      expect(visible(out())).not.toMatch(/paste quá 1 MiB/);
+      expect(visible(out())).not.toMatch(/paste over 1 MiB/);
     });
     // the paste path: the body grows past the cap with half the marker at the boundary; what arrived is kept whole
     await inProcessTerm(async (t, feed, _end, out) => {
@@ -2599,7 +2604,7 @@ describe("L4 real-world edges (PR 9 round 4: paste)", () => {
       await Bun.sleep(30);
       feed("\r");
       expect(await readOr(t, 1000)).toBe(body(cap + 10));
-      expect(visible(out())).not.toMatch(/paste quá 1 MiB/);
+      expect(visible(out())).not.toMatch(/paste over 1 MiB/);
     });
   }, 30_000);
 });
