@@ -505,7 +505,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let timer: ReturnType<typeof setInterval> | undefined;
   let escTimer: ReturnType<typeof setTimeout> | undefined; // an unfinished escape sequence is dropped once nothing follows it
   let enterTimer: ReturnType<typeof setTimeout> | undefined; // an Enter waits this long to see whether more input follows it
-  let enterAt = 0; // when that Enter arrived: its deadline never moves, not even when a chunk turns out to be nothing
+  let enterAt = 0; // when the Enter's chunk was fully handled (after its draw): the deadline never moves after that, not even when a later chunk turns out to be nothing
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
   let mode: "keys" | "paste" | "discard" = "keys"; // the input scanner: keys, an open paste, or a broken paste's leftovers
@@ -657,9 +657,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // An unfinished escape sequence is open: keys mode only, where buf is the sequence, never a paste body.
   const escOpen = () => mode === "keys" && buf !== "";
   // An Enter with nothing behind it for ENTER_WAIT is a send; anything that arrives first turns it into a line break. Its
-  // deadline is fixed at the moment it arrived, so a chunk that turns out to be nothing never delays the send. While an
-  // escape is unfinished the decision waits: the next chunk may still complete a key behind the Enter (and if it completes
-  // to nothing, the Enter is still a send, at its original deadline).
+  // deadline is fixed once its chunk has finished being handled, so the draw of that chunk (a large draft) is not mistaken
+  // for time with no input. While an escape is unfinished the decision waits: the next chunk may still complete a key behind
+  // the Enter (and if it completes to nothing, the Enter is still a send, at its original deadline).
   const waitEnter = () => {
     enterTimer = stop(enterTimer);
     if (!enterAt || escOpen()) return;
@@ -812,19 +812,21 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         enterAt = 0;
       } else { flushEnter(); flushed = true; } // a send changes the box even when this chunk produced no key
     }
+    let armed = false;
     events.forEach((k, n) => {
       // Enter is a line break when another key or an open paste follows it in this chunk, and a send only when it is the last
       // thing the stream has held for 15 ms (an unfinished escape waits for its own resolution first). Either way the bar is
       // asked for a whole block, and the line break comes before whatever followed it.
       if (k.kind === "enter") {
         if (n < events.length - 1 || moreInput()) press(NL);
-        else armEnter();
+        else armed = true; // stamped after this chunk's draw: drawing is not input
         return;
       }
       press(k);
     });
     if (enterAt) waitEnter(); // nothing came behind it: still a send, on the deadline it arrived with
     if (events.length || flushed) draw();
+    if (armed) armEnter(); // the window starts after this chunk is fully handled, draw included
   }
 
   const onEnd = () => {
