@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { clean } from "./ui.ts";
+import { isLow } from "./tools/guard.ts";
 import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "./term.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
@@ -1135,7 +1136,8 @@ describe("L4 real-world edges (Esc + control key)", () => {
 // PR 7 review round 2 (owner's second /code-review, folded into PR 8). Black-box from §7b as updated in 323c0ad.
 // Finding numbers in [R#n].
 // =====================================================================================================================
-const fastest = (f: () => void, n = 3) => { let best = Infinity; for (let i = 0; i < n; i++) { const t0 = performance.now(); f(); best = Math.min(best, performance.now() - t0); } return best; };
+// each timed run is a COLD layout: the layout cache is keyed by cols, so passing a different cols per run misses it
+const fastest = (f: (i: number) => void, n = 3) => { let best = Infinity; for (let i = 0; i < n; i++) { const t0 = performance.now(); f(i); best = Math.min(best, performance.now() - t0); } return best; };
 
 describe("L1 contract basics (review round 2)", () => {
   test("[R11] a whitespace-only line is submitted but never becomes history", () => {
@@ -1205,8 +1207,8 @@ describe("L3 errors (review round 2)", () => {
     expect(fastest(() => edit(mid, k("left")))).toBeLessThan(20);
     expect(fastest(() => edit(mid, k("backspace")))).toBeLessThan(20);
     expect(fastest(() => edit(mid, k("delete")))).toBeLessThan(20);
-    expect(fastest(() => renderBar(mid, opts))).toBeLessThan(50);
-    expect(fastest(() => renderBar({ ...mid, cursor: text.length }, opts))).toBeLessThan(50);
+    expect(fastest((i) => renderBar(mid, { ...opts, cols: opts.cols + i }))).toBeLessThan(50);
+    expect(fastest((i) => renderBar({ ...mid, cursor: text.length }, { ...opts, cols: opts.cols + i }))).toBeLessThan(50);
   });
 
   test("[R12] the windowed renderBar still puts the cursor where the full layout would", () => {
@@ -1434,6 +1436,8 @@ describe("L4 real-world edges (review round 2, in-process)", () => {
 // PR 8 review round 1 (owner's /code-review of PR 8). Black-box from §7b as amended for this round. Finding numbers [P8 #n].
 // =====================================================================================================================
 const visible = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "");
+// every grapheme boundary of a text, 0 and text.length included
+const bounds = (text: string) => [0, ...[...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].map((g) => g.index + g.segment.length)];
 
 describe("L2 format (PR 8 round 1)", () => {
   test("[P8 #1] a newline is a new row in any draft: next to a tab, an emoji, CJK or a combining accent", () => {
@@ -1447,10 +1451,10 @@ describe("L2 format (PR 8 round 1)", () => {
 
   test("[P8 #13] left over a long run of flags agrees with segmenting the whole text, from every boundary", () => {
     const text = "🇻" + "🇻🇳".repeat(30); // an odd regional indicator first: a window that starts mid-run pairs them wrongly
-    const bounds = [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].map((g) => g.index).concat(text.length);
-    for (let b = 1; b < bounds.length; b++) {
-      const s = edit({ ...initEditor(), text, cursor: bounds[b]! }, k("left")).state;
-      expect({ from: bounds[b]!, to: s.cursor }).toEqual({ from: bounds[b]!, to: bounds[b - 1]! });
+    const bs = bounds(text);
+    for (let b = 1; b < bs.length; b++) {
+      const s = edit({ ...initEditor(), text, cursor: bs[b]! }, k("left")).state;
+      expect({ from: bs[b]!, to: s.cursor }).toEqual({ from: bs[b]!, to: bs[b - 1]! });
     }
   });
 });
@@ -1459,7 +1463,7 @@ describe("L3 errors (PR 8 round 1)", () => {
   test("[P8 #4] a 1 MB draft of emoji, CJK or tabs draws in under 250 ms (the relaxed budget)", () => {
     for (const unit of ["chào 👨‍👩‍👧 bạn ", "中文字符测试 ", "\tindented line\n"]) {
       const text = unit.repeat(Math.ceil(1048576 / unit.length));
-      expect({ unit, ms: fastest(() => renderBar({ ...initEditor(), text, cursor: text.length >> 1 }, opts)) < 250 }).toEqual({ unit, ms: true });
+      expect({ unit, ms: fastest((i) => renderBar({ ...initEditor(), text, cursor: text.length >> 1 }, { ...opts, cols: opts.cols + i })) < 250 }).toEqual({ unit, ms: true });
     }
   });
 });
@@ -1930,7 +1934,7 @@ const chained = (parts: string[]) => {
   return { events, rest };
 };
 const cuts = (s: string) => { // every cut into two and into three pieces, never inside a surrogate pair
-  const ok = (i: number) => !(s.charCodeAt(i) >= 0xdc00 && s.charCodeAt(i) <= 0xdfff);
+  const ok = (i: number) => !isLow(s.charCodeAt(i));
   const out: string[][] = [];
   for (let i = 1; i < s.length; i++) if (ok(i)) {
     out.push([s.slice(0, i), s.slice(i)]);
@@ -1944,14 +1948,13 @@ describe("L1 contract basics (PR 9 round 1)", () => {
   test("[A1] Esc then an emoji drops the whole emoji: no half of a surrogate pair is ever typed", () => {
     for (const s of ["\x1b😀", "\x1bO😀", "\x1b👍🏽", "\x1b🇻🇳", "\x1b\u{20000}"]) {
       const { events } = parseKeys(s);
-      const typed = events.filter((e) => e.kind === "text" || e.kind === "paste").map((e) => (e as any).text).join("");
+      const typed = allText(events);
       expect({ s, lone: LONE.test(typed) }).toEqual({ s, lone: false });
     }
     expect(parseKeys("\x1b😀").events).toEqual([]);
   });
 
   test("[A2/A3] a control byte after ESC [ or ESC O is its own key: Ctrl+C and Enter are never swallowed", () => {
-    const kinds = (s: string) => parseKeys(s).events.map((e) => e.kind);
     expect(kinds("\x1b[\x03")).toContain("ctrlC");
     expect(kinds("\x1bO\x03")).toContain("ctrlC");
     expect(kinds("\x1bO\r")).toContain("enter");
@@ -1995,7 +1998,7 @@ describe("L2 format (PR 9 round 1)", () => {
     expect(parseKeys("a\r\nb").events).toEqual([k("text", "a"), k("enter"), k("text", "b")]);
     const alt = parseKeys("\x1b\r\n").events;
     expect(alt.filter((e) => e.kind === "enter")).toEqual([]);
-    expect(alt.map((e) => (e as any).text ?? "").join("")).toBe("\n");
+    expect(allText(alt)).toBe("\n");
   });
 
   test("[E1] an Indic conjunct (consonant + virama + consonant) is one cluster for Backspace, Left and the layout", () => {
@@ -2136,10 +2139,10 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
     for (const [text, cols] of [["abcd\nefghij klmnop\n\nqr 中文字 st 👍🏽 uv", 8], ["x".repeat(30), 6], ["ab\ncd\nef", 10]] as const) {
       const cold = (cursor: number) => { renderBar({ ...initEditor(), text: text + "#", cursor: 0 }, { ...opts, cols }); return renderBar({ ...initEditor(), text, cursor }, { ...opts, cols }); };
       // the editor only ever puts the cursor on a grapheme boundary
-      const bounds = [0, ...[...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text)].map((g) => g.index + g.segment.length)];
-      const want = new Map(bounds.map((c) => [c, cold(c).cursor]));
+      const bs = bounds(text);
+      const want = new Map(bs.map((c) => [c, cold(c).cursor]));
       renderBar({ ...initEditor(), text, cursor: 0 }, { ...opts, cols }); // lay it out once; every move below reuses that
-      for (const c of bounds) {
+      for (const c of bs) {
         expect({ text, c, at: renderBar({ ...initEditor(), text, cursor: c }, { ...opts, cols }).cursor }).toEqual({ text, c, at: want.get(c)! });
       }
     }
@@ -2152,7 +2155,7 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
       let worst = 0;
       for (let i = 0; i < 50; i++) {
         const cursor = 1000 + i * 7919 % 500000;
-        const at = cursor - (text.charCodeAt(cursor) >= 0xdc00 && text.charCodeAt(cursor) <= 0xdfff ? 1 : 0);
+        const at = cursor - (isLow(text.charCodeAt(cursor)) ? 1 : 0);
         const t0 = performance.now();
         renderBar({ ...initEditor(), text, cursor: at }, opts);
         worst = Math.max(worst, performance.now() - t0);
