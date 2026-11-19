@@ -639,13 +639,15 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     press({ kind: "enter" });
   };
   const fireEnter = () => { flushEnter(); draw(); };
+  // An unfinished escape sequence is open: keys mode only, where buf is the sequence, never a paste body.
+  const escOpen = () => mode === "keys" && buf !== "";
   // An Enter with nothing behind it for ENTER_WAIT is a send; anything that arrives first turns it into a line break. Its
   // deadline is fixed at the moment it arrived, so a chunk that turns out to be nothing never delays the send. While an
   // escape is unfinished the decision waits: the next chunk may still complete a key behind the Enter (and if it completes
   // to nothing, the Enter is still a send, at its original deadline).
   const waitEnter = () => {
     enterTimer = stop(enterTimer);
-    if (!enterAt || buf !== "") return;
+    if (!enterAt || escOpen()) return;
     const left = enterAt + ENTER_WAIT - Date.now();
     if (left <= 0) fireEnter();
     else enterTimer = setTimeout(fireEnter, left);
@@ -685,7 +687,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     const events: Key[] = [];
     // An unfinished escape from the previous chunk defers a pending Enter's decision (§7b): not its deadline decides, but the
     // escape's own outcome (a key behind the Enter, or nothing).
-    const deferred = buf !== "" && mode === "keys";
+    const deferred = escOpen();
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
     if (crLFAt) {
       if (input.startsWith("\n") && Date.now() - crLFAt <= ENTER_WAIT) input = input.slice(1);
