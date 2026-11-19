@@ -2137,13 +2137,15 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
 
   test("[G1] a cursor moved on a draft already laid out lands where a fresh layout puts it, at every position", () => {
     for (const [text, cols] of [["abcd\nefghij klmnop\n\nqr 中文字 st 👍🏽 uv", 8], ["x".repeat(30), 6], ["ab\ncd\nef", 10]] as const) {
-      const cold = (cursor: number) => { renderBar({ ...initEditor(), text: text + "#", cursor: 0 }, { ...opts, cols }); return renderBar({ ...initEditor(), text, cursor }, { ...opts, cols }); };
+      const cold = (cursor: number) => renderBar({ ...initEditor(), text, cursor }, { ...opts, cols }).cursor;
       // the editor only ever puts the cursor on a grapheme boundary
       const bs = bounds(text);
-      const want = new Map(bs.map((c) => [c, cold(c).cursor]));
-      renderBar({ ...initEditor(), text, cursor: 0 }, { ...opts, cols }); // lay it out once; every move below reuses that
+      const want = new Map(bs.map((c) => [c, cold(c)]));
+      let memo = renderBar({ ...initEditor(), text, cursor: 0 }, { ...opts, cols }).memo; // lay it out once; every move below reuses that memo
       for (const c of bs) {
-        expect({ text, c, at: renderBar({ ...initEditor(), text, cursor: c }, { ...opts, cols }).cursor }).toEqual({ text, c, at: want.get(c)! });
+        const out = renderBar({ ...initEditor(), text, cursor: c }, { ...opts, cols }, memo);
+        memo = out.memo;
+        expect({ text, c, at: out.cursor }).toEqual({ text, c, at: want.get(c)! });
       }
     }
   });
@@ -2151,13 +2153,13 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
   test("[G1] on a 1 MB draft a cursor move costs no full layout: 50 moves each draw in well under the edit budget", () => {
     for (const unit of ["中文字符测试 ", "chào 👨‍👩‍👧 bạn ", "lorem ipsum dolor sit amet, "]) {
       const text = unit.repeat(Math.ceil(1048576 / unit.length));
-      renderBar({ ...initEditor(), text, cursor: 1000 }, opts); // the one full layout for this text
+      let memo = renderBar({ ...initEditor(), text, cursor: 1000 }, opts).memo; // the one cold full layout for this text
       let worst = 0;
       for (let i = 0; i < 50; i++) {
         const cursor = 1000 + i * 7919 % 500000;
         const at = cursor - (isLow(text.charCodeAt(cursor)) ? 1 : 0);
         const t0 = performance.now();
-        renderBar({ ...initEditor(), text, cursor: at }, opts);
+        memo = renderBar({ ...initEditor(), text, cursor: at }, opts, memo).memo;
         worst = Math.max(worst, performance.now() - t0);
       }
       expect({ unit, fast: worst < 20 }).toEqual({ unit, fast: true });
