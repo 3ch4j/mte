@@ -709,6 +709,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // escape's own outcome (a key behind the Enter, or nothing).
     const deferred = escOpen();
     let escKey = false; // an escape open at this chunk's start that completed to a key: that key is input behind the Enter
+    // Only an Enter decision reads this, so probe the resumed escape only then (a split paste marker can carry a 1 MiB body).
+    if (deferred && enterAt) escKey = Boolean(escape(buf + input, 0).key); // completing to no key is not input, so the deadline decides
     let crAtEnd = false; // the keys text ended with a CR: its LF half may arrive in the next chunk, after this chunk's draw
     // The LF half of a CRLF cut across chunks is not input: the pending Enter is still a send. Only within its 15 ms window.
     if (crLFAt) {
@@ -767,7 +769,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       }
       // keys: a bracketed paste that opens here owns everything after the marker (CRLF inside it only becomes LF at the end)
       const text = buf + input;
-      if (deferred) escKey = Boolean(escape(text, 0).key); // completing to no key is not input, so the deadline decides
       buf = "";
       input = "";
       // The first OPEN after the last CLOSE can have no CLOSE after it: a paste the terminal cut short (a body or an earlier
