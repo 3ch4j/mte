@@ -82,6 +82,8 @@ const SIMPLE: Record<string, Key["kind"]> = {
 };
 const CSI: Record<string, Key["kind"]> = { A: "up", B: "down", C: "right", D: "left", H: "home", F: "end" };
 const TILDE: Record<string, Key["kind"]> = { "1": "home", "3": "delete", "4": "end", "7": "home", "8": "end" }; // 7/8: rxvt
+const isParam = (n: number) => n >= 0x20 && n <= 0x3f; // CSI parameter and intermediate bytes
+const isFinal = (n: number) => n >= 0x40 && n <= 0x7e; // the one byte that ends a CSI/SS3 sequence
 
 function escape(text: string, i: number): { key?: Key; len: number; rest?: true } {
   const c1 = text[i + 1];
@@ -102,19 +104,18 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
     // none of those -- a C0 control, DEL, a non-ASCII code unit -- ends the sequence unrecognised at that byte, and that byte
     // is parsed again as a key of its own. One rule for CSI, SS3 and ESC x: a sequence never swallows the key behind it.
     let j = i + 2;
-    while (j < text.length && text[j]! >= " " && text[j]! < "@") j++; // 0x20-0x3f: parameters and intermediates
+    while (j < text.length && isParam(text.charCodeAt(j))) j++; // parameters and intermediates
     if (j >= text.length) return { len: 0, rest: true };
-    const fin = text.charCodeAt(j);
-    if (fin < 0x40 || fin > 0x7e) return { len: j - i }; // not a final byte: the sequence ends here, unrecognised
-    const params = text.slice(i + 2, j);
     const f = text[j]!;
+    if (!isFinal(f.charCodeAt(0))) return { len: j - i }; // not a final byte: the sequence ends here, unrecognised
+    const params = text.slice(i + 2, j);
     const kind = f === "~" ? TILDE[params] : params === "" ? CSI[f] : undefined; // arrows with modifiers are not ours
     return { key: kind ? ({ kind } as Key) : undefined, len: j - i + 1 };
   }
   if (c1 === "O") {
     const cp = text.codePointAt(i + 2);
     if (cp === undefined) return { len: 0, rest: true };
-    if (cp < 0x40 || cp > 0x7e) return { len: 2 }; // not SS3's final byte: ESC O ends here and that byte is its own key
+    if (!isFinal(cp)) return { len: 2 }; // not SS3's final byte: ESC O ends here and that byte is its own key
     const kind = CSI[String.fromCodePoint(cp)];
     return { key: kind ? ({ kind } as Key) : undefined, len: 3 };
   }
