@@ -185,7 +185,7 @@ function prevCp(s: string, i: number) {
 // Whether a cluster may start at code unit p: the character there cannot continue the cluster before it, and the character
 // before it cannot join it forward. A mark, Thai or Lao SARA AM, a ZWJ, a Hangul jamo, an emoji right after a ZWJ, a Prepend or
 // an odd-numbered regional indicator all continue it. A window that starts mid-cluster pairs flags and joins marks wrongly, so
-// `near` walks back to a proven boundary (printable ASCII and \n are the fast, always-safe ones).
+// `near` walks back to a proven boundary: printable ASCII after printable ASCII or \n is the fast, always-safe one.
 const EXTEND = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3]/u; // continues the cluster before it
 const JAMO = /[\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff]/u; // the L/V/T jamo blocks, the same ones JOIN names: a neighbour jamo joins them
 // GCB Linker: a virama, which joins the consonant after it through the Extend marks in between (GB9c). The list is every code
@@ -207,9 +207,12 @@ function opens(s: string, p: number) {
   const cp = s.codePointAt(p)!;
   if (cp === 10) return s.charCodeAt(p - 1) !== 13; // LF after CR is the second half of one line break
   if (isLow(cp)) return false; // the middle of a surrogate pair
+  const prev = prevCp(s, p);
+  // Printable ASCII after printable ASCII or \n is always a boundary: ASCII cannot extend the cluster before it, and no class
+  // that joins forward (Prepend, ZWJ, jamo, Linker) is ASCII. This is the common case near() runs on.
+  if (cp >= 0x20 && cp <= 0x7e && (prev === 10 || (prev >= 0x20 && prev <= 0x7e))) return true;
   const c = String.fromCodePoint(cp);
   if (EXTEND.test(c) || cp === 0x200d || JAMO.test(c)) return false; // c continues the cluster before it
-  const prev = prevCp(s, p);
   const pc = String.fromCodePoint(prev);
   // Conservative: false whenever the character before p can still join it forward, so a join rule this file does not spell out
   // (GB9c, or one a future Unicode adds) cannot cut a cluster. A false "no" only widens the window near() starts at; a false
