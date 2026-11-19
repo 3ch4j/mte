@@ -2166,3 +2166,88 @@ describe("L4 real-world edges (PR 9 round 1)", () => {
     }
   });
 });
+
+// =====================================================================================================================
+// PR 9 review round 2: findings P1, P2, L1, R1, C1 in pr9-review-r2.md. Black-box from the brief and the coordinator's
+// repros; no implementation read.
+// =====================================================================================================================
+describe("L1 contract basics (PR 9 round 2)", () => {
+  test("[L1] a piece wider than a row: a cold layout and a memo'd one put the cursor in the same place, at every boundary", () => {
+    for (const [text, at] of [["abcd\u200bef", 4], ["ab\u200bcd", 2]] as const) {
+      const cold = (cursor: number) => renderBar({ ...initEditor(), text, cursor }, { ...opts, cols: 6 }).cursor;
+      const memo0 = renderBar({ ...initEditor(), text, cursor: 0 }, { ...opts, cols: 6 }).memo;
+      const warm = (cursor: number) => renderBar({ ...initEditor(), text, cursor }, { ...opts, cols: 6 }, memo0).cursor;
+      expect({ text, at, got: cold(at) }).toEqual({ text, at, got: { row: 2, col: 2 } }); // the cursor starts where the wide piece starts
+      for (const c of bounds(text)) expect({ text, c, warm: warm(c) }).toEqual({ text, c, warm: cold(c) });
+    }
+  });
+});
+
+describe("L2 format (PR 9 round 2)", () => {
+  test("[C1] the ASCII fast path is behaviour-preserving: ASCII after ASCII or a newline is a boundary, after a Prepend it still joins", () => {
+    for (const text of ["\u0600abc", "👨‍👩a", "क्a", "🇻🇳x", "a\nb", "ab", "क्" + "ष".repeat(3) + "a", "e\u0301x", "a\u200bb"]) {
+      const bs = bounds(text);
+      for (let b = 1; b < bs.length; b++) {
+        const s = edit({ ...initEditor(), text, cursor: bs[b]! }, k("left")).state;
+        expect({ text, from: bs[b]!, to: s.cursor }).toEqual({ text, from: bs[b]!, to: bs[b - 1]! });
+      }
+    }
+    expect(bounds("\u0600ab")).toEqual([0, 2, 3]); // one cluster: the letter joins the Prepend before it
+    expect(bounds("a\nb")).toEqual([0, 1, 2, 3]); // what the fast path must keep: ASCII after ASCII or \n is a boundary
+  });
+});
+
+describe("L3 errors (PR 9 round 2)", () => {
+  test("[P1] a stale paste that ends in half the end marker: the other half completes it, so only the text is kept and nothing is reported", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~abc\x1b[20");
+      await Bun.sleep(2050); // the paste is stale: its text is kept
+      feed("1~"); // the marker's other half
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await readOr(t)).toBe("abc"); // no ESC and no half marker in the draft or the submission
+      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+    });
+  }, 10_000);
+
+  test("[P2] an over-cap paste whose end marker is cut across chunks: its first half is not a dropped byte, so no notice", async () => {
+    const body = "a".repeat(1024 * 1024 + 10);
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("\x1b[200~" + body);
+      await Bun.sleep(20);
+      feed("\x1b[2");
+      await Bun.sleep(20);
+      feed("01~"); // the marker completes in the discard window
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await readOr(t, 1000)).toBe(body); // nothing lost, and the marker itself never becomes text
+      expect(visible(out())).not.toMatch(/paste bị ngắt|paste quá/);
+    });
+  }, 20_000);
+
+  test("[P3] the over-cap notice is not silenced: bytes that really are dropped print it exactly once", async () => {
+    await inProcessTerm(async (_t, feed, _end, out) => {
+      feed("\x1b[200~" + "a".repeat(1024 * 1024 + 10));
+      await Bun.sleep(20);
+      feed("TAIL"); // cannot be the start of the end marker: dropped
+      await Bun.sleep(30);
+      expect(visible(out()).match(/paste quá 1 MiB/g)?.length).toBe(1);
+    });
+  }, 20_000);
+});
+
+describe("L4 real-world edges (PR 9 round 2)", () => {
+  test("[R1] a late Enter followed by a chunk that opens a paste: the bar is redrawn empty, the sent text does not stay in the box", async () => {
+    await inProcessTerm(async (t, feed, _end, out) => {
+      feed("x\r");
+      const t0 = performance.now();
+      while (performance.now() - t0 < 120) { /* the loop is busy (a big redraw): the 15 ms timer cannot run */ }
+      const cut = out().length;
+      feed("\x1b[200~ab"); // no key event, and the pending Enter is now past its deadline
+      const after = visible(out().slice(cut));
+      expect(await subOr(t)).toEqual({ text: "x", answer: false });
+      expect(after).toContain("› ─"); // a fresh draw in this chunk, its input row empty before the bottom rule
+      expect(after).toContain("rảnh"); // the bar's status row, not just an echo of the sent prompt
+    });
+  });
+});
