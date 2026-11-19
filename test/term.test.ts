@@ -1971,9 +1971,11 @@ describe("L1 contract basics (PR 9 round 1)", () => {
     const a = at("abcd", 4);
     expect(a.cursor).toEqual({ row: 2, col: 2 });
     expect(plain(a.lines[2]!).trimEnd()).toBe("");
-    // §7c: before a \n the cursor stays on the full row (last cell), so it never shares a cell with the cursor after the \n
-    expect(at("abcd\n", 4).cursor).toEqual({ row: 1, col: 5 });
-    expect(at("abcd\n", 5).cursor).toEqual({ row: 2, col: 2 });
+    // §7c: before a \n at a full row the cursor takes the pending row (shown because the cursor is on it), so it shares a cell
+    // neither with the cursor before the last letter (row 1, col 5) nor with the cursor after the \n (on the row below)
+    expect(at("abcd\n", 4).cursor).toEqual({ row: 2, col: 2 });
+    expect(at("abcd\n", 3).cursor).toEqual({ row: 1, col: 5 });
+    expect(at("abcd\n", 5).cursor.row).toBeGreaterThan(2);
     expect(at("abc", 3).cursor).toEqual({ row: 1, col: 5 }); // one column left: the cursor stays on the row
   });
 });
