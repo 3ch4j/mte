@@ -18,6 +18,8 @@ const markerTail = (s: string) => {
   for (let n = Math.min(CLOSE.length - 1, s.length); n > 0; n--) if (s.endsWith(CLOSE.slice(0, n))) return n;
   return 0;
 };
+// A proper prefix of the end marker that is not the lone ESC: it waits for the rest of the marker instead of timing out as Esc.
+const markerPrefix = (s: string) => s.length > 1 && markerTail(s) === s.length;
 // A paste whose end never arrives is text after this much: a broken terminal must not lock the bar (and hold memory) forever.
 // Real pastes are unaffected, because only an UNTERMINATED one ever grows past it.
 const PASTE_MAX = 1 << 20;
@@ -706,21 +708,21 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     quietTimer = setTimeout(quietEnd, PASTE_QUIET);
   };
   const armPaste = () => { pasteTimer = stop(pasteTimer); pasteTimer = setTimeout(staleEnd, PASTE_STALE); };
-  // An unfinished escape nobody completed: keys mode drops it; a late paste does too, except a lone ESC, which is the user's Esc
-  // and ends the state. In a late paste, a prefix that could still be the end marker waits for it instead.
+  // An unfinished escape nobody completed: keys mode drops it; a late paste does too, except a lone ESC, which is the user's Esc and
+  // ends the state. A held CR waits for its LF; a prefix that could still be the end marker waits for the marker.
   const escTimeout = () => {
     escTimer = undefined;
     if (mode !== "late") { buf = ""; waitEnter(); return; }
-    if (buf !== "\x1b" && markerTail(buf) === buf.length) return; // it can still be the end marker: keep waiting for it
+    if (!buf.startsWith("\x1b") || markerPrefix(buf)) return;
     const esc = buf === "\x1b";
     buf = "";
     if (esc) { mode = "keys"; draw(); }
   };
-  // The escape timer in a late paste: a lone ESC is the Esc key, a prefix that could still be the end marker waits for it, and
-  // any other unfinished escape is dropped after KEY_WAIT, as in keys mode.
+  // The escape timer in a late paste: a lone ESC is the Esc key, a held CR waits for its LF, a prefix that could still be the end
+  // marker waits for it, and any other unfinished escape is dropped after KEY_WAIT, as in keys mode.
   const armLate = () => {
     escTimer = stop(escTimer);
-    if (!buf || (buf !== "\x1b" && markerTail(buf) === buf.length)) return;
+    if (!buf.startsWith("\x1b") || markerPrefix(buf)) return;
     escTimer = setTimeout(escTimeout, KEY_WAIT);
   };
   // A paste that stalls for PASTE_STALE is broken, not slow: the bytes that came are kept as typed text, and the bytes that
