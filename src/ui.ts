@@ -208,8 +208,22 @@ export function blockRows(text: string, width: number): string[] {
 
 // §7c compact approval question: the tool and its main argument (write: the real target), one row, arg cut to 40 columns.
 // `[a]lways` is offered only for a tool that may be remembered.
+// Cut to n display columns (not code units: a CJK argument is two columns a glyph), with … as the last column.
+const shortWidth = (s: string, n: number) => {
+  const c = clean(s);
+  if (Bun.stringWidth(c) <= n) return c;
+  let out = "";
+  let w = 0;
+  for (const g of BLOCK_SEG.segment(c)) {
+    const gw = Bun.stringWidth(g.segment);
+    if (w + gw > n - 1) break;
+    out += g.segment;
+    w += gw;
+  }
+  return `${out}…`;
+};
 export function formatAsk(call: ToolCall, alwaysable: boolean, cwd = process.cwd()): string {
-  const arg = shorten(argText(call, cwd).replace(/\s+/g, " ").trim(), 40);
+  const arg = shortWidth(argText(call, cwd).replace(/\s+/g, " ").trim(), 40);
   return `Allow ${call.function.name}: ${arg}?  [y]es [n]o${alwaysable ? " [a]lways" : ""}`;
 }
 

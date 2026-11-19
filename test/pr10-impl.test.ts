@@ -102,6 +102,10 @@ describe("L1 §7c approval question", () => {
     expect(q.startsWith("Allow shell: ")).toBe(true);
     expect(q).toContain("…?  [y]es [n]o [a]lways");
     expect(q).not.toContain("\x1b");
+    const wide = formatAsk(call("shell", { command: "日".repeat(50) }), true, cwd);
+    const arg = wide.slice("Allow shell: ".length, wide.indexOf("?  [y]es"));
+    expect(Bun.stringWidth(arg)).toBeLessThanOrEqual(40);
+    expect(arg.endsWith("…")).toBe(true);
   });
 
   test("the bar clips the question to cols - 4, leaving room for the answer on its row", () => {
