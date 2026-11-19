@@ -218,6 +218,7 @@ async function main() {
       if (plainOpen) { plainOpen = false; if (!s.startsWith("\n")) out("\n"); }
       out(s);
     }
+    lastWasBlock = false; // any non-block output closes the block (its blank row is written above)
   };
   // One tool block, in the scroll area (or the same text with no background in line mode, §7c). `cont` appends to the block
   // whose head is already shown.

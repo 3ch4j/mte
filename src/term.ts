@@ -783,8 +783,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     }
     const width = Math.max(1, size().cols - 2);
     const bg = process.env.NO_COLOR ? "" : BLOCK_BG;
-    const end = bg ? `${ESC}K${RESET}` : "";
-    for (const row of blockRows(text, width)) write(`${bg}  ${row}${end}\n`);
+    // Erase the row with the block background BEFORE its text: a full-width row leaves the cursor in the pending-wrap cell,
+    // and a later ESC[K would erase the last character (the vt and xterm both do). The whole row is still painted to the edge,
+    // text or no text, and the text is written on that background at default fg.
+    const erase = bg ? `${ESC}K` : "";
+    const end = bg ? RESET : "";
+    for (const row of blockRows(text, width)) write(`${bg}${erase}  ${row}${end}\n`);
     blockOpen = true;
     inBlock = false;
   };
