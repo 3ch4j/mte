@@ -1,6 +1,7 @@
 // The TTY screen: a scroll region on top, a prompt bar pinned to the bottom, and raw-mode line editing.
 // See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
 // Everything the harness prints in this mode goes through one write path (Term.write), never straight to stdout.
+import { homedir } from "node:os";
 import { clean } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
 
@@ -358,14 +359,54 @@ function tail(s: string, n: number) {
   return out;
 }
 
-// The status row: spinner (or "idle"), model, cwd. Its own function because the spinner only redraws this row.
-function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; late?: boolean }) {
-  const cols = Math.max(4, o.cols);
-  const state = o.late ? PASTE_LATE : o.busy ? `${FRAMES[((o.frame % 10) + 10) % 10]} running` : "idle";
-  const head = `${state} · ${flat(clean(o.model))} · `;
-  const cwd = flat(clean(o.cwd));
-  const room = cols - width(head);
-  return width(head) >= cols ? clip(head, cols) : width(cwd) <= room ? head + cwd : room >= 2 ? head + "…" + tail(cwd, room - 1) : clip(head, cols);
+const DIM = "\x1b[2m";
+const RESET = "\x1b[0m";
+const dim = (s: string) => `${DIM}${s}${RESET}`;
+const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
+
+// The top rule (§7c): all ▁ when idle; busy ends at the right edge with the spinner and " running", or just the
+// spinner when cols < 12 (the rule still fills, and the state is visible without a chopped word).
+function topRule(cols: number, busy: boolean, frame: number) {
+  if (!busy) return dim("▁".repeat(cols));
+  const word = cols < 12 ? ` ${frameOf(frame)}` : ` ${frameOf(frame)} running`;
+  return width(word) > cols ? dim("▁".repeat(cols)) : dim("▁".repeat(cols - width(word)) + word);
+}
+
+// The status row (§7c): cwd left (home as ~, cut from the left when short of room), model flush right, both dim.
+// `late` (a paste that never closed) replaces cwd; it is the reason for the state, so it is kept before the model.
+// No rules: the busy state lives here, right-aligned with the model. `cols < 40` drops cwd, `cols < 20` drops the model.
+function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; home?: string; late?: boolean; rules: boolean }) {
+  const cols = Math.max(1, o.cols);
+  const state = `${frameOf(o.frame)} running`;
+  let left = "";
+  if (o.late) left = PASTE_LATE;
+  else {
+    let shown = o.cwd;
+    const home = (o.home ?? "").replace(/[\\/]+$/, "");
+    if (home && shown === home) shown = "~";
+    else if (home && (shown.startsWith(home + "/") || shown.startsWith(home + "\\"))) shown = "~" + shown.slice(home.length);
+    left = flat(clean(shown));
+  }
+  const model = flat(clean(o.model));
+  let right = "";
+  if (!o.rules && o.busy) { // no rule row to hold the spinner: it goes here, before the model
+    if (cols < 20) right = width(state) > cols ? clip(state, cols) : state;
+    else {
+      const room = cols - width(state) - 3; // "⠋ running · "
+      right = room >= 1 ? `${state} · ${width(model) > room ? "…" + tail(model, room - 1) : model}` : state;
+    }
+  } else if (cols >= 20) right = model;
+  if (cols < 40 && !o.late) left = ""; // cwd goes first, but the paste notice is the more urgent message
+  if (o.late && right && width(left) + 1 + width(right) > cols) right = ""; // keep the notice, drop the model
+  if (left && right) { // drop cwd first, then cut the model from the left (keep its tail)
+    const room = cols - width(right) - 1;
+    if (room < 2) left = "";
+    else if (width(left) > room) left = "…" + tail(left, room - 1);
+  }
+  if (right && width(right) > cols) right = "…" + tail(right, Math.max(0, cols - 1));
+  if (left && !right && width(left) > cols) left = clip(left, Math.max(0, cols - 1)) + "…"; // only the notice can be alone here
+  if (!left && !right) return "";
+  return dim(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
 }
 
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
@@ -480,7 +521,7 @@ function place(text: string, o: { cols: number; prefix: string; pad: string; cur
 // bar always leaves two rows of scroll region above it (a one-row DECSTBM is ignored by xterm, VTE and tmux).
 export function renderBar(
   s: Editor,
-  o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string },
+  o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string; home?: string },
   memo?: BarMemo,
 ) {
   const cols = Math.max(4, o.cols);
@@ -494,10 +535,10 @@ export function renderBar(
   const p = place(s.text, { cols, prefix, pad, cursor: s.cursor }, memo);
   const g = p.g;
   const first = Math.max(0, Math.min(g.cur.row, g.total - maxIn));
-  const lines = rules ? ["─".repeat(cols)] : [];
+  const lines = rules ? [topRule(cols, o.busy, o.frame)] : [];
   lines.push(...g.rows.slice(first, first + maxIn));
-  if (rules) lines.push("─".repeat(cols));
-  lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd }));
+  if (rules) lines.push(dim("▔".repeat(cols)));
+  lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, rules }));
   return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
 }
 
@@ -529,6 +570,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let busy = false;
   let model = o.model;
   let frame = 0;
+  const home = homedir(); // §7c: the status row shows the user's home as ~
   let timer: ReturnType<typeof setInterval> | undefined;
   let escTimer: ReturnType<typeof setTimeout> | undefined; // an unfinished escape sequence is dropped once nothing follows it
   let enterTimer: ReturnType<typeof setTimeout> | undefined; // an Enter waits this long to see whether more input follows it
@@ -549,7 +591,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let started = false; // the screen was scrolled once to make room for the bar
   let col = 0; // output cursor column on the bar's row above (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw
-  let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; lines: string[]; at: { row: number; col: number } } | undefined;
+  let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; busy: boolean; frame: number; lines: string[]; at: { row: number; col: number } } | undefined;
   let barMemo: BarMemo | undefined; // the last layout, owned here: dropped when the screen closes so a 1 MB draft is not kept
   let closed = false;
   let eof = false;
@@ -566,13 +608,13 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     const { cols, rows } = size();
     // A spinner frame changes only the status row: the input rows are re-rendered only when the editor, the size or the
     // question changed (a 1 MB draft costs more than a spinner cycle).
-    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows)) {
-      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText }, barMemo);
+    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame)) {
+      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home }, barMemo);
       barMemo = out.memo;
-      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, lines: out.lines, at: out.cursor };
+      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, lines: out.lines, at: out.cursor };
     }
     const m = memo;
-    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd, late: mode === "late" })];
+    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: rows >= 6 })];
     const top = rows - lines.length + 1;
     let s = "";
     if (!barTop) {
@@ -594,12 +636,16 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(s + barPos());
   }
 
-  // A spinner frame redraws the status row alone: the input rows are the same, and rewriting the whole bar ten times a
-  // second flickers on a big draft and repaints every row over SSH. Everything else goes through draw().
+  // A spinner frame redraws the one row that holds `running` alone (§7c: the top rule, or the status row when there are no
+  // rules): the input rows are the same, and rewriting the whole bar ten times a second flickers on a big draft and
+  // repaints every row over SSH. Everything else goes through draw().
   function drawStatus() {
     if (closed || !barTop) return;
-    const { cols } = size();
-    raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd, late: mode === "late" }) + barPos());
+    const { cols, rows } = size();
+    const onRule = rows >= 6;
+    const row = onRule ? barTop : barTop + barRows - 1;
+    const text = onRule ? topRule(cols, busy, frame) : statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: false });
+    raw(`${ESC}${row};1H${ESC}2K${text}${barPos()}`);
   }
 
   // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
