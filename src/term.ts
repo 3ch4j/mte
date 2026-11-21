@@ -1,7 +1,8 @@
 // The TTY screen: a scroll region on top, a prompt bar pinned to the bottom, and raw-mode line editing.
 // See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
 // Everything the harness prints in this mode goes through one write path (Term.write), never straight to stdout.
-import { clean } from "./ui.ts";
+import { homedir } from "node:os";
+import { blockRows, clean, startsWithNl } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
 
 const ESC = "\x1b[";
@@ -59,8 +60,8 @@ const ENTER_WAIT = 15; // an Enter with nothing behind it for this long is a sen
 const PASTE_QUIET = 100; // an over-cap paste's leftovers: this much silence ends the discard, so keys work again
 const PASTE_STALE = 2000; // an open paste with no byte for this long is broken: keep it as text, and what follows too
 const KEY_WAIT = 50; // an escape sequence nobody ever completes is dropped after this long
-const PASTE_OVER = "paste quá 1 MiB: phần sau bị bỏ"; // said once, on the first byte of an over-cap paste that is dropped
-const PASTE_LATE = "paste chưa đóng: Enter là xuống dòng · Esc để thoát"; // the status row while a stale paste's tail is still text
+const PASTE_OVER = "paste over 1 MiB: the rest was dropped"; // said once, on the first byte of an over-cap paste that is dropped
+const PASTE_LATE = "paste not closed: Enter adds a line · Esc to leave"; // the status row while a stale paste's tail is still text
 
 export type Key =
   | { kind: "text" | "paste"; text: string }
@@ -253,7 +254,9 @@ function opens(s: string, p: number) {
   }
   return true;
 }
-// The clusters from 32 code units before the cursor up to `to`: only the window around the cursor is ever segmented.
+// The clusters from 32 code units before the cursor up to `to`: only the window around the cursor is ever segmented. One
+// segmenter pass over that window, with a one-cluster lookahead, replaces one segmenter call per cluster (#8); only a last
+// cluster the window may have cut costs one more cluster() call.
 function* near(text: string, cursor: number, to: number) {
   cursor = Math.min(cursor, text.length); // a cursor past the end is the end: opens() would read past the text
   to = Math.min(to, text.length); // the window never runs past it either (snap passes the same cursor as `to`)
@@ -261,11 +264,21 @@ function* near(text: string, cursor: number, to: number) {
   // Any proven boundary is as good as the nearest one: segmenting from it yields the same clusters from there on, so a long
   // cluster costs O(log n) opens() calls in growing strides instead of one per code unit.
   for (let step = 32; from > 0 && !opens(text, from); step *= 2) from = Math.max(0, from - step);
-  for (let i = from; i < to; ) {
-    const end = i + cluster(text, i).length;
-    yield { start: i, end };
-    i = end;
+  const end = winEnd(text, from, Math.max(64, to - from + 32));
+  const win = text.slice(from, end);
+  let prev: { at: number; len: number } | undefined;
+  for (const g of SEG.segment(win)) {
+    if (prev) {
+      if (from + prev.at >= to) return;
+      yield { start: from + prev.at, end: from + prev.at + prev.len };
+    }
+    prev = { at: g.index, len: g.segment.length };
   }
+  if (!prev || from + prev.at >= to) return;
+  // The last cluster may be cut by the window: one cluster() call finds its true end, never one per cluster.
+  const start = from + prev.at;
+  const cut = prev.at + prev.len === win.length && end < text.length;
+  yield { start, end: cut ? start + cluster(text, start).length : start + prev.len };
 }
 // The cluster that ends (end) or starts (!end) at the cursor.
 const at = (text: string, cursor: number, end: boolean) => {
@@ -358,41 +371,96 @@ function tail(s: string, n: number) {
   return out;
 }
 
-// The status row: spinner (or "rảnh"), model, cwd. Its own function because the spinner only redraws this row.
-function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; late?: boolean }) {
-  const cols = Math.max(4, o.cols);
-  const state = o.late ? PASTE_LATE : o.busy ? `${FRAMES[((o.frame % 10) + 10) % 10]} đang chạy` : "rảnh";
-  const head = `${state} · ${flat(clean(o.model))} · `;
-  const cwd = flat(clean(o.cwd));
-  const room = cols - width(head);
-  return width(head) >= cols ? clip(head, cols) : width(cwd) <= room ? head + cwd : room >= 2 ? head + "…" + tail(cwd, room - 1) : clip(head, cols);
+const DIM = "\x1b[2m";
+const RESET = "\x1b[0m";
+const BLOCK_BG = "\x1b[48;5;236m"; // §7c: one constant; ESC[K paints the rest of the row with it
+const dim = (s: string) => `${DIM}${s}${RESET}`;
+const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
+
+// The top rule (§7c): all ─ when idle; busy ends at the right edge with the spinner and " running", or just the
+// spinner when cols < 12 (the rule still fills, and the state is visible without a chopped word).
+function topRule(cols: number, busy: boolean, frame: number) {
+  if (!busy) return dim("─".repeat(cols));
+  const word = cols < 12 ? ` ${frameOf(frame)}` : ` ${frameOf(frame)} running`;
+  return width(word) > cols ? dim("─".repeat(cols)) : dim("─".repeat(cols - width(word)) + word);
+}
+
+// The status row (§7c): cwd left (home as ~, cut from the left when short of room), model flush right, both dim.
+// `late` (a paste that never closed) replaces cwd; it is the reason for the state, so it is kept before the model.
+// No rules: the busy state lives here, right-aligned with the model. `cols < 40` drops cwd, `cols < 20` drops the model.
+function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; home?: string; late?: boolean; rules: boolean }) {
+  const cols = Math.max(1, o.cols);
+  const state = `${frameOf(o.frame)} running`;
+  let left = "";
+  if (o.late) left = PASTE_LATE;
+  else {
+    let shown = o.cwd;
+    const rawHome = o.home ?? "";
+    const stripped = rawHome.replace(/[\\/]+$/, "");
+    const home = stripped || rawHome.slice(0, 1); // "/" is home, not "": the equality check below still has to match it
+    if (home && shown === home) shown = "~";
+    else if (home && (shown.startsWith(home + "/") || shown.startsWith(home + "\\"))) shown = "~" + shown.slice(home.length);
+    left = flat(clean(shown));
+  }
+  const model = flat(clean(o.model));
+  let right = "";
+  if (!o.rules && o.busy) { // no rule row to hold the spinner: it goes here, before the model
+    if (cols < 20) right = width(state) > cols ? clip(state, cols) : state;
+    else {
+      const room = cols - width(state) - 3; // "⠋ running · "
+      right = room >= 1 ? `${state} · ${width(model) > room ? "…" + tail(model, room - 1) : model}` : state;
+    }
+  } else if (cols >= 20) right = model;
+  if (cols < 40 && !o.late) left = ""; // cwd goes first, but the paste notice is the more urgent message
+  if (o.late && right && width(left) + 1 + width(right) > cols) right = ""; // keep the notice, drop the model
+  if (left && right) { // drop cwd first, then cut the model from the left (keep its tail)
+    const room = cols - width(right) - 1;
+    if (room < 2) left = "";
+    else if (width(left) > room) left = "…" + tail(left, room - 1);
+  }
+  if (right && width(right) > cols) right = "…" + tail(right, Math.max(0, cols - 1));
+  if (left && !right && width(left) > cols) left = clip(left, Math.max(0, cols - 1)) + "…"; // only the notice can be alone here
+  if (!left && !right) return "";
+  return dim(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
 }
 
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
 // single-column letters is laid out by arithmetic, because a 1 MB draft must not cost a grapheme at a time (that was 270 ms per
-// frame). Every row is built: the caller slices the window that shows the cursor. `starts` is the text offset each row begins
-// at, so a cursor move finds its row without laying the draft out again.
-type Layout = { rows: string[]; starts: number[]; total: number; cur: { row: number; col: number } };
+// frame). The pass records, per row, the draft spans it shows and where it starts; only the rows in the window are built (§7c),
+// so a 1 MB draft costs numbers, not 18k strings. `pending` is the trailing wrap row a full last row leaves: it exists so the
+// cursor can land after the last character, but it takes a visible row only when the cursor is on it.
+type Span = [number, number];
+type Layout = { spans: Span[][]; starts: number[]; total: number; cur: { row: number; col: number }; pending: boolean };
 function layout(text: string, o: { cols: number; prefix: string; pad: string; cursor: number }): Layout {
   const { cols, prefix, pad, cursor } = o;
   const padW = width(pad);
-  const rows: string[] = [];
+  const spans: Span[][] = [];
   const starts: number[] = [];
   let row = 0;
   let used = width(prefix);
   let cur: { row: number; col: number } | undefined;
-  const open = (at: number) => { rows[row] = row === 0 ? prefix : pad; starts[row] = at; };
-  const put = (s: string) => { rows[row] = rows[row]! + s; };
+  const open = (at: number) => { spans[row] = []; starts[row] = at; };
+  const put = (from: number, n: number) => { spans[row]!.push([from, from + n]); };
   const fresh = (at: number) => { row++; used = padW; open(at); };
+  // One newline rule for the outer loop and for a cluster that is a newline (#13). A cursor before it stays at the end of the
+  // row above; after an exactly full row it gets a wrap row of its own and the next line starts below it (§7c: two cursor
+  // positions never draw in the same cell, so the cursor before the newline cannot share the last cell with the character
+  // before it). Unlike the trailing wrap row at the end of the text, this one is part of the text's rows: it is always shown,
+  // or every cursor position below it would move by one.
+  const nl = (at: number) => {
+    if (used >= cols) {
+      fresh(at);
+      if (at === cursor) cur = { row, col: padW };
+      fresh(at + 1);
+    } else {
+      if (at === cursor) cur = { row, col: used };
+      fresh(at + 1);
+    }
+  };
   open(0);
   let i = 0;
   while (i < text.length) {
-    if (text[i] === "\n") {
-      if (i === cursor) cur = { row, col: used }; // a cursor before a newline stays at the end of the row above, unless that row is exactly full: the wrap rule puts it on the next row
-      i++;
-      fresh(i);
-      continue;
-    }
+    if (text[i] === "\n") { nl(i); i++; continue; }
     PLAIN.lastIndex = i;
     const run = PLAIN.exec(text);
     if (run) { // single-column characters: a row holds (cols - used) of them, so each row is one slice
@@ -402,7 +470,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
         if (used >= cols) { fresh(from); continue; }
         const take = Math.min(n, cols - used);
         if (cursor >= from && cursor < from + take) cur = { row, col: used + (cursor - from) };
-        put(text.slice(from, from + take));
+        put(from, take);
         used += take;
         from += take;
         n -= take;
@@ -417,7 +485,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     const dirty = DIRTY.test(win);
     // A cluster, in one place: on every paragraph except the last the window may have cut it, so it waits for the next round.
     const emit = (s: string, at: number) => {
-      if (s === "\n") { if (at === cursor) cur = { row, col: used }; fresh(at + 1); return; } // a newline is a row, whatever follows it
+      if (s === "\n") { nl(at); return; } // a newline is a row, whatever follows it
       const piece = s === "\t" ? " " : dirty ? clean(s) : s;
       const w = width(piece);
       if (used + w > cols) {
@@ -425,7 +493,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
         if (used + w > cols) { if (at === cursor) cur = { row, col: used }; return; } // wider than a row: not shown, but the cursor starts here
       }
       if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
-      put(piece);
+      put(at, s.length);
       used += w;
     };
     if (!JOIN.test(win) && !PREPEND.test(win)) { // every code point here is a cluster of its own: no segmenter (a 1 MB CJK draft's cost)
@@ -439,18 +507,28 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
       i += from;
       continue;
     }
-    let parts = graphemes(win);
-    let whole = end === text.length ? parts.length : Math.max(0, parts.length - 1);
-    if (whole === 0) { parts = [{ index: 0, segment: cluster(text, i) } as Intl.SegmentData]; whole = 1; }
-    for (let p = 0; p < whole; p++) { const g = parts[p]!; emit(g.segment, i + g.index); }
-    i += parts[whole - 1]!.index + parts[whole - 1]!.segment.length;
+    // One segmenter pass with a one-cluster lookahead, never an array of every part (#7): the last part may be cut by the
+    // window, so it waits for the next round; a window that is a single cut cluster grows it instead.
+    let held: { s: string; at: number } | undefined;
+    let wholeEnd = i;
+    for (const g of SEG.segment(win)) {
+      if (held) { emit(held.s, held.at); wholeEnd = held.at + held.s.length; }
+      held = { s: g.segment, at: i + g.index };
+    }
+    if (end === text.length && held) { emit(held.s, held.at); wholeEnd = held.at + held.s.length; }
+    else if (wholeEnd === i) { const s = cluster(text, i); emit(s, i); wholeEnd = i + s.length; }
+    i = wholeEnd;
   }
   if (!cur) cur = { row, col: used };
-  // A full last row leaves a pending wrap row: the next character takes it, and §7b puts a cursor at the wrap there too, not in
-  // the last column of the row above. It exists even when the cursor is elsewhere, so moving to the end later finds its row.
-  if (used >= cols) fresh(text.length);
-  if (cur.col >= cols) cur = { row: cur.row + 1, col: padW };
-  return { rows, starts, total: row + 1, cur };
+  // A full last row leaves a trailing wrap row: the next character takes it, and the cursor at the end lands there. It is not
+  // part of the visible text otherwise (there is no text below it, so hiding it moves no cursor), and renderBar leaves it out
+  // unless the cursor is on it.
+  const pending = used >= cols;
+  if (pending) {
+    fresh(text.length);
+    if (cursor >= text.length) cur = { row, col: padW };
+  }
+  return { spans, starts, total: row + 1, cur, pending };
 }
 
 // The previous layout of one draft: renderBar is pure, so the memo goes in and comes back out, and the screen owns it; nothing is
@@ -476,28 +554,43 @@ function place(text: string, o: { cols: number; prefix: string; pad: string; cur
   return { g: { ...g, cur: { row: row + at.cur.row, col: at.cur.col } }, memo };
 }
 
+// Build one visible row from its recorded spans: only tabs and clusters clean() would change are rewritten. By construction
+// every span already fits cols, so no wrapping happens here (a cluster wider than a row was left out of the layout).
+function buildRow(text: string, g: Layout, i: number, head: string) {
+  let out = head;
+  for (const [from, to] of g.spans[i] ?? []) {
+    for (const part of SEG.segment(text.slice(from, to))) {
+      const s = part.segment;
+      out += s === "\t" ? " " : DIRTY.test(s) ? clean(s) : s;
+    }
+  }
+  return out;
+}
+
 // lines: top rule, the input rows (1..5, cursor always visible), bottom rule, status row. `rows` is the whole screen, and the
 // bar always leaves two rows of scroll region above it (a one-row DECSTBM is ignored by xterm, VTE and tmux).
 export function renderBar(
   s: Editor,
-  o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string },
+  o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string; home?: string },
   memo?: BarMemo,
 ) {
   const cols = Math.max(4, o.cols);
   const rows = Math.max(4, o.rows); // below four rows a bar and a scroll region cannot both fit: not supported
-  const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", cols);
+  // §7c: the question is cut to cols - 4 so the answer still fits on its row; without that, a question that fills the row
+  // leaves a pending wrap row and the bar grows (the old approval-prompt overlap).
+  const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", o.ask !== undefined ? Math.max(1, cols - 4) : cols);
   const pad = " ".repeat(Math.min(2, cols - 1));
-  const h = rows - 2; // the bar's rows at most
-  const rules = h >= 4; // too low for both rules and an input row: drop the rules
-  const maxIn = Math.min(5, Math.max(1, h - (rules ? 3 : 1)));
+  const rules = rows >= 6; // too low for both rules and an input row: drop the rules
+  const maxIn = Math.min(5, Math.max(1, Math.floor(rows / 4))); // §7c ladder: 24→5, 10→2, 6–7→1, 4–5→1
   // one pass: every row, where the cursor lands and how many rows the draft takes; then the window that shows the cursor
   const p = place(s.text, { cols, prefix, pad, cursor: s.cursor }, memo);
   const g = p.g;
-  const first = Math.max(0, Math.min(g.cur.row, g.total - maxIn));
-  const lines = rules ? ["─".repeat(cols)] : [];
-  lines.push(...g.rows.slice(first, first + maxIn));
-  if (rules) lines.push("─".repeat(cols));
-  lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd }));
+  const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
+  const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
+  const lines = rules ? [topRule(cols, o.busy, o.frame)] : [];
+  for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
+  if (rules) lines.push(dim("─".repeat(cols)));
+  lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, rules }));
   return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
 }
 
@@ -506,6 +599,7 @@ export type Submission = { text: string; answer: boolean }; // typed while an ap
 export type Term = {
   write(s: string): void;
   writeLine(s: string): void; // command output: on a line of its own, even when a streamed answer ended mid-line
+  block(text: string, cont?: boolean): void; // a tool block: grey to the edge, 2-col indent, one blank row around it
   send(text: string): void; // a line typed before the bar existed: taken in as if it had been submitted
   read(): Promise<Submission | undefined>; // the next submission, and whether it was typed as an answer to the question showing
   setBusy(busy: boolean): void;
@@ -529,6 +623,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let busy = false;
   let model = o.model;
   let frame = 0;
+  const home = homedir(); // §7c: the status row shows the user's home as ~
   let timer: ReturnType<typeof setInterval> | undefined;
   let escTimer: ReturnType<typeof setTimeout> | undefined; // an unfinished escape sequence is dropped once nothing follows it
   let enterTimer: ReturnType<typeof setTimeout> | undefined; // an Enter waits this long to see whether more input follows it
@@ -537,20 +632,25 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let enterAt = 0; // when the Enter's chunk was fully handled (after its draw): the deadline never moves after that, not even when a later chunk turns out to be nothing
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
+  let resizeTimer: ReturnType<typeof setTimeout> | undefined; // a burst of resize events: one redraw after the noise stops
+  let resizePending: (() => void)[] = []; // calls that arrived inside that window: replayed in order once the bar is redrawn
   let mode: "keys" | "paste" | "late" | "discard" = "keys"; // the input scanner: keys, an open paste, a late paste's text, or an over-cap paste's leftovers
   let buf = ""; // keys: an unfinished escape; paste: the body so far; late: an unfinished escape or a CR; discard: the tail searched for the marker
-  let scan = 0; // paste/discard: how much of buf was already searched for the end marker (never scan it twice)
+  let scan = 0; // paste: how much of buf was already searched for the end marker (never scan it twice)
   let notice: string | undefined; // discard: the one line to print on the first dropped byte (none if no byte is dropped)
   let crLFAt = 0; // when the last byte was a CR: an LF within ENTER_WAIT of it is that Enter's other half, not a key
   let held = ""; // the tail grapheme of the last delta, which the next one may still join (a ZWJ family, a flag)
   let stash: Editor | undefined; // the draft set aside while the bar answers an approval question
   let barTop = 0; // first row of the bar; 0 before the first draw and right after a resize
-  let barRows = 0; // how many rows the bar took last time: the exit wipe needs them
+  let barRows = 0; // how many rows the bar took last time: the exit wipe and a resize wipe need them
+  let lastCols = 0; // the size the bar on screen was drawn at
   let started = false; // the screen was scrolled once to make room for the bar
+  let blockOpen = false; // a block row was written and its one blank row after it is not yet: the next output adds it
+  let inBlock = false; // Term.block's own rows must not close (or gap) the block they are part of
   let col = 0; // output cursor column on the bar's row above (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw
-  let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; lines: string[]; at: { row: number; col: number } } | undefined;
-  let barMemo: BarMemo | undefined; // the last layout, owned here: dropped when the screen closes so a 1 MB draft is not kept
+  // The one memo: the last bar lines and the layout they came from. Closing drops it, so a 1 MB draft is not kept (§7c).
+  let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; busy: boolean; frame: number; lines: string[]; at: { row: number; col: number }; bar: BarMemo } | undefined;
   let closed = false;
   let eof = false;
   const queued: Submission[] = [];
@@ -562,17 +662,18 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const barPos = () => `${ESC}${barTop + cur.row};${cur.col + 1}H`;
 
   function draw() {
-    if (closed) return;
+    // A resize burst owns the screen until its one redraw: a half-drawn bar at a size that is already gone is worse than a
+    // bar that is 50 ms late, and the debounced draw renders the latest editor/question/busy state.
+    if (closed || resizeTimer) return;
     const { cols, rows } = size();
-    // A spinner frame changes only the status row: the input rows are re-rendered only when the editor, the size or the
-    // question changed (a 1 MB draft costs more than a spinner cycle).
-    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows)) {
-      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText }, barMemo);
-      barMemo = out.memo;
-      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, lines: out.lines, at: out.cursor };
+    // A spinner frame changes only the row that holds `running`: the input rows are re-rendered only when the editor, the size
+    // or the question changed (a 1 MB draft costs more than a spinner cycle). The layout memo inside is still reused.
+    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame)) {
+      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home }, memo?.bar);
+      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, lines: out.lines, at: out.cursor, bar: out.memo };
     }
     const m = memo;
-    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd, late: mode === "late" })];
+    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: rows >= 6 })];
     const top = rows - lines.length + 1;
     let s = "";
     if (!barTop) {
@@ -591,25 +692,41 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     cur = m.at;
     barTop = top;
     barRows = lines.length;
+    lastCols = cols;
     raw(s + barPos());
   }
 
-  // A spinner frame redraws the status row alone: the input rows are the same, and rewriting the whole bar ten times a
-  // second flickers on a big draft and repaints every row over SSH. Everything else goes through draw().
+  // A spinner frame redraws the one row that holds `running` alone (§7c: the top rule, or the status row when there are no
+  // rules): the input rows are the same, and rewriting the whole bar ten times a second flickers on a big draft and
+  // repaints every row over SSH. Everything else goes through draw().
   function drawStatus() {
-    if (closed || !barTop) return;
-    const { cols } = size();
-    raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K` + statusLine({ cols, busy, frame, model, cwd: o.cwd, late: mode === "late" }) + barPos());
+    if (closed || !barTop || resizeTimer) return;
+    const { cols, rows } = size();
+    const onRule = rows >= 6;
+    const row = onRule ? barTop : barTop + barRows - 1;
+    const text = onRule ? topRule(cols, busy, frame) : statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: false });
+    raw(`${ESC}${row};1H${ESC}2K${text}${barPos()}`);
   }
 
   // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
   // so no CR reaches this loop. A CR here would move the real cursor to column 0 while col keeps counting: if a caller ever
   // sends one, it must reset col (raw mode has no ONLCR and no CR handling below).
   const write = (s: string) => {
-    if (closed || (!s && !held)) return;
+    if (closed) return;
+    // The resize window owns the screen: the bar has already moved with the window and the wipe is still to come, so a row
+    // written now lands where a row is about to be erased. Hold the whole call and replay it after the one redraw (§7c): a
+    // queued string would arrive with the block/column state already changed by the calls that queued it.
+    if (resizeTimer) { resizePending.push(() => write(s)); return; }
+    if (!s && !held) return;
     const h = held;
     held = "";
     s = h + s;
+    // A block is followed by exactly one blank row. The next output adds it, unless it already starts with a newline: that
+    // newline is the blank (a prompt's own leading newline, or the ◆ opener after a turn boundary), so it is never doubled.
+    if (!inBlock && blockOpen) {
+      blockOpen = false;
+      if (!startsWithNl(s)) s = "\n" + s;
+    }
     // A grapheme can be cut between two deltas (an emoji family, a flag, a base and its VS16): its tail waits for the rest, so
     // col counts the joined grapheme once. It is shown as soon as the next write does not extend it (see write("")).
     const tail = graphemes(s.length > 32 ? s.slice(-32) : s).at(-1)?.segment ?? "";
@@ -659,7 +776,35 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
 
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x"),
   // and a grapheme held back from the last delta is still part of that line.
-  const writeLine = (s: string) => { if (col > 0 || held) write("\n"); write(s); };
+  const writeLine = (s: string) => {
+    if (resizeTimer) { resizePending.push(() => writeLine(s)); return; } // the column it tests is settled at replay
+    if (col > 0 || held) write("\n");
+    write(s);
+  };
+
+  // One tool block (§7c): each row is 2-space indented, background to the right edge via ESC[K, default fg. `cont` appends
+  // to the block whose head is already on screen (tool_start then tool_end). The blank row before and after is written by the
+  // block's own rows on demand, so three tools in a row are three blocks with one blank row between them, not two.
+  const block = (text: string, cont = false) => {
+    if (closed) return;
+    if (resizeTimer) { resizePending.push(() => block(text, cont)); return; } // blockOpen and the width settle at replay
+    inBlock = true;
+    if (cont && !blockOpen) cont = false;
+    if (!cont) {
+      if (blockOpen) { blockOpen = false; write("\n"); } // one blank row between blocks
+      else { writeLine(""); write("\n"); } // end a partial line, then the blank row before the block
+    }
+    const width = Math.max(1, size().cols - 2);
+    const bg = process.env.NO_COLOR ? "" : BLOCK_BG;
+    // Erase the row with the block background BEFORE its text: a full-width row leaves the cursor in the pending-wrap cell,
+    // and a later ESC[K would erase the last character (the vt and xterm both do). The whole row is still painted to the edge,
+    // text or no text, and the text is written on that background at default fg.
+    const erase = bg ? `${ESC}K` : "";
+    const end = bg ? RESET : "";
+    for (const row of blockRows(text, width)) write(`${bg}${erase}  ${row}${end}\n`);
+    blockOpen = true;
+    inBlock = false;
+  };
 
   // One key, applied to the editor. Ctrl+C and Ctrl+D are the caller's: they never change the bar.
   const press = (k: Key) => {
@@ -711,7 +856,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const toDiscard = (line: string) => {
     pasteTimer = stop(pasteTimer);
     mode = "discard";
-    scan = 0;
     notice = line;
     quietTimer = stop(quietTimer);
     quietTimer = setTimeout(quietEnd, PASTE_QUIET);
@@ -811,7 +955,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         input = buf.slice(end + CLOSE.length);
         mode = "keys";
         buf = "";
-        scan = 0;
         continue;
       }
       if (mode === "late") { // a stale paste: what follows is pasted text until the end marker or a key a paste cannot contain
@@ -925,19 +1068,35 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     quietTimer = stop(quietTimer);
     for (const w of waiting.splice(0)) w(undefined);
   };
+  // A burst of resize events (an IDE panel dragged) redraws once, after the noise stops (§7c: 50 ms). The old bar may have
+  // reflowed into k rows per row when the window got narrower, so the wipe starts at the topmost row it can now occupy; ED
+  // then clears to the bottom, and the bar is drawn once on the new size.
   const onResize = () => {
-    let wipe = "";
-    if (barTop > 0) { // a taller window would leave the old bar in the middle of the screen: wipe it from its top down
-      for (let r = barTop; r <= size().rows; r++) wipe += `${ESC}${r};1H${ESC}2K`;
-      raw(wipe);
-    }
-    barTop = 0;
-    col = 0;
-    draw();
+    if (closed) return;
+    resizeTimer = stop(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = undefined;
+      const { cols, rows } = size();
+      const oldTop = barTop; // where the bar was before the drag: on a taller window it does not move to the new bottom
+      const k = cols < lastCols ? Math.ceil(lastCols / cols) : 1;
+      const formula = Math.min(rows, Math.max(1, rows - Math.min(rows, barRows * k) + 1));
+      // Clear the union of the reflow zone and the old bar's rows (only when they are still on screen): a grow leaves the
+      // old bar where it was, above the new bottom, and the formula alone would miss it.
+      const top = oldTop > 0 && oldTop <= rows ? Math.min(oldTop, formula) : formula;
+      raw(`${ESC}1;${rows}r${ESC}${top};1H${ESC}J`); // full-screen region first: ED is not left to old margins
+      barTop = 0;
+      col = 0;
+      draw();
+      const queued = resizePending; // calls the window held back: replayed now, at the new bar, so the wipe cannot eat them
+      resizePending = [];
+      for (const f of queued) f();
+    }, 50);
   };
   // Every way out (a normal exit, Ctrl+C, Ctrl+D, EOF, SIGTERM, a crash) lands here: the terminal goes back as it was.
   const restore = () => {
     if (closed) return;
+    resizeTimer = stop(resizeTimer); // a pending redraw never runs after the bar is gone
+    if (resizePending.length) { const q = resizePending; resizePending = []; for (const f of q) f(); } // the drag held them back: replay above the bar
     if (held) write(""); // a grapheme still waiting for its pair is the last piece of the line it was streamed on
     closed = true;
     if (timer) clearInterval(timer);
@@ -947,7 +1106,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     enterAt = 0;
     quietTimer = stop(quietTimer);
     pasteTimer = stop(pasteTimer);
-    barMemo = undefined;
+    memo = undefined;
     process.stdin.off("data", onData);
     process.stdin.off("end", onEnd);
     process.stdout.off("resize", onResize);
@@ -978,6 +1137,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   return {
     write,
     writeLine,
+    block,
     send: (text: string) => submit(text, false),
     // a submission already queued when stdin ended still runs: only an empty queue means there is nothing left to read
     read: next,

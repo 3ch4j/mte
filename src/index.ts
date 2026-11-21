@@ -9,15 +9,22 @@ import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts
 import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeBlock, routeInput } from "./ui.ts";
+import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
 
 const isHttpUrl = (s: string) => /^https?:$/.test(URL.parse(s)?.protocol ?? "");
 
-// In the TTY mode the bar owns the screen, so this is replaced by its one write path right after the config is read.
-let out: (s: string) => void = (s) => void process.stdout.write(s);
+// In the TTY mode the bar owns the screen, so this is replaced by its one write path right after the config is read. In line
+// mode the wrapper also tracks the column, so a block can put exactly one blank row around itself, not two or none.
+let plainCol = 0;
+let out: (s: string) => void = (s) => {
+  const nl = s.lastIndexOf("\n");
+  const rest = Bun.stripANSI(nl >= 0 ? s.slice(nl + 1) : s);
+  plainCol = nl >= 0 ? Bun.stringWidth(rest) : plainCol + Bun.stringWidth(rest);
+  void process.stdout.write(s);
+};
 
 // A startup failure: one line on stderr (the text may come from a file or a router, so it is cleaned), no stack, exit 1.
 const die = (e: unknown, where = ""): never => {
@@ -56,13 +63,13 @@ export async function checkGit(cwd: string) {
     const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     if (code === 0 && stdout.trim() === "true") return { ok: true, message: "" };
-    if (code === 0) why = "đang đứng trong thư mục .git, không phải working tree";
-    else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ Thư mục này không phải git repo (git được dùng cho hoàn tác). Chạy `git init` để bật." };
-    else why = stderr.trim().split("\n")[0] || `git thoát với mã ${code}`;
+    if (code === 0) why = "inside the .git directory, not a working tree";
+    else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it." };
+    else why = stderr.trim().split("\n")[0] || `git exited with code ${code}`;
   } catch (e) {
     why = errText(e); // git is not installed
   }
-  return { ok: false, message: `⚠ Không kiểm tra được git: ${clean(why)}` };
+  return { ok: false, message: `⚠ Could not check git: ${clean(why)}` };
 }
 
 // The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
@@ -84,16 +91,16 @@ function ensureWritable(envFile: string) {
 }
 
 async function setup(envFile: string, ask: (q: string) => Promise<string>) {
-  out(`Cấu hình sẽ được ghi vào ${envFile}\n`);
+  out(`Config will be written to ${envFile}\n`);
   // An existing file keeps its other lines verbatim (blank lines, CRLF, a multi-line quoted value); only the wizard's own lines go.
   const old = await Bun.file(envFile).text().catch((e) => { if (e?.code === "ENOENT") return ""; throw e; });
   const before = parseEnv(old);
   const kept = old.match(/[^\n]*\n|[^\n]+$/g)?.filter((l) => !WIZARD_LINE.test(l)).join("") ?? "";
-  if (!sameOthers(before, parseEnv(kept))) throw new Error("file cũ có một giá trị nhiều dòng chứa tên biến của wizard; sửa tay hoặc xoá file rồi chạy lại --setup");
+  if (!sameOthers(before, parseEnv(kept))) throw new Error("the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again");
   // Each value is written in the first quote style (plain, ", ', `) that reads back as the same value.
   const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
   const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
-  const check = (ok: boolean, v: string) => (!ok ? "giá trị không hợp lệ, nhập lại" : fits(v) ? undefined : "giá trị này không thể lưu đúng trong file .env, hãy đổi giá trị và nhập lại");
+  const check = (ok: boolean, v: string) => (!ok ? "invalid value, try again" : fits(v) ? undefined : "this value cannot be saved correctly in a .env file, change it and try again");
   const field = async (q: string, validate: (v: string) => string | undefined) => {
     for (;;) {
       const v = await ask(q);
@@ -111,9 +118,9 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     }
   };
   for (;;) {
-    const url = await field("OPENAI_BASE_URL (vd http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
-    const key = await field("OPENAI_API_KEY (để trống nếu router local): ", (v) => check(true, v));
-    const model = await field("MODEL (tên model trên router): ", (v) => check(Boolean(v), v));
+    const url = await field("OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
+    const key = await field("OPENAI_API_KEY (leave empty for a local router): ", (v) => check(true, v));
+    const model = await field("MODEL (model name on the router): ", (v) => check(Boolean(v), v));
     const text = render(url, key, model);
     if (text) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
@@ -130,14 +137,9 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
       }
       return;
     }
-    out("  các giá trị này không ghi được cùng nhau vào file .env (ảnh hưởng qua dấu nháy của nhau), nhập lại từ đầu\n");
+    out("  these values cannot be written together to the .env file (their quotes interfere), start again\n");
   }
 }
-
-// `always` is offered only for a tool that may be remembered, and it names what it covers: on every later call of THIS tool
-// (by name), for the rest of the session. `write` is never offered it (a link can move the next write somewhere else).
-const askFor = (tool: Tool) =>
-  `└ cho phép? [y]es / [n]o ${tool.alwaysable === false ? "" : `[a]lways: mọi lần gọi ${tool.name} từ giờ, cả phiên `}`;
 
 // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
 function parseFlags() {
@@ -159,8 +161,8 @@ async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: stri
     const st = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
     if (st && !st.isFile()) throw new Error("config path is not a file"); // not even --setup can write there
     // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
-    if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; dùng --setup để tạo");
-    if (st && flags.setup && parseApproval(await ask(`ghi đè ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
+    if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; use --setup to create it");
+    if (st && flags.setup && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
     if (flags.setup || !st) {
       ensureWritable(envFile);
       await setup(envFile, ask);
@@ -198,10 +200,35 @@ async function main() {
   let crashed = false; // a crash closed the bar: output goes back to the terminal, and no prompt is printed under it
   let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
   let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
+  let plainOpen = false; // line mode: a block's rows are on screen and its one blank row after it is not written yet
+  let lastWasBlock = false; // the last output was a tool block: the next ◆ paragraph uses the block's trailing blank
+  let openParagraph = false; // the next non-empty model text starts a paragraph (turn start, or after a tool block)
   // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
   const flush = () => { if (held) { out(clean(held)); held = ""; } };
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x").
-  const print = (s: string) => { flush(); if (term && !crashed) term.writeLine(s); else out(s); };
+  const print = (s: string) => {
+    flush();
+    if (term && !crashed) term.writeLine(s);
+    else {
+      if (plainOpen) { plainOpen = false; if (!startsWithNl(s)) out("\n"); }
+      out(s);
+    }
+    lastWasBlock = false; // any non-block output closes the block (its blank row is written above)
+  };
+  // One tool block, in the scroll area (or the same text with no background in line mode, §7c). `cont` appends to the block
+  // whose head is already shown.
+  const printBlock = (text: string, cont = false) => {
+    if (term && !crashed) { term.block(text, cont); return; }
+    if (cont && !plainOpen) cont = false;
+    if (!cont) { // one blank row before the block, on its own line
+      if (plainCol > 0) out("\n"); // end the partial line first
+      out("\n");
+    }
+    const rows = blockRows(text, Math.max(1, (process.stdout.columns || 80) - 2));
+    out(rows.map((r) => `  ${r}`).join("\n") + "\n");
+    plainOpen = true;
+  };
+  const shown = new Set<string>(); // call.ids whose block head was already printed: never print one twice
   let last: Promise<void> = Promise.resolve();
   let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
@@ -209,11 +236,19 @@ async function main() {
 
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
+      flush(); // a held text tail is written before the approval block, never after it
       askAlways = tool.alwaysable !== false;
-      askText = askFor(tool);
-      // the box goes to the scroll area; the question itself is shown (and answered) in the bar
-      print(`\n┌ ${call.function.name} muốn chạy: ${formatApproval(call, cwd)}\n${term ? "" : askText}`);
+      askText = formatAsk(call, askAlways, cwd);
+      // The head and details are one tool block in the scroll area, printed once: the approved call's tool_start must not print
+      // the head again (§7c). The question itself only ever lives in the bar, so it cannot land under or inside it; it is cut
+      // to cols - 4, so it never fills the row and leaves a pending wrap row that would grow the bar after this block.
+      shown.add(call.id);
+      const always = askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
+      printBlock(`${formatApprovalBlock(call, cwd)}${always}`);
+      lastWasBlock = true;
+      openParagraph = true;
       term?.ask(askText);
+      if (!term) print(`${askText} `); // line mode: the question on its own row, the answer typed after the space
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
@@ -232,6 +267,14 @@ async function main() {
     if (e.type !== "text") flush(); // a held tail that never got its pair is written before any other output
     switch (e.type) {
       case "text": {
+        if (!e.delta) break; // an empty delta does not open a paragraph
+        if (openParagraph) {
+          openParagraph = false;
+          // A pipe does not echo the line it read, so the prompt bar's `› ` is still open: end it, then the blank row. In the
+          // TTY the echo already ended the line, and one newline is the blank; after a block its trailing blank is the one.
+          print(lastWasBlock ? "◆ " : !term && plainCol > 0 ? "\n\n◆ " : "\n◆ ");
+          lastWasBlock = false;
+        }
         const s = held + e.delta;
         const keep = s.endsWith("\r") ? s.length - 1 : cutAt(s, s.length); // cutAt backs off one unit when s ends in a lone high surrogate
         held = s.slice(keep);
@@ -239,22 +282,47 @@ async function main() {
         break;
       }
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
-        if (e.via !== "prompt") out(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
+        if (e.via !== "prompt") {
+          print(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
+          lastWasBlock = false;
+        }
         break;
       case "tool_start":
-        out(`\n${styleText("cyan", formatToolStart(e.call, cwd))}\n`);
+        if (!shown.has(e.call.id)) { // an approved call already had its head printed with the question (§7c)
+          shown.add(e.call.id);
+          printBlock(formatToolHead(e.call, cwd));
+          lastWasBlock = true;
+        }
+        openParagraph = true;
         break;
-      case "tool_end":
-        out(`${styleText(e.error ? "red" : "dim", formatToolEnd(e.result, e.error))}\n`);
+      case "tool_end": {
+        const body = formatToolEnd(e.result, e.error);
+        if (shown.has(e.call.id)) {
+          printBlock(body, true); // the head is already on screen: same block, no gap
+        } else {
+          shown.add(e.call.id);
+          printBlock(`${formatToolHead(e.call, cwd)}\n${body}`); // skipped/aborted/denied before any start head
+        }
+        shown.delete(e.call.id);
+        lastWasBlock = true;
+        openParagraph = true;
         break;
+      }
       case "error": { // one line, no stack; in the TTY it belongs to the scroll area like everything else
         const msg = styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`);
-        if (term) print(`${msg}\n`); else console.error(msg);
+        if (term) print(`${msg}\n`);
+        else {
+          if (plainOpen) { plainOpen = false; if (!startsWithNl(msg)) out("\n"); }
+          console.error(msg);
+        }
+        lastWasBlock = false;
         break;
       }
       case "end":
         busy = false;
-        if (term) term.setBusy(false); else if (!crashed) out("\n› ");
+        openParagraph = false;
+        if (term) term.setBusy(false);
+        else if (!crashed) { out("\n› "); plainOpen = false; lastWasBlock = false; }
         break;
     }
   }
@@ -326,8 +394,7 @@ async function main() {
     }
   }
 
-  // the model name and the cwd (a folder name can hold escape sequences) are text we did not write: clean them too
-  out(`harness · model ${clean(cfg.model)} · ${new URL(cfg.baseUrl).host}\ncwd ${clean(cwd)} · /model · /exit · ctrl+c dừng lượt\n`);
+  out("hello guys !\n"); // §7c: the one startup line; the blank row after it comes from the cursor's row (bar) or the prompt's leading newline
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
   if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
   if (!term) out("\n› ");
@@ -342,6 +409,10 @@ async function main() {
     const p = (inFlight ??= reader().next());
     try {
       const r = await p;
+      // With both streams on the terminal it echoed the line (and wrote its Enter): line mode's column would otherwise still be
+      // the prompt's, and the next paragraph or block would add a second blank row. stdout piped (harness | tee) has no echo in
+      // the printed stream, so the prompt's column still stands.
+      if (!r.done && process.stdin.isTTY && process.stdout.isTTY) plainCol = 0;
       // a line read while an approval question is pending is its answer (the bar tags its own submissions instead)
       return r.done ? r : { done: false, value: { text: r.value, answer: pending !== undefined } };
     } finally {
@@ -369,7 +440,7 @@ async function main() {
     if (r.value.answer) { // typed while the question was showing: an answer, never a steer
       if (!pending) continue; // the question went away before this was read (abort): it is not a command either
       const a = parseApproval(r.value.text);
-      const reask = () => (term ? term.ask(askText) : print(askText));
+      const reask = () => (term ? term.ask(askText) : print(`${askText} `)); // line mode: the answer follows the space
       // `a` where it is not offered is not an answer (it means "this once" for a write, never a silent denial): ask again
       if (a && a === "always" && !askAlways) reask();
       else if (a) pending(a);
@@ -387,6 +458,8 @@ async function main() {
     if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
+      openParagraph = true; // §7c: the turn's first model text opens with ◆ on a new line, a blank row above
+      lastWasBlock = false;
       if (term) { // raw mode does not echo: the sent line goes back to the scroll area
         term.setBusy(true);
         print(`\n› ${clean(m.text)}\n`);

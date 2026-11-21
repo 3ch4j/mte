@@ -91,11 +91,11 @@ describe("L2 format", () => {
     for (const l of ["l1", "l2", "l3", "exit code: 1"]) expect(out).toContain(l);
     expect(out).not.toContain("l4");
     expect(out).not.toContain("l5");
-    expect(out).toMatch(/\+2 dòng ẩn/); // 6 lines, 4 shown
-    expect(formatToolEnd("only one line", false)).not.toMatch(/ẩn/);
+    expect(out).toMatch(/\+2 hidden lines/); // 6 lines, 4 shown
+    expect(formatToolEnd("only one line", false)).not.toMatch(/hidden/);
     const four = formatToolEnd("a\nb\nc\nd", false); // nothing to hide: all 4 shown, no marker
     for (const l of ["a", "b", "c", "d"]) expect(four).toContain(l);
-    expect(four).not.toMatch(/ẩn/);
+    expect(four).not.toMatch(/hidden/);
   });
 
   test("terminal control characters from the model or a tool never reach the screen raw", () => {
@@ -133,7 +133,7 @@ describe("L2 format", () => {
   test("formatToolEnd shows all 5 lines when only one could be hidden", () => {
     const out = formatToolEnd(["l1", "l2", "l3", "l4", "l5"].join("\n"), false);
     for (const l of ["l1", "l2", "l3", "l4", "l5"]) expect(out).toContain(l);
-    expect(out).not.toMatch(/ẩn/);
+    expect(out).not.toMatch(/hidden/);
   });
 
   test("loadConfig: API key may be empty (local routers), CONTEXT_WINDOW defaults, timeouts come from the env", () => {
@@ -192,13 +192,13 @@ describe("L3 errors", () => {
     s.send("http://localhost:1/v1");
     await s.waitFor(/OPENAI_API_KEY/);
     s.send(bad);
-    await s.waitFor(/không thể lưu đúng trong file \.env/);
-    expect(s.out).not.toMatch(/dấu nháy/); // the message does not blame quote types
+    await s.waitFor(/cannot be saved correctly in a \.env file/);
+    expect(s.out).not.toMatch(/quote/); // the message does not blame quote types
     expect(count(s.out, /OPENAI_BASE_URL/)).toBe(1);
     s.send("sk-ok");
     await s.waitFor(/MODEL/);
     s.send("m");
-    await s.waitFor(/harness · model m/);
+    await s.waitFor(READY);
     expect(await Bun.file(s.envFile).text()).toMatch(/^MODEL=m$/m);
     await s.exit();
   }, 20_000);
@@ -207,7 +207,7 @@ describe("L3 errors", () => {
     const before = 'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="x\nMODEL=y"\n';
     writeFileSync(join(cfgDir, ".env"), before);
     const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
-    await s.waitFor(/ghi đè/);
+    await s.waitFor(/overwrite/);
     s.send("y");
     const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     expect(code).not.toBe("hung");
@@ -271,6 +271,8 @@ function repl(harness: Record<string, string> | null, cwd: string, procEnv: Reco
   const exit = async () => { send("/exit"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); };
   return { proc, envFile, waitFor, send, exit, get out() { return out; } };
 }
+// The harness is up once its header is printed (§7c: exactly `hello guys !`).
+const READY = /hello guys !/;
 const cfg = (url: string, more: Record<string, string> = {}) => ({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "fake-model", ...more });
 const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
 const gitInit = (d: string) => Bun.spawnSync(["git", "init", "-q"], { cwd: d });
@@ -293,7 +295,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "Hello from the fake model" }]);
     try {
       const s = repl(cfg(r.url, { OPENAI_API_KEY: "sk-e2e" }), dir);
-      await s.waitFor(/fake-model/); // the banner names the model
+      await s.waitFor(READY); // the header is up
       s.send("hi there");
       await s.waitFor(/Hello from the fake model/);
       expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hi there" });
@@ -307,7 +309,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "harness config won" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/harness config won/);
       expect(r.bodies[0].model).toBe("fake-model");
@@ -321,7 +323,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "file won" }]);
     try {
       const s = repl(cfg(r.url), dir, { MODEL: "env-model", OPENAI_BASE_URL: "http://localhost:1/v1" });
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/file won/);
       expect(r.bodies[0].model).toBe("fake-model");
@@ -340,7 +342,7 @@ describe("L4 real-world edges", () => {
       s.send(""); // an empty key is allowed (local routers)
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
-      await s.waitFor(/wizard-model/); // banner
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       s.send("hi");
       await s.waitFor(/set up and running/);
       expect(r.bodies[0].model).toBe("wizard-model");
@@ -350,7 +352,7 @@ describe("L4 real-world edges", () => {
       await s.exit();
       // second run: no questions, straight to the banner
       const s2 = repl(null, dir);
-      await s2.waitFor(/wizard-model/);
+      await s2.waitFor(READY); // the header: the wizard wrote the file and the harness started
       expect(s2.out).not.toMatch(/OPENAI_BASE_URL/);
       await s2.exit();
     } finally { r.stop(); }
@@ -361,7 +363,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "first" }, { text: "second" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("one");
       await s.waitFor(/first/);
       s.send("/model other-model");
@@ -380,7 +382,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: "echo e2e-ok" } } }, { text: "done, it printed" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("run it");
       await s.waitFor(/\[y\]es/i); // the approval prompt
       expect(s.out).toContain("echo e2e-ok"); // the user sees what will run before saying yes
@@ -396,7 +398,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "hacked.txt", content: "x" } } }, { text: "ok, I won't" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
       s.send("n");
@@ -412,7 +414,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: "echo asked-twice" } } }, { text: "ran" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
       s.send("maybe");
@@ -435,7 +437,7 @@ describe("L4 real-world edges", () => {
     ]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
       s.send("a");
@@ -452,7 +454,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: slow } } }, { text: "steer received" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -471,7 +473,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ status: 500 }, { text: "recovered" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("first try");
       await s.waitFor(/HTTP 500/);
       expect(s.out).not.toMatch(/^\s+at .+:\d+:\d+/m); // no stack frames
@@ -508,7 +510,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: `bun -e "console.log('key=' + (Object.values(process.env).includes('${secret}') ? 'LEAKED' : 'none'))"` } } }, { text: "checked" }]);
     try {
       const s = repl(cfg(r.url, { OPENAI_API_KEY: secret }), dir, { OPENAI_API_KEY: secret, SOME_ALIAS_KEY: secret });
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("check env");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -526,7 +528,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -551,7 +553,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "real config" }]);
     try {
       const s = repl(cfg(r.url), dir, { HARNESS_ENV_FILE: evil });
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/real config/);
       expect(s.out).not.toContain("evil-model");
@@ -573,11 +575,11 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
-      await s.waitFor(/wizard-model/);
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       await s.exit();
       // a fresh run reads the key back from the file exactly
       const s2 = repl(null, dir);
-      await s2.waitFor(/wizard-model/);
+      await s2.waitFor(READY); // the header: the wizard wrote the file and the harness started
       s2.send("hi");
       await s2.waitFor(/key ok/);
       expect(r.auth[0]).toBe(`Bearer ${key}`);
@@ -591,12 +593,12 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "big.txt", content } } }, { text: "fine" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write");
       await s.waitFor(/\[y\]es/i);
       expect(s.out).toContain("big.txt");
       expect(s.out).toContain("line 1");
-      expect(s.out).toMatch(/\+3 dòng/); // 8 lines, 5 shown
+      expect(s.out).toMatch(/\+3 more lines/); // 8 lines, 5 shown
       s.send("n");
       await s.waitFor(/fine/);
       await s.exit();
@@ -608,7 +610,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: `bun -e "console.log('ci=' + process.env.CI_FLAG)"` } } }, { text: "seen" }]);
     try {
       const s = repl(cfg(r.url, { OPENAI_API_KEY: "true" }), dir, { CI_FLAG: "true" });
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -623,7 +625,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       await s.waitFor(/›/);
       const before = count(s.out, /›/);
       s.send("/model other-model");
@@ -645,7 +647,7 @@ describe("L4 real-world edges", () => {
       let out = "";
       (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
       (async () => { const dec = new TextDecoder(); for await (const c of proc.stderr as any) out += dec.decode(c); })();
-      for (const t0 = Date.now(); !/fake-model/.test(out); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`harness did not start with its own shebang flags:\n${out}`);
+      for (const t0 = Date.now(); !READY.test(out); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`harness did not start with its own shebang flags:\n${out}`);
       proc.stdin.write("/exit\n"); proc.stdin.flush();
       await Promise.race([proc.exited, Bun.sleep(5_000)]);
     } finally { r.stop(); }
@@ -656,7 +658,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "equals form" }]);
     try {
       const s = repl(cfg(r.url), dir, {}, (f) => [`--config=${f}`]);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/equals form/);
       await s.exit();
@@ -688,7 +690,7 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/MODEL/);
       s.send(model);
-      await s.waitFor(/m #1/);
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       s.send("hi");
       await s.waitFor(/round trip ok/);
       expect(r.bodies[0].model).toBe(model);
@@ -703,7 +705,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: slow } } }, { text: "first done" }, { text: "bye now" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -723,7 +725,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -741,7 +743,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -763,7 +765,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: cmd } } }, { text: "denied, moving on" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
       expect(s.out).toContain("rm -rf ~"); // the dangerous part stays visible
@@ -782,26 +784,19 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: cmd } } }, { text: "done" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
+      // §7c: the approval block runs from its head ("  $ …") to the question line ("Allow shell: …")
       const lines = s.out.split("\n");
-      let block: string[] = [];
-      let blocks = 0;
-      for (const line of lines) {
-        const t = line.trimStart();
-        if (t.startsWith("┌")) { block = [line]; continue; }
-        if (!block.length) continue;
-        block.push(line);
-        if (t.startsWith("└")) {
-          for (const b of block) expect(b.length).toBeLessThanOrEqual(200);
-          const joined = block.join("\n");
-          expect(joined.includes("rm -rf ~") || /…|\.\.\./.test(joined)).toBe(true); // visible text or a truncation marker
-          blocks++;
-          block = [];
-        }
-      }
-      expect(blocks).toBeGreaterThan(0);
+      const from = lines.findIndex((l) => l.startsWith("  $ "));
+      const to = lines.findIndex((l, i) => i > from && l.startsWith("Allow shell"));
+      expect(from).toBeGreaterThanOrEqual(0);
+      expect(to).toBeGreaterThan(from);
+      const block = lines.slice(from, to + 1);
+      for (const b of block) expect(b.length).toBeLessThanOrEqual(200);
+      const joined = block.join("\n");
+      expect(joined.includes("rm -rf ~") || /…|\.\.\./.test(joined)).toBe(true); // visible text or a truncation marker
       s.send("n");
       await s.waitFor(/done/);
       await s.exit();
@@ -814,7 +809,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/hello/);
       expect(s.out).not.toContain(String.fromCharCode(0x1b));
@@ -823,12 +818,14 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("the banner is cleaned: a raw ESC in MODEL is escaped but the model name stays visible", async () => {
+  test("the model name is cleaned: a raw ESC in MODEL is escaped but the name stays visible in /model", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "banner ok" }]);
     try {
       // envText writes the real ESC byte into the harness env file via the MODEL value.
       const s = repl(cfg(r.url, { MODEL: "evil" + String.fromCharCode(0x1b) + "[31mmodel" }), dir);
+      await s.waitFor(READY);
+      s.send("/model"); // §7c: the header no longer names the model; /model prints it
       await s.waitFor(/evil/);
       expect(s.out).not.toContain(String.fromCharCode(0x1b));
       expect(s.out).toMatch(/evil.*model/);
@@ -867,7 +864,7 @@ describe("L4 real-world edges", () => {
     try {
       const again = () => repl(cfg(r.url), dir, {}, (f) => ["--config", f, "--setup"]); // (re)writes the file with MODEL=fake-model first
       const s = again();
-      await s.waitFor(/ghi đè/);
+      await s.waitFor(/overwrite/);
       expect(s.out).not.toMatch(/OPENAI_BASE_URL/); // nothing is asked before the answer
       const before = await Bun.file(s.envFile).text();
       s.send("n");
@@ -876,7 +873,7 @@ describe("L4 real-world edges", () => {
       expect(s.out).not.toMatch(/OPENAI_BASE_URL/);
 
       const s2 = again();
-      await s2.waitFor(/ghi đè/);
+      await s2.waitFor(/overwrite/);
       s2.send("y");
       await s2.waitFor(/OPENAI_BASE_URL/);
       s2.send(r.url);
@@ -884,7 +881,7 @@ describe("L4 real-world edges", () => {
       s2.send("");
       await s2.waitFor(/MODEL/);
       s2.send("rewritten-model");
-      await s2.waitFor(/rewritten-model/); // banner of the new session
+      await s2.waitFor(READY); // the header: the wizard wrote the file and the harness started
       expect(await Bun.file(s2.envFile).text()).toMatch(/^MODEL=rewritten-model$/m);
       await s2.exit();
     } finally { r.stop(); }
@@ -908,7 +905,7 @@ describe("L4 real-world edges", () => {
     try {
       const s = repl(cfg(r.url), dir, {}, (f) => ["--config", f, "--setup"]);
       chmodSync(s.envFile, 0o644); // the file already exists with a loose mode; the wizard has not written yet
-      await s.waitFor(/ghi đè/);
+      await s.waitFor(/overwrite/);
       s.send("y");
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send(r.url);
@@ -916,7 +913,7 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
-      await s.waitFor(/wizard-model/); // banner: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
       await s.exit();
     } finally { r.stop(); }
@@ -927,7 +924,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ texts: ["line1\r", "\nline2"] }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/line2/);
       expect(s.out).not.toContain(String.fromCharCode(0x240d)); // the glyph clean() prints for a raw CR
@@ -941,7 +938,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       await s.waitFor(/›/);
       const before = count(s.out, /›/);
       s.send("");
@@ -956,7 +953,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "kept" }]);
     try {
       const s = repl({ ...cfg(r.url), CONNECT_TIMEOUT_MS: "600000", CONTEXT_WINDOW: "32000" }, dir, {}, (f) => ["--config", f, "--setup"]);
-      await s.waitFor(/ghi đè/);
+      await s.waitFor(/overwrite/);
       s.send("y");
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send(r.url);
@@ -964,7 +961,7 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("new-model");
-      await s.waitFor(/new-model/); // banner: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       const text = await Bun.file(s.envFile).text();
       expect(text).toContain("CONNECT_TIMEOUT_MS=600000");
       expect(text).toContain("CONTEXT_WINDOW=32000");
@@ -982,7 +979,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ texts: ["a" + hi, lo + "b"] }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(new RegExp(rocket + "b"));
       expect(s.out).toContain("a" + rocket + "b");
@@ -996,7 +993,7 @@ describe("L4 real-world edges", () => {
     try {
       writeFileSync(join(cfgDir, ".env"), 'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="line1\n\nline3"\nCONNECT_TIMEOUT_MS=600000\n');
       const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
-      await s.waitFor(/ghi đè/);
+      await s.waitFor(/overwrite/);
       s.send("y");
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send(r.url);
@@ -1004,7 +1001,7 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("new-model");
-      await s.waitFor(/new-model/); // banner: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       const parsed = parseEnv(await Bun.file(s.envFile).text());
       expect(parsed.SECRET).toBe("line1\n\nline3");
       expect(parsed.MODEL).toBe("new-model");
@@ -1019,7 +1016,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "pre\r", tool: { name: "shell", args: { command: "echo held" } } }, { text: "done" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("run it");
       await s.waitFor(/\[y\]es/i);
       s.send("n");
@@ -1063,21 +1060,21 @@ describe("L2 format", () => {
     const thirty = shellApproval(lines(30));
     expect(thirty).toContain("echo line-20");
     expect(thirty).not.toContain("echo line-21");
-    expect(thirty).toMatch(/\+10 dòng ẩn/);
-    expect(thirty).toContain("hãy từ chối nếu không chắc");
-    expect(shellApproval(lines(20))).not.toMatch(/ẩn/); // exactly the cap: nothing hidden
-    expect(shellApproval("a".repeat(5_000))).toMatch(/\+1 dòng ẩn/); // one source line, only its first 20 rows shown
+    expect(thirty).toMatch(/\+10 hidden lines/);
+    expect(thirty).toContain("deny if unsure");
+    expect(shellApproval(lines(20))).not.toMatch(/hidden/); // exactly the cap: nothing hidden
+    expect(shellApproval("a".repeat(5_000))).toMatch(/\+1 hidden lines/); // one source line, only its first 20 rows shown
     const wide = Array.from({ length: 80 }, () => "c".repeat(300)).join("\n"); // 2 rows per line: 10 lines shown
-    expect(shellApproval(wide)).toMatch(/\+70 dòng ẩn/);
+    expect(shellApproval(wide)).toMatch(/\+70 hidden lines/);
   });
 
   test("the shell approval of a huge command stays small and still says how many lines are hidden", () => {
     const big = shellApproval("a".repeat(1_000_000));
     expect(big.length).toBeLessThan(4_000);
-    expect(big).toMatch(/\+1 dòng ẩn/);
+    expect(big).toMatch(/\+1 hidden lines/);
     const manyLines = shellApproval(("b".repeat(500_000) + "\n").repeat(3)); // 3 lines: a trailing newline starts no line (same rule as write)
     expect(manyLines.length).toBeLessThan(4_000);
-    expect(manyLines).toMatch(/\+3 dòng ẩn/);
+    expect(manyLines).toMatch(/\+3 hidden lines/);
   });
 
   test("the write approval counts the content lines it does not show, however long the content is", () => {
@@ -1085,9 +1082,9 @@ describe("L2 format", () => {
     const out = approval("write", { path: "a.txt", content });
     expect(out).toContain("+ l4");
     expect(out).not.toContain("+ l5");
-    expect(out).toMatch(/\(\+99995 dòng\)/);
-    expect(approval("write", { path: "a.txt", content: "a\nb\n" })).not.toMatch(/dòng\)/); // 2 lines, nothing hidden
-    expect(approval("write", { path: "a.txt", content: "1\n2\n3\n4\n5\n6\n7" })).toMatch(/\(\+2 dòng\)/);
+    expect(out).toMatch(/\(\+99995 more lines\)/);
+    expect(approval("write", { path: "a.txt", content: "a\nb\n" })).not.toMatch(/more lines\)/); // 2 lines, nothing hidden
+    expect(approval("write", { path: "a.txt", content: "1\n2\n3\n4\n5\n6\n7" })).toMatch(/\(\+2 more lines\)/);
     expect(approval("write", { path: "a.txt", content: "x\r\ny" })).toContain("+ x\n"); // CRLF splits like LF
   });
 
@@ -1111,10 +1108,10 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path, content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/muốn chạy: \.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
+      expect(s.out).toMatch(/write \.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
       expect(s.out).not.toContain("x".repeat(20)); // not the model's long prefix
       s.send("n");
       await s.waitFor(/declined/);
@@ -1128,11 +1125,11 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "../escape-target.txt", content: "x" } } }, { text: "declined" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
       expect(s.out).toContain("escape-target.txt");
-      expect(s.out).toMatch(/tool sẽ từ chối/);
+      expect(s.out).toMatch(/the tool will refuse/);
       s.send("n");
       await s.waitFor(/declined/);
       await s.exit();
@@ -1145,10 +1142,10 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "innocent/pre-commit", content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/muốn chạy: \.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
+      expect(s.out).toMatch(/write \.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
       expect(s.out).not.toContain("innocent"); // not the name of the link
       s.send("n");
       await s.waitFor(/declined/);
@@ -1165,10 +1162,10 @@ describe("L1 contract basics (round 6)", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: "echo scope" } } }, { text: "ok" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/\[a\]lways[^\n]*shell[^\n]*phiên/i); // names the tool and the session scope on the prompt line
+      expect(s.out).toContain("[a]lways = every shell call, for the rest of the session"); // §7c: the scope is named in the approval block
       s.send("n");
       await s.waitFor(/ok/);
       await s.exit();
@@ -1181,10 +1178,10 @@ describe("L2 format (round 6)", () => {
   const lines = (n: number) => Array.from({ length: n }, (_, i) => `echo line-${i + 1}`).join("\n");
 
   test("a trailing newline starts no line in the shell approval: 20 lines + '\n' hide nothing", () => {
-    expect(shellApproval(lines(20) + "\n")).not.toMatch(/ẩn/);
-    expect(shellApproval(lines(21) + "\n")).toMatch(/\+1 dòng ẩn/);
-    expect(shellApproval(lines(20) + "\r\n")).not.toMatch(/ẩn/); // CRLF ending, same rule
-    expect(shellApproval(lines(20) + "\n\n")).toMatch(/\+1 dòng ẩn/); // a real empty line is still a line
+    expect(shellApproval(lines(20) + "\n")).not.toMatch(/hidden/);
+    expect(shellApproval(lines(21) + "\n")).toMatch(/\+1 hidden lines/);
+    expect(shellApproval(lines(20) + "\r\n")).not.toMatch(/hidden/); // CRLF ending, same rule
+    expect(shellApproval(lines(20) + "\n\n")).toMatch(/\+1 hidden lines/); // a real empty line is still a line
   });
 
   test("a multi-line paste at the idle prompt is ONE prompt with its newlines kept, not a prompt plus steers", async () => {
@@ -1192,7 +1189,7 @@ describe("L2 format (round 6)", () => {
     const r = fakeRouter([{ text: "got all three" }, { text: "unexpected second request" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.proc.stdin.write("first line\nsecond line\nthird line\n"); s.proc.stdin.flush(); // one chunk, as a terminal paste arrives
       await s.waitFor(/got all three/);
       await Bun.sleep(500); // a stray steer would trigger a second request here
@@ -1208,7 +1205,7 @@ describe("L2 format (round 6)", () => {
     const r = fakeRouter([{ text: "pasted block answered" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.proc.stdin.write("/model evil\n/exit\nexplain these lines\n"); s.proc.stdin.flush();
       await s.waitFor(/pasted block answered/);
       expect(r.bodies[0].model).toBe("fake-model");
@@ -1255,15 +1252,15 @@ describe("L4 real-world edges (round 6)", () => {
     ]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write two files");
-      await s.waitFor(/cho phép\?/);
-      expect(s.out.split("\n").find((l) => /cho phép\?/.test(l))).not.toMatch(/\[a\]/i); // not on the write prompt
+      await s.waitFor(/\[y\]es \[n\]o/);
+      expect(s.out.split("\n").find((l) => /\[y\]es \[n\]o/.test(l))).not.toMatch(/\[a\]/i); // not on the write prompt
       s.send("a"); // not an answer for write: the same question is asked again (never a silent "no", never "always")
-      for (const t0 = Date.now(); count(s.out, /cho phép\?/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no re-ask after 'a':\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no re-ask after 'a':\n${s.out}`);
       expect(r.bodies.length).toBe(1); // the re-ask is local: the model was not told "denied"
       s.send("y"); // answers the FIRST write
-      for (const t0 = Date.now(); count(s.out, /cho phép\?/) < 3; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`second write did not ask:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 3; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`second write did not ask:\n${s.out}`);
       expect(await Bun.file(join(dir, "one.txt")).text()).toBe("1");
       expect(await Bun.file(join(dir, "two.txt")).exists()).toBe(false); // the second write did not run unasked
       s.send("y");
@@ -1280,12 +1277,12 @@ describe("L4 real-world edges (round 6)", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "sub/../landed.txt", content: "x" } } }, { text: "done" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write");
-      await s.waitFor(/cho phép\?/);
+      await s.waitFor(/\[y\]es \[n\]o/);
       s.send("y");
       await s.waitFor(/done/);
-      const line = s.out.split("\n").find((l) => /● write/.test(l)) ?? "";
+      const line = s.out.split("\n").find((l) => /^  write /.test(l)) ?? ""; // §7c block head
       expect(line).toContain("landed.txt");
       expect(line).not.toContain("sub/..");
       await s.exit();
@@ -1304,7 +1301,7 @@ describe("L4 real-world edges (round 6, key)", () => {
     const key = "sk-real-key-123456";
     try {
       const s = repl(cfg(r.url, { OPENAI_API_KEY: key }), dir, { OPENAI_API_KEY: key, MY_ROUTER_KEY: key });
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("probe");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -1339,7 +1336,7 @@ describe("L2 format (round 6, batch 2)", () => {
     const r = fakeRouter([{ text: "two pasted lines answered" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.proc.stdin.write("/model\nevil-model\n"); s.proc.stdin.flush(); // \s in a /model pattern would join these into "/model evil-model"
       await s.waitFor(/two pasted lines answered/);
       expect(r.bodies[0].model).toBe("fake-model");
@@ -1354,7 +1351,7 @@ describe("L2 format (round 6, batch 2)", () => {
     const r = fakeRouter([{ text: "crlf ok" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.proc.stdin.write("alpha\r\nbeta\r\n"); s.proc.stdin.flush();
       await s.waitFor(/crlf ok/);
       expect(r.bodies.length).toBe(1);
@@ -1369,7 +1366,7 @@ describe("L2 format (round 6, batch 2)", () => {
     const r = fakeRouter([{ tool: { name: "shell", args: { command: slow } } }, { text: "one steer received" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
@@ -1437,7 +1434,7 @@ describe("L3 errors (round 6, batch 2)", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("fresh-model");
-      await s.waitFor(/fresh-model/);
+      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
       expect(await Bun.file(join(cfgDir, ".env.tmp")).exists()).toBe(false);
       const written = await Bun.file(s.envFile).text();
       expect(written).not.toContain("sk-stale-leftover");
@@ -1453,14 +1450,14 @@ describe("L4 real-world edges (round 6, batch 2)", () => {
     const r = fakeRouter([{ tool: { name: "write", args: { path: "w.txt", content: "w" } } }, { text: "written once" }]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("write");
-      await s.waitFor(/cho phép\?/);
+      await s.waitFor(/\[y\]es \[n\]o/);
       let asks = 1;
       for (const a of ["a", "A", "always", " always "]) {
         s.send(a);
         asks++;
-        for (const t0 = Date.now(); count(s.out, /cho phép\?/) < asks; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`'${a}' did not re-ask:\n${s.out}`);
+        for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < asks; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`'${a}' did not re-ask:\n${s.out}`);
       }
       expect(await Bun.file(join(dir, "w.txt")).exists()).toBe(false);
       expect(r.bodies.length).toBe(1); // nothing reached the model while it re-asked
@@ -1480,11 +1477,11 @@ describe("L4 real-world edges (round 6, batch 2)", () => {
     ]);
     try {
       const s = repl(cfg(r.url), dir);
-      await s.waitFor(/fake-model/);
+      await s.waitFor(READY);
       s.send("go");
       await s.waitFor(/\[a\]lways/i);
       s.send("a");
-      for (const t0 = Date.now(); count(s.out, /cho phép\?/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`write did not ask:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`write did not ask:\n${s.out}`);
       expect(await Bun.file(join(dir, "after.txt")).exists()).toBe(false);
       s.send("n");
       await s.waitFor(/end/);

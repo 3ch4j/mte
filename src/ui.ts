@@ -67,7 +67,7 @@ const argsOf = (call: ToolCall): any => {
 // plus U+2800 (braille blank, drawn as nothing but not default-ignorable). Kept as they are: tab, newline, ZWJ/ZWNJ
 // (U+200D/U+200C), which join letters and emoji, and VS16 (U+FE0F), which only selects emoji presentation (❤); none of
 // them can reorder or hide text. The other variation selectors (U+FE00-FE0E, U+E0100-E01EF) are escaped. Ordinary
-// unicode (việt 🚀) is untouched.
+// unicode (🚀 日本) is untouched.
 const BS = String.fromCharCode(92);
 export const clean = (s: string) =>
   s.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/gu, (c) => {
@@ -83,22 +83,38 @@ export const clean = (s: string) =>
 const shorten = (s: string, n: number) => short(clean(s.length > n + 2 ? s.slice(0, cutAt(s, n + 2)) : s), n);
 const shortLine = (s: string) => shorten(s, W);
 
+// Does this text already start with a newline, under any SGR the caller wrapped it in? The one blank row a block or a paragraph
+// owes is then already in the text, so the writer must not add a second (index.ts line mode, term.ts's block gate).
+export const startsWithNl = (s: string) => /^(?:\x1b\[[0-9;:?]*[@-~])*\n/.test(s);
+
 // One line: clean, collapse whitespace, cut to W. Only a head of the argument is processed, because a huge command or path must
 // cost no more than a short one. Collapsing can shrink the head, so it is widened until it is long enough on its own (more than
 // W characters, so `short` cuts at the same place as on the whole text) or the whole argument has been used: same result as
 // processing everything.
 // `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which the harness never
 // changes, so a caller that omits it still shows the real target instead of the path the model typed.
-export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
+// The one argument a head shows: the key argument for the four tools; write shows the real target, not the string the model
+// typed (`innocent/x` where `innocent` links to `.git/hooks` is a hook write); anything else shows its raw arguments.
+function argText(call: ToolCall, cwd: string): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
-  // write shows the real target, not the string the model typed: `innocent/x` where `innocent` links to `.git/hooks`
-  // is a hook write. The approval box shows the same path, so the two agree.
-  const text = call.function.name === "write" && typeof v === "string" ? writeTarget(v, cwd) : typeof v === "string" ? v : "";
+  return call.function.name === "write" && typeof v === "string" ? writeTarget(v, cwd) : typeof v === "string" ? v : call.function.arguments;
+}
+function oneLine(label: string, text: string): string {
   for (let n = W + 2; ; n *= 4) {
     const head = text.length > n ? text.slice(0, cutAt(text, n)) : text;
-    const line = clean(`● ${call.function.name} ${head}`).replace(/\s+/g, " ").trim();
+    const line = clean(`${label}${head}`).replace(/\s+/g, " ").trim();
     if (head === text || line.length > W) return short(line, W);
   }
+}
+// Old line-mode marker (§7 retired it for the block head); kept because the tool tests pin its shape.
+export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
+  return oneLine(`● ${call.function.name} `, argText(call, cwd));
+}
+// §7c block head: `$ command`, `read path`, `write real-target`, `search pattern`, else `name arguments`.
+export function formatToolHead(call: ToolCall, cwd = process.cwd()): string {
+  const name = call.function.name;
+  const label = name === "shell" ? "$ " : name === "write" ? "write " : name === "read" ? "read " : name === "search" ? "search " : `${name} `;
+  return oneLine(label, argText(call, cwd));
 }
 
 // First 3 lines and the LAST one (clip() keeps the tail because the exit code / failure is there), with the hidden count between.
@@ -108,8 +124,10 @@ export function formatToolEnd(result: string, error: boolean): string {
   const hidden = lines.length - 4;
   // only the lines that are shown get cleaned (the result may be 30 KB); one hidden line costs as much room as its own marker,
   // so the marker appears from two hidden lines on
-  const shown = hidden >= 2 ? [...lines.slice(0, 3).map(shortLine), `… (+${hidden} dòng ẩn)`, shortLine(lines.at(-1)!)] : lines.map(shortLine);
-  return `  ${error ? "✗" : "└"} ${shown.join("\n    ")}`;
+  const shown = hidden >= 2 ? [...lines.slice(0, 3).map(shortLine), `… (+${hidden} hidden lines)`, shortLine(lines.at(-1)!)] : lines.map(shortLine);
+  // No block indent here: Term.block (and the line-mode block writer) adds the 2 columns to every row. Continuation lines
+  // sit two columns in from the └/✗ so a multi-line result reads as one block.
+  return `${error ? "✗" : "└"} ${shown.join("\n  ")}`;
 }
 
 // A command is shown whole, wrapped to W columns (cutting it would hide a tail the model chose), up to MAX_CMD_LINES lines;
@@ -120,7 +138,7 @@ const MAX_CMD_LINES = 20;
 const CMD_PREFIX = MAX_CMD_LINES * (W + 1) + 40;
 function wrap(s: string): string {
   // A trailing newline ENDS the last line, it does not start an empty one: counting that empty line hid a real line at
-  // the cap (a 20-line command ending in \n reported "+1 dòng ẩn" and showed 20 of 20).
+  // the cap (a 20-line command ending in \n reported "+1 hidden line" and showed 20 of 20).
   const end = s.endsWith("\n") ? s.length - 1 : s.length;
   const cut = end > CMD_PREFIX ? cutAt(s, CMD_PREFIX) : end;
   const src = clean(s.slice(0, cut)).split("\n");
@@ -130,7 +148,7 @@ function wrap(s: string): string {
   for (let i = 0; i < src.length; i++) {
     let line = src[i]!;
     do {
-      if (out.length >= MAX_CMD_LINES) return `${out.join("\n")}\n… (+${total - i} dòng ẩn: lệnh quá dài, hãy từ chối nếu không chắc)`;
+      if (out.length >= MAX_CMD_LINES) return `${out.join("\n")}\n… (+${total - i} hidden lines: command too long, deny if unsure)`;
       const n = line.length > W ? cutAt(line, W) : line.length;
       out.push(line.slice(0, n));
       line = line.slice(n);
@@ -147,7 +165,7 @@ function writeTarget(p: string, cwd: string): string {
   try {
     return relative(realpathSync.native(cwd), realTargetIn(cwd, p)) || ".";
   } catch {
-    return `${p}\n(không nằm trong thư mục làm việc hoặc không hợp lệ: tool sẽ từ chối)`;
+    return `${p}\n(outside the working directory or invalid: the tool will refuse)`;
   }
 }
 
@@ -169,6 +187,63 @@ function firstLines(text: string, max: number) {
   return { head, total };
 }
 
+// Rows for a tool block (§7c): every source line wrapped to `width` display columns, with no indent (the block writer adds the
+// 2-column indent). A trailing newline ends the last row; it does not start an empty one.
+const BLOCK_SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+export function blockRows(text: string, width: number): string[] {
+  const w = Math.max(1, width);
+  const lines = text.split("\n");
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+  const rows: string[] = [];
+  for (const line of lines) {
+    let row = "";
+    let used = 0;
+    for (const g of BLOCK_SEG.segment(line)) {
+      const s = g.segment === "\t" ? " " : g.segment; // a raw tab jumps to the next tab stop past the row; clean() keeps it
+      const gw = Bun.stringWidth(s);
+      if (used > 0 && used + gw > w) { rows.push(row); row = ""; used = 0; }
+      row += s;
+      used += gw;
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+// §7c compact approval question: the tool and its main argument (write: the real target), one row, arg cut to 40 columns.
+// `[a]lways` is offered only for a tool that may be remembered.
+// Cut to n display columns (not code units: a CJK argument is two columns a glyph), with … as the last column.
+const shortWidth = (s: string, n: number) => {
+  const c = clean(s);
+  if (Bun.stringWidth(c) <= n) return c;
+  let out = "";
+  let w = 0;
+  for (const g of BLOCK_SEG.segment(c)) {
+    const gw = Bun.stringWidth(g.segment);
+    if (w + gw > n - 1) break;
+    out += g.segment;
+    w += gw;
+  }
+  return `${out}…`;
+};
+export function formatAsk(call: ToolCall, alwaysable: boolean, cwd = process.cwd()): string {
+  const arg = shortWidth(argText(call, cwd).replace(/\s+/g, " ").trim(), 40);
+  return `Allow ${call.function.name}: ${arg}?  [y]es [n]o${alwaysable ? " [a]lways" : ""}`;
+}
+
+// §7c approval block text: the argument appears ONCE. shell: `$ ` + the whole wrapped command (no short repeat); write:
+// `write <real target>` (wrapped by the block writer, never cut) then the `+` lines; other tools: the head alone, args cut 500.
+// `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
+export function formatApprovalBlock(call: ToolCall, cwd = process.cwd()): string {
+  const a = argsOf(call);
+  if (call.function.name === "shell" && typeof a?.command === "string") return `$ ${wrap(a.command)}`;
+  if (call.function.name === "write" && typeof a?.path === "string") {
+    const { head, total } = firstLines(String(a.content ?? ""), 5);
+    return `write ${clean(writeTarget(a.path, cwd))}` + head.map((l) => `\n  + ${shortLine(l)}`).join("") + (total > 5 ? `\n  (+${total - 5} more lines)` : "");
+  }
+  return short(clean(`${call.function.name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500);
+}
+
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and first lines of a
 // write. `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
 export function formatApproval(call: ToolCall, cwd: string): string {
@@ -176,7 +251,7 @@ export function formatApproval(call: ToolCall, cwd: string): string {
   if (call.function.name === "shell" && typeof a?.command === "string") return wrap(a.command);
   if (call.function.name === "write" && typeof a?.path === "string") {
     const { head, total } = firstLines(String(a.content ?? ""), 5);
-    return wrap(writeTarget(a.path, cwd)) + head.map((l) => `\n    + ${shortLine(l)}`).join("") + (total > 5 ? `\n    (+${total - 5} dòng)` : "");
+    return wrap(writeTarget(a.path, cwd)) + head.map((l) => `\n    + ${shortLine(l)}`).join("") + (total > 5 ? `\n    (+${total - 5} more lines)` : "");
   }
   return shorten(call.function.arguments, 500);
 }
