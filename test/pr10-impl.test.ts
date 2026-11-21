@@ -137,6 +137,12 @@ describe("L1 §7c approval block", () => {
     expect(b.length).toBeLessThanOrEqual(500 + "other ".length);
   });
 
+  test("write: exactly 5 + lines, and the count is the lines it does not show", () => {
+    const b = formatApprovalBlock(call("write", { path: "out.txt", content: "a\nb\nc\nd\ne\nf\ng" }), cwd);
+    expect(b.split("\n").filter((l) => l.startsWith("  + ")).length).toBe(5); // §7c: 5 dòng `+`
+    expect(b).toContain("(+2 more lines)"); // 7 content lines, 5 shown
+  });
+
   test("the write target is cleaned: a path cannot inject control sequences", () => {
     const inside = formatApprovalBlock(call("write", { path: "a\x1b[2Jb.txt", content: "x" }), cwd);
     expect(inside).not.toContain("\x1b");
