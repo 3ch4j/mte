@@ -9,7 +9,7 @@ import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts
 import { createProvider, type ToolCall } from "./provider.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput } from "./ui.ts";
+import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
@@ -210,7 +210,7 @@ async function main() {
     flush();
     if (term && !crashed) term.writeLine(s);
     else {
-      if (plainOpen) { plainOpen = false; if (!s.startsWith("\n")) out("\n"); }
+      if (plainOpen) { plainOpen = false; if (!startsWithNl(s)) out("\n"); }
       out(s);
     }
     lastWasBlock = false; // any non-block output closes the block (its blank row is written above)
@@ -312,7 +312,7 @@ async function main() {
         const msg = styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`);
         if (term) print(`${msg}\n`);
         else {
-          if (plainOpen) { plainOpen = false; out("\n"); }
+          if (plainOpen) { plainOpen = false; if (!startsWithNl(msg)) out("\n"); }
           console.error(msg);
         }
         lastWasBlock = false;
@@ -409,9 +409,10 @@ async function main() {
     const p = (inFlight ??= reader().next());
     try {
       const r = await p;
-      // On a terminal the echo already ended the line (and wrote its Enter): line mode's column would otherwise still be the
-      // prompt's, and the next paragraph or block would add a second blank row.
-      if (!r.done && process.stdin.isTTY) plainCol = 0;
+      // With both streams on the terminal it echoed the line (and wrote its Enter): line mode's column would otherwise still be
+      // the prompt's, and the next paragraph or block would add a second blank row. stdout piped (harness | tee) has no echo in
+      // the printed stream, so the prompt's column still stands.
+      if (!r.done && process.stdin.isTTY && process.stdout.isTTY) plainCol = 0;
       // a line read while an approval question is pending is its answer (the bar tags its own submissions instead)
       return r.done ? r : { done: false, value: { text: r.value, answer: pending !== undefined } };
     } finally {

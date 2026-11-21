@@ -5,7 +5,7 @@
 // like VS Code's terminal, so a padded or stale bar row shows up as a visible defect.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 setDefaultTimeout(30_000);
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -137,7 +137,7 @@ function vt(cols: number, rows: number, o: { reflow?: boolean } = {}) {
   };
 }
 
-type Reply = { texts?: string[]; tool?: { name: string; args?: object; raw?: string }; gate?: Promise<unknown> };
+type Reply = { texts?: string[]; tool?: { name: string; args?: object; raw?: string }; gate?: Promise<unknown>; error?: { status: number; body?: string } };
 function fakeRouter(replies: Reply[]) {
   let n = 0;
   const server = Bun.serve({
@@ -145,6 +145,7 @@ function fakeRouter(replies: Reply[]) {
     async fetch(req) {
       await req.json();
       const rep = replies[n++] ?? { texts: ["no more scripted replies"] };
+      if (rep.error) return new Response(rep.error.body ?? "boom", { status: rep.error.status }); // a router that fails the request
       const chunks: string[] = [];
       const d = (o: object) => chunks.push(`data: ${JSON.stringify(o)}\n\n`);
       for (const t of rep.texts ?? []) d({ choices: [{ index: 0, delta: { content: t } }] });
@@ -449,6 +450,36 @@ describe("L3 errors and recovery", () => {
     expect(out).not.toContain("\x1b[48;5;236m");
     expect(out).not.toMatch(/┌|cho phép/);
     expect(VN.test(out)).toBe(false);
+  });
+
+  test.skipIf(!POSIX)("line mode: an SGR-wrapped error after a tool block keeps exactly one blank row", async () => {
+    writeFileSync(join(dir, "f.txt"), "alpha\n");
+    const r = router([{ tool: { name: "read", args: { path: "f.txt" } } }, { error: { status: 500, body: "boom" } }]);
+    const s = tty(r.url, { rows: 24, env: { NO_TUI: "1" } });
+    await s.waitScreen(/^›/m);
+    await s.type("go\r");
+    await s.waitFor(() => s.text().includes("Error: HTTP 500"), "the error line");
+    const L = s.lines();
+    const res = L.findIndex((l) => l === "  └ alpha");
+    const err = L.findIndex((l) => l.includes("Error: HTTP 500"));
+    expect(res).toBeGreaterThan(-1);
+    expect(err).toBe(res + 2); // one blank row between the block and the error, never two (§7c)
+  });
+
+  test.skipIf(!POSIX)("stdin a terminal with stdout piped: the printed paragraph keeps its blank row", async () => {
+    const outFile = join(dir, "out.txt");
+    const r = router([{ texts: ["Answer one."] }]);
+    // The terminal echoes the typed line to the PTY, not into the pipe: the printed stream never sees it.
+    const cmd = `${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(ENTRY)} --config ${JSON.stringify(writeCfg(r.url))} < /dev/tty > ${JSON.stringify(outFile)}`;
+    const proc = Bun.spawn(["bash", "-c", cmd], { cwd: dir, env: baseEnv(), terminal: { cols: 80, rows: 24, data() {} } } as any);
+    procs.push(proc);
+    const t = (proc as any).terminal as { write(s: string): void };
+    const seen = () => (existsSync(outFile) ? readFileSync(outFile, "utf8") : "");
+    const wait = async (pred: () => boolean, what: string) => { for (const t0 = Date.now(); !pred(); await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error(`timed out waiting for ${what}; file:\n${seen()}`); };
+    await wait(() => seen().includes("›"), "the prompt");
+    t.write("go\r");
+    await wait(() => seen().includes("Answer one."), "the answer");
+    expect(seen()).toContain("› \n\n◆ Answer one."); // the prompt line, one blank row, then the paragraph (§7c)
   });
 });
 

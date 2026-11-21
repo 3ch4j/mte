@@ -83,6 +83,10 @@ export const clean = (s: string) =>
 const shorten = (s: string, n: number) => short(clean(s.length > n + 2 ? s.slice(0, cutAt(s, n + 2)) : s), n);
 const shortLine = (s: string) => shorten(s, W);
 
+// Does this text already start with a newline, under any SGR the caller wrapped it in? The one blank row a block or a paragraph
+// owes is then already in the text, so the writer must not add a second (index.ts line mode, term.ts's block gate).
+export const startsWithNl = (s: string) => /^(?:\x1b\[[0-9;:?]*[@-~])*\n/.test(s);
+
 // One line: clean, collapse whitespace, cut to W. Only a head of the argument is processed, because a huge command or path must
 // cost no more than a short one. Collapsing can shrink the head, so it is widened until it is long enough on its own (more than
 // W characters, so `short` cuts at the same place as on the whole text) or the whole argument has been used: same result as
