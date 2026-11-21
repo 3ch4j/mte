@@ -634,6 +634,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
   let resizeTimer: ReturnType<typeof setTimeout> | undefined; // a burst of resize events: one redraw after the noise stops
+  let resizePending = ""; // output that arrived inside that window: written once the bar is redrawn at the new size
   let mode: "keys" | "paste" | "late" | "discard" = "keys"; // the input scanner: keys, an open paste, a late paste's text, or an over-cap paste's leftovers
   let buf = ""; // keys: an unfinished escape; paste: the body so far; late: an unfinished escape or a CR; discard: the tail searched for the marker
   let scan = 0; // paste: how much of buf was already searched for the end marker (never scan it twice)
@@ -712,7 +713,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // so no CR reaches this loop. A CR here would move the real cursor to column 0 while col keeps counting: if a caller ever
   // sends one, it must reset col (raw mode has no ONLCR and no CR handling below).
   const write = (s: string) => {
-    if (closed || (!s && !held)) return;
+    if (closed) return;
+    // The resize window owns the screen: the bar has already moved with the window and the wipe is still to come, so a row
+    // written now lands where a row is about to be erased. Queue it and write it right after the one redraw (§7c).
+    if (resizeTimer) { resizePending += s; return; }
+    if (!s && !held) return;
     const h = held;
     held = "";
     s = h + s;
@@ -1077,11 +1082,16 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       barTop = 0;
       col = 0;
       draw();
+      const held = resizePending; // output the window held back: written now, at the new bar, so the wipe cannot eat it
+      resizePending = "";
+      if (held) write(held);
     }, 50);
   };
   // Every way out (a normal exit, Ctrl+C, Ctrl+D, EOF, SIGTERM, a crash) lands here: the terminal goes back as it was.
   const restore = () => {
     if (closed) return;
+    resizeTimer = stop(resizeTimer); // a pending redraw never runs after the bar is gone
+    if (resizePending) { const p = resizePending; resizePending = ""; write(p); } // the drag held it back: write it above the bar
     if (held) write(""); // a grapheme still waiting for its pair is the last piece of the line it was streamed on
     closed = true;
     if (timer) clearInterval(timer);
@@ -1091,7 +1101,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     enterAt = 0;
     quietTimer = stop(quietTimer);
     pasteTimer = stop(pasteTimer);
-    resizeTimer = stop(resizeTimer);
     memo = undefined;
     process.stdin.off("data", onData);
     process.stdin.off("end", onEnd);

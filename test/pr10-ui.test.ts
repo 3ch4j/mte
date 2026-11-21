@@ -345,4 +345,15 @@ describe("L4 real-world edges", () => {
     expect(b.lines).toEqual(a.lines);
     expect(b.cursor).toEqual(a.cursor);
   });
+
+  test("output written inside the 50 ms resize window is written after the redraw, so the wipe cannot erase it", async () => {
+    await withTerm(async (t, out, resize) => {
+      resize(80, 12); // the drag: the bar has already moved, its one redraw is 50 ms away
+      t.write("DELTA"); // a model delta arriving inside the window
+      await Bun.sleep(120); // the real 50 ms debounce has to fire; fake timers would not drive the bar's screen work
+      const s = out();
+      expect(s).toContain("DELTA"); // never dropped
+      expect(s.indexOf("DELTA")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // and written after the wipe (§7c resize)
+    });
+  });
 });
