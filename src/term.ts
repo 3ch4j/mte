@@ -7,6 +7,7 @@ import { cutAt, isHigh, isLow } from "./tools/guard.ts";
 
 const ESC = "\x1b[";
 const SGR = /(\x1b\[[0-9;:?]*[@-~])/; // a colour/mode sequence (styleText): no columns, goes through untouched
+const SGR_LEAD = /^(?:\x1b\[[0-9;:?]*[@-~])*\n/; // a newline, with any SGR the caller wrapped it in in front of it
 const FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const graphemes = (s: string) => [...SEG.segment(s)];
@@ -717,7 +718,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // newline is the blank (a prompt's own leading newline, or the ◆ opener after a turn boundary), so it is never doubled.
     if (!inBlock && blockOpen) {
       blockOpen = false;
-      if (!s.startsWith("\n")) s = "\n" + s;
+      if (!SGR_LEAD.test(s)) s = "\n" + s;
     }
     // A grapheme can be cut between two deltas (an emoji family, a flag, a base and its VS16): its tail waits for the rest, so
     // col counts the joined grapheme once. It is shown as soon as the next write does not extend it (see write("")).

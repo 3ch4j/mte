@@ -2,6 +2,7 @@
 // from outside the repo while PR 10 was built (the implementers never saw it) and lands here with the PR's evidence.
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 const ROOT = process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`;
 const term = await import(`${ROOT}/src/term.ts`);
 const ui = await import(`${ROOT}/src/ui.ts`);
@@ -17,6 +18,41 @@ const P = (r: { lines: string[] }) => r.lines.map(plain);
 const isTop = (s: string) => /^─+/.test(plain(s));
 const isBottom = (s: string) => /^─+$/.test(plain(s));
 const call = (name: string, args: object | string) => ({ id: "c1", type: "function" as const, function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } });
+
+// The bar through its own Term API: a fake TTY stdin and a captured stdout, so the 50 ms resize window and an SGR-wrapped
+// error line can be driven to the byte (a PTY cannot time either). Same rig as the term suite's inProcessTerm.
+async function withTerm(body: (t: any, out: () => string, resize: (cols: number, rows: number) => void) => Promise<void>) {
+  let written = "";
+  const fake = Object.assign(new EventEmitter(), { isTTY: true, setRawMode() { return fake; }, resume() { return fake; }, pause() { return fake; } });
+  const stdinDesc = Object.getOwnPropertyDescriptor(process, "stdin")!;
+  const write = process.stdout.write;
+  const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+  const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+  Object.defineProperty(process, "stdin", { value: fake, configurable: true });
+  Object.defineProperties(process.stdout, {
+    columns: { value: 80, configurable: true, writable: true },
+    rows: { value: 24, configurable: true, writable: true },
+  });
+  (process.stdout as any).write = (s: string) => { written += String(s); return true; };
+  const exitListeners = process.listeners("exit");
+  let t: any;
+  try {
+    t = term.createTerm({ model: "m", cwd: "/work/proj", onCtrlC() {}, onExit() {} });
+    await body(t, () => written, (cols, rows) => {
+      (process.stdout as any).columns = cols;
+      (process.stdout as any).rows = rows;
+      process.stdout.emit("resize");
+    });
+  } finally {
+    t?.close();
+    (process.stdout as any).write = write;
+    Object.defineProperty(process, "stdin", stdinDesc);
+    if (colsDesc) Object.defineProperty(process.stdout, "columns", colsDesc); else delete (process.stdout as any).columns;
+    if (rowsDesc) Object.defineProperty(process.stdout, "rows", rowsDesc); else delete (process.stdout as any).rows;
+    // createTerm registers its restore on process exit: drop it, or every in-process test leaks one for the rest of the run
+    for (const l of process.listeners("exit")) if (!exitListeners.includes(l)) process.off("exit", l);
+  }
+}
 
 // the input rows of a bar (between the rules, or all but the status row when there are none)
 const inputs = (r: { lines: string[] }) => { const L = P(r); return isTop(L[0]!) ? L.slice(1, -2) : L.slice(0, -1); };
@@ -242,6 +278,18 @@ describe("L3 errors and recovery", () => {
     expect(performance.now() - t0).toBeLessThan(200);
     expect(Bun.stringWidth(line)).toBeLessThanOrEqual(160);
     expect(line.includes("\n")).toBe(false);
+  });
+
+  test("a red error line after a tool block keeps exactly one blank row: the SGR is not a second newline", async () => {
+    await withTerm(async (t, out) => {
+      t.block("  $ echo hi");
+      t.writeLine("\x1b[31m\nError: HTTP 500: boom\x1b[39m"); // what index.ts prints for a failed turn
+      const s = out();
+      const at = s.indexOf("\x1b[31m");
+      expect(at).toBeGreaterThan(-1);
+      const between = s.slice(s.indexOf("$ echo hi") + "$ echo hi".length, at); // escapes included: only CRLFs are counted
+      expect((between.match(/\r\n/g) ?? []).length).toBe(1); // one blank row after the block (§7c), never two
+    });
   });
 });
 
