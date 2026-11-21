@@ -356,4 +356,17 @@ describe("L4 real-world edges", () => {
       expect(s.indexOf("DELTA")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // and written after the wipe (§7c resize)
     });
   });
+
+  test("a tool block written inside the resize window keeps its blank row before the next output", async () => {
+    await withTerm(async (t, out, resize) => {
+      resize(80, 12);
+      t.block("  $ echo hi"); // a tool line arriving inside the window
+      t.write("AFTER"); // the next output: §7c gives every block exactly one blank row after it
+      await Bun.sleep(120);
+      const s = out();
+      expect(s.indexOf("$ echo hi")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // the block is after the wipe too
+      const between = s.slice(s.indexOf("$ echo hi") + "$ echo hi".length, s.indexOf("AFTER"));
+      expect((between.match(/\r\n/g) ?? []).length).toBe(2); // the row's own end, then the one blank row, never one or three
+    });
+  });
 });

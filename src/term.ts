@@ -634,7 +634,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let quietTimer: ReturnType<typeof setTimeout> | undefined; // silence that ends a broken paste's leftovers
   let pasteTimer: ReturnType<typeof setTimeout> | undefined; // an open paste with nothing behind it for PASTE_STALE: broken
   let resizeTimer: ReturnType<typeof setTimeout> | undefined; // a burst of resize events: one redraw after the noise stops
-  let resizePending = ""; // output that arrived inside that window: written once the bar is redrawn at the new size
+  let resizePending: (() => void)[] = []; // calls that arrived inside that window: replayed in order once the bar is redrawn
   let mode: "keys" | "paste" | "late" | "discard" = "keys"; // the input scanner: keys, an open paste, a late paste's text, or an over-cap paste's leftovers
   let buf = ""; // keys: an unfinished escape; paste: the body so far; late: an unfinished escape or a CR; discard: the tail searched for the marker
   let scan = 0; // paste: how much of buf was already searched for the end marker (never scan it twice)
@@ -715,8 +715,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const write = (s: string) => {
     if (closed) return;
     // The resize window owns the screen: the bar has already moved with the window and the wipe is still to come, so a row
-    // written now lands where a row is about to be erased. Queue it and write it right after the one redraw (§7c).
-    if (resizeTimer) { resizePending += s; return; }
+    // written now lands where a row is about to be erased. Hold the whole call and replay it after the one redraw (§7c): a
+    // queued string would arrive with the block/column state already changed by the calls that queued it.
+    if (resizeTimer) { resizePending.push(() => write(s)); return; }
     if (!s && !held) return;
     const h = held;
     held = "";
@@ -776,13 +777,18 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
 
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x"),
   // and a grapheme held back from the last delta is still part of that line.
-  const writeLine = (s: string) => { if (col > 0 || held) write("\n"); write(s); };
+  const writeLine = (s: string) => {
+    if (resizeTimer) { resizePending.push(() => writeLine(s)); return; } // the column it tests is settled at replay
+    if (col > 0 || held) write("\n");
+    write(s);
+  };
 
   // One tool block (§7c): each row is 2-space indented, background to the right edge via ESC[K, default fg. `cont` appends
   // to the block whose head is already on screen (tool_start then tool_end). The blank row before and after is written by the
   // block's own rows on demand, so three tools in a row are three blocks with one blank row between them, not two.
   const block = (text: string, cont = false) => {
     if (closed) return;
+    if (resizeTimer) { resizePending.push(() => block(text, cont)); return; } // blockOpen and the width settle at replay
     inBlock = true;
     if (cont && !blockOpen) cont = false;
     if (!cont) {
@@ -1082,16 +1088,16 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       barTop = 0;
       col = 0;
       draw();
-      const held = resizePending; // output the window held back: written now, at the new bar, so the wipe cannot eat it
-      resizePending = "";
-      if (held) write(held);
+      const queued = resizePending; // calls the window held back: replayed now, at the new bar, so the wipe cannot eat them
+      resizePending = [];
+      for (const f of queued) f();
     }, 50);
   };
   // Every way out (a normal exit, Ctrl+C, Ctrl+D, EOF, SIGTERM, a crash) lands here: the terminal goes back as it was.
   const restore = () => {
     if (closed) return;
     resizeTimer = stop(resizeTimer); // a pending redraw never runs after the bar is gone
-    if (resizePending) { const p = resizePending; resizePending = ""; write(p); } // the drag held it back: write it above the bar
+    if (resizePending.length) { const q = resizePending; resizePending = []; for (const f of q) f(); } // the drag held them back: replay above the bar
     if (held) write(""); // a grapheme still waiting for its pair is the last piece of the line it was streamed on
     closed = true;
     if (timer) clearInterval(timer);
