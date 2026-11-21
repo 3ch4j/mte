@@ -396,7 +396,9 @@ function statusLine(o: { cols: number; busy: boolean; frame: number; model: stri
   if (o.late) left = PASTE_LATE;
   else {
     let shown = o.cwd;
-    const home = (o.home ?? "").replace(/[\\/]+$/, "");
+    const rawHome = o.home ?? "";
+    const stripped = rawHome.replace(/[\\/]+$/, "");
+    const home = stripped || rawHome.slice(0, 1); // "/" is home, not "": the equality check below still has to match it
     if (home && shown === home) shown = "~";
     else if (home && (shown.startsWith(home + "/") || shown.startsWith(home + "\\"))) shown = "~" + shown.slice(home.length);
     left = flat(clean(shown));

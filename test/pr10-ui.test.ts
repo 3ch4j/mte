@@ -130,6 +130,11 @@ describe("L1 contract basics", () => {
     expect(ui.formatApproval(call("write", { path: "/../../../../etc/x", content: "a" }), process.cwd()))
       .toContain("(outside the working directory or invalid: the tool will refuse)");
   });
+
+  test("home '/' is shown as ~: a root home is not stripped to nothing", () => {
+    const row = P(bar("", { cols: 60, cwd: "/", home: "/" })).at(-1)!;
+    expect(row.startsWith("~ ")).toBe(true); // §7c: cwd equal to home is ~
+  });
 });
 
 describe("L2 format and framing", () => {
