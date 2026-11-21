@@ -641,7 +641,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let barTop = 0; // first row of the bar; 0 before the first draw and right after a resize
   let barRows = 0; // how many rows the bar took last time: the exit wipe and a resize wipe need them
   let lastCols = 0; // the size the bar on screen was drawn at
-  let lastRows = 0;
   let started = false; // the screen was scrolled once to make room for the bar
   let blockOpen = false; // a block row was written and its one blank row after it is not yet: the next output adds it
   let inBlock = false; // Term.block's own rows must not close (or gap) the block they are part of
@@ -691,7 +690,6 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     barTop = top;
     barRows = lines.length;
     lastCols = cols;
-    lastRows = rows;
     raw(s + barPos());
   }
 
