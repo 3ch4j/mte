@@ -195,7 +195,7 @@ export function blockRows(text: string, width: number): string[] {
     let row = "";
     let used = 0;
     for (const g of BLOCK_SEG.segment(line)) {
-      const s = g.segment;
+      const s = g.segment === "\t" ? " " : g.segment; // a raw tab jumps to the next tab stop past the row; clean() keeps it
       const gw = Bun.stringWidth(s);
       if (used > 0 && used + gw > w) { rows.push(row); row = ""; used = 0; }
       row += s;

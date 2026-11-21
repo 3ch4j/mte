@@ -176,6 +176,21 @@ describe("L1 §7c block text", () => {
   });
 });
 
+describe("L2 §7c block rows", () => {
+  test("a tab never pushes a block row past the width or out of its indent", () => {
+    const rows = blockRows("aaaaaaaaaaaa\tbc", 18);
+    expect(rows.length).toBe(1); // a raw tab would measure 0 columns and jump past the row on screen
+    expect(Bun.stringWidth(rows[0]!)).toBeLessThanOrEqual(18);
+    expect(rows[0]).not.toContain("\t");
+    const long = blockRows(`${"x".repeat(40)}\t${"y".repeat(40)}`, 18);
+    expect(long.length).toBeGreaterThan(1);
+    for (const r of long) {
+      expect(Bun.stringWidth(r)).toBeLessThanOrEqual(18);
+      expect(r).not.toContain("\t");
+    }
+  });
+});
+
 describe("L2 §7c input rows", () => {
   test("the empty wrap row after a full row is not shown when the cursor is elsewhere", () => {
     // cols 4, draft `abcd`: row 0 `› ab`, row 1 `  cd` (full), plus a pending row 2. Cursor 2 is on row 1, not on the pending row.
