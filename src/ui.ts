@@ -235,7 +235,7 @@ export function formatApprovalBlock(call: ToolCall, cwd = process.cwd()): string
   if (call.function.name === "shell" && typeof a?.command === "string") return `$ ${wrap(a.command)}`;
   if (call.function.name === "write" && typeof a?.path === "string") {
     const { head, total } = firstLines(String(a.content ?? ""), 5);
-    return `write ${writeTarget(a.path, cwd)}` + head.map((l) => `\n  + ${shortLine(l)}`).join("") + (total > 5 ? `\n  (+${total - 5} more lines)` : "");
+    return `write ${clean(writeTarget(a.path, cwd))}` + head.map((l) => `\n  + ${shortLine(l)}`).join("") + (total > 5 ? `\n  (+${total - 5} more lines)` : "");
   }
   return short(clean(`${call.function.name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500);
 }

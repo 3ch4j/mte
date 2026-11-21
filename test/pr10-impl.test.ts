@@ -136,6 +136,14 @@ describe("L1 §7c approval block", () => {
     const b = formatApprovalBlock(call("other", { x: "y".repeat(1_000) }), cwd);
     expect(b.length).toBeLessThanOrEqual(500 + "other ".length);
   });
+
+  test("the write target is cleaned: a path cannot inject control sequences", () => {
+    const inside = formatApprovalBlock(call("write", { path: "a\x1b[2Jb.txt", content: "x" }), cwd);
+    expect(inside).not.toContain("\x1b");
+    expect(inside).toContain("\\x1b[2J");
+    const outside = formatApprovalBlock(call("write", { path: "../\x1b[31mx", content: "x" }), cwd);
+    expect(outside).not.toContain("\x1b"); // the outside-cwd note prints the raw path too
+  });
 });
 
 describe("L1 §7c block text", () => {

@@ -379,6 +379,18 @@ describe("L3 errors and recovery", () => {
     expect(L.slice(h + 1, h + 6).some((l) => /^  ✗ .*denied/.test(l))).toBe(true);
   });
 
+  test.skipIf(!POSIX)("a write path with control bytes is shown escaped, never run as a terminal sequence", async () => {
+    const r = router([{ tool: { name: "write", args: { path: "a\x1b[2Jb.txt", content: "x" } } }, { texts: ["done"] }]);
+    const s = tty(r.url);
+    await ready(s);
+    await s.type("go\r");
+    await s.waitFor(() => s.text().includes("Allow write: "), "the approval question");
+    expect(s.text()).toContain("\\x1b[2Jb.txt"); // visible text, not a control sequence
+    expect(s.raw()).not.toContain("\x1b[2J"); // ED 2 never reached the terminal
+    expect(s.text()).toContain("hello guys !"); // an executed ED 2 would have wiped the header
+    await s.type("n\r");
+  });
+
   test("write never offers [a]lways", async () => {
     const r = router([{ tool: { name: "write", args: { path: "n.txt", content: "a\nb\n" } } }, { texts: ["k"] }]);
     const s = tty(r.url, { rows: 24 });
