@@ -552,4 +552,36 @@ describe("L4 real-world edges", () => {
     expect(ticks).not.toContain("fake-model"); // the status row is not redrawn either
     g.open();
   });
+
+  test.skipIf(!POSIX)("a model tail held at a bare CR is written before the approval block, not after it", async () => {
+    const r = router([{ texts: ["Checking\r"], tool: { name: "shell", args: { command: "echo hi" } } }, { texts: ["done"] }]);
+    const s = tty(r.url, { rows: 24 });
+    await ready(s);
+    await s.type("go\r");
+    await s.waitFor(() => s.text().includes("Allow shell: echo hi?"), "the approval question");
+    const L = s.lines();
+    const said = L.findIndex((l) => l.includes("Checking"));
+    expect(L[said]).toBe("◆ Checking␍"); // the held CR stays on the model's own line
+    expect(L.indexOf("  $ echo hi")).toBeGreaterThan(said); // and is written before the block, not between block rows
+    await s.type("y\r");
+    await s.waitScreen(/done$/m);
+    const L2 = s.lines();
+    const h2 = L2.indexOf("  $ echo hi");
+    expect(L2[h2 + 1]).toMatch(/^  \[a\]lways = every shell call/);
+    expect(L2[h2 + 2]).toBe("  └ hi"); // the result stays in the head's block: no blank row between them
+  });
+
+  test.skipIf(!POSIX)("line mode on a terminal: the echo leaves exactly one blank row before a block", async () => {
+    writeFileSync(join(dir, "f.txt"), "hello\n");
+    const r = router([{ tool: { name: "read", args: { path: "f.txt" } } }, { texts: ["ok"] }]);
+    const s = tty(r.url, { rows: 24, env: { NO_TUI: "1" } });
+    await s.waitScreen(/^›/m); // the prompt (the vt trims the trailing space)
+    await s.type("go\r");
+    await s.waitScreen(/  └ hello/m);
+    const L = s.lines();
+    const block = L.findIndex((l) => l === "  read f.txt");
+    expect(block).toBeGreaterThan(1);
+    expect(L[block - 1]).toBe(""); // one blank row before the block (§7c)
+    expect(L[block - 2]).toBe("› go"); // the terminal's own echo of the line, with no second blank row
+  });
 });

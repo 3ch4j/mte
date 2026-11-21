@@ -236,6 +236,7 @@ async function main() {
 
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
+      flush(); // a held text tail is written before the approval block, never after it
       askAlways = tool.alwaysable !== false;
       askText = formatAsk(call, askAlways, cwd);
       // The head and details are one tool block in the scroll area, printed once: the approved call's tool_start must not print
@@ -408,6 +409,9 @@ async function main() {
     const p = (inFlight ??= reader().next());
     try {
       const r = await p;
+      // On a terminal the echo already ended the line (and wrote its Enter): line mode's column would otherwise still be the
+      // prompt's, and the next paragraph or block would add a second blank row.
+      if (!r.done && process.stdin.isTTY) plainCol = 0;
       // a line read while an approval question is pending is its answer (the bar tags its own submissions instead)
       return r.done ? r : { done: false, value: { text: r.value, answer: pending !== undefined } };
     } finally {
