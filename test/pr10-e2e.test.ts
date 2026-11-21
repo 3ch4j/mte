@@ -469,8 +469,8 @@ describe("L3 errors and recovery", () => {
   test.skipIf(!POSIX)("stdin a terminal with stdout piped: the printed paragraph keeps its blank row", async () => {
     const outFile = join(dir, "out.txt");
     const r = router([{ texts: ["Answer one."] }]);
-    // The terminal echoes the typed line to the PTY, not into the pipe: the printed stream never sees it.
-    const cmd = `${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(ENTRY)} --config ${JSON.stringify(writeCfg(r.url))} < /dev/tty > ${JSON.stringify(outFile)}`;
+    // stdout is a file while stdin stays the PTY: the terminal echoes the typed line to the PTY, not into the printed stream.
+    const cmd = `exec ${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(ENTRY)} --config ${JSON.stringify(writeCfg(r.url))} > ${JSON.stringify(outFile)}`;
     const proc = Bun.spawn(["bash", "-c", cmd], { cwd: dir, env: baseEnv(), terminal: { cols: 80, rows: 24, data() {} } } as any);
     procs.push(proc);
     const t = (proc as any).terminal as { write(s: string): void };
