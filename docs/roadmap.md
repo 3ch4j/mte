@@ -19,6 +19,8 @@ Build theo thứ tự, mỗi bước chạy được và test tay được trư�
 
 ## Bước 2b: Mức reasoning (`/thinking`)
 
+> Ngoại lệ thứ tự: chen trước khi Bước 2 xong vì độc lập với Bước 2 (không dựa vào system prompt hay `AGENTS.md`); owner duyệt 2026-11-23. Ô đã tick trong PR nhưng PR chỉ merge sau hand-test (plan-reasoning §10). Chưa bắt đầu Bước 3 khi Bước 2 chưa tick đủ.
+
 - [x] `reasoning.ts`: `bodyFor()` + merge `reasoning_details` + sanitize replay + DeepSeek placeholder
 - [x] `provider.ts`: fragment mỗi request, gom reasoning + `extra_content`, echo lại trong history
 - [x] `/thinking` + `REASONING_FORMAT`/`REASONING_EFFORT`

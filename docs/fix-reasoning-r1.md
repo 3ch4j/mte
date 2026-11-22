@@ -115,9 +115,9 @@ Coordinator viết suite black-box `test/reasoning.coordinator.test.ts` từ pla
 
 ### Nhóm G: Quy ước CLAUDE.md (owner quyết, không phải code)
 
-- **G1:** nhánh hiện nằm trên 6 commit web chưa merge. Merge PR web trước rồi rebase lên `main`, hoặc mở PR với base `feat/append-tool-web-access`. Việc này phải xong trước khi làm evidence.
+- **G1 (đã xong 2026-11-23):** owner chọn rebase riêng reasoning lên `main`, không chờ nhánh web. Nhánh giờ chỉ có 4 commit reasoning (`9ab2db7`, `d297547`, `dcacd40`, `0c8f6a4`). Nhánh web (`e8f92c9`, `f8fbfad`) đi PR riêng từ `main`; `b02ad5a` (system prompt tĩnh) chờ owner chọn so với PR #11.
 - **G2:** cập nhật luật trong CLAUDE.md và architecture §1 (nằm chung với F).
-- **G3:** owner xác nhận việc chèn Bước 2b vào roadmap. Chỉ tick ô của 2b sau khi hand-test §10 xong.
+- **G3 (đã xong 2026-11-23):** owner chấp nhận 2b là ngoại lệ thứ tự; đã ghi dưới tiêu đề Bước 2b trong `docs/roadmap.md`. PR chỉ merge sau hand-test §10; chưa làm Bước 3 khi Bước 2 chưa tick đủ.
 - **G4:** sign-off được ghi ở dòng trạng thái của `plan-reasoning.md` (đã ghi trong commit này).
 
 ---
@@ -125,7 +125,7 @@ Coordinator viết suite black-box `test/reasoning.coordinator.test.ts` từ pla
 ## 2. Mục tiêu hoàn thành: khi nào một bug được coi là hết
 
 Mỗi bug **important** chỉ được đóng khi đủ cả ba điều kiện:
-1. Fixture tương ứng trong bảng dưới **fail trên `ad7a87c`** và **pass sau khi sửa**.
+1. Fixture tương ứng trong bảng dưới **fail trên `d297547`** (bản rebase của `ad7a87c`) và **pass sau khi sửa**.
 2. Mutant tương ứng (đưa bug trở lại) bị chính fixture đó bắt.
 3. Toàn bộ test cũ vẫn pass mà không phải sửa expected value. Nếu bắt buộc phải sửa expected value, coordinator và implementer phải đồng ý và ghi lý do trong PR.
 
@@ -143,15 +143,15 @@ Mỗi bug **important** chỉ được đóng khi đủ cả ba điều kiện:
 - [ ] Mutation score bằng 100% trên các mutant ở bảng trên và các mutant trong plan §9. Mutant nào sống sót thì phải thêm test rồi chạy lại.
 - [ ] `bun test` pass 3 lần liên tiếp, `bun run typecheck` sạch, CI xanh trên head commit.
 - [ ] Nhóm D đã xong: không còn `as unknown as`, `sawDetails`, `thinkingOn`, và không còn allowlist effort thứ hai trong `index.ts`.
-- [ ] Nhóm F đã xong. Owner đã quyết G1 và G3.
+- [ ] Nhóm F đã xong. (G1 và G3 owner đã quyết.)
 - [ ] Hand-test §10 với router thật, ít nhất gồm: OpenRouter + Claude, một tool round với thinking ẩn (A1); DeepSeek direct, chuỗi `/thinking none` → tool → `/thinking default` → tool (C1); DeepSeek qua OpenRouter + tool round (A2). Không request nào được trả 400.
 - [ ] Review vòng 2, chỉ trên diff mới, không còn finding mức important. Nếu vẫn còn lỗi sau vòng 3, dừng lại và báo owner (không có vòng 4).
 - [ ] Có artifact pass evidence theo CLAUDE.md, sau đó owner approve trên head commit.
 
 ## 3. Thứ tự làm
 
-1. Coordinator viết fixture §2 vào suite black-box và xác nhận chúng **fail** trên `ad7a87c`.
+1. Coordinator viết fixture §2 vào suite black-box và xác nhận chúng **fail** trên `d297547`.
 2. Implementer sửa A1, A3, B1 và D4 trong `reasoning.ts` (merge dùng bảng và `canonicalKey`), rồi sửa A2.
 3. Implementer sửa B2, C1, D1 và D2 trong `provider.ts`, D3 trong `index.ts`.
 4. Implementer sửa F (docs và comment).
-5. Owner quyết G1 và rebase nếu cần, chạy hand-test, rồi review vòng 2.
+5. Chạy hand-test, rồi review vòng 2.

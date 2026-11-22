@@ -1,6 +1,6 @@
 # Review vòng 1: PR reasoning (`/thinking`)
 
-> Phạm vi: commit `ad7a87c` (`feat(reasoning): /thinking levels + reasoning round-trip in history`), so với `feat/append-tool-web-access`; spec đối chiếu là `docs/plan-reasoning.md` (commit `53266c3`).
+> Phạm vi: commit `ad7a87c` (`feat(reasoning): /thinking levels + reasoning round-trip in history`; sau rebase lên `main` là `d297547`), so với `feat/append-tool-web-access`; spec đối chiếu là `docs/plan-reasoning.md` (commit `53266c3`).
 > File được review: `src/reasoning.ts`, `src/provider.ts`, `src/index.ts`, `src/ui.ts`, `test/reasoning.test.ts`, docs (`.env.example`, `README.md`, `docs/architecture.md`, `docs/roadmap.md`, `docs/plan-reasoning.md`).
 > Trạng thái lúc review: `bun test test/reasoning.test.ts` 49 pass, `bun run typecheck` sạch.
 > Đây là vòng 1/3 (CLAUDE.md, Feature workflow, mục 3). Vòng 2 chỉ review diff mới sau vòng này và không báo lại các mục ở đây.
