@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
+import { buildSystem } from "./prompt.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
 import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
@@ -327,7 +328,10 @@ async function main() {
     }
   }
 
-  const agent = createAgent({ provider, tools, cwd, approve, onEvent });
+  // Built once, here: it must not change per turn (the provider caches the fixed head). A memory file that cannot be read
+  // is a startup failure like a bad config: one line naming the file, no stack (die).
+  const system = await buildSystem(cwd).catch((e) => die(e));
+  const agent = createAgent({ provider, tools, cwd, system, approve, onEvent });
 
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.
   let closing: Promise<void> | undefined;

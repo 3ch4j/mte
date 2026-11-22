@@ -181,6 +181,14 @@ Phần **cố định trước**, phần **động sau**, để router chuyển 
 
 `buildSystem(cwd)` đọc `system.md` bằng `import system from "./system.md" with { type: "text" }`.
 
+Chi tiết đã làm:
+
+- Gọi một lần trong `index.ts` trước `createAgent`; system prompt không đổi trong suốt phiên (kể cả `/model`).
+- Hai `AGENTS.md` đọc song song, global trước project. File không có, hoặc chỉ toàn khoảng trắng, thì bỏ qua cả mục. Lỗi đọc khác ENOENT (ví dụ là thư mục, EACCES) là lỗi khởi động: một dòng `Error: cannot read <đường dẫn>: ...`, không stack.
+- Nội dung `AGENTS.md` được trim hai đầu, phần giữa giữ nguyên.
+- "Git repo" = có mục `.git` ở cwd hoặc thư mục cha (đúng cho repo, thư mục con, worktree có `.git` là file, submodule); không cần gọi `git`.
+- Ngày là ngày địa phương dạng `YYYY-MM-DD`; OS là `platform arch`. Không có giờ phút, `git status` hay thứ gì đổi theo lượt.
+
 Không đưa thứ thay đổi theo từng lượt (giờ phút, `git status`) vào system prompt: mất cache.
 
 ---
