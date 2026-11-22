@@ -1,6 +1,6 @@
 # Kế hoạch: mức reasoning + lệnh `/thinking`
 
-> Trạng thái: đã chốt hướng 2026-11-23 (1.A, 2.A, 3.A, 4.A); owner chốt bổ sung 2026-11-23 sau review vòng 1 (A1, A2, C1 — xem `docs/fix-reasoning-r1.md`); **đã implement** trên branch `feat/reasoning-effort` (slices 1-6). Bằng chứng: chưa có — xem §10.
+> Trạng thái: đã chốt hướng 2026-11-23 (1.A, 2.A, 3.A, 4.A); owner chốt bổ sung 2026-11-23 sau review vòng 1 (A1, A2, C1 — xem `docs/fix-reasoning-r1.md`); owner chốt H3 sau review vòng 2 (xem `docs/fix-reasoning-r2.md`); **đã implement** trên branch `feat/reasoning-effort` (slices 1-6). Bằng chứng: chưa có — xem §10.
 > Branch: `feat/reasoning-effort`.
 > Ghi chú: `origin/feat/provider-flex` (EXTRA_BODY/EXTRA_HEADERS) **không** vào main, nên PR này **không** thêm `EXTRA_BODY`; khi level unset thì không gửi field nào.
 
@@ -155,9 +155,11 @@ Thuật toán (theo SDK OpenRouter):
 - `reasoning.summary`: nếu detail cuối là `reasoning.summary` → nối `summary`, điền `format`; nếu không → push.
 - `reasoning.encrypted`: push nguyên blob; chỉ nối `data` khi cùng `id` (fragment của cùng blob); không nối khác `id`.
 - Type khác: push nguyên.
-- Không dùng `index`/`id` làm key; không sắp xếp lại; không dedupe trong lúc merge.
+- Không dùng `index` làm key; không sắp xếp lại; không dedupe trong lúc merge.
+- **Luật `id` chung (owner chốt 2026-11-23, review r2 H3):** hai fragment cùng type mà **cả hai** có `id` và `id` khác nhau thì là hai block, ở mọi type, trước mọi luật nối ở trên. Fragment không có `id` thì vẫn nối vào block đang mở.
+- **Field thiếu (review r2 H1):** `null`, `undefined` và `""` đều tính là thiếu. Chuỗi rỗng không phải `id`, không đóng text block như một `signature`, và không chặn giá trị thật đến ở chunk sau.
 - Sau merge, đánh lại `index` tuần tự `0..n-1` để khớp sequence non-streaming; nếu §7.5 lọc/dedupe, đánh lại lần cuối sau sanitize; giữ nguyên thứ tự.
-- `id`/`format`: giữ giá trị đầu; nếu thiếu thì điền từ chunk sau.
+- `id`/`format`: giữ giá trị đầu; nếu thiếu thì điền từ chunk sau. Cùng luật cho `tool_calls[].extra_content`, ở mức key cấp một: key đã có không bị thay, key còn thiếu được lấy từ chunk sau (review r2 H2).
 - Test phải so sequence đã merge với message non-streaming tương ứng; fixture bắt buộc: all-zero `index`, signature-only không `index`, text/encrypted/text, nhiều encrypted khác `id`.
 
 ### 7.4 History và các nhánh đặc biệt
@@ -180,7 +182,7 @@ Không echo thô `reasoning_details`; SDK OpenRouter lọc và dedupe để trá
 
 - `reasoning_details` không phải array → bỏ field.
 - Bỏ `reasoning.text` có `format` `anthropic-claude-v1` hoặc `google-gemini-v1` mà thiếu `signature`; `format` null/undefined mặc định là `anthropic-claude-v1` (`DEFAULT_REASONING_FORMAT`), nên cũng bị bỏ; `format: "unknown"` giữ nguyên. Gemini dựa vào `reasoning.encrypted` cho multi-turn.
-- Dedupe toàn bộ history theo canonical key: `reasoning.summary` → `summary`; `reasoning.encrypted` → `id` nếu có, ngược lại `data`; `reasoning.text` → `text` nếu là chuỗi **không rỗng**, ngược lại `signature` (bám SDK; chuỗi rỗng không bao giờ làm key, ở mọi type); entry không có key → bỏ.
+- Dedupe toàn bộ history theo canonical key: `reasoning.summary` → `summary`; `reasoning.encrypted` → `id` nếu có, ngược lại `data`; `reasoning.text` → `text` nếu là chuỗi **không rỗng**, ngược lại `signature` (bám SDK; chuỗi rỗng không bao giờ làm key, ở mọi type); entry không có key → bỏ. `id`/`format` bằng `""` tính như thiếu (`""` của `format` → mặc định Claude); `id` giữ nguyên kiểu, nên `0` và `"0"` là hai key khác nhau (review r2 H1).
 - Giữ `reasoning_details: []` nếu stream đã gửi field, kể cả sau khi lọc hết.
 - Sau khi lọc/dedupe, đánh lại `index` tuần tự trên danh sách còn lại (không để lỗ hổng index).
 - Chỉ bỏ `reasoning` string khi `reasoning_details` gốc **không rỗng** và sanitize lọc hết. `reasoning_details: []` do router gửi sẵn → giữ nguyên mọi string. Message chỉ có string, không có `reasoning_details` (vLLM/OpenRouter string-only) → giữ string. `reasoning_content` **không bao giờ** bị bỏ, ở mọi format.
