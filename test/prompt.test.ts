@@ -139,7 +139,8 @@ describe("L1 end to end: index.ts sends it", () => {
     const envFile = join(root, ".env");
     writeFileSync(envFile, `OPENAI_BASE_URL=http://localhost:${server.port}/v1\nOPENAI_API_KEY=\nMODEL=fake\n`);
     const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home };
-    for (const k of ["PATH", "TMPDIR", "LANG"]) if (process.env[k]) env[k] = process.env[k]!;
+    // The child needs the OS variables Bun itself relies on (Windows: SystemRoot/TEMP/Path, case-sensitive).
+    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR", "LANG"]) if (process.env[k]) env[k] = process.env[k]!;
     const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", envFile], {
       cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
