@@ -1,0 +1,135 @@
+// Reasoning/thinking: the request body fragment, the streaming merge, and the replay rules.
+// Pure: no I/O, no provider state. See docs/plan-reasoning.md §6-§7.
+
+export type Format = "openai" | "deepseek" | "openrouter";
+export const FORMATS: readonly Format[] = ["openai", "deepseek", "openrouter"];
+export type Level = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const LEVELS: readonly Level[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+// "default" is not a level a gateway understands: it means "send no field at all".
+export type Effort = Level | "default";
+
+export const isFormat = (s: string): s is Format => (FORMATS as readonly string[]).includes(s);
+export const isLevel = (s: string): s is Level => (LEVELS as readonly string[]).includes(s);
+
+export type Detail = Record<string, unknown>;
+
+const isObj = (v: unknown): v is Detail => typeof v === "object" && v !== null && !Array.isArray(v);
+// A missing field is "absent or null": a later chunk that sends `signature: null` must not erase a real signature.
+const absent = (v: unknown) => v == null;
+
+// The fields one request adds for the current level. Undefined means "send nothing" (level unset or `default`), which
+// leaves the model to decide, and lets a future EXTRA_BODY own those keys instead.
+export function bodyFor(format: Format, level: Effort | undefined): Record<string, unknown> | undefined {
+  if (!level || level === "default") return undefined;
+  if (format === "openai") return { reasoning_effort: level };
+  if (format === "openrouter") return { reasoning: { effort: level } };
+  // DeepSeek: `thinking.type` is the toggle the route reads first; `reasoning_effort: "none"` alone is not enough.
+  return level === "none" ? { thinking: { type: "disabled" } } : { reasoning_effort: level, thinking: { type: "enabled" } };
+}
+
+function fill(to: Detail, from: Detail, key: string) {
+  if (absent(to[key]) && !absent(from[key])) to[key] = from[key];
+}
+
+// OpenRouter streams the array in pieces, and its `index` is useless as a key: it is usually 0 for every fragment, and a
+// signature-only fragment may carry no `index`/`id` at all. So the sequence is rebuilt from the fragment TYPES: a text block
+// stays open until a signature closes it, a summary keeps appending, and an encrypted blob only continues on the same id.
+// `incoming` is untrusted router data: a non-array (or non-object items) is ignored instead of being echoed back.
+export function mergeReasoningDetails(acc: Detail[], incoming: unknown): void {
+  if (!Array.isArray(incoming)) return;
+  for (const raw of incoming) {
+    if (!isObj(raw)) continue;
+    const frag: Detail = { ...raw };
+    const last = acc.at(-1);
+    if (frag.type === "reasoning.text") {
+      // Still-open text block: a fragment with only `signature` (no text) lands here too, and closes it.
+      if (last?.type === "reasoning.text" && absent(last.signature)) {
+        if (typeof frag.text === "string") last.text = (typeof last.text === "string" ? last.text : "") + frag.text;
+        fill(last, frag, "signature");
+        fill(last, frag, "format");
+        fill(last, frag, "id");
+      } else acc.push(frag); // the previous block is signed: this one is a new thinking block
+    } else if (frag.type === "reasoning.summary") {
+      if (last?.type === "reasoning.summary") {
+        if (typeof frag.summary === "string") last.summary = (typeof last.summary === "string" ? last.summary : "") + frag.summary;
+        fill(last, frag, "format");
+      } else acc.push(frag);
+    } else if (frag.type === "reasoning.encrypted") {
+      // Pieces of ONE blob share an id; different ids are different blobs and must never be concatenated.
+      const sameBlob = last?.type === "reasoning.encrypted" && !absent(frag.id) && last.id === frag.id;
+      if (sameBlob && typeof frag.data === "string") last.data = (typeof last.data === "string" ? last.data : "") + frag.data;
+      else acc.push(frag);
+    } else acc.push(frag); // an unknown type is passed through untouched
+  }
+}
+
+// The non-streaming message numbers its details 0..n-1 with no gaps; the streamed merge must land on the same sequence.
+// Call it after the merge, and again after any filter/dedupe (the replay sanitize) so the numbers stay dense.
+export function renumberDetails(details: Detail[]): Detail[] {
+  for (let i = 0; i < details.length; i++) details[i]!.index = i;
+  return details;
+}
+
+// OpenRouter's default when a text detail carries no `format`; both signed formats below refuse an unsigned text block.
+const DEFAULT_REASONING_FORMAT = "anthropic-claude-v1";
+const SIGNED_FORMATS = new Set([DEFAULT_REASONING_FORMAT, "google-gemini-v1"]);
+
+// Text from Claude/Gemini is only replayable with its signature; without one OpenRouter answers 400. A null/undefined
+// `format` is treated as Claude (the SDK's default), while any other format (incl. "unknown") is left alone.
+function keepForReplay(d: Detail): boolean {
+  if (d.type !== "reasoning.text") return true;
+  const format = absent(d.format) ? DEFAULT_REASONING_FORMAT : d.format;
+  if (typeof format !== "string" || !SIGNED_FORMATS.has(format)) return true;
+  return typeof d.signature === "string" && d.signature.length > 0;
+}
+
+// The canonical identity of a detail, used to drop repeats that appear in more than one message of the history.
+function canonicalKey(d: Detail): string | undefined {
+  if (d.type === "reasoning.summary") return typeof d.summary === "string" ? `summary:${d.summary}` : undefined;
+  if (d.type === "reasoning.encrypted") return !absent(d.id) ? `encrypted:id:${String(d.id)}` : typeof d.data === "string" ? `encrypted:data:${d.data}` : undefined;
+  if (d.type === "reasoning.text") return typeof d.text === "string" ? `text:${d.text}` : typeof d.signature === "string" ? `text:sig:${d.signature}` : undefined;
+  return undefined; // an unknown type has no identity: it cannot be deduped, so it is dropped
+}
+
+// Outbound-only sanitize for OpenRouter: the raw streamed array must not be echoed as-is. Returns NEW messages; the agent's
+// history is never touched. Rules come from the SDK's convert-to-openrouter-chat-messages.ts.
+export function sanitizeReasoningForReplay<M extends { role: string; reasoning?: string; reasoning_content?: string; reasoning_details?: object[] }>(
+  messages: M[],
+): M[] {
+  const seen = new Set<string>();
+  return messages.map((m) => {
+    if (!("reasoning_details" in m)) return m; // string-only message (vLLM, a provider that never sends the array): leave it
+    const out = { ...m };
+    if (!Array.isArray(m.reasoning_details)) {
+      delete out.reasoning_details; // a string/object here is a router bug: echo nothing rather than a shape that 500s
+      return out;
+    }
+    const cleaned: Detail[] = [];
+    for (const raw of m.reasoning_details) {
+      if (!isObj(raw) || !keepForReplay(raw)) continue;
+      const key = canonicalKey(raw);
+      if (key === undefined || seen.has(key)) continue;
+      seen.add(key);
+      cleaned.push({ ...raw });
+    }
+    renumberDetails(cleaned);
+    out.reasoning_details = cleaned;
+    // The string fields are a shadow of the details: once the details are gone they must go too, or the route sees the
+    // reasoning twice. A message that never had the array keeps its string (see above).
+    if (!cleaned.length) {
+      delete out.reasoning;
+      delete out.reasoning_content;
+    }
+    return out;
+  });
+}
+
+// DeepSeek with thinking on rejects a tool-call turn that has no `reasoning_content`, and it rejects "" as well: a single
+// space is the placeholder that route accepts. History is not modified; this only shapes the request body.
+export function withDeepSeekPlaceholders<M extends { role: string; tool_calls?: object[]; reasoning_content?: string }>(messages: M[]): M[] {
+  return messages.map((m) => {
+    if (m.role !== "assistant" || !m.tool_calls?.length) return m;
+    if (!absent(m.reasoning_content) && m.reasoning_content !== "") return m;
+    return { ...m, reasoning_content: " " };
+  });
+}

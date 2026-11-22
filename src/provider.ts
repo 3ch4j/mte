@@ -1,8 +1,19 @@
-// Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1.
+// Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
+import { bodyFor, mergeReasoningDetails, renumberDetails, sanitizeReasoningForReplay, withDeepSeekPlaceholders, type Detail, type Effort, type Format } from "./reasoning.ts";
 
-export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
+// `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
+export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
 
-export type AssistantMessage = { role: "assistant"; content: string | null; tool_calls?: ToolCall[] };
+// The reasoning fields are opaque vendor data. The agent pushes the provider's message into history as it is, so whatever
+// arrives here is echoed on the next request; keeping the shape exact is what keeps a tool loop alive.
+export type AssistantMessage = {
+  role: "assistant";
+  content: string | null;
+  tool_calls?: ToolCall[];
+  reasoning_content?: string; // DeepSeek, vLLM
+  reasoning?: string; // OpenRouter, vLLM
+  reasoning_details?: Detail[]; // OpenRouter
+};
 
 export type Message =
   | { role: "system" | "user"; content: string }
@@ -54,19 +65,36 @@ async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer |
   if (buf) yield buf;
 }
 
-export function createProvider(cfg: { baseUrl: string; apiKey: string; model: string; idleTimeoutMs?: number; connectTimeoutMs?: number }): Provider {
+export function createProvider(cfg: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  idleTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  reasoningFormat?: Format; // shape of the body; env-only, so a session cannot switch it by accident
+  reasoningEffort?: Effort; // live: /thinking writes this on cfg and the NEXT request reads it (never cached here)
+}): Provider {
   const idleMs = cfg.idleTimeoutMs ?? 120_000; // max silence mid-stream
   const connectMs = cfg.connectTimeoutMs ?? idleMs; // max wait for the response headers (slow prefill)
   const drainMs = idleMs > 0 ? Math.min(DRAIN_MS, idleMs) : DRAIN_MS;
   return async function* (messages, tools, signal) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
+    // format. Anything bodyFor returns stays out of the body when the level is unset.
+    const format = cfg.reasoningFormat ?? "openai";
+    const level = cfg.reasoningEffort;
+    const thinkingOn = format === "deepseek" && !!level && level !== "none" && level !== "default";
+    let outbound = messages as unknown as AssistantMessage[];
+    if (format === "openrouter") outbound = sanitizeReasoningForReplay(outbound);
+    if (thinkingOn && tools.length) outbound = withDeepSeekPlaceholders(outbound);
     const body = {
       model: cfg.model,
-      messages,
+      messages: outbound,
       ...(tools.length && { tools }), // some routers reject `tools: []`
       stream: true,
       stream_options: { include_usage: true },
+      ...bodyFor(format, level),
     };
     // Stalled network: abort our own fetch. A user abort still comes through `signal`.
     const idle = new AbortController();
@@ -92,6 +120,10 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     if (!res.body) throw new Error("Stream closed with no data");
 
     let content = "";
+    let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
+    let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
+    let details: Detail[] = []; // delta.reasoning_details (OpenRouter), merged below
+    let sawDetails = false; // the stream SENT the array: an empty result must still be echoed as []
     const calls: ToolCall[] = []; // indexed by delta index; may be sparse
     let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
     let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
@@ -131,12 +163,21 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
         content += delta.content;
         yield { type: "text", delta: delta.content };
       }
+      // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
+      if (typeof delta.reasoning_content === "string" && delta.reasoning_content) reasoningContent += delta.reasoning_content;
+      if (typeof delta.reasoning === "string" && delta.reasoning) reasoning += delta.reasoning;
+      if (Array.isArray(delta.reasoning_details)) {
+        sawDetails = true;
+        mergeReasoningDetails(details, delta.reasoning_details);
+      } // a non-array is dropped whole: echoing it back makes some routes answer 500
       for (const t of delta.tool_calls ?? []) {
         // shortcut: missing `index` is treated as 0, so a router that omits it for parallel calls would merge them; upgrade if one shows up
         const call = (calls[t.index ?? 0] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
         if (t.id) call.id = t.id;
         if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
         if (t.function?.arguments) call.function.arguments += t.function.arguments;
+        // Kept verbatim (Gemini 3+ thought signature): an existing value is never cleared by a later fragment.
+        if (typeof t.extra_content === "object" && t.extra_content !== null) call.extra_content = t.extra_content;
       }
     }
 
@@ -152,12 +193,19 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     // an empty tool_call_id makes the next request get rejected; only empty ids are replaced, with unique ones
     // (dashes dropped: OpenAI/Azure reject ids over 40 chars)
     for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID().replaceAll("-", "")}`;
+    // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
+    // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
+    // is renumbered and kept even when empty.
+    if (sawDetails) renumberDetails(details);
     yield {
       type: "done",
       message: {
         role: "assistant",
         content: content || (tool_calls.length ? null : ""),
         ...(tool_calls.length && { tool_calls }),
+        ...(reasoningContent && { reasoning_content: reasoningContent }),
+        ...(reasoning && { reasoning }),
+        ...(sawDetails && { reasoning_details: details }),
       },
       finishReason,
     };

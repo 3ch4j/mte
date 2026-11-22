@@ -1,8 +1,8 @@
 # Kế hoạch: mức reasoning + lệnh `/thinking`
 
-> Trạng thái: đã chốt hướng 2026-11-23 (1.A, 2.A, 3.A, 4.A); chờ sign-off cuối trước khi implement. Chưa sửa code.
-> Branch dự kiến: `feat/reasoning-effort`.
-> Liên quan: `origin/feat/provider-flex` (EXTRA_BODY/EXTRA_HEADERS) — nếu branch đó sẽ vào main thì merge/rebase trước, vì cùng chỗ merge body.
+> Trạng thái: đã chốt hướng 2026-11-23 (1.A, 2.A, 3.A, 4.A); **đã implement** trên branch `feat/reasoning-effort` (slices 1-6). Bằng chứng: chưa có — xem §10.
+> Branch: `feat/reasoning-effort`.
+> Ghi chú: `origin/feat/provider-flex` (EXTRA_BODY/EXTRA_HEADERS) **không** vào main, nên PR này **không** thêm `EXTRA_BODY`; khi level unset thì không gửi field nào.
 
 ## 1. Mục tiêu
 
@@ -307,8 +307,8 @@ Fake router phải **enforce luật thật**, không chỉ trả data. Nếu fak
 
 **Còn mở (bàn lượt sau)**
 
-- `/thinking none` khi history còn reasoning: hand-test; nếu 400 thì chọn strip history khi tắt hẳn, hoặc yêu cầu restart/`/clear` và ghi docs. Không tự sửa history khi chưa chốt.
-- `feat/provider-flex` có vào main không? Nếu có, merge/rebase trước; nếu không, đừng thêm `EXTRA_BODY` trong PR này. Nếu cần pin upstream Gemini thì phải có `EXTRA_BODY`.
+- `/thinking none` khi history còn reasoning: hand-test; nếu 400 thì chọn strip history khi tắt hẳn, hoặc yêu cầu restart/`/clear` và ghi docs. Hiện tại: **không** tự sửa history (theo quyết định trên).
+- `feat/provider-flex` **đã quyết**: không vào main trong PR này, nên không thêm `EXTRA_BODY`; muốn pin upstream Gemini thì phải mở PR riêng có `EXTRA_BODY`.
 
 ## 12. Tham chiếu
 

@@ -17,6 +17,12 @@ Build theo thứ tự, mỗi bước chạy được và test tay được trư�
 - [ ] `system.md` + `prompt.ts` (`buildSystem`)
 - [ ] Nạp `~/.harness/AGENTS.md` và `<cwd>/AGENTS.md`
 
+## Bước 2b: Mức reasoning (`/thinking`)
+
+- [x] `reasoning.ts`: `bodyFor()` + merge `reasoning_details` + sanitize replay + DeepSeek placeholder
+- [x] `provider.ts`: fragment mỗi request, gom reasoning + `extra_content`, echo lại trong history
+- [x] `/thinking` + `REASONING_FORMAT`/`REASONING_EFFORT`
+
 ## Bước 3: Phiên làm việc
 
 - [ ] `session.ts`: ghi JSONL theo từng message

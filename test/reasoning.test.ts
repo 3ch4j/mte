@@ -1,0 +1,589 @@
+// IMPLEMENTER-OWNED tests (not the coordinator's black-box suite; that one still has to be written from the plan contract).
+// They exist so the code is verified before review: L1 contract → L2 framing → L3 errors → L4 real-world edges.
+// Contract: docs/plan-reasoning.md §4-§7.
+import { afterEach, describe, expect, test } from "bun:test";
+import { createProvider, type AssistantMessage, type Message } from "../src/provider.ts";
+import {
+  LEVELS,
+  bodyFor,
+  mergeReasoningDetails,
+  renumberDetails,
+  sanitizeReasoningForReplay,
+  withDeepSeekPlaceholders,
+  type Detail,
+} from "../src/reasoning.ts";
+import { routeInput } from "../src/ui.ts";
+
+type Captured = { body: any };
+let server: ReturnType<typeof Bun.serve> | undefined;
+let captured: Captured | undefined;
+afterEach(() => {
+  server?.stop(true);
+  server = undefined;
+  captured = undefined;
+});
+const tick = () => new Promise((r) => setTimeout(r, 5));
+
+function serve(pieces: string[]) {
+  server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      captured = { body: await req.json() };
+      const enc = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(c) {
+          for (const p of pieces) {
+            c.enqueue(enc.encode(p));
+            await tick();
+          }
+          c.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  return `http://localhost:${server.port}/v1`;
+}
+const data = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
+const DONE = "data: [DONE]\n\n";
+const delta = (d: object) => data({ choices: [{ index: 0, delta: d }] });
+const user: Message[] = [{ role: "user", content: "hi" }];
+
+async function run(
+  baseUrl: string,
+  opts: { tools?: any[]; messages?: Message[]; format?: any; effort?: any } = {},
+) {
+  const p = createProvider({
+    baseUrl,
+    apiKey: "sk-test",
+    model: "m",
+    reasoningFormat: opts.format,
+    reasoningEffort: opts.effort,
+  });
+  const texts: string[] = [];
+  let done: AssistantMessage | undefined;
+  for await (const e of p(opts.messages ?? user, opts.tools ?? [], new AbortController().signal)) {
+    if (e.type === "text") texts.push(e.delta);
+    else if (e.type === "done") done = e.message;
+  }
+  return { texts, message: done!, body: captured!.body };
+}
+
+const tool = { type: "function", function: { name: "read", description: "d", parameters: {} } };
+
+// ---------------------------------------------------------------- L1
+describe("L1 contract basics (reasoning)", () => {
+  test("unset effort adds no reasoning field in any format", () => {
+    for (const format of ["openai", "deepseek", "openrouter"] as const) {
+      expect(bodyFor(format, undefined)).toBeUndefined();
+      expect(bodyFor(format, "default")).toBeUndefined();
+    }
+  });
+
+  test("each format maps a level and none to the exact body fragment", () => {
+    expect(bodyFor("openai", "high")).toEqual({ reasoning_effort: "high" });
+    expect(bodyFor("openai", "none")).toEqual({ reasoning_effort: "none" });
+    expect(bodyFor("deepseek", "high")).toEqual({ reasoning_effort: "high", thinking: { type: "enabled" } });
+    expect(bodyFor("deepseek", "none")).toEqual({ thinking: { type: "disabled" } });
+    expect(bodyFor("openrouter", "high")).toEqual({ reasoning: { effort: "high" } });
+    expect(bodyFor("openrouter", "none")).toEqual({ reasoning: { effort: "none" } });
+  });
+
+  test("the provider reads cfg on every request: changing the effort changes the next body", async () => {
+    const baseUrl = serve([delta({ content: "a" }), DONE]);
+    const cfg = { baseUrl, apiKey: "sk-test", model: "m", reasoningFormat: "openai" as const, reasoningEffort: "high" as any };
+    const p = createProvider(cfg);
+    const drain = async () => {
+      for await (const _ of p(user, [], new AbortController().signal)) void _;
+      return captured!.body;
+    };
+    expect((await drain()).reasoning_effort).toBe("high");
+    cfg.reasoningEffort = "low";
+    expect((await drain()).reasoning_effort).toBe("low");
+    cfg.reasoningEffort = "default";
+    expect((await drain()).reasoning_effort).toBeUndefined();
+  });
+
+  test("reasoning deltas never leak into text, and content keeps its order", async () => {
+    const baseUrl = serve([
+      delta({ reasoning_content: "think-1 " }),
+      delta({ content: "he" }),
+      delta({ reasoning_content: "think-2" }),
+      delta({ content: "llo" }),
+      DONE,
+    ]);
+    const r = await run(baseUrl, { format: "deepseek", effort: "high" });
+    expect(r.texts.join("")).toBe("hello");
+    expect(r.message.reasoning_content).toBe("think-1 think-2");
+  });
+
+  test("a stream with only delta.reasoning still yields done.message.reasoning", async () => {
+    const baseUrl = serve([delta({ reasoning: "why " }), delta({ reasoning: "so" }), delta({ content: "ok" }), DONE]);
+    const r = await run(baseUrl);
+    expect(r.message.reasoning).toBe("why so");
+    expect(r.texts.join("")).toBe("ok");
+  });
+
+  test("done.message carries reasoning_content and the next request sends it back", async () => {
+    const baseUrl = serve([delta({ reasoning_content: "r" }), delta({ content: "a" }), DONE]);
+    const first = await run(baseUrl, { format: "openai", effort: "high" });
+    expect(first.message.reasoning_content).toBe("r");
+    const second = await run(baseUrl, { messages: [user[0]!, first.message] });
+    const sent = second.body.messages.find((m: any) => m.role === "assistant");
+    expect(sent.reasoning_content).toBe("r");
+  });
+
+  test("/thinking routes exactly one token; a sentence stays a prompt", () => {
+    expect(routeInput("/thinking", false)).toEqual({ kind: "command", name: "thinking", args: "" });
+    expect(routeInput("/thinking high", false)).toEqual({ kind: "command", name: "thinking", args: "high" });
+    expect(routeInput("/thinking about it", false)).toEqual({ kind: "prompt", text: "/thinking about it" });
+    expect(routeInput("/thinking high now", false)).toEqual({ kind: "prompt", text: "/thinking high now" });
+  });
+});
+
+// ---------------------------------------------------------------- L2
+describe("L2 format and framing (reasoning_details merge)", () => {
+  test("text fragments at index 0 plus a signature-only fragment with no index become ONE signed detail", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "a", index: 0, format: "anthropic-claude-v1" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "b", index: 0 }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", signature: "sig-1" }]); // no text, no index, no id
+    renumberDetails(acc);
+    expect(acc).toEqual([{ type: "reasoning.text", text: "ab", index: 0, format: "anthropic-claude-v1", signature: "sig-1" }]);
+  });
+
+  test("text/encrypted/text splits on the type transition instead of merging by index", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "one", index: 0 }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e1", data: "zzz", index: 0 }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "two", index: 0 }]);
+    renumberDetails(acc);
+    expect(acc.map((d) => d.type)).toEqual(["reasoning.text", "reasoning.encrypted", "reasoning.text"]);
+    expect(acc.map((d) => d.index)).toEqual([0, 1, 2]);
+    expect(acc[0]!.text).toBe("one");
+    expect(acc[2]!.text).toBe("two");
+  });
+
+  test("many summary fragments at index 0 become one summary", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s1", index: 0 }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s2", index: 0 }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s3", index: 0 }]);
+    renumberDetails(acc);
+    expect(acc).toEqual([{ type: "reasoning.summary", summary: "s1s2s3", index: 0 }]);
+  });
+
+  test("two encrypted blobs with different ids stay whole and never concatenate data", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e1", data: "AAA", index: 0 }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e2", data: "BBB", index: 0 }]);
+    renumberDetails(acc);
+    expect(acc).toEqual([
+      { type: "reasoning.encrypted", id: "e1", data: "AAA", index: 0 },
+      { type: "reasoning.encrypted", id: "e2", data: "BBB", index: 1 },
+    ]);
+  });
+
+  test("encrypted fragments sharing an id are one blob", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e1", data: "AAA" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e1", data: "BBB" }]);
+    expect(acc).toEqual([{ type: "reasoning.encrypted", id: "e1", data: "AAABBB" }]);
+  });
+
+  test("a signature that is already set is never overwritten by a later null", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "x", signature: "real" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", signature: null }]);
+    expect(acc[0]!.signature).toBe("real");
+  });
+
+  test("a later null never erases the format/id already set on the open text block", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "a", format: "anthropic-claude-v1", id: "blk-1" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "b", format: null, id: null }]);
+    expect(acc).toHaveLength(1);
+    expect(acc[0]!.format).toBe("anthropic-claude-v1"); // losing it would make the replay filter drop a good block
+    expect(acc[0]!.id).toBe("blk-1");
+  });
+
+  test("the first format wins when a later fragment names a different one", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "a", format: "google-gemini-v1" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "b", format: "anthropic-claude-v1" }]);
+    expect(acc).toHaveLength(1); // same open block, no signature in between
+    expect(acc[0]!.format).toBe("google-gemini-v1");
+  });
+
+  test("a summary's missing format is filled in by a later fragment", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s1" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s2", format: "google-gemini-v1" }]);
+    expect(acc).toHaveLength(1);
+    expect(acc[0]!.format).toBe("google-gemini-v1");
+  });
+
+  test("a non-array reasoning_details never throws and never pushes", () => {
+    // A string is iterable and an object is not: both must be rejected up front, not iterated.
+    const acc: Detail[] = [];
+    for (const bad of ["garbage", { a: 1 }, 42, null, undefined]) mergeReasoningDetails(acc, bad);
+    expect(acc).toEqual([]);
+  });
+
+  test("non-object items inside a valid array are skipped, not pushed", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, ["str", 7, null, [1], { type: "reasoning.text", text: "ok" }]);
+    expect(acc).toEqual([{ type: "reasoning.text", text: "ok" }]);
+  });
+
+  test("a signed text block closes; the next text fragment starts a NEW detail", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "a", signature: "s1" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "b" }]);
+    renumberDetails(acc);
+    expect(acc).toHaveLength(2);
+    expect(acc[0]!.text).toBe("a");
+    expect(acc[1]!.text).toBe("b");
+  });
+
+  test("several details inside one chunk merge in arrival order", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [
+      { type: "reasoning.text", text: "a", index: 0 },
+      { type: "reasoning.encrypted", id: "e1", data: "b", index: 0 },
+      { type: "reasoning.summary", summary: "c", index: 0 },
+    ]);
+    renumberDetails(acc);
+    expect(acc.map((d) => d.type)).toEqual(["reasoning.text", "reasoning.encrypted", "reasoning.summary"]);
+    expect(acc.map((d) => d.index)).toEqual([0, 1, 2]);
+  });
+
+  test("the renumbered sequence matches the non-streaming message shape", () => {
+    const streamed: Detail[] = [];
+    for (const frag of [
+      { type: "reasoning.text", text: "He", index: 0 },
+      { type: "reasoning.text", text: "llo", index: 0 },
+      { type: "reasoning.text", signature: "sig" },
+      { type: "reasoning.encrypted", id: "e1", data: "zz", index: 0 },
+    ])
+      mergeReasoningDetails(streamed, [frag]);
+    renumberDetails(streamed);
+    const nonStreaming = [
+      { type: "reasoning.text", text: "Hello", signature: "sig", index: 0 },
+      { type: "reasoning.encrypted", id: "e1", data: "zz", index: 1 },
+    ];
+    expect(streamed).toEqual(nonStreaming);
+  });
+
+  test("SSE split mid-JSON and mid-UTF-8 still merges reasoning", async () => {
+    const full = delta({ reasoning_content: "日本語" }) + delta({ content: "ok" }) + DONE;
+    const bytes = new TextEncoder().encode(full);
+    const baseUrl = serve([]); // replaced below with a byte-level server
+    server!.stop(true);
+    server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        captured = { body: await req.json() };
+        const stream = new ReadableStream({
+          async start(c) {
+            for (let i = 0; i < bytes.length; i += 3) {
+              c.enqueue(bytes.slice(i, i + 3));
+              await tick();
+            }
+            c.close();
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    void baseUrl;
+    const r = await run(`http://localhost:${server.port}/v1`, { format: "deepseek", effort: "high" });
+    expect(r.message.reasoning_content).toBe("日本語");
+    expect(r.texts.join("")).toBe("ok");
+  });
+
+  test("DeepSeek e2e: the placeholder goes on tool-call turns only, never when thinking is off", async () => {
+    const asstNoReasoning: AssistantMessage = { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] };
+    const asstPlain: AssistantMessage = { role: "assistant", content: "done" };
+    const history: Message[] = [user[0]!, asstNoReasoning, { role: "tool", tool_call_id: "c1", content: "x" }, asstPlain];
+
+    const on = await run(serve([delta({ content: "a" }), DONE]), { messages: history, tools: [tool], format: "deepseek", effort: "high" });
+    expect(on.body.messages[1].reasoning_content).toBe(" "); // tool-call turn
+    expect(on.body.messages[3].reasoning_content).toBeUndefined(); // plain answer turn
+
+    const off = await run(serve([delta({ content: "a" }), DONE]), { messages: history, tools: [tool], format: "deepseek", effort: "none" });
+    expect(off.body.messages[1].reasoning_content).toBeUndefined();
+  });
+
+  test("DeepSeek/OpenRouter never receive \"\" as a placeholder", async () => {
+    const asst: AssistantMessage = { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }], reasoning_content: "" };
+    const r = await run(serve([delta({ content: "a" }), DONE]), { messages: [user[0]!, asst], tools: [tool], format: "deepseek", effort: "medium" });
+    expect(r.body.messages[1].reasoning_content).toBe(" ");
+  });
+
+  test("OpenRouter replay sanitize drops unsigned Claude/Gemini text and keeps the encrypted blob", () => {
+    const [m] = sanitizeReasoningForReplay([
+      {
+        role: "assistant",
+        reasoning_details: [
+          { type: "reasoning.text", text: "t", format: "google-gemini-v1", index: 0 },
+          { type: "reasoning.encrypted", id: "e1", data: "zzz", index: 1 },
+        ],
+      },
+    ] as any);
+    expect(m!.reasoning_details).toEqual([{ type: "reasoning.encrypted", id: "e1", data: "zzz", index: 0 }]);
+  });
+
+  test("OpenRouter replay sanitize: unsigned text with no format is treated as Claude and dropped; signed and unknown survive", () => {
+    const [m] = sanitizeReasoningForReplay([
+      {
+        role: "assistant",
+        reasoning_details: [
+          { type: "reasoning.text", text: "no-format" },
+          { type: "reasoning.text", text: "signed", signature: "s" },
+          { type: "reasoning.text", text: "unknown", format: "unknown" },
+        ],
+      },
+    ] as any);
+    const kept = (m!.reasoning_details as Detail[]).map((d) => d.text);
+    expect(kept).toEqual(["signed", "unknown"]);
+    expect((m!.reasoning_details as Detail[]).map((d) => d.index)).toEqual([0, 1]);
+  });
+
+  test("OpenRouter replay sanitize dedupes across the whole history", () => {
+    const out = sanitizeReasoningForReplay([
+      { role: "assistant", reasoning_details: [{ type: "reasoning.summary", summary: "same" }, { type: "reasoning.text", text: "dup", signature: "s1" }] },
+      { role: "assistant", reasoning_details: [{ type: "reasoning.summary", summary: "same" }, { type: "reasoning.text", text: "dup", signature: "s1" }, { type: "reasoning.text", text: "fresh", signature: "s2" }] },
+    ] as any);
+    expect((out[0]!.reasoning_details as Detail[]).map((d) => d.text ?? d.summary)).toEqual(["same", "dup"]);
+    expect((out[1]!.reasoning_details as Detail[]).map((d) => d.text)).toEqual(["fresh"]);
+  });
+
+  test("OpenRouter replay sanitize keeps [] and drops the shadow strings only when details existed", () => {
+    const out = sanitizeReasoningForReplay([
+      { role: "assistant", reasoning: "shadow", reasoning_details: [{ type: "reasoning.text", text: "unsigned" }] },
+      { role: "assistant", reasoning: "string-only" },
+      { role: "assistant", reasoning: "empty-array", reasoning_details: [] },
+    ] as any);
+    expect("reasoning" in out[0]!).toBe(false); // details were there, all filtered out → string must go
+    expect(out[0]!.reasoning_details).toEqual([]);
+    expect(out[1]!.reasoning).toBe("string-only"); // never had the array: keep the string
+    expect(out[2]!.reasoning_details).toEqual([]);
+  });
+
+  test("OpenRouter e2e: the sanitized details are what actually goes on the wire", async () => {
+    const history: Message[] = [
+      user[0]!,
+      {
+        role: "assistant",
+        content: "hi",
+        reasoning_details: [
+          { type: "reasoning.text", text: "unsigned" },
+          { type: "reasoning.text", text: "signed", signature: "s1" },
+        ],
+      } as any,
+    ];
+    const r = await run(serve([delta({ content: "a" }), DONE]), { messages: history, format: "openrouter", effort: "high" });
+    const sent = r.body.messages.find((m: any) => m.role === "assistant");
+    expect(sent.reasoning_details).toEqual([{ type: "reasoning.text", text: "signed", signature: "s1", index: 0 }]);
+  });
+
+  test("Gemini 3+ extra_content survives the stream and the next request, including content:null + tool_calls", async () => {
+    const baseUrl = serve([
+      delta({
+        tool_calls: [
+          { index: 0, id: "c1", type: "function", function: { name: "read", arguments: "{}" }, extra_content: { google: { thought_signature: "ts-abc" } } },
+        ],
+      }),
+      DONE,
+    ]);
+    const r = await run(baseUrl, { tools: [tool] });
+    expect(r.message.content).toBeNull();
+    expect(r.message.tool_calls![0]!.extra_content).toEqual({ google: { thought_signature: "ts-abc" } });
+
+    const next = await run(serve([delta({ content: "a" }), DONE]), { messages: [user[0]!, r.message], tools: [tool] });
+    const sent = next.body.messages.find((m: any) => m.role === "assistant");
+    expect(sent.tool_calls[0].extra_content).toEqual({ google: { thought_signature: "ts-abc" } });
+  });
+
+  test("reasoning_details survives the agent's content:null branch shape", () => {
+    const reply = { role: "assistant" as const, content: "  ", reasoning_details: [{ type: "reasoning.encrypted", id: "e", data: "z" }] };
+    const stored = { ...reply, content: null };
+    expect(stored.reasoning_details).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------- L3
+describe("L3 errors and recovery (reasoning)", () => {
+  test.each([
+    ["REASONING_FORMAT", "REASONING_FORMAT must be one of openai, deepseek, openrouter (got \"bogus\")"],
+  ])("%s is validated at startup with the variable name and value", async (name, message) => {
+    const { loadConfig } = await import("../src/index.ts");
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://x/v1", MODEL: "m", [name]: "bogus" } as any)).toThrow(message);
+  });
+
+  test("an unknown REASONING_EFFORT is a startup error that names the variable and value", async () => {
+    const { loadConfig } = await import("../src/index.ts");
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://x/v1", MODEL: "m", REASONING_EFFORT: "hgih" } as any)).toThrow(
+      /REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max \(got "hgih"\)/,
+    );
+  });
+
+  test("empty and 'default' both mean no field; trim and case are normalised", async () => {
+    const { loadConfig } = await import("../src/index.ts");
+    const base = { OPENAI_BASE_URL: "http://x/v1", MODEL: "m" };
+    expect(loadConfig({ ...base, REASONING_EFFORT: "" } as any).reasoningEffort).toBe("default");
+    expect(loadConfig({ ...base, REASONING_EFFORT: " DEFAULT " } as any).reasoningEffort).toBe("default");
+    expect(loadConfig({ ...base, REASONING_EFFORT: " HIGH " } as any).reasoningEffort).toBe("high");
+    expect(loadConfig({ ...base, REASONING_FORMAT: " OpenRouter " } as any).reasoningFormat).toBe("openrouter");
+  });
+
+  test("REASONING_FORMAT without REASONING_EFFORT is valid and sends no field", async () => {
+    const { loadConfig } = await import("../src/index.ts");
+    const cfg = loadConfig({ OPENAI_BASE_URL: "http://x/v1", MODEL: "m", REASONING_FORMAT: "openrouter" } as any);
+    expect(cfg.reasoningFormat).toBe("openrouter");
+    expect(bodyFor(cfg.reasoningFormat, cfg.reasoningEffort)).toBeUndefined();
+  });
+
+  test("every allowlisted level is accepted", async () => {
+    const { loadConfig } = await import("../src/index.ts");
+    for (const level of LEVELS)
+      expect(loadConfig({ OPENAI_BASE_URL: "http://x/v1", MODEL: "m", REASONING_EFFORT: level } as any).reasoningEffort).toBe(level);
+  });
+
+  test("a reply with only reasoning and no content stays an 'empty reply' error and is not stored", async () => {
+    const baseUrl = serve([delta({ reasoning_content: "just thinking" }), DONE]);
+    const { createAgent } = await import("../src/agent.ts");
+    const p = createProvider({ baseUrl, apiKey: "k", model: "m", reasoningFormat: "deepseek", reasoningEffort: "high" });
+    const errors: any[] = [];
+    const agent = createAgent({
+      provider: p,
+      tools: [],
+      cwd: process.cwd(),
+      approve: async () => "yes",
+      onEvent: (e) => (e.type === "error" ? errors.push(e.error) : undefined),
+    });
+    await agent.prompt("hi");
+    expect(errors.map((e) => String(e.message))).toEqual(["empty reply from the model"]);
+  });
+
+  test("a 400 while echoing reasoning surfaces as an error with status and body", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        return new Response("Invalid signature in thinking block", { status: 400 });
+      },
+    });
+    const { createAgent } = await import("../src/agent.ts");
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "k", model: "m", reasoningFormat: "openrouter", reasoningEffort: "high" });
+    const errors: any[] = [];
+    const agent = createAgent({ provider: p, tools: [], cwd: process.cwd(), approve: async () => "yes", onEvent: (e) => (e.type === "error" ? errors.push(e.error) : undefined) });
+    await agent.prompt("hi");
+    expect(String(errors[0]!.message)).toContain("HTTP 400");
+    expect(String(errors[0]!.message)).toContain("Invalid signature");
+  });
+
+  test("an abort mid-reasoning ends the stream with an abort, never a done message", async () => {
+    const baseUrl = serve([delta({ reasoning_content: "x" }), delta({ reasoning_content: "y" }), delta({ content: "z" }), DONE]);
+    const p = createProvider({ baseUrl, apiKey: "k", model: "m" });
+    const ac = new AbortController();
+    let sawDone = false;
+    const seen: string[] = [];
+    const pump = (async () => {
+      for await (const e of p(user, [], ac.signal)) {
+        if (e.type === "text") seen.push(e.delta);
+        else if (e.type === "done") sawDone = true;
+      }
+    })();
+    setTimeout(() => ac.abort(), 1);
+    await expect(pump).rejects.toThrow(); // the caller must learn the turn did not complete
+    expect(sawDone).toBe(false); // nothing to store: the agent has no reply to keep
+    expect(seen).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- L4
+describe("L4 real-world edges (reasoning)", () => {
+  test("reasoning_details as a string or object is dropped, never echoed, and the next request is fine", async () => {
+    const history: Message[] = [
+      user[0]!,
+      { role: "assistant", content: "hi", reasoning_details: "not-an-array" } as any,
+      { role: "assistant", content: "ho", reasoning_details: { type: "reasoning.text", text: "x" } } as any,
+    ];
+    const r = await run(serve([delta({ content: "a" }), DONE]), { messages: history, format: "openrouter", effort: "high" });
+    for (const m of r.body.messages.filter((m: any) => m.role === "assistant")) expect("reasoning_details" in m).toBe(false);
+  });
+
+  test("a non-array delta.reasoning_details is ignored and never stored", async () => {
+    const baseUrl = serve([delta({ reasoning_details: "garbage" }), delta({ reasoning_details: { a: 1 } }), delta({ content: "a" }), DONE]);
+    const r = await run(baseUrl);
+    expect("reasoning_details" in r.message).toBe(false);
+  });
+
+  test("detailing with no id and no format still merges and renumbers", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.text", text: "a" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", data: "zz" }]);
+    renumberDetails(acc);
+    expect(acc.map((d) => d.index)).toEqual([0, 1]);
+  });
+
+  test("both reasoning and reasoning_content are kept exactly as received", async () => {
+    const baseUrl = serve([delta({ reasoning: "A", reasoning_content: "B" }), delta({ content: "x" }), DONE]);
+    const r = await run(baseUrl);
+    expect(r.message.reasoning).toBe("A");
+    expect(r.message.reasoning_content).toBe("B");
+  });
+
+  test("null reasoning values are ignored, not stored as empty", async () => {
+    const baseUrl = serve([delta({ reasoning: null, reasoning_content: null }), delta({ content: "x" }), DONE]);
+    const r = await run(baseUrl);
+    expect("reasoning" in r.message).toBe(false);
+    expect("reasoning_content" in r.message).toBe(false);
+  });
+
+  test("a very large reasoning blob is not clipped or crashed", async () => {
+    const big = "z".repeat(300_000);
+    const baseUrl = serve([delta({ reasoning_content: big }), delta({ content: "ok" }), DONE]);
+    const r = await run(baseUrl);
+    expect(r.message.reasoning_content!.length).toBe(300_000);
+  });
+
+  test("with no tools the DeepSeek placeholder is not added", async () => {
+    const asst: AssistantMessage = { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "read", arguments: "{}" } }] };
+    const r = await run(serve([delta({ content: "a" }), DONE]), { messages: [user[0]!, asst], format: "deepseek", effort: "high" });
+    expect(r.body.messages[1].reasoning_content).toBeUndefined();
+  });
+
+  test("withDeepSeekPlaceholders leaves models that already have reasoning_content untouched", () => {
+    const msgs = [
+      { role: "assistant", tool_calls: [{}], reasoning_content: "real" },
+      { role: "assistant", tool_calls: [{}] },
+      { role: "assistant" },
+      { role: "user" },
+    ];
+    const out = withDeepSeekPlaceholders(msgs as any);
+    expect(out[0]!.reasoning_content).toBe("real");
+    expect(out[1]!.reasoning_content).toBe(" ");
+    expect("reasoning_content" in out[2]!).toBe(false);
+    expect("reasoning_content" in out[3]!).toBe(false);
+  });
+
+  test("repeated /thinking values leave the last one in effect", async () => {
+    const baseUrl = serve([delta({ content: "a" }), DONE]);
+    const cfg = { baseUrl, apiKey: "k", model: "m", reasoningFormat: "openai" as const, reasoningEffort: "low" as any };
+    const p = createProvider(cfg);
+    for (const level of ["high", "none", "medium"] as const) cfg.reasoningEffort = level;
+    for await (const _ of p(user, [], new AbortController().signal)) void _;
+    expect(captured!.body.reasoning_effort).toBe("medium");
+  });
+
+  test("an empty reasoning_details array streamed by the router is echoed back as []", async () => {
+    const baseUrl = serve([delta({ reasoning_details: [] }), delta({ content: "a" }), DONE]);
+    const r = await run(baseUrl, { format: "openrouter", effort: "high" });
+    expect(r.message.reasoning_details).toEqual([]);
+    const next = await run(serve([delta({ content: "b" }), DONE]), { messages: [user[0]!, r.message], format: "openrouter", effort: "high" });
+    const sent = next.body.messages.find((m: any) => m.role === "assistant");
+    expect(sent.reasoning_details).toEqual([]);
+  });
+});

@@ -13,7 +13,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -34,6 +34,9 @@ export function routeInput(line: string, running: boolean): Input | null {
   if (t === "/exit") return { kind: "command", name: "exit", args: "" };
   const model = t.match(/^\/model(?:\s+(\S+))?$/);
   if (model) return { kind: "command", name: "model", args: model[1] ?? "" };
+  // Exactly one token, like /model: `/thinking about it` is a sentence for the model, not a command.
+  const thinking = t.match(/^\/thinking(?:\s+(\S+))?$/);
+  if (thinking) return { kind: "command", name: "thinking", args: thinking[1] ?? "" };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();
