@@ -1,5 +1,5 @@
 // Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
-import { bodyFor, mergeReasoningDetails, renumberDetails, sanitizeReasoningForReplay, withDeepSeekPlaceholders, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { bodyFor, isObj, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
@@ -84,13 +84,9 @@ export function createProvider(cfg: {
     // format. Anything bodyFor returns stays out of the body when the level is unset.
     const format = cfg.reasoningFormat ?? "openai";
     const level = cfg.reasoningEffort;
-    const thinkingOn = format === "deepseek" && !!level && level !== "none" && level !== "default";
-    let outbound = messages as unknown as AssistantMessage[];
-    if (format === "openrouter") outbound = sanitizeReasoningForReplay(outbound);
-    if (thinkingOn && tools.length) outbound = withDeepSeekPlaceholders(outbound);
     const body = {
       model: cfg.model,
-      messages: outbound,
+      messages: outboundMessages(messages, format, level, tools.length > 0),
       ...(tools.length && { tools }), // some routers reject `tools: []`
       stream: true,
       stream_options: { include_usage: true },
@@ -122,8 +118,7 @@ export function createProvider(cfg: {
     let content = "";
     let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
     let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
-    let details: Detail[] = []; // delta.reasoning_details (OpenRouter), merged below
-    let sawDetails = false; // the stream SENT the array: an empty result must still be echoed as []
+    let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
     const calls: ToolCall[] = []; // indexed by delta index; may be sparse
     let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
     let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
@@ -166,18 +161,14 @@ export function createProvider(cfg: {
       // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
       if (typeof delta.reasoning_content === "string" && delta.reasoning_content) reasoningContent += delta.reasoning_content;
       if (typeof delta.reasoning === "string" && delta.reasoning) reasoning += delta.reasoning;
-      if (Array.isArray(delta.reasoning_details)) {
-        sawDetails = true;
-        mergeReasoningDetails(details, delta.reasoning_details);
-      } // a non-array is dropped whole: echoing it back makes some routes answer 500
+      if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
       for (const t of delta.tool_calls ?? []) {
         // shortcut: missing `index` is treated as 0, so a router that omits it for parallel calls would merge them; upgrade if one shows up
         const call = (calls[t.index ?? 0] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
         if (t.id) call.id = t.id;
         if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
         if (t.function?.arguments) call.function.arguments += t.function.arguments;
-        // Kept verbatim (Gemini 3+ thought signature): an existing value is never cleared by a later fragment.
-        if (typeof t.extra_content === "object" && t.extra_content !== null) call.extra_content = t.extra_content;
+        if (isObj(t.extra_content)) call.extra_content ??= t.extra_content; // first value wins (Gemini 3+ thought signature)
       }
     }
 
@@ -196,7 +187,6 @@ export function createProvider(cfg: {
     // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
     // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
     // is renumbered and kept even when empty.
-    if (sawDetails) renumberDetails(details);
     yield {
       type: "done",
       message: {
@@ -205,7 +195,7 @@ export function createProvider(cfg: {
         ...(tool_calls.length && { tool_calls }),
         ...(reasoningContent && { reasoning_content: reasoningContent }),
         ...(reasoning && { reasoning }),
-        ...(sawDetails && { reasoning_details: details }),
+        ...(details && { reasoning_details: renumberDetails(details) }),
       },
       finishReason,
     };

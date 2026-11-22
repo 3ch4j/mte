@@ -4,8 +4,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createProvider, type AssistantMessage, type Message } from "../src/provider.ts";
 import {
+  EFFORTS,
   LEVELS,
   bodyFor,
+  isEffort,
   mergeReasoningDetails,
   renumberDetails,
   sanitizeReasoningForReplay,
@@ -139,6 +141,13 @@ describe("L1 contract basics (reasoning)", () => {
     expect(routeInput("/thinking about it", false)).toEqual({ kind: "prompt", text: "/thinking about it" });
     expect(routeInput("/thinking high now", false)).toEqual({ kind: "prompt", text: "/thinking high now" });
   });
+
+  test("isEffort accepts every allowlisted level plus default, and EFFORTS lists them all", () => {
+    expect(isEffort("default")).toBe(true);
+    expect(isEffort("high")).toBe(true);
+    expect(isEffort("hgih")).toBe(false);
+    expect(EFFORTS).toEqual(["default", ...LEVELS]);
+  });
 });
 
 // ---------------------------------------------------------------- L2
@@ -221,6 +230,24 @@ describe("L2 format and framing (reasoning_details merge)", () => {
     mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s2", format: "google-gemini-v1" }]);
     expect(acc).toHaveLength(1);
     expect(acc[0]!.format).toBe("google-gemini-v1");
+  });
+
+  test("an encrypted fragment with the same id but no data continues the blob and only fills its format", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e1", data: "AAA" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.encrypted", id: "e1", format: "anthropic-claude-v1" }]);
+    renumberDetails(acc);
+    expect(acc).toHaveLength(1); // pushing the format-only fragment would replay a second, empty blob
+    expect(acc).toEqual([{ type: "reasoning.encrypted", id: "e1", data: "AAA", format: "anthropic-claude-v1", index: 0 }]);
+  });
+
+  test("a later summary fragment fills the id the earlier one did not carry", () => {
+    const acc: Detail[] = [];
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "s" }]);
+    mergeReasoningDetails(acc, [{ type: "reasoning.summary", summary: "!", id: "sum-1" }]);
+    renumberDetails(acc);
+    expect(acc).toHaveLength(1);
+    expect(acc).toEqual([{ type: "reasoning.summary", summary: "s!", id: "sum-1", index: 0 }]);
   });
 
   test("a non-array reasoning_details never throws and never pushes", () => {
@@ -321,6 +348,18 @@ describe("L2 format and framing (reasoning_details merge)", () => {
     expect(r.body.messages[1].reasoning_content).toBe(" ");
   });
 
+  test("DeepSeek placeholder covers default and unset effort, but never none and never a run without tools", async () => {
+    const asst: AssistantMessage = { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] };
+    const history: Message[] = [user[0]!, asst, { role: "tool", tool_call_id: "c1", content: "x" }];
+    const withTools = async (effort?: "default" | "none") =>
+      (await run(serve([delta({ content: "a" }), DONE]), { messages: history, tools: [tool], format: "deepseek", effort })).body;
+    expect((await withTools("default")).messages[1].reasoning_content).toBe(" "); // default/unset still owes DeepSeek the echo
+    expect((await withTools(undefined)).messages[1].reasoning_content).toBe(" ");
+    expect((await withTools("none")).messages[1].reasoning_content).toBeUndefined();
+    const noTools = await run(serve([delta({ content: "a" }), DONE]), { messages: history, format: "deepseek", effort: "high" });
+    expect(noTools.body.messages[1].reasoning_content).toBeUndefined(); // no tool round this request, no echo needed
+  });
+
   test("OpenRouter replay sanitize drops unsigned Claude/Gemini text and keeps the encrypted blob", () => {
     const [m] = sanitizeReasoningForReplay([
       {
@@ -371,6 +410,56 @@ describe("L2 format and framing (reasoning_details merge)", () => {
     expect(out[2]!.reasoning_details).toEqual([]);
   });
 
+  test("OpenRouter replay sanitize keeps each empty-text signed block in its own turn", () => {
+    const out = sanitizeReasoningForReplay([
+      { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "", signature: "S1" }] },
+      { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "", signature: "S2" }] },
+    ]);
+    // text: "" is not an identity: keying on it would merge the second turn into the first and drop its signature.
+    expect(out[0]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "", signature: "S1", index: 0 }]);
+    expect(out[1]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "", signature: "S2", index: 0 }]);
+  });
+
+  test("OpenRouter replay sanitize dedupes two turns by text first, as the SDK does, even with different signatures", () => {
+    const out = sanitizeReasoningForReplay([
+      { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "abc", signature: "S1" }] },
+      { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "abc", signature: "S2" }] },
+    ]);
+    expect(out[0]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "abc", signature: "S1", index: 0 }]);
+    expect(out[1]!.reasoning_details).toEqual([]); // same non-empty text: the SDK keeps only the first block
+  });
+
+  test("OpenRouter replay sanitize drops a summary whose summary is the empty string", () => {
+    const out = sanitizeReasoningForReplay([{ role: "assistant", reasoning_details: [{ type: "reasoning.summary", summary: "" }] }]);
+    expect(out[0]!.reasoning_details).toEqual([]); // an empty string is never a key
+  });
+
+  test("OpenRouter replay sanitize keeps both strings when the original reasoning_details was []", () => {
+    const out = sanitizeReasoningForReplay([{ role: "assistant", reasoning: "r", reasoning_content: "rc", reasoning_details: [] }]);
+    expect(out[0]!.reasoning).toBe("r"); // the router sent an empty array: nothing was filtered out
+    expect(out[0]!.reasoning_content).toBe("rc");
+    expect(out[0]!.reasoning_details).toEqual([]);
+  });
+
+  test("OpenRouter replay sanitize drops reasoning but never reasoning_content when all details were filtered", () => {
+    const out = sanitizeReasoningForReplay([
+      { role: "assistant", reasoning: "r", reasoning_content: "rc", reasoning_details: [{ type: "reasoning.text", text: "unsigned" }] },
+    ]);
+    expect("reasoning" in out[0]!).toBe(false); // replaying the shadow would put the reasoning in the request twice
+    expect(out[0]!.reasoning_content).toBe("rc"); // DeepSeek's echo is not a shadow of the details
+    expect(out[0]!.reasoning_details).toEqual([]);
+  });
+
+  test("OpenRouter replay sanitize never confuses a text prefix with a signature", () => {
+    const out = sanitizeReasoningForReplay([
+      { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "sig:X", signature: "Q" }] },
+      { role: "assistant", reasoning_details: [{ type: "reasoning.text", signature: "X" }] },
+    ]);
+    // A `type:value` string key would give both turns the same key and drop the second signature.
+    expect(out[0]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "sig:X", signature: "Q", index: 0 }]);
+    expect(out[1]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", signature: "X", index: 0 }]);
+  });
+
   test("OpenRouter e2e: the sanitized details are what actually goes on the wire", async () => {
     const history: Message[] = [
       user[0]!,
@@ -404,6 +493,41 @@ describe("L2 format and framing (reasoning_details merge)", () => {
     const next = await run(serve([delta({ content: "a" }), DONE]), { messages: [user[0]!, r.message], tools: [tool] });
     const sent = next.body.messages.find((m: any) => m.role === "assistant");
     expect(sent.tool_calls[0].extra_content).toEqual({ google: { thought_signature: "ts-abc" } });
+  });
+
+  test("a split tool call keeps the first extra_content when a later fragment sends {}", async () => {
+    const baseUrl = serve([
+      delta({
+        tool_calls: [
+          { index: 0, id: "c1", type: "function", function: { name: "read", arguments: "{}" }, extra_content: { google: { thought_signature: "ts" } } },
+        ],
+      }),
+      delta({ tool_calls: [{ index: 0, id: "c1", type: "function", function: { arguments: "" }, extra_content: {} }] }),
+      DONE,
+    ]);
+    const r = await run(baseUrl, { tools: [tool] });
+    expect(r.message.tool_calls![0]!.extra_content).toEqual({ google: { thought_signature: "ts" } }); // the empty object must not erase it
+
+    const next = await run(serve([delta({ content: "a" }), DONE]), { messages: [user[0]!, r.message], tools: [tool] });
+    const sent = next.body.messages.find((m: any) => m.role === "assistant");
+    expect(sent.tool_calls[0].extra_content).toEqual({ google: { thought_signature: "ts" } });
+  });
+
+  test("extra_content: [] is not an object and is never attached to a tool call", async () => {
+    const r = await run(
+      serve([
+        delta({
+          tool_calls: [{ index: 0, id: "c1", type: "function", function: { name: "read", arguments: "{}" }, extra_content: [] }],
+        }),
+        DONE,
+      ]),
+      { tools: [tool] },
+    );
+    expect("extra_content" in r.message.tool_calls![0]!).toBe(false);
+
+    const next = await run(serve([delta({ content: "a" }), DONE]), { messages: [user[0]!, r.message], tools: [tool] });
+    const sent = next.body.messages.find((m: any) => m.role === "assistant");
+    expect("extra_content" in sent.tool_calls[0]).toBe(false);
   });
 
   test("reasoning_details survives the agent's content:null branch shape", () => {

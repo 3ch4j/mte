@@ -14,7 +14,7 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 
 - Bun APIs (`Bun.file`, `Bun.write`, `Bun.spawn`, `$`) over `fs`/`child_process`.
 - No dependencies beyond Bun and git; no provider SDKs; no classes or extra abstraction. One file, one job.
-- Provider speaks only `/v1/chat/completions` with `stream: true`, and only the subset every router understands: roles `system`/`user`/`assistant`/`tool`, `tools` as `{ type: "function", function }`, `max_tokens` (not `max_completion_tokens`), no `response_format` or `parallel_tool_calls`.
+- Provider speaks only `/v1/chat/completions` with `stream: true`, and only the subset every router understands: roles `system`/`user`/`assistant`/`tool`, `tools` as `{ type: "function", function }`, `max_tokens` (not `max_completion_tokens`), no `response_format` or `parallel_tool_calls`. Reasoning fields (`reasoning`, `reasoning_content`, `reasoning_details`, `tool_calls[].extra_content`) are a deliberate exception: opaque vendor data, echoed verbatim when a router sends them (architecture §1).
 - The loop (`agent.ts`) never prints; all output goes through `onEvent` (`AgentEvent`). UI and loop meet only via `onEvent` / `approve`.
 - Every `tool_call` gets exactly one tool result, including skipped, aborted, invalid-JSON and thrown-error cases. Missing results make the API reject the next request.
 - Tests (`bun test`) use a fake provider and a fake SSE server; never call a real router.

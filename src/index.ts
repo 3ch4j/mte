@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
-import { FORMATS, LEVELS, isFormat, isLevel, type Effort, type Format } from "./reasoning.ts";
+import { EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
 import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
@@ -48,15 +48,11 @@ export function loadConfig(env: Env) {
     return +v;
   };
   // REASONING_FORMAT picks the SHAPE of the body (env-only: a session cannot switch it by accident).
-  const rawFormat = env.REASONING_FORMAT?.trim().toLowerCase() ?? "";
-  if (rawFormat && !isFormat(rawFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${rawFormat}")`);
+  const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || "openai";
+  if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
   // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
-  const rawEffort = env.REASONING_EFFORT?.trim().toLowerCase() ?? "";
-  let reasoningEffort: Effort = "default";
-  if (rawEffort && rawEffort !== "default") {
-    if (!isLevel(rawEffort)) throw new Error(`REASONING_EFFORT must be one of default, ${LEVELS.join(", ")} (got "${rawEffort}")`);
-    reasoningEffort = rawEffort;
-  }
+  const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
+  if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
@@ -64,7 +60,7 @@ export function loadConfig(env: Env) {
     contextWindow: int("CONTEXT_WINDOW", 1) ?? 128_000,
     idleTimeoutMs: int("IDLE_TIMEOUT_MS", 0), // 0 = no timer
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
-    reasoningFormat: (rawFormat || "openai") as Format,
+    reasoningFormat,
     reasoningEffort,
   };
 }
@@ -492,20 +488,14 @@ async function main() {
           break;
         case "thinking": {
           // Session-only, like /model: the file is never rewritten and the old level survives a bad argument.
-          const level = m.args.trim().toLowerCase();
-          if (!level) {
-            const now = cfg.reasoningEffort === "default" ? "default (no field sent)" : cfg.reasoningEffort;
-            print(`thinking: ${cfg.reasoningFormat} · ${now}\n`);
-          } else if (level === "default") {
-            cfg.reasoningEffort = "default";
-            print(`thinking: ${cfg.reasoningFormat} · default (no field sent)\n`);
-          } else if (isLevel(level)) {
-            cfg.reasoningEffort = level;
-            print(`thinking: ${cfg.reasoningFormat} · ${level}\n`);
-          } else {
+          const level = m.args.toLowerCase();
+          if (isEffort(level)) cfg.reasoningEffort = level;
+          else if (level) {
             // The rejected value came from the user's own line: it is cleaned like every other echoed input.
-            print(`thinking: unknown level "${clean(m.args.trim())}" (use default|${LEVELS.join("|")})\n`);
+            print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
+            break;
           }
+          print(`thinking: ${cfg.reasoningFormat} · ${cfg.reasoningEffort === "default" ? "default (no field sent)" : cfg.reasoningEffort}\n`);
           break;
         }
         default: {
