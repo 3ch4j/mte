@@ -3,7 +3,7 @@
 Một coding agent harness tối giản chạy trong terminal, viết bằng TypeScript trên [Bun](https://bun.com).
 Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/completions`**: OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...
 
-> Trạng thái: **đang xây dựng** theo [lộ trình](docs/roadmap.md). Lõi đã chạy được (provider, agent loop, 4 tool, REPL); system prompt, phiên làm việc và quản lý context chưa có.
+> Trạng thái: **đang xây dựng** theo [lộ trình](docs/roadmap.md). Lõi đã chạy được (provider, agent loop, 5 tool, REPL); system prompt, phiên làm việc và quản lý context chưa có.
 
 ## Mục tiêu
 
@@ -50,7 +50,7 @@ harness         # hoặc: harness --config /đường/dẫn/file.env
 |---|---|
 | Agent loop | Gọi model → chạy tool → lặp, tối đa 50 lượt |
 | Streaming | In text ngay khi model trả về (SSE) |
-| Tool calling | 4 tools: `read`, `write`, `shell`, `search` |
+| Tool calling | 5 tools: `read`, `edit`, `write`, `shell`, `search` |
 | Steering | Gõ khi agent đang chạy để chen ngang, đổi hướng |
 | Follow-up | Xếp hàng việc tiếp theo, chạy khi việc hiện tại xong |
 | Memory | `AGENTS.md` (dài hạn) + lịch sử phiên JSONL (`/resume`) |
