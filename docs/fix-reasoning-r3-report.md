@@ -2,7 +2,9 @@
 
 > Ngày: 2026-11-23. Branch: `feat/reasoning-effort`.
 > Nguồn: `docs/fix-reasoning-r3.md` (review vòng 3/3, không có vòng 4).
-> Commit sửa: `897841f8554ddb6c1ddb9a2b90f8b664923f9b41`; đã push fast-forward `ad02464..897841f`.
+> Commit sửa code/docs: `897841f8554ddb6c1ddb9a2b90f8b664923f9b41`.
+> Commit bổ sung fixture: `b6c94e52607c5b9601dd0331ee0cb39b0d596710` (sau advisory về mutation gap; đã push).
+> Đã push cả hai lên `origin/feat/reasoning-effort`.
 > Phạm vi: cả phần implementer (§1 Nhóm 1–4) và phần coordinator (§2), theo yêu cầu của owner trong phiên này.
 
 ## 1. Kết quả theo 9 finding
@@ -10,7 +12,7 @@
 | # | Mức | Nội dung | Trạng thái | Bằng chứng |
 |---|---|---|---|---|
 | 1 | important | `typecheck` đỏ do fixture coordinator (TS2322) | Đã sửa | thêm `as const`; `bun run typecheck` sạch |
-| 2 | nit | Miễn signature-only khỏi luật tách `id` (D2) | Đã sửa | L2 D2: một detail sau text + signature-only khác `id` |
+| 2 | nit | Miễn signature-only khỏi luật tách `id` (D2) | Đã sửa | L2 D2: một detail khi signature-only khác `id`, cộng hai control pin hai vế của `closesOpenText` |
 | 3 | nit | `extra_content` merge đệ quy (D3) | Đã sửa | L4 D3: `{google:{}}` + `{google:{thought_signature}}` |
 | 4 | nit | Thiếu fixture `format: ""` | Đã sửa | 3 test L2: không signature bị bỏ, có signature giữ, `"unknown"` giữ |
 | 5 | nit | `serve()` làm rò server | Đã sửa | mảng `servers`, `afterEach` dừng hết |
@@ -32,7 +34,7 @@
 - `test/reasoning.coordinator.test.ts`
   - Sửa `type: "function" as const`.
   - `serve()` đẩy server vào mảng; `afterEach` dừng tất cả.
-  - Thêm 14 fixture (13 test cũ giữ nguyên → 27 test): D2, D3, finding 9, `format: ""`.
+  - Thêm 16 fixture (13 test cũ giữ nguyên → 29 test): D2 (gồm hai control cho từng vế `closesOpenText`), D3, finding 9, `format: ""`.
 - Docs
   - `docs/plan-reasoning.md`: §7.3 (D2, encrypted, object `id`, merge đệ quy) và §7.6 known gap.
   - `.env.example`, `README.md`, `src/index.ts:53`, `docs/architecture.md`: placeholder DeepSeek ở mọi level trừ `none`.
@@ -53,33 +55,33 @@
 ```
 $ bun run typecheck
 $ bun check
-✓ No type errors in 22 files [62.51ms]
+✓ No type errors in 22 files [57.92ms]
 ```
 
 ### Toàn bộ test, 3 lần
 
 | Lần | Pass | Skip | Fail | Expect calls | Files | Thời gian |
 |---|---|---|---|---|---|---|
-| 1 | 648 | 1 | 0 | 192345 | 10 | 136.46s |
-| 2 | 648 | 1 | 0 | 192345 | 10 | 136.50s |
-| 3 | 648 | 1 | 0 | 192345 | 10 | 136.12s |
+| 1 | 650 | 1 | 0 | 192349 | 10 | 136.11s |
+| 2 | 650 | 1 | 0 | 192349 | 10 | 136.27s |
+| 3 | 650 | 1 | 0 | 192349 | 10 | 136.01s |
 
-Lệnh: `bun test` (exit 0 cả ba lần). Tổng: 649 test, 10 file.
+Lệnh: `bun test` (exit 0 cả ba lần). Tổng: 651 test, 10 file.
 
 ### Theo level (lọc `^L1 `…`^L4 ` trên hai file reasoning)
 
 | Level | Pass | Fail | Thời gian |
 |---|---|---|---|
-| L1 contract basics | 8 | 0 | 87ms |
-| L2 format and framing | 47 | 0 | 345ms |
-| L3 errors and recovery | 8 | 0 | 25ms |
-| L4 real-world edges | 25 | 0 | 121ms |
+| L1 contract basics | 8 | 0 | 85ms |
+| L2 format and framing | 49 | 0 | 344ms |
+| L3 errors and recovery | 8 | 0 | 26ms |
+| L4 real-world edges | 25 | 0 | 119ms |
 
 Đây là thời gian của filtered run trên `test/reasoning.test.ts` + `test/reasoning.coordinator.test.ts`, không phải toàn bộ suite.
 
 ### Mutation check
 
-Sáu mutant rút từ spec; chạy trên bản copy ở `/tmp/mut-r3` để không chạm worktree.
+Tám mutant rút từ spec; chạy trên bản copy ở `/tmp/mut-r3` và `/tmp/mut-r3b` để không chạm worktree. Hai mutant M7/M8 sống sót ở suite 27 test đầu tiên; sau khi thêm hai fixture control, mỗi mutant fail đúng một test.
 
 | Mã | Mutant | Test bắt được | Kết quả |
 |---|---|---|---|
@@ -89,8 +91,10 @@ Sáu mutant rút từ spec; chạy trên bản copy ở `/tmp/mut-r3` để khô
 | M4 | first-wins → last-wins | L4 H2 "a key already set…", L4 D3 "a nested value already set…", "arrays are leaves", hai test non-object, "inputs are not mutated…" | Bắt (6 fail) |
 | M5 | `mergeExtraContent` mutate input (`out = first`) | L4 D3 "inputs are not mutated and the result is a new object" | Bắt (1 fail) |
 | M6 | `keepForReplay` quay về `d.format == null` | L2 finding 4 "a text block with format \"\" and no signature is dropped" | Bắt (1 fail) |
+| M7 | Bỏ `!absent(frag.signature)` khỏi `closesOpenText` | L2 D2 "a text-less, signature-less fragment with a different id does not close the open block" | Bắt (1 fail; sống sót trước fixture) |
+| M8 | Bỏ `absent(frag.text)` khỏi `closesOpenText` | L2 D2 "a text fragment with a signature and a different id starts a new block…" | Bắt (1 fail; sống sót trước fixture) |
 
-**Mutation score: 6/6 = 100%.** Không mutant tương đương nào bị tính là sót.
+**Mutation score: 8/8 = 100%.** Không mutant tương đương nào bị tính là sót.
 
 ### Hand-test (§4)
 
@@ -104,10 +108,10 @@ Sáu mutant rút từ spec; chạy trên bản copy ở `/tmp/mut-r3` để khô
 - [x] Coordinator xong §2 (fixture, typecheck, plan).
 - [x] `bun test` 3 lần: 0 fail.
 - [x] `bun run typecheck`: sạch.
-- [x] Mutation check: 6/6.
-- [x] Đã push head `897841f` lên `origin/feat/reasoning-effort`.
+- [x] Mutation check: 8/8.
+- [x] Đã push head `b6c94e5` lên `origin/feat/reasoning-effort`.
 - [ ] **CI xanh trên head commit: không có run nào.** Repo có `.github/workflows/ci.yml` nhưng chỉ chạy khi có `pull_request` hoặc push lên `main`; branch hiện không có PR (`gh pr list --head feat/reasoning-effort --state all` trả `[]`). Vì vậy không thể tuyên bố CI xanh; đây là bằng chứng còn thiếu theo CLAUDE.md.
-- [ ] Owner duyệt tay head cuối cùng (commit báo cáo này là head kế tiếp của `897841f`). Chưa merge; không có vòng 4.
+- [ ] Owner duyệt tay head cuối cùng (commit báo cáo cập nhật là head kế tiếp của `b6c94e5`). Chưa merge; không có vòng 4.
 
 ## 5. Known gap (D4)
 
@@ -120,3 +124,4 @@ Ghi tại `docs/plan-reasoning.md` §7.6; không đổi `src/index.ts` hay test.
 - Ảnh chụp màn hình không tạo được từ phiên terminal này; log test/typecheck ở trên là bản text thay thế. Pass evidence theo CLAUDE.md vì thế **chưa đầy đủ** (thiếu CI log + ảnh).
 - PR chưa tồn tại trên GitHub, nên bước "CI xanh" và "GitHub approval trên head commit" chưa thực hiện được; owner cần mở PR hoặc duyệt trực tiếp theo quy trình hiện tại.
 - Không sửa test nào của coordinator ngoài việc thêm fixture/sửa lỗi hạ tầng; 13 test cũ giữ nguyên expected value.
+- Sau advisory của reviewer, đã xác nhận hai mutant conjunct của `closesOpenText` sống sót ở suite cũ (27/27 pass), thêm hai fixture và chạy lại toàn bộ; bảng 6/6 cũ đã được thay bằng 8/8.
