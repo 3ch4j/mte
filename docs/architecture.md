@@ -358,7 +358,7 @@ The first line the harness prints (both TUI and line mode) is exactly `hello guy
 The signature grows one optional field: `renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home? }, memo?)`, with the same result as before. `lines` from top to bottom: [top border], input rows (≥ 1), [bottom border], status line. `lines` may contain SGR; every measurement below is on text with SGR removed, width by `Bun.stringWidth`.
 
 - **Borders.** Both borders are `─` (U+2500, thin mid-cell line), as in the PR 7–9 version; each border is exactly `cols` columns wide, drawn dim. The owner tried `▁`/`▔` (too tight) and `⎼`/`⎻` (2026-11-20) and then settled on keeping the original wide spacing.
-- **`running`.** While `busy`, the top border ends with `" " + FRAMES[frame % 10] + " running"` against the right edge (`─` fills the rest, the total is still exactly `cols`); the spinner is `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. When `cols < 12` (the text does not fit but at least 2 `─` columns remain), only `" " + spinner` sits against the right edge, without the word `running`. While idle the top border is only `─`, with no text (`rảnh`/`idle` are gone). Toggling `busy` does not change the bar's row count. Each spinner frame rewrites only the row containing `running` (the top border, or the status line when there is no border).
+- **`running`.** While `busy`, the top border ends with `" " + FRAMES[frame % 10] + " running"` against the right edge (`─` fills the rest, the total is still exactly `cols`); the spinner is `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. When `cols < 12` (the text does not fit but at least 2 `─` columns remain), only `" " + spinner` sits against the right edge, without the word `running`. While idle the top border is only `─`, with no text (the old idle labels are gone). Toggling `busy` does not change the bar's row count. Each spinner frame rewrites only the row containing `running` (the top border, or the status line when there is no border).
 - **Size scale** (`rows` is the whole screen height):
   - Borders exist if and only if `rows ≥ 6`.
   - Maximum input rows `maxIn = clamp(⌊rows / 4⌋, 1, 5)` (24 rows → 5, 10 → 2, 6–7 → 1, 4–5 → 1). The scroll region always keeps at least `rows − (maxIn + 3)` ≥ 2 rows.
@@ -407,7 +407,7 @@ Every line of a tool (block head, approval details, result) is part of one block
 
 ### English strings
 
-Every string the program prints is English (the design docs stay Vietnamese). Table of exact strings:
+Every string the program prints is English (the design docs are in English too). Table of exact strings:
 
 | Where | String |
 |---|---|
