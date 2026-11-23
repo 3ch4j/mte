@@ -721,4 +721,22 @@ describe("L4 real-world edges (reasoning)", () => {
     expect(JSON.stringify(out)).toBe('{"k":2,"__proto__":{"x":1}}');
     expect(({} as Record<string, unknown>).x).toBeUndefined();
   });
+
+  test("a JSON __proto__ key with a non-object value is echoed as an own key too", () => {
+    for (const value of ["s", 1, true, [1]]) {
+      const later = JSON.parse(`{"__proto__":${JSON.stringify(value)},"k":1}`);
+      const out = mergeExtraContent({ k: 2 }, later);
+      expect(Object.hasOwn(out, "__proto__")).toBe(true);
+      expect(out["__proto__"]).toEqual(value);
+      expect(JSON.stringify(out)).toBe(`{"k":2,"__proto__":${JSON.stringify(value)}}`);
+    }
+  });
+
+  test("a __proto__ key already set in the first fragment is kept, and its object value is merged with a later one", () => {
+    const first = JSON.parse('{"__proto__":{"y":1}}');
+    const out = mergeExtraContent(first, JSON.parse('{"__proto__":{"x":1,"y":2}}'));
+    expect(Object.hasOwn(out, "__proto__")).toBe(true);
+    expect(JSON.stringify(out)).toBe('{"__proto__":{"y":1,"x":1}}');
+    expect(mergeExtraContent(JSON.parse('{"__proto__":"s"}'), JSON.parse('{"__proto__":"t"}'))["__proto__"]).toBe("s");
+  });
 });
