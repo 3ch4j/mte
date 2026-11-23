@@ -1,21 +1,24 @@
 // COORDINATOR-OWNED tests. The implementer makes them pass and never edits or deletes one alone (CLAUDE.md, Feature workflow).
-// Contract: docs/plan-reasoning.md §7.3 and §7.5 as amended for review round 2 (docs/fix-reasoning-r2.md).
+// Contract: docs/plan-reasoning.md §7.3 and §7.5 as amended for review rounds 2 and 3 (docs/fix-reasoning-r2.md, docs/fix-reasoning-r3.md).
 // Round 2 fixtures: H1 (an empty string is missing), H2 (extra_content keeps set keys, fills missing ones), H3 (a new id is a new block).
+// Round 3 fixtures: D2 (a signature-only fragment closes the open text block, whatever its id), D3 (extra_content merges at
+// every depth), finding 9 (an object id is compared by content), and format "" (missing, so it defaults to Claude).
 import { afterEach, describe, expect, test } from "bun:test";
 import { createProvider, type AssistantMessage, type Message } from "../src/provider.ts";
-import { mergeReasoningDetails, sanitizeReasoningForReplay, type Detail } from "../src/reasoning.ts";
+import { mergeExtraContent, mergeReasoningDetails, sanitizeReasoningForReplay, type Detail } from "../src/reasoning.ts";
 
-let server: ReturnType<typeof Bun.serve> | undefined;
+const servers: ReturnType<typeof Bun.serve>[] = [];
 let lastBody: any;
 afterEach(() => {
-  server?.stop(true);
-  server = undefined;
+  for (const s of servers) s.stop(true);
+  servers.length = 0;
   lastBody = undefined;
 });
 
 // Fake SSE router: one chunk per piece, a short gap between them so the client really sees separate reads.
+// Every server is tracked so afterEach stops the ones a test did not replace.
 function serve(pieces: string[]) {
-  server = Bun.serve({
+  const s = Bun.serve({
     port: 0,
     async fetch(req) {
       lastBody = await req.json();
@@ -32,11 +35,12 @@ function serve(pieces: string[]) {
       return new Response(stream, { headers: { "content-type": "text/event-stream" } });
     },
   });
-  return `http://localhost:${server.port}/v1`;
+  servers.push(s);
+  return `http://localhost:${s.port}/v1`;
 }
 const delta = (d: object) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: d }] })}\n\n`;
 const DONE = "data: [DONE]\n\n";
-const tool = { type: "function", function: { name: "read", description: "d", parameters: {} } };
+const tool = { type: "function" as const, function: { name: "read", description: "d", parameters: {} } };
 const user: Message = { role: "user", content: "hi" };
 
 async function run(baseUrl: string, messages: Message[] = [user]) {
@@ -103,6 +107,41 @@ describe("L2 format and framing: a new id is a new block, for every type (H3)", 
   });
 });
 
+// ---------------------------------------------------------------- L2
+describe("L2 format and framing: a signature-only fragment closes the open text block, whatever its id (D2)", () => {
+  test("a signature-only fragment with a different id signs the open block and keeps its first id", () => {
+    const out = merged(
+      [{ type: TEXT, text: "a", id: "t1", format: "unknown" }],
+      [{ type: TEXT, signature: "S", id: "t2", format: "unknown" }],
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ type: TEXT, text: "a", signature: "S", id: "t1" });
+  });
+
+  test("an encrypted fragment without an id after an id-carrying blob starts a new block", () => {
+    const out = merged([{ type: ENC, id: "e1", data: "A" }], [{ type: ENC, data: "B" }]);
+    expect(out.map((d) => d.data)).toEqual(["A", "B"]);
+  });
+});
+
+// ---------------------------------------------------------------- L2
+describe("L2 format and framing: format \"\" means the default Claude format (finding 4)", () => {
+  const detailsAfter = (detail: Detail) =>
+    (sanitizeReasoningForReplay([turn([detail])])[0]!.reasoning_details ?? []) as Detail[];
+
+  test("a text block with format \"\" and no signature is dropped", () => {
+    expect(detailsAfter({ type: TEXT, text: "a", format: "" })).toHaveLength(0);
+  });
+
+  test("a text block with format \"\" and a signature is kept", () => {
+    expect(detailsAfter({ type: TEXT, text: "a", format: "", signature: "S" })).toHaveLength(1);
+  });
+
+  test("a text block with format \"unknown\" and no signature is kept", () => {
+    expect(detailsAfter({ type: TEXT, text: "a", format: "unknown" })).toHaveLength(1);
+  });
+});
+
 // ---------------------------------------------------------------- L4
 describe("L4 real-world edges: replay dedupe keys (H1)", () => {
   test("two turns of encrypted id \"\" with different data each keep their blob", () => {
@@ -117,6 +156,26 @@ describe("L4 real-world edges: replay dedupe keys (H1)", () => {
 
   test("a real repeated id across turns is still deduped (control)", () => {
     const out = sanitizeReasoningForReplay([turn([{ type: ENC, id: "e1", data: "A" }]), turn([{ type: ENC, id: "e1", data: "A" }])]);
+    expect(out.map((m) => m.reasoning_details!.length)).toEqual([1, 0]);
+  });
+});
+
+// ---------------------------------------------------------------- L4
+describe("L4 real-world edges: an object id is compared by content (finding 9)", () => {
+  test("two encrypted fragments with structurally equal object ids are one blob", () => {
+    const out = merged(
+      [{ type: ENC, id: { msg: "m", index: 0 }, data: "A" }],
+      [{ type: ENC, id: { msg: "m", index: 0 }, data: "B" }],
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]!.data).toBe("AB");
+  });
+
+  test("replay dedupes the same object id across two turns", () => {
+    const out = sanitizeReasoningForReplay([
+      turn([{ type: ENC, id: { msg: "m", index: 0 }, data: "A" }]),
+      turn([{ type: ENC, id: { msg: "m", index: 0 }, data: "B" }]),
+    ]);
     expect(out.map((m) => m.reasoning_details!.length)).toEqual([1, 0]);
   });
 });
@@ -150,5 +209,62 @@ describe("L4 real-world edges: split tool call extra_content (H2)", () => {
   test("a key already set is never replaced by a later fragment", async () => {
     const r = await run(serve([call({ google: { thought_signature: "first" } }, true), call({ google: { thought_signature: "second" } }, false), DONE]));
     expect(r.message.tool_calls![0]!.extra_content).toEqual({ google: { thought_signature: "first" } });
+  });
+});
+
+// ---------------------------------------------------------------- L4
+describe("L4 real-world edges: extra_content merges at every depth (D3)", () => {
+  const call = (extra: unknown, first: boolean) =>
+    delta({
+      tool_calls: [
+        first
+          ? { index: 0, id: "c1", type: "function", function: { name: "read", arguments: "" }, extra_content: extra }
+          : { index: 0, function: { arguments: "{}" }, extra_content: extra },
+      ],
+    });
+
+  test("an empty nested object is filled by a later nested signature, and replayed", async () => {
+    const r = await run(serve([call({ google: {} }, true), call({ google: { thought_signature: "ts" } }, false), DONE]));
+    expect(r.message.tool_calls![0]!.extra_content).toEqual({ google: { thought_signature: "ts" } });
+
+    const next = await run(serve([delta({ content: "a" }), DONE]), [user, r.message]);
+    const sent = next.body.messages.find((m: { role: string }) => m.role === "assistant");
+    expect(sent.tool_calls[0].extra_content).toEqual({ google: { thought_signature: "ts" } });
+  });
+
+  test("a nested missing key is filled", () => {
+    expect(mergeExtraContent({ google: {} }, { google: { thought_signature: "ts" } })).toEqual({ google: { thought_signature: "ts" } });
+  });
+
+  test("a nested value already set is never replaced", () => {
+    expect(mergeExtraContent({ google: { thought_signature: "a" } }, { google: { thought_signature: "b" } })).toEqual({
+      google: { thought_signature: "a" },
+    });
+  });
+
+  test("arrays are leaves", () => {
+    expect(mergeExtraContent({ tags: ["a"] }, { tags: ["b"] })).toEqual({ tags: ["a"] });
+  });
+
+  test("a non-object value on the first side wins", () => {
+    expect(mergeExtraContent({ a: "s" }, { a: { b: 1 } })).toEqual({ a: "s" });
+  });
+
+  test("a non-object value on the later side does not replace an object", () => {
+    expect(mergeExtraContent({ a: { b: 1 } }, { a: "s" })).toEqual({ a: { b: 1 } });
+  });
+
+  test("inputs are not mutated and the result is a new object", () => {
+    const first = { google: {}, trace: { id: 1 }, tags: ["a"] };
+    const later = { google: { thought_signature: "ts" }, fresh: { on: true }, tags: ["b"] };
+    const beforeFirst = JSON.stringify(first);
+    const beforeLater = JSON.stringify(later);
+    const out = mergeExtraContent(first, later);
+    expect(JSON.stringify(first)).toBe(beforeFirst);
+    expect(JSON.stringify(later)).toBe(beforeLater);
+    expect(out).not.toBe(first);
+    expect(out).not.toBe(later);
+    expect(out.google).not.toBe(first.google);
+    expect(out).toEqual({ google: { thought_signature: "ts" }, trace: { id: 1 }, tags: ["a"], fresh: { on: true } });
   });
 });

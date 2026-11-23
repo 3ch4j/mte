@@ -51,6 +51,8 @@ export function loadConfig(env: Env) {
   const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || "openai";
   if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
   // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
+  // With REASONING_FORMAT=deepseek and tools, a tool-call turn still carries the `reasoning_content: " "` placeholder,
+  // at every level except `none`.
   const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
   if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
   return {

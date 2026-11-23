@@ -1,5 +1,5 @@
 // Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
-import { bodyFor, isObj, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { bodyFor, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
@@ -168,7 +168,9 @@ export function createProvider(cfg: {
         if (t.id) call.id = t.id;
         if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
         if (t.function?.arguments) call.function.arguments += t.function.arguments;
-        if (isObj(t.extra_content)) call.extra_content = { ...t.extra_content, ...call.extra_content }; // a key already set is never replaced; a missing key is taken from a later fragment
+        // recursive at every depth: a value already set is never replaced, a missing one is taken from a later fragment;
+        // arrays are leaves, and neither input is mutated
+        if (isObj(t.extra_content)) call.extra_content = isObj(call.extra_content) ? mergeExtraContent(call.extra_content, t.extra_content) : { ...t.extra_content };
       }
     }
 

@@ -34,21 +34,37 @@ function fill(to: Detail, from: Detail, key: string) {
   if (absent(to[key]) && !absent(from[key])) to[key] = from[key];
 }
 
+// Same rule as fill(), applied at every depth: a value already set is never replaced, a missing one is taken from `later`.
+export function mergeExtraContent(first: Record<string, unknown>, later: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...first };
+  for (const [k, v] of Object.entries(later)) {
+    const cur = out[k];
+    if (isObj(cur) && isObj(v)) out[k] = mergeExtraContent(cur, v);
+    else if (absent(cur) && !absent(v)) out[k] = v;
+  }
+  return out;
+}
+
 const BODY: Record<string, string> = { "reasoning.text": "text", "reasoning.summary": "summary", "reasoning.encrypted": "data" };
+
+// Two ids are the same when their JSON is the same, which is also how canonicalKey identifies them.
+const sameId = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
 function continues(last: Detail | undefined, frag: Detail): last is Detail {
   if (!last || last.type !== frag.type) return false;
-  if (!absent(last.id) && !absent(frag.id) && last.id !== frag.id) return false; // a new id is a new block, for every type
+  const closesOpenText = frag.type === "reasoning.text" && absent(frag.text) && !absent(frag.signature);
+  if (!closesOpenText && !absent(last.id) && !absent(frag.id) && !sameId(last.id, frag.id)) return false;
   if (frag.type === "reasoning.text") return absent(last.signature); // open until a signature closes it
-  if (frag.type === "reasoning.encrypted") return !absent(frag.id) && last.id === frag.id; // same blob only
+  if (frag.type === "reasoning.encrypted") return !absent(frag.id) && sameId(last.id, frag.id); // same blob only
   return frag.type === "reasoning.summary";
 }
 
 // OpenRouter streams the array in pieces, and its `index` is useless as a key: it is usually 0 for every fragment, and a
 // signature-only fragment may carry no `index`/`id` at all. So the sequence is rebuilt from the fragment TYPES: a text block
 // stays open until a signature closes it, a summary keeps appending, and an encrypted blob only continues on the same id.
-// A fragment with a different `id` starts a new block, for every type. A missing/empty `id` never triggers that split, while
-// an encrypted blob still continues only on the same real id.
+// A fragment with a different `id` starts a new block, for every type except a signature-only text fragment, which always
+// closes the open text block whatever id it carries (the block keeps its first id). A missing/empty `id` never triggers that
+// split, while an encrypted blob still continues only on the same real id.
 // `incoming` is untrusted router data: a non-array (or non-object items) is ignored instead of being echoed back.
 export function mergeReasoningDetails(acc: Detail[], incoming: unknown): void {
   if (!Array.isArray(incoming)) return;

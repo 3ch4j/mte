@@ -151,15 +151,15 @@ Thuật toán (theo SDK OpenRouter):
 - `reasoning.text`:
   - Nếu detail cuối là `reasoning.text` và **chưa có** `signature` → nối `text`, điền `signature`/`format`/`id` nếu thiếu.
   - Nếu detail cuối đã có `signature` → push detail mới (một thinking block mới).
-  - Fragment chỉ có `signature` (không `text`) đi theo nhánh trên: nó đóng text detail đang mở; nếu không có text detail chưa sign thì push.
+  - Fragment chỉ có `signature` (không `text`) đi theo nhánh trên: nó đóng block text đang mở **kể cả khi fragment mang `id` khác**; block giữ `id` đầu tiên của nó; nếu không có text detail chưa sign thì push.
 - `reasoning.summary`: nếu detail cuối là `reasoning.summary` → nối `summary`, điền `format`; nếu không → push.
 - `reasoning.encrypted`: push nguyên blob; chỉ nối `data` khi cùng `id` (fragment của cùng blob); không nối khác `id`.
 - Type khác: push nguyên.
 - Không dùng `index` làm key; không sắp xếp lại; không dedupe trong lúc merge.
-- **Luật `id` chung (owner chốt 2026-11-23, review r2 H3):** hai fragment cùng type mà **cả hai** có `id` và `id` khác nhau thì là hai block, ở mọi type, trước mọi luật nối ở trên. Fragment không có `id` thì vẫn nối vào block đang mở.
+- **Luật `id` chung (owner chốt 2026-11-23, review r2 H3):** hai fragment cùng type mà **cả hai** có `id` và `id` khác nhau thì là hai block, ở mọi type, trước mọi luật nối ở trên. Fragment không có `id` thì vẫn nối vào block đang mở. Ngoại lệ: `reasoning.encrypted` chỉ nối khi cả hai cùng `id` thật, nên fragment không `id` đến sau blob có `id` mở block mới; fragment chỉ có `signature` luôn đóng block text đang mở bất kể `id` (việc tách theo `id` không áp cho nó); hai `id` dạng object/array là cùng `id` khi nội dung JSON giống nhau (cùng dạng canonical với dedupe §7.5), không so tham chiếu.
 - **Field thiếu (review r2 H1):** `null`, `undefined` và `""` đều tính là thiếu. Chuỗi rỗng không phải `id`, không đóng text block như một `signature`, và không chặn giá trị thật đến ở chunk sau.
 - Sau merge, đánh lại `index` tuần tự `0..n-1` để khớp sequence non-streaming; nếu §7.5 lọc/dedupe, đánh lại lần cuối sau sanitize; giữ nguyên thứ tự.
-- `id`/`format`: giữ giá trị đầu; nếu thiếu thì điền từ chunk sau. Cùng luật cho `tool_calls[].extra_content`, ở mức key cấp một: key đã có không bị thay, key còn thiếu được lấy từ chunk sau (review r2 H2).
+- `id`/`format`: giữ giá trị đầu; nếu thiếu thì điền từ chunk sau. Cùng luật cho `tool_calls[].extra_content` **đệ quy ở mọi độ sâu**: key đã có không bị thay, key còn thiếu được lấy từ chunk sau; mảng là lá (không merge theo phần tử); input của cả hai phía không bị sửa, kết quả là object mới (review r2 H2, r3 D3).
 - Test phải so sequence đã merge với message non-streaming tương ứng; fixture bắt buộc: all-zero `index`, signature-only không `index`, text/encrypted/text, nhiều encrypted khác `id`.
 
 ### 7.4 History và các nhánh đặc biệt
@@ -189,6 +189,10 @@ Không echo thô `reasoning_details`; SDK OpenRouter lọc và dedupe để trá
 - Không strip `reasoning.encrypted` của Gemini khi replay; nó là blob cần thiết (xem giới hạn upstream §7.4).
 
 Đây là luật outbound của SDK OpenRouter (`convert-to-openrouter-chat-messages.ts`, `ReasoningDetailsDuplicateTracker`); test L2/L4 phải khóa.
+
+### 7.6 Known gaps
+
+- `/thinking` in `default (no field sent)` kể cả khi `REASONING_FORMAT=deepseek` gửi placeholder `reasoning_content`; chuỗi bị plan và test khoá, đổi cùng lúc cả hai nếu cần.
 
 ## 8. File và slice
 

@@ -29,7 +29,7 @@ MODEL=your-model-name
 CONTEXT_WINDOW=128000
 # Không bắt buộc. REASONING_FORMAT quyết định shape body: openai | deepseek | openrouter (mặc định openai).
 # REASONING_EFFORT là level khởi đầu: default | none | minimal | low | medium | high | xhigh | max
-# (rỗng hay `default` = không gửi field). Đổi trong phiên bằng `/thinking`; format chỉ đổi được trong file này.
+# (rỗng hay `default` = không gửi field; với `REASONING_FORMAT=deepseek` + tools, lượt tool-call vẫn mang placeholder `reasoning_content: " "` ở mọi level trừ `none`). Đổi trong phiên bằng `/thinking`; format chỉ đổi được trong file này.
 # REASONING_FORMAT=openai
 # REASONING_EFFORT=medium
 ```
@@ -40,7 +40,7 @@ CONTEXT_WINDOW=128000
 
 - `REASONING_FORMAT` chọn **shape của body** và **chỉ đặt được trong file cấu hình** (không đổi giữa phiên): `openai` gửi `reasoning_effort` (OpenAI, vLLM, LiteLLM, Gemini OpenAI-compat và phần lớn gateway), `deepseek` gửi thêm toggle `thinking.type`, `openrouter` gửi object `reasoning` (đường tới Claude/Gemini qua OpenRouter). Mặc định `openai`.
 - Với format `deepseek`, khi request có `tools` thì harness chèn `reasoning_content: " "` cho assistant message **có `tool_calls`** mà thiếu `reasoning_content`, ở mọi level trừ `none` (kể cả `default`/chưa set); history không bị sửa, chỉ body của request được đổi.
-- `REASONING_EFFORT` là level **khởi đầu** cho phiên; đổi giữa phiên bằng `/thinking`. Để trống hay `default` nghĩa là không gửi field nào để model tự quyết.
+- `REASONING_EFFORT` là level **khởi đầu** cho phiên; đổi giữa phiên bằng `/thinking`. Để trống hay `default` nghĩa là không gửi field nào để model tự quyết; với `REASONING_FORMAT=deepseek` và request có `tools`, lượt tool-call vẫn mang placeholder `reasoning_content: " "` ở mọi level trừ `none` (kể cả `default`/chưa set).
 - Level gửi nguyên cho mọi model, không có allowlist model: gateway không nhận (ví dụ OpenAI không nhận `max`) thì trả 400 và harness hiện lỗi đó. Nếu thế, `/thinking default` để bỏ field, hoặc sửa `REASONING_EFFORT` trong file.
 - Đổi model giữa phiên (`/model`) **không** xoá level và **không** sửa lịch sử; model mới không nhận field có thể trả 400. Reasoning cũ trong history vẫn được gửi lại (DeepSeek và OpenRouter bắt buộc thế khi request còn `tools`), nên đổi sang model không hiểu field đó có thể hỏng lượt tiếp theo — `/thinking default` hoặc khởi động lại phiên là cách sạch nhất.
 - Reasoning không bao giờ hiện ra màn hình; nó chỉ đi vòng trong history.
