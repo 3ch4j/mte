@@ -653,6 +653,23 @@ describe("L3 errors and recovery (reasoning)", () => {
     expect(message).not.toContain("reasoning:");
   });
 
+  test("a 400 with the level explicitly default adds no reasoning hint", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        return new Response("Bad request", { status: 400 });
+      },
+    });
+    const { createAgent } = await import("../src/agent.ts");
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "k", model: "m", reasoningEffort: "default" });
+    const errors: any[] = [];
+    const agent = createAgent({ provider: p, tools: [], cwd: process.cwd(), approve: async () => "yes", onEvent: (e) => (e.type === "error" ? errors.push(e.error) : undefined) });
+    await agent.prompt("hi");
+    const message = String(errors[0]!.message);
+    expect(message).toContain("HTTP 400");
+    expect(message).not.toContain("reasoning:");
+  });
+
   test("a 500 never gets the reasoning hint, even with a level sent", async () => {
     server = Bun.serve({
       port: 0,
@@ -772,6 +789,31 @@ describe("L4 real-world edges (reasoning)", () => {
     const next = await run(serve([delta({ content: "b" }), DONE]), { messages: [user[0]!, r.message], format: "openrouter", effort: "high" });
     const sent = next.body.messages.find((m: any) => m.role === "assistant");
     expect(sent.reasoning_details).toEqual([]);
+  });
+
+  test("without an index, a first chunk with no id then an id stays one call", async () => {
+    const baseUrl = serve([
+      delta({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      delta({ tool_calls: [{ id: "a", function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const r = await run(baseUrl);
+    expect(r.message.tool_calls).toHaveLength(1);
+    expect(r.message.tool_calls![0]!.id).toBe("a");
+    expect(JSON.parse(r.message.tool_calls![0]!.function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("without an index, a continuation after indexed parallel calls extends the latest call", async () => {
+    const baseUrl = serve([
+      delta({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      delta({ tool_calls: [{ index: 1, id: "b", type: "function", function: { name: "search", arguments: '{"pattern":' } }] }),
+      delta({ tool_calls: [{ function: { arguments: '"y"}' } }] }),
+      DONE,
+    ]);
+    const r = await run(baseUrl);
+    expect(r.message.tool_calls).toHaveLength(2);
+    expect(r.message.tool_calls![0]!.function.arguments).toBe('{"path":');
+    expect(JSON.parse(r.message.tool_calls![1]!.function.arguments)).toEqual({ pattern: "y" });
   });
 
   test("a JSON __proto__ key in extra_content is echoed as an own key and never pollutes the prototype", () => {
