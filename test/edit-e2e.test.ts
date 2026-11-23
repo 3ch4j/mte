@@ -1,7 +1,7 @@
 // Coordinator-owned end-to-end check for the edit tool: the real harness process (line mode) against a fake SSE router, same rig as
 // test/pr10-e2e.test.ts. Proves the whole path model → approval → tool → tool result → next request.
 // Implementer: don't edit or delete these on your own; raise disagreements with the coordinator.
-// HARNESS_ROOT=<worktree> runs it against another checkout (it was the hidden e2e of the two-agent comparison, plan §15).
+// HARNESS_ROOT=<worktree> runs it against another checkout (originally the hidden e2e of the two-agent comparison, plan §15).
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

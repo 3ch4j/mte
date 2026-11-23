@@ -150,6 +150,31 @@ describe("L3 errors and recovery", () => {
     await refuses({ path: "a.txt", old_string: "", new_string: "" }, `argument "old_string" must not be empty`, "a.txt");
   });
 
+  // Plan §6.2 steps 3a–3b, §7. JSON.parse is how a lone surrogate really arrives: the router sends "\udE00" as an escape.
+  test("a lone surrogate in old_string is refused: it would match half of an emoji", async () => {
+    put("e.txt", "x😀y\n");
+    const lowHalf = JSON.parse('"\\udE00"');
+    await refuses({ path: "e.txt", old_string: lowHalf, new_string: "z" }, `argument "old_string" is not valid UTF-16 text`, "e.txt");
+    await refuses({ path: "e.txt", old_string: JSON.parse('"\\uD83D"'), new_string: "z" }, `argument "old_string" is not valid UTF-16 text`, "e.txt");
+    expect(await run({ path: "e.txt", old_string: "😀", new_string: "🙂" })).toBe("edited e.txt"); // a whole pair is fine
+    expect(Buffer.compare(bytes("e.txt"), enc("x🙂y\n"))).toBe(0);
+  });
+
+  test("a lone surrogate in new_string is refused: it would be written as U+FFFD", async () => {
+    put("a.txt", "abc");
+    await refuses({ path: "a.txt", old_string: "b", new_string: JSON.parse('"q\\uD800q"') }, `argument "new_string" is not valid UTF-16 text`, "a.txt");
+  });
+
+  test("the UTF-16 check comes after the type checks and before empty, identical and path checks", async () => {
+    put("a.txt", "abc");
+    const lone = JSON.parse('"\\uD800"');
+    await refuses({ path: "a.txt", old_string: lone, new_string: 5 }, `argument "new_string" is required and must be a string`, "a.txt");
+    await refuses({ path: "a.txt", old_string: "", new_string: lone }, `argument "new_string" is not valid UTF-16 text`, "a.txt");
+    await refuses({ path: "a.txt", old_string: lone, new_string: lone }, `argument "old_string" is not valid UTF-16 text`, "a.txt");
+    await refuses({ path: "../escape.txt", old_string: "b", new_string: lone }, `argument "new_string" is not valid UTF-16 text`);
+    await refuses({ path: "nope.txt", old_string: lone, new_string: "b" }, `argument "old_string" is not valid UTF-16 text`);
+  });
+
   test("identical strings are refused, before the path is checked", async () => {
     put("a.txt", "abc");
     const same = "old_string and new_string are identical; nothing to change";

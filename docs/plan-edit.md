@@ -2,8 +2,7 @@
 
 > Trạng thái: **đã chốt 2026-11-23** (owner duyệt các quyết định ở §12).
 > Người đọc chính: **implementer**.
-> **Thử nghiệm so sánh:** cùng task này giao cho hai coding agent độc lập, mỗi agent một branch và một worktree, cùng xuất phát từ `feat/edit-base` (plan + coordinator test, chưa có code). Chỉ một PR được merge; PR còn lại đóng. Xem §15.
-> Không đọc branch `feat/edit-tool` / PR #12 hay worktree của agent khác: chúng không phải spec.
+> Branch `feat/edit-tool`, PR #12. Bản được merge là bản của agent A trong thử nghiệm hai agent (§15).
 > Đọc trước: `docs/architecture.md` §3 (tools, `resolveIn`), §7c (khối duyệt), `src/tools/write.ts`, `src/tools/guard.ts`.
 
 ---
@@ -95,6 +94,8 @@ Thứ tự này là **hợp đồng**: test kiểm tra lỗi nào thắng khi m�
 | 1 | `const path = str(args, "path")` | `argument "path" is required and must be a string` |
 | 2 | `const oldS = str(args, "old_string")` | `argument "old_string" is required and must be a string` |
 | 3 | `const newS = str(args, "new_string")` | `argument "new_string" is required and must be a string` |
+| 3a | `!oldS.isWellFormed()` | `argument "old_string" is not valid UTF-16 text` |
+| 3b | `!newS.isWellFormed()` | `argument "new_string" is not valid UTF-16 text` |
 | 4 | `oldS === ""` | `argument "old_string" must not be empty` |
 | 5 | `oldS === newS` | `old_string and new_string are identical; nothing to change` |
 | 6 | `const abs = resolveIn(cwd, path)` | `path is outside the working directory: <path>` (do `realTargetIn` ném) |
@@ -104,7 +105,9 @@ Thứ tự này là **hợp đồng**: test kiểm tra lỗi nào thắng khi m�
 | 10 | Ghi: `Bun.write(abs, text.slice(0, i) + newS + text.slice(i + oldS.length))` | (lỗi I/O để nguyên, xem §6.6) |
 | 11 | `return \`edited ${path}\`` | |
 
-Bước 4–5 đứng trước bước 6–8 để lỗi tham số không đụng tới hệ thống file. `<path>` trong mọi thông báo là **chuỗi model gửi**, không phải đường dẫn tuyệt đối (như `write` và `read`).
+Bước 3a–3b: JSON cho phép surrogate đứng lẻ (`"\udE00"`). Làm `old_string`, nó khớp được nửa sau của một emoji trong file; khi ghi, nửa còn lại thành `U+FFFD` mà tool vẫn báo `edited`. Hai bước này đứng trước bước 4–5, nên `old_string === new_string === "\uD800"` ra lỗi UTF-16, không ra lỗi "identical".
+
+Bước 3a–5 đứng trước bước 6–8 để lỗi tham số không đụng tới hệ thống file. `<path>` trong mọi thông báo là **chuỗi model gửi**, không phải đường dẫn tuyệt đối (như `write` và `read`).
 
 ### 6.3 Đọc và giải mã: giữ từng byte
 
@@ -168,6 +171,7 @@ Tìm lần thứ hai từ `i + 1`, **không** từ `i + oldS.length`: `aa` trong
 | Trường hợp | Chuỗi |
 |---|---|
 | thiếu / sai kiểu tham số | `argument "<tên>" is required and must be a string` |
+| tham số có surrogate đứng lẻ | `argument "<tên>" is not valid UTF-16 text` |
 | `old_string` rỗng | `argument "old_string" must not be empty` |
 | hai chuỗi giống nhau | `old_string and new_string are identical; nothing to change` |
 | ngoài `cwd` / link ra ngoài | `path is outside the working directory: <path>` |
@@ -245,18 +249,18 @@ edit src/app.ts
 | `docs/architecture.md` §3 | Hàng `edit` trong bảng tool khớp §6–§7 (thêm ý đọc bytes + `TextDecoder` nghiêm ngặt, `not a file`, `not a UTF-8 text file`); câu "tool mới cần đọc/ghi file phải đi qua `resolveIn`" giữ nguyên |
 | `docs/architecture.md` §7c | Đầu khối và approval: thêm `edit` → `edit <đích thật>` + `-`/`+` như §8 |
 | `docs/roadmap.md` | Bước 1, ngay sau dòng `tools/`: `- [x] tools/edit.ts: thay đúng một chỗ (khớp chính xác, duy nhất)` |
-| `test/edit.test.ts` | **Không sửa.** Coordinator test, đã có sẵn trên `feat/edit-base` |
+| `test/edit.test.ts` | **Không sửa.** Coordinator test |
 | `test/tools.test.ts` | **Không sửa.** Coordinator đã sửa (5 tool, `dangerous`/`alwaysable` của `edit`) |
 | test riêng của implementer (tuỳ chọn) | Đặt trong `test/edit-impl.test.ts` |
 
 ## 10. Quy trình cho implementer
 
-1. Làm trên branch được giao (`feat/edit-a` hoặc `feat/edit-b`), trong worktree của mình. Lúc bắt đầu, `test/edit.test.ts` và `test/tools.test.ts` đỏ vì chưa có tool `edit`: đó là điểm xuất phát.
+1. Làm trên branch `feat/edit-tool`. Lúc bắt đầu, `test/edit.test.ts` và `test/tools.test.ts` đỏ vì chưa có tool `edit`: đó là điểm xuất phát.
 2. Làm theo thứ tự: `edit.ts` → `index.ts` → `ui.ts` → `system.md` / README / architecture / roadmap.
 3. Sau mỗi bước: `bun test` và `bun run typecheck`. Test cũ (ngoài hai file trên) không được đỏ.
 4. Chạy tay một lần: `harness` trong một thư mục tạm, bảo model sửa một dòng, và xem khối duyệt hiện đúng như §8.3.
 5. Commit theo slice (`feat(tools): …`, `feat(ui): …`, `docs: …`), hoặc gộp một commit nếu nhỏ. Kết thúc commit message bằng dòng `Co-Authored-By` theo hướng dẫn hiện hành.
-6. Push branch, mở PR về `main` với tiêu đề `feat(tools): edit tool [agent A]` hoặc `[agent B]`, rồi báo coordinator. Owner chạy `/simplify` và `/code-review`.
+6. Push branch (PR #12), rồi báo coordinator. Owner chạy `/simplify` và `/code-review`.
 7. Thấy plan, test hay finding nào sai thì **nói với coordinator**, không lặng lẽ làm khác. Không tự sửa hay xoá coordinator test.
 
 ## 11. Test plan (coordinator viết, hộp đen)
@@ -321,29 +325,6 @@ Mục 9 là bổ sung khi viết bản chi tiết: nó cần để giữ đúng 
 - File đổi giữa lúc đọc và ghi (TOCTOU), hoặc link đổi hướng giữa lúc duyệt và lúc chạy. Chấp nhận như `write` (architecture §3 đã ghi).
 - File không phải UTF-8 (Latin-1, UTF-16) không sửa được bằng `edit`. Model dùng `write` hoặc `shell`.
 
-## 15. Thử nghiệm so sánh hai agent
+## 15. Thử nghiệm so sánh hai agent (đã xong)
 
-| | Agent A | Agent B |
-|---|---|---|
-| Branch | `feat/edit-a` | `feat/edit-b` |
-| Worktree | `../agent-sdk-edit-a` | `../agent-sdk-edit-b` |
-| Gốc | `feat/edit-base` | `feat/edit-base` |
-
-Luật chung cho cả hai:
-
-- Cùng prompt giao việc, cùng plan, cùng coordinator test. Không agent nào thấy code của agent kia, của `feat/edit-tool` hay bộ test ẩn.
-- Coordinator giữ một **bộ test ẩn** (ngoài mọi repo), chạy trên cả hai bản sau khi nộp bằng `HARNESS_ROOT=<worktree> bun test <file>`.
-- Owner review cả hai PR theo luật thường (tối đa 3 vòng mỗi PR).
-
-Chấm điểm:
-
-| Tiêu chí | Đo bằng |
-|---|---|
-| Đúng spec | Coordinator test xanh ở lần nộp đầu; số lần phải sửa |
-| Hiểu spec | Số test ẩn pass |
-| Chất lượng code | Số finding `/simplify` và `/code-review`; số vòng review |
-| Độ sạch | Kích thước diff; làm thừa ngoài §5; có đụng coordinator test không |
-| Chi phí | Thời gian, token (nếu đo được) |
-| Cách làm việc | Có báo lại khi thấy plan/test sai không |
-
-Bản thắng được merge; bản còn lại đóng PR, không merge. Kết quả so sánh nằm trong artifact bằng chứng.
+Task này đã được giao cho hai agent độc lập (A trên `feat/edit-a`, B trên `feat/edit-b`), cùng plan và cùng coordinator test. Bản A được chọn và chuyển sang `feat/edit-tool` (PR #12); PR #14, #15 đã đóng, các branch thử nghiệm đã xoá. Bộ test ẩn và e2e của thử nghiệm đã gộp vào `test/edit.test.ts` và `test/edit-e2e.test.ts`.
