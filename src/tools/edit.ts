@@ -17,7 +17,7 @@ export const edit: Tool = {
     },
     required: ["path", "old_string", "new_string"],
   },
-  async run(args, { cwd }) {
+  async run(args, { cwd, signal }) {
     const path = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
@@ -54,6 +54,7 @@ export const edit: Tool = {
     const i = text.indexOf(oldS);
     if (i < 0) throw new Error(`old_string not found in ${path} (read the file and match its exact text, line endings included)`);
     if (text.indexOf(oldS, i + 1) >= 0) throw new Error(`old_string matches more than once in ${path}; include more surrounding text to make it unique`);
+    signal.throwIfAborted(); // the stat/bytes calls above can outlive an abort; a pre-write check stops the write
     await Bun.write(abs, text.slice(0, i) + newS + text.slice(i + oldS.length)); // slice, not replace: `$&` in new_string is text
     return `edited ${path}`;
   },
