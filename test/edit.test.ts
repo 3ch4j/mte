@@ -2,8 +2,9 @@
 // Implementer: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
 // HARNESS_ROOT=<worktree> runs this suite against another checkout (two-agent comparison, plan §15).
+// The "(holdout)" groups were the hidden suite of that comparison: run against both agents before being merged in here.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -12,6 +13,7 @@ const { tools } = await import(`${ROOT}/src/tools/index.ts`);
 const ui = await import(`${ROOT}/src/ui.ts`);
 
 const POSIX = process.platform !== "win32";
+const ROOTUSER = POSIX && process.getuid?.() === 0; // root ignores file modes
 let cwd: string; // fresh real (symlink-free) temp dir per test
 let outside: string; // sibling temp dir the tool must never touch
 beforeEach(() => {
@@ -334,5 +336,135 @@ describe("L4 approval and UI", () => {
       expect(() => ui.formatAsk(call("edit", args), false, cwd)).not.toThrow();
     }
     expect(ui.formatApprovalBlock(call("edit", { path: 5, old_string: "a", new_string: "b" }), cwd).startsWith("edit ")).toBe(true);
+  });
+});
+
+describe("L3 errors and recovery (holdout): check order and file system", () => {
+  test("outside cwd wins over a missing file (step 6 before 7)", async () => {
+    await refuses({ path: "../holdout-nope/x.txt", old_string: "a", new_string: "b" }, "path is outside the working directory: ../holdout-nope/x.txt");
+  });
+
+  test("not UTF-8 wins over not found (decode before match)", async () => {
+    put("bad.bin", new Uint8Array([0xc3, 0x28, 0x0a]));
+    await refuses({ path: "bad.bin", old_string: "zzz", new_string: "y" }, "not a UTF-8 text file: bad.bin", "bad.bin");
+  });
+
+  test("identical wins over not-a-file and not-UTF-8", async () => {
+    mkdirSync(join(cwd, "d"));
+    put("bad.bin", new Uint8Array([0xff]));
+    for (const path of ["d", "bad.bin"]) await refuses({ path, old_string: "q", new_string: "q" }, "old_string and new_string are identical; nothing to change");
+  });
+
+  test.skipIf(!POSIX)("a link to a directory inside cwd is not a file", async () => {
+    mkdirSync(join(cwd, "dir"));
+    symlinkSync(join(cwd, "dir"), join(cwd, "dirlink"));
+    await refuses({ path: "dirlink", old_string: "a", new_string: "b" }, "not a file: dirlink");
+  });
+
+  test.skipIf(!POSIX || ROOTUSER)("stat EACCES (unsearchable parent dir) is not reported as file not found", async () => {
+    put("locked/f.txt", "x");
+    chmodSync(join(cwd, "locked"), 0o000);
+    try {
+      const e = await run({ path: "locked/f.txt", old_string: "x", new_string: "y" }).then(() => null, (e: Error) => e);
+      expect(e).not.toBeNull();
+      expect(e!.message).not.toBe("file not found: locked/f.txt");
+    } finally {
+      chmodSync(join(cwd, "locked"), 0o755);
+    }
+  });
+
+  test.skipIf(!POSIX || ROOTUSER)("an unreadable file is not reported as file not found", async () => {
+    put("unreadable.txt", "secret");
+    chmodSync(join(cwd, "unreadable.txt"), 0o000);
+    try {
+      const e = await run({ path: "unreadable.txt", old_string: "secret", new_string: "x" }).then(() => null, (e: Error) => e);
+      expect(e).not.toBeNull();
+      expect(e!.message).not.toBe("file not found: unreadable.txt");
+    } finally {
+      chmodSync(join(cwd, "unreadable.txt"), 0o644);
+    }
+  });
+
+  test.skipIf(!POSIX || ROOTUSER)("a read-only file: the write error surfaces and the content is unchanged", async () => {
+    put("ro.txt", "keep me\n");
+    chmodSync(join(cwd, "ro.txt"), 0o444);
+    try {
+      const e = await run({ path: "ro.txt", old_string: "keep", new_string: "lose" }).then(() => null, (e: Error) => e);
+      expect(e).not.toBeNull();
+    } finally {
+      chmodSync(join(cwd, "ro.txt"), 0o644);
+    }
+    expect(text("ro.txt")).toBe("keep me\n");
+  });
+
+  test("BOM + CRLF together stay byte-exact around the edit", async () => {
+    put("x.txt", new Uint8Array([0xef, 0xbb, 0xbf, ...enc("a\r\nb\r\nc\r\n")]));
+    await run({ path: "x.txt", old_string: "b\r\n", new_string: "B\r\n" });
+    expect(Buffer.compare(bytes("x.txt"), Buffer.from([0xef, 0xbb, 0xbf, ...enc("a\r\nB\r\nc\r\n")]))).toBe(0);
+  });
+
+  test("overlap at the tail: aaa in aaaa is more than once", async () => {
+    put("o.txt", "aaaa");
+    await refuses({ path: "o.txt", old_string: "aaa", new_string: "b" }, many("o.txt"), "o.txt");
+  });
+});
+
+describe("L4 real-world edges (holdout): contract details", () => {
+  test("the description keeps the four required ideas (§6.1)", () => {
+    const d: string = tool("edit").description;
+    expect(d).toMatch(/exact/i);
+    expect(d).toMatch(/once/i);
+    expect(d).toMatch(/empty/i);
+    expect(d).toMatch(/\bwrite\b/);
+  });
+
+  test("new_string containing old_string is replaced once, not repeatedly", async () => {
+    put("a.ts", "call(foo);\n");
+    await run({ path: "a.ts", old_string: "foo", new_string: "foo(foo)" });
+    expect(text("a.ts")).toBe("call(foo(foo));\n");
+  });
+
+  test("identical means exactly identical: a one-space difference is an edit", async () => {
+    put("a.txt", "x\n");
+    expect(await run({ path: "a.txt", old_string: "x", new_string: "x " })).toBe("edited a.txt");
+    expect(text("a.txt")).toBe("x \n");
+  });
+
+  test("an absolute path inside cwd works and is echoed as sent; a path with spaces too", async () => {
+    const abs = put("my file.txt", "v1");
+    expect(await run({ path: abs, old_string: "v1", new_string: "v2" })).toBe(`edited ${abs}`);
+    expect(await run({ path: "my file.txt", old_string: "v2", new_string: "v3" })).toBe("edited my file.txt");
+  });
+});
+
+describe("L4 approval and UI (holdout): display rules", () => {
+  test("boundary: exactly 3 lines hide nothing; 4 lines hide one", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "1\n2\n3", new_string: "x" }), cwd))
+      .toBe("edit a.txt\n  - 1\n  - 2\n  - 3\n  + x");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "1\n2\n3\n4", new_string: "x" }), cwd))
+      .toBe("edit a.txt\n  - 1\n  - 2\n  - 3\n  (-1 more lines)\n  + x");
+  });
+
+  test("both sides empty show both markers", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "", new_string: "" }), cwd))
+      .toBe("edit a.txt\n  - (empty: the tool will refuse)\n  + (deletes the matched text)");
+  });
+
+  test("a non-string new_string is shown as empty (deletion marker)", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x", new_string: 5 }), cwd))
+      .toBe("edit a.txt\n  - x\n  + (deletes the matched text)");
+  });
+
+  test("CRLF lines in the preview carry no \\r", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\r\nb\r\n", new_string: "c\r\n" }), cwd))
+      .toBe("edit a.txt\n  - a\n  - b\n  + c");
+  });
+
+  test.skipIf(!POSIX)("the start line shows the real target too", () => {
+    mkdirSync(join(cwd, ".git", "hooks"), { recursive: true });
+    symlinkSync(join(cwd, ".git", "hooks"), join(cwd, "innocent"));
+    const s = ui.formatToolStart(call("edit", { path: "innocent/pre-commit", old_string: "a", new_string: "b" }), cwd);
+    expect(s).toContain(".git/hooks/pre-commit");
+    expect(s).not.toContain("innocent");
   });
 });
