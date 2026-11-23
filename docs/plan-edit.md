@@ -102,10 +102,13 @@ Thứ tự này là **hợp đồng**: test kiểm tra lỗi nào thắng khi m�
 | 7 | `stat` đích (§6.4) | `file not found: <path>` hoặc `not a file: <path>` |
 | 8 | Đọc và giải mã (§6.3) | `not a UTF-8 text file: <path>` |
 | 9 | Đếm số lần khớp (§6.5) | `old_string not found in <path> (…)` hoặc `old_string matches more than once in <path>; …` |
+| 9b | `signal.throwIfAborted()` ngay trước khi ghi | (lỗi abort; `agent.ts` báo `aborted`) |
 | 10 | Ghi: `Bun.write(abs, text.slice(0, i) + newS + text.slice(i + oldS.length))` | (lỗi I/O để nguyên, xem §6.6) |
 | 11 | `return \`edited ${path}\`` | |
 
 Bước 3a–3b: JSON cho phép surrogate đứng lẻ (`"\udE00"`). Làm `old_string`, nó khớp được nửa sau của một emoji trong file; khi ghi, nửa còn lại thành `U+FFFD` mà tool vẫn báo `edited`. Hai bước này đứng trước bước 4–5, nên `old_string === new_string === "\uD800"` ra lỗi UTF-16, không ra lỗi "identical".
+
+Bước 9b: `stat` và đọc file là `await`, nên có thể còn chạy sau khi người dùng bấm Ctrl+C và `agent.ts` đã báo `aborted` cho model; kiểm tra signal ngay trước khi ghi để một lần sửa đã huỷ không bao giờ đổi file.
 
 Bước 3a–5 đứng trước bước 6–8 để lỗi tham số không đụng tới hệ thống file. `<path>` trong mọi thông báo là **chuỗi model gửi**, không phải đường dẫn tuyệt đối (như `write` và `read`).
 

@@ -252,6 +252,25 @@ describe("L3 errors and recovery", () => {
 });
 
 describe("L4 real-world edges", () => {
+  // Plan §6.2 step 9b: Ctrl+C reports "aborted" to the model, so an aborted edit must never reach the write.
+  test("an already-aborted signal: the call rejects and the file is untouched", async () => {
+    put("a.txt", "abc");
+    const ac = new AbortController();
+    ac.abort();
+    const before = Buffer.from(bytes("a.txt"));
+    await expect(tool("edit").run({ path: "a.txt", old_string: "b", new_string: "B" }, { cwd, signal: ac.signal })).rejects.toBeDefined();
+    expect(Buffer.compare(bytes("a.txt"), before)).toBe(0);
+  });
+
+  test("abort while the file is being read: the pending call never writes", async () => {
+    put("big.txt", "x".repeat(2_000_000) + "MARK");
+    const ac = new AbortController();
+    const p = tool("edit").run({ path: "big.txt", old_string: "MARK", new_string: "DONE" }, { cwd, signal: ac.signal });
+    ac.abort(); // the call is past the sync checks and waiting on stat/read
+    await expect(p).rejects.toBeDefined();
+    expect(text("big.txt").endsWith("MARK")).toBe(true);
+  });
+
   test.skipIf(!POSIX)("a FIFO is not a file and is never opened (no hang)", async () => {
     const p = join(cwd, "pipe");
     expect(Bun.spawnSync(["mkfifo", p]).exitCode).toBe(0);

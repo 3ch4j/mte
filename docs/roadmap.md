@@ -8,7 +8,7 @@ Build theo thứ tự, mỗi bước chạy được và test tay được trư�
 - [x] `agent.ts`: loop, tool execution, steering, follow-up, abort
 - [x] `tools/`: `read`, `write`, `shell`, `search`
 - [x] `tools/edit.ts`: thay đúng một chỗ (khớp chính xác, duy nhất)
-- [x] `index.ts` + `ui.ts`: REPL tối thiểu, kiểm tra git khi khởi động, xác nhận `[y/n/a]`
+- [x] `index.ts` + `ui.ts`: REPL tối thiểu, kiểm tra git khi khởi động, xác nhận `[y/n]` (`[a]lways` cho tool nhớ được)
 - [x] Test: provider giả theo kịch bản (loop, steering, follow-up, abort); server SSE giả (tool_calls chia mảnh)
 - [x] `term.ts`: thanh prompt ghim đáy (vùng cuộn, sửa dòng, lịch sử, paste, dòng trạng thái); chế độ dòng giữ nguyên khi không phải TTY (PR 7)
 - [x] Định dạng dễ đọc: header gọn, `◆` cho câu trả lời của model, khối tool cùng lề (PR 10)
