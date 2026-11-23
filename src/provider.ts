@@ -168,7 +168,7 @@ export function createProvider(cfg: {
         if (t.id) call.id = t.id;
         if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
         if (t.function?.arguments) call.function.arguments += t.function.arguments;
-        if (isObj(t.extra_content)) call.extra_content ??= t.extra_content; // first value wins (Gemini 3+ thought signature)
+        if (isObj(t.extra_content)) call.extra_content = { ...t.extra_content, ...call.extra_content }; // a key already set is never replaced; a missing key is taken from a later fragment
       }
     }
 

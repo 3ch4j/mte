@@ -25,7 +25,7 @@ export function parseApproval(s: string): Approval | null {
   return null;
 }
 
-// A command is the WHOLE line and nothing else: "/exit", "/model", "/thinking", "/model <one token>" or "/thinking <one token>" (a model name like `org/m:tag`). Anything
+// A command is the WHOLE line and nothing else: "/exit", "/model", "/thinking", "/model <one token>" (a model name like `org/m:tag`) or "/thinking <one token>". Anything
 // else that starts with a slash ("/tmp is full", "/model is returning 404, why?", "/exit now please") is text for the model:
 // a sentence must never rename the model or quit the session.
 export function routeInput(line: string, running: boolean): Input | null {

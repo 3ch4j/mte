@@ -445,7 +445,7 @@ describe("L2 format and framing (reasoning_details merge)", () => {
     const out = sanitizeReasoningForReplay([
       { role: "assistant", reasoning: "r", reasoning_content: "rc", reasoning_details: [{ type: "reasoning.text", text: "unsigned" }] },
     ]);
-    expect("reasoning" in out[0]!).toBe(false); // replaying the shadow would put the reasoning in the request twice
+    expect("reasoning" in out[0]!).toBe(false); // an unsigned string would replay as an unsigned thinking block (Claude 400)
     expect(out[0]!.reasoning_content).toBe("rc"); // DeepSeek's echo is not a shadow of the details
     expect(out[0]!.reasoning_details).toEqual([]);
   });

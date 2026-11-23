@@ -17,8 +17,8 @@ export const isEffort = (s: string): s is Effort => s === "default" || isLevel(s
 export type Detail = Record<string, unknown>;
 
 export const isObj = (v: unknown): v is Detail => typeof v === "object" && v !== null && !Array.isArray(v);
-// A missing field is "absent or null": a later chunk that sends `signature: null` must not erase a real signature.
-const absent = (v: unknown) => v == null;
+// A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
+const absent = (v: unknown) => v == null || v === "";
 
 // The fields one request adds for the current level. Undefined means "send nothing" (level unset or `default`), which
 // leaves the model to decide, and lets a future EXTRA_BODY own those keys instead.
@@ -38,6 +38,7 @@ const BODY: Record<string, string> = { "reasoning.text": "text", "reasoning.summ
 
 function continues(last: Detail | undefined, frag: Detail): last is Detail {
   if (!last || last.type !== frag.type) return false;
+  if (!absent(last.id) && !absent(frag.id) && last.id !== frag.id) return false; // a new id is a new block, for every type
   if (frag.type === "reasoning.text") return absent(last.signature); // open until a signature closes it
   if (frag.type === "reasoning.encrypted") return !absent(frag.id) && last.id === frag.id; // same blob only
   return frag.type === "reasoning.summary";
@@ -46,6 +47,8 @@ function continues(last: Detail | undefined, frag: Detail): last is Detail {
 // OpenRouter streams the array in pieces, and its `index` is useless as a key: it is usually 0 for every fragment, and a
 // signature-only fragment may carry no `index`/`id` at all. So the sequence is rebuilt from the fragment TYPES: a text block
 // stays open until a signature closes it, a summary keeps appending, and an encrypted blob only continues on the same id.
+// A fragment with a different `id` starts a new block, for every type. A missing/empty `id` never triggers that split, while
+// an encrypted blob still continues only on the same real id.
 // `incoming` is untrusted router data: a non-array (or non-object items) is ignored instead of being echoed back.
 export function mergeReasoningDetails(acc: Detail[], incoming: unknown): void {
   if (!Array.isArray(incoming)) return;
@@ -71,7 +74,7 @@ export function renumberDetails(details: Detail[]): Detail[] {
 const DEFAULT_REASONING_FORMAT = "anthropic-claude-v1";
 const SIGNED_FORMATS = new Set([DEFAULT_REASONING_FORMAT, "google-gemini-v1"]);
 
-// Text from Claude/Gemini is only replayable with its signature; without one OpenRouter answers 400. A null/undefined
+// Text from Claude/Gemini is only replayable with its signature; without one OpenRouter answers 400. A null/undefined/empty
 // `format` is treated as Claude (the SDK's default), while any other format (incl. "unknown") is left alone.
 function keepForReplay(d: Detail): boolean {
   if (d.type !== "reasoning.text") return true;
@@ -83,9 +86,9 @@ function keepForReplay(d: Detail): boolean {
 // The canonical identity of a detail, used to drop repeats that appear in more than one message of the history.
 function canonicalKey(d: Detail): string | undefined {
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
-  const id =
+  const id: unknown =
     d.type === "reasoning.summary" ? str(d.summary)
-    : d.type === "reasoning.encrypted" ? (absent(d.id) ? str(d.data) : String(d.id))
+    : d.type === "reasoning.encrypted" ? (absent(d.id) ? str(d.data) : d.id)
     : d.type === "reasoning.text" ? (str(d.text) ?? str(d.signature)) // signed-hidden thinking has text "" and only a signature
     : undefined;
   return id === undefined ? undefined : JSON.stringify([d.type, id]); // an unknown type has no identity, so it is dropped
@@ -126,7 +129,7 @@ export function sanitizeReasoningForReplay<M extends { role: string; reasoning?:
 export function withDeepSeekPlaceholders<M extends { role: string; tool_calls?: object[]; reasoning_content?: string }>(messages: M[]): M[] {
   return messages.map((m) => {
     if (m.role !== "assistant" || !m.tool_calls?.length) return m;
-    if (!absent(m.reasoning_content) && m.reasoning_content !== "") return m;
+    if (!absent(m.reasoning_content)) return m;
     return { ...m, reasoning_content: " " };
   });
 }
