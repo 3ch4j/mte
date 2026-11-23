@@ -32,11 +32,9 @@ export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
   if (t === "/exit") return { kind: "command", name: "exit", args: "" };
-  const model = t.match(/^\/model(?:\s+(\S+))?$/);
-  if (model) return { kind: "command", name: "model", args: model[1] ?? "" };
-  // Exactly one token, like /model: `/thinking about it` is a sentence for the model, not a command.
-  const thinking = t.match(/^\/thinking(?:\s+(\S+))?$/);
-  if (thinking) return { kind: "command", name: "thinking", args: thinking[1] ?? "" };
+  // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
+  const cmd = t.match(/^\/(model|thinking)(?:\s+(\S+))?$/);
+  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking", args: cmd[2] ?? "" };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();

@@ -1,5 +1,5 @@
 // Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
-import { bodyFor, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, bodyFor, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
@@ -80,9 +80,8 @@ export function createProvider(cfg: {
   return async function* (messages, tools, signal) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
-    // format. Anything bodyFor returns stays out of the body when the level is unset.
-    const format = cfg.reasoningFormat ?? "openai";
+    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the format.
+    const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
     const level = cfg.reasoningEffort;
     const body = {
       model: cfg.model,
@@ -159,8 +158,8 @@ export function createProvider(cfg: {
         yield { type: "text", delta: delta.content };
       }
       // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
-      if (typeof delta.reasoning_content === "string" && delta.reasoning_content) reasoningContent += delta.reasoning_content;
-      if (typeof delta.reasoning === "string" && delta.reasoning) reasoning += delta.reasoning;
+      if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content;
+      if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
       if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
       for (const t of delta.tool_calls ?? []) {
         // shortcut: missing `index` is treated as 0, so a router that omits it for parallel calls would merge them; upgrade if one shows up

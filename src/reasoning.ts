@@ -1,27 +1,27 @@
 // Reasoning/thinking: the request body fragment, the streaming merge, and the replay rules.
 // Pure: no I/O, no provider state. See docs/plan-reasoning.md §6-§7.
 
-export type Format = "openai" | "deepseek" | "openrouter";
-export const FORMATS: readonly Format[] = ["openai", "deepseek", "openrouter"];
-export type Level = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-export const LEVELS: readonly Level[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+export const FORMATS = ["openai", "deepseek", "openrouter"] as const;
+export type Format = (typeof FORMATS)[number];
+export const DEFAULT_FORMAT: Format = "openai";
+export const LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type Level = (typeof LEVELS)[number];
 // "default" is not a level a gateway understands: it means "send no field at all".
-export type Effort = Level | "default";
-
-export const EFFORTS: readonly Effort[] = ["default", ...LEVELS];
+export const EFFORTS = ["default", ...LEVELS] as const;
+export type Effort = (typeof EFFORTS)[number];
 
 export const isFormat = (s: string): s is Format => (FORMATS as readonly string[]).includes(s);
-export const isLevel = (s: string): s is Level => (LEVELS as readonly string[]).includes(s);
-export const isEffort = (s: string): s is Effort => s === "default" || isLevel(s);
+export const isEffort = (s: string): s is Effort => (EFFORTS as readonly string[]).includes(s);
 
 export type Detail = Record<string, unknown>;
+// The message fields the replay and placeholder rules read; the agent's own message type satisfies it structurally.
+type Replayable = { role: string; tool_calls?: object[]; reasoning?: string; reasoning_content?: string; reasoning_details?: object[] };
 
 export const isObj = (v: unknown): v is Detail => typeof v === "object" && v !== null && !Array.isArray(v);
 // A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
 const absent = (v: unknown) => v == null || v === "";
 
-// The fields one request adds for the current level. Undefined means "send nothing" (level unset or `default`), which
-// leaves the model to decide, and lets a future EXTRA_BODY own those keys instead.
+// The fields one request adds for the current level. Undefined means "send nothing" (level unset or `default`).
 export function bodyFor(format: Format, level: Effort | undefined): Record<string, unknown> | undefined {
   if (!level || level === "default") return undefined;
   if (format === "openai") return { reasoning_effort: level };
@@ -116,9 +116,7 @@ function canonicalKey(d: Detail): string | undefined {
 
 // Outbound-only sanitize for OpenRouter: the raw streamed array must not be echoed as-is. Returns NEW messages; the agent's
 // history is never touched. Rules come from the SDK's convert-to-openrouter-chat-messages.ts.
-export function sanitizeReasoningForReplay<M extends { role: string; reasoning?: string; reasoning_content?: string; reasoning_details?: object[] }>(
-  messages: M[],
-): M[] {
+export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]): M[] {
   const seen = new Set<string>();
   return messages.map((m) => {
     if (!("reasoning_details" in m)) return m; // string-only message (vLLM, a provider that never sends the array): leave it
@@ -135,8 +133,7 @@ export function sanitizeReasoningForReplay<M extends { role: string; reasoning?:
       seen.add(key);
       cleaned.push({ ...raw });
     }
-    renumberDetails(cleaned);
-    out.reasoning_details = cleaned;
+    out.reasoning_details = renumberDetails(cleaned);
     // An unsigned string would replay as an unsigned thinking block (Claude 400) once
     // its signed details were all filtered out. A router-sent [] filtered nothing.
     if (m.reasoning_details.length && !cleaned.length) delete out.reasoning;
@@ -146,19 +143,15 @@ export function sanitizeReasoningForReplay<M extends { role: string; reasoning?:
 
 // DeepSeek with thinking on rejects a tool-call turn that has no `reasoning_content`, and it rejects "" as well: a single
 // space is the placeholder that route accepts. History is not modified; this only shapes the request body.
-export function withDeepSeekPlaceholders<M extends { role: string; tool_calls?: object[]; reasoning_content?: string }>(messages: M[]): M[] {
-  return messages.map((m) => {
-    if (m.role !== "assistant" || !m.tool_calls?.length) return m;
-    if (!absent(m.reasoning_content)) return m;
-    return { ...m, reasoning_content: " " };
-  });
+export function withDeepSeekPlaceholders<M extends Replayable>(messages: M[]): M[] {
+  return messages.map((m) =>
+    m.role === "assistant" && m.tool_calls?.length && absent(m.reasoning_content) ? { ...m, reasoning_content: " " } : m,
+  );
 }
 
 // History shaping per format: OpenRouter needs its replay sanitize, and DeepSeek needs the placeholder at every level except
 // `none` (including `default`/unset) whenever tools are in play (plan §7.4). The agent's history is never modified.
-export function outboundMessages<M extends { role: string; tool_calls?: object[]; reasoning?: string; reasoning_content?: string; reasoning_details?: object[] }>(
-  messages: M[], format: Format, level: Effort | undefined, hasTools: boolean,
-): M[] {
+export function outboundMessages<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): M[] {
   let out = format === "openrouter" ? sanitizeReasoningForReplay(messages) : messages;
   if (format === "deepseek" && hasTools && level !== "none") out = withDeepSeekPlaceholders(out);
   return out;

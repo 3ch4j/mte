@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
-import { EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
 import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
@@ -48,7 +48,7 @@ export function loadConfig(env: Env) {
     return +v;
   };
   // REASONING_FORMAT picks the SHAPE of the body (env-only: a session cannot switch it by accident).
-  const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || "openai";
+  const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
   if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
   // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
   const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
@@ -491,7 +491,6 @@ async function main() {
           const level = m.args.toLowerCase();
           if (isEffort(level)) cfg.reasoningEffort = level;
           else if (level) {
-            // The rejected value came from the user's own line: it is cleaned like every other echoed input.
             print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
             break;
           }
