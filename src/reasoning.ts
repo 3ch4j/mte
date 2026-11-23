@@ -34,13 +34,17 @@ function fill(to: Detail, from: Detail, key: string) {
   if (absent(to[key]) && !absent(from[key])) to[key] = from[key];
 }
 
+// `out[k] = v` with a parsed `__proto__` key would hit the prototype setter and vanish; every write is an own property.
+const setOwn = (o: Detail, k: string, v: unknown) =>
+  Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
+
 // Same rule as fill(), applied at every depth: a value already set is never replaced, a missing one is taken from `later`.
 export function mergeExtraContent(first: Record<string, unknown>, later: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...first };
   for (const [k, v] of Object.entries(later)) {
-    const cur = out[k];
-    if (isObj(cur) && isObj(v)) out[k] = mergeExtraContent(cur, v);
-    else if (absent(cur) && !absent(v)) out[k] = v;
+    const cur = Object.hasOwn(out, k) ? out[k] : undefined;
+    if (isObj(cur) && isObj(v)) setOwn(out, k, mergeExtraContent(cur, v));
+    else if (absent(cur) && !absent(v)) setOwn(out, k, v);
   }
   return out;
 }

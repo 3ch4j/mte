@@ -140,6 +140,12 @@ describe("L2 format and framing: a signature-only fragment closes the open text 
     const out = merged([{ type: ENC, id: "e1", data: "A" }], [{ type: ENC, data: "B" }]);
     expect(out.map((d) => d.data)).toEqual(["A", "B"]);
   });
+
+  test("a signature-only summary with a different id does not close the open text block", () => {
+    const out = merged([{ type: SUM, summary: "a", id: "s1" }], [{ type: SUM, signature: "X", id: "s2" }]);
+    expect(out).toHaveLength(2);
+    expect(out[1]).toMatchObject({ type: SUM, signature: "X", id: "s2" });
+  });
 });
 
 // ---------------------------------------------------------------- L2

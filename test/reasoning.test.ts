@@ -8,6 +8,7 @@ import {
   LEVELS,
   bodyFor,
   isEffort,
+  mergeExtraContent,
   mergeReasoningDetails,
   renumberDetails,
   sanitizeReasoningForReplay,
@@ -709,5 +710,15 @@ describe("L4 real-world edges (reasoning)", () => {
     const next = await run(serve([delta({ content: "b" }), DONE]), { messages: [user[0]!, r.message], format: "openrouter", effort: "high" });
     const sent = next.body.messages.find((m: any) => m.role === "assistant");
     expect(sent.reasoning_details).toEqual([]);
+  });
+
+  test("a JSON __proto__ key in extra_content is echoed as an own key and never pollutes the prototype", () => {
+    const later = JSON.parse('{"__proto__":{"x":1},"k":1}');
+    const out = mergeExtraContent({ k: 2 }, later);
+    expect(Object.hasOwn(out, "__proto__")).toBe(true);
+    expect(out["__proto__"]).toEqual({ x: 1 });
+    expect(Object.keys(out).sort()).toEqual(["__proto__", "k"]);
+    expect(JSON.stringify(out)).toBe('{"k":2,"__proto__":{"x":1}}');
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
   });
 });

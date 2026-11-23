@@ -151,7 +151,7 @@ Algorithm (per the OpenRouter SDK):
 - `reasoning.text`:
   - If the last detail is `reasoning.text` and **has no** `signature` → append `text`, fill in `signature`/`format`/`id` if missing.
   - If the last detail already has `signature` → push a new detail (a new thinking block).
-  - A signature-only fragment (no `text`) follows the branch above: it closes the open text block **even when the fragment carries a different `id`**; the block keeps its first `id`; if there is no unsigned text detail, push it.
+  - A signature-only fragment (no `text`) follows the branch above: it closes the open text block **even when the fragment carries a different `id`**; the block keeps its first `id`; if there is no unsigned text detail, push it. Consequence (D2, accepted): a standalone signed-hidden block (`text: ""`, signature only) directly after an unsigned text block folds into it and loses its own `id` and `format`; real Claude streams close a block with its signature before the next block starts, so this is recorded in architecture "Known risks".
 - `reasoning.summary`: if the last detail is `reasoning.summary` → append `summary`, fill in `format`; otherwise → push.
 - `reasoning.encrypted`: push the blob as-is; only append `data` when the `id` is the same (fragment of the same blob); do not append across different `id`s.
 - Other types: push as-is.
