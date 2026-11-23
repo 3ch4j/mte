@@ -68,8 +68,9 @@
 <p class="meta">
   Instruction artifact: <code>docs/review-reasoning-refactor.md</code>.
   Code/test commits: <code>641242d</code> (refactor), <code>4fc4a94</code> (B1, C1, D1, docs),
-  <code>5b6a5b5</code> (extra guards), <code>b01ae1b</code> (full 400 hint pin). This report is the
-  only later change; the code and tests it measures are byte-identical to <code>b01ae1b</code>.
+  <code>5b6a5b5</code> (extra guards), <code>b01ae1b</code> (full 400 hint pin). Only docs changed
+  after it: this report and the artifact cleanup; the code and tests it measures are byte-identical
+  to <code>b01ae1b</code>.
 </p>
 
 <div class="cards">
@@ -326,6 +327,13 @@ C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
     transcript above are the substitute. The HTML itself is self-contained.
   </li>
   <li>
+    <strong>One B1 limit remains.</strong> Parallel tool calls that carry neither <code>index</code>
+    nor <code>id</code> still merge into the latest call: with both signals absent nothing tells a
+    second call from a continuation, so the glued arguments are invalid JSON and the model sees one
+    result for two calls. The id-based split only fires on a different non-empty id, and no test can
+    distinguish such a stream.
+  </li>
+  <li>
     <strong>C2 is unchanged.</strong> The DeepSeek placeholder rule is still plan §7.4's decision
     (inject at every level except <code>none</code>, including <code>default</code>/unset, when
     <code>tools</code> are present). Live-route verification was not possible here; if a target
@@ -334,9 +342,9 @@ C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
   </li>
   <li>
     <strong>No merge and no approval.</strong> The measured code/test head is
-    <code>b01ae1b</code>. This report is a docs-only commit after it, so any approval must name the
-    final branch head (the report commit) and come after this artifact exists. Per CLAUDE.md, any
-    new push voids an earlier approval.
+    <code>b01ae1b</code>. Every commit after it is docs-only, so any approval must name the final
+    branch head and come after this artifact exists. Per CLAUDE.md, any new push voids an earlier
+    approval.
   </li>
 </ul>
 

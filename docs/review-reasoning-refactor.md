@@ -18,7 +18,7 @@ Review level: high. No finding is `important`. Findings are grouped by type belo
 ## Group A: process (blocks merge)
 
 ### A1. The refactor is not covered by the pass evidence
-- Where: whole diff; evidence is `docs/results-reasoning-r3-followup.md` for `05de247`.
+- Where: whole diff; evidence is `docs/results-reasoning-refactor.html`.
 - Problem: CLAUDE.md says a new push voids the owner's approval and needs fresh evidence. The diff changes shipped source after the evidence was produced.
 - Fix (pick one):
   1. Revert the working tree (`git checkout -- src/`), or

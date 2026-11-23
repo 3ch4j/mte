@@ -1,6 +1,6 @@
 # Plan: reasoning levels + the `/thinking` command
 
-> Status: direction decided 2026-11-23 (1.A, 2.A, 3.A, 4.A); owner added decisions 2026-11-23 after review round 1 (A1, A2, C1 — see `docs/fix-reasoning-r1.md`); owner decided H3 after review round 2 (see `docs/fix-reasoning-r2.md`); **implemented** on branch `feat/reasoning-effort` (slices 1-6). Evidence: none yet — see §10.
+> Status: direction decided 2026-11-23 (1.A, 2.A, 3.A, 4.A); owner added decisions 2026-11-23 after review round 1 (A1, A2, C1); owner decided H3 after review round 2; **implemented** on branch `feat/reasoning-effort` (slices 1-6). Evidence: `docs/results-reasoning-refactor.html`; the CI log and owner steps are pending (no pull request yet) — see §10.
 > Branch: `feat/reasoning-effort`.
 > Notes: `origin/feat/provider-flex` (EXTRA_BODY/EXTRA_HEADERS) does **not** go into main, so this PR does **not** add `EXTRA_BODY`; when the level is unset, no field is sent.
 
