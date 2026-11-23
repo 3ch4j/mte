@@ -118,6 +118,24 @@ describe("L2 format and framing: a signature-only fragment closes the open text 
     expect(out[0]).toMatchObject({ type: TEXT, text: "a", signature: "S", id: "t1" });
   });
 
+  test("a text-less, signature-less fragment with a different id does not close the open block", () => {
+    const out = merged([{ type: TEXT, text: "a", id: "t1", format: "unknown" }], [{ type: TEXT, id: "t2" }]);
+    expect(out).toHaveLength(2);
+    expect(out[1]).toMatchObject({ type: TEXT, id: "t2" });
+  });
+
+  test("a text fragment with a signature and a different id starts a new block, not a signature-only close", () => {
+    const out = merged(
+      [{ type: TEXT, text: "a", id: "t1", format: "unknown" }],
+      [{ type: TEXT, text: "b", signature: "S", id: "t2", format: "unknown" }],
+    );
+    expect(out).toHaveLength(2);
+    expect(out.map((d) => [d.text, d.signature, d.id])).toEqual([
+      ["a", undefined, "t1"],
+      ["b", "S", "t2"],
+    ]);
+  });
+
   test("an encrypted fragment without an id after an id-carrying blob starts a new block", () => {
     const out = merged([{ type: ENC, id: "e1", data: "A" }], [{ type: ENC, data: "B" }]);
     expect(out.map((d) => d.data)).toEqual(["A", "B"]);
