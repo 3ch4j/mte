@@ -17,6 +17,7 @@ src/
     ├── index.ts    # registry (một mảng)
     ├── guard.ts    # kiểu Tool, resolveIn(), realTargetIn(), isInside(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): module lá, không import tool nào
     ├── read.ts
+    ├── edit.ts     # thay đúng một chỗ (khớp chính xác, duy nhất)
     ├── write.ts
     ├── shell.ts    # Bun Shell qua `bun exec`
     └── search.ts   # git grep
