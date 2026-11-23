@@ -1,95 +1,95 @@
 # agent-sdk
 
-Một coding agent harness tối giản chạy trong terminal, viết bằng TypeScript trên [Bun](https://bun.com).
-Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/completions`**: OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...
+A minimal terminal coding agent harness, written in TypeScript on [Bun](https://bun.com).
+Connects to any **OpenAI `/v1/chat/completions`**-compatible endpoint: OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...
 
-> Trạng thái: **đang xây dựng** theo [lộ trình](docs/roadmap.md). Lõi đã chạy được (provider, agent loop, 4 tool, REPL); system prompt, phiên làm việc và quản lý context chưa có.
+> Status: **under construction** according to the [roadmap](docs/roadmap.md). The core runs already (provider, agent loop, 4 tools, REPL); the system prompt, sessions and context management are not there yet.
 
-## Mục tiêu
+## Goals
 
-- **Gọn**: không framework, không dependency ngoài Bun và git.
-- **Không khóa vào một nhà cung cấp**: đổi router chỉ bằng cách sửa file `.env` của harness.
-- **Dễ dùng cho học sinh**: không cần cài Git Bash hay ripgrep; shell chạy giống nhau trên Windows, macOS, Linux.
-- **An toàn mặc định**: hỏi trước khi ghi file hoặc chạy lệnh; các tool đọc/ghi/tìm file không động vào file ngoài thư mục làm việc (lệnh `shell` thì chỉ được chặn bằng bước hỏi trước, nên hãy đọc kỹ lệnh trước khi cho phép).
+- **Small**: no framework, no dependencies beyond Bun and git.
+- **No vendor lock-in**: changing routers only means editing the harness's `.env` file.
+- **Easy for students**: no need to install Git Bash or ripgrep; the shell runs the same on Windows, macOS, Linux.
+- **Safe by default**: asks before writing a file or running a command; the file read/write/search tools never touch files outside the working directory (the `shell` command is only gated by the approval step, so read the command carefully before allowing it).
 
-## Yêu cầu
+## Requirements
 
 - [Bun](https://bun.com) ≥ 1.4
-- [git](https://git-scm.com/downloads) (bắt buộc: dùng cho tìm kiếm và hoàn tác)
-- Một endpoint tương thích OpenAI chat completions, có hỗ trợ tool calling
+- [git](https://git-scm.com/downloads) (required: used for searching and undo)
+- An endpoint compatible with OpenAI chat completions, with tool calling support
 
-## Cấu hình
+## Configuration
 
-Cấu hình nằm ở file `.env` **của harness** (cạnh thư mục `src/`, hoặc đường dẫn sau cờ `--config <file>`), không phải `.env` của dự án bạn đang làm việc. Lần chạy đầu, nếu chưa có file, harness hỏi 3 câu rồi tự tạo. Hoặc tạo tay từ [`.env.example`](.env.example):
+Configuration lives in the **harness's** `.env` file (next to the `src/` directory, or the path after the `--config <file>` flag), not the `.env` of the project you are working in. On the first run, if the file does not exist, the harness asks 3 questions and creates it itself. Or create it by hand from [`.env.example`](.env.example):
 
 ```env
 OPENAI_BASE_URL=http://localhost:20128/v1
 OPENAI_API_KEY=sk-...
 MODEL=your-model-name
 CONTEXT_WINDOW=128000
-# Không bắt buộc. REASONING_FORMAT quyết định shape body: openai | deepseek | openrouter (mặc định openai).
-# REASONING_EFFORT là level khởi đầu: default | none | minimal | low | medium | high | xhigh | max
-# (rỗng hay `default` = không gửi field; với `REASONING_FORMAT=deepseek` + tools, lượt tool-call vẫn mang placeholder `reasoning_content: " "` ở mọi level trừ `none`). Đổi trong phiên bằng `/thinking`; format chỉ đổi được trong file này.
+# Optional. REASONING_FORMAT decides the body shape: openai | deepseek | openrouter (default openai).
+# REASONING_EFFORT is the starting level: default | none | minimal | low | medium | high | xhigh | max
+# (empty or `default` = no field sent; with `REASONING_FORMAT=deepseek` + tools, the tool-call turn still carries the `reasoning_content: " "` placeholder at every level except `none`). Change it during the session with `/thinking`; the format can only be changed in this file.
 # REASONING_FORMAT=openai
 # REASONING_EFFORT=medium
 ```
 
-`CONTEXT_WINDOW` hiện chỉ được kiểm tra hợp lệ, chưa dùng cho đến bước quản lý context.
+`CONTEXT_WINDOW` is currently only validated, not used until the context management step.
 
-`REASONING_EFFORT` và `REASONING_FORMAT` là tuỳ chọn, dùng cho model có thinking/reasoning:
+`REASONING_EFFORT` and `REASONING_FORMAT` are optional, for models with thinking/reasoning:
 
-- `REASONING_FORMAT` chọn **shape của body** và **chỉ đặt được trong file cấu hình** (không đổi giữa phiên): `openai` gửi `reasoning_effort` (OpenAI, vLLM, LiteLLM, Gemini OpenAI-compat và phần lớn gateway), `deepseek` gửi thêm toggle `thinking.type`, `openrouter` gửi object `reasoning` (đường tới Claude/Gemini qua OpenRouter). Mặc định `openai`.
-- Với format `deepseek`, khi request có `tools` thì harness chèn `reasoning_content: " "` cho assistant message **có `tool_calls`** mà thiếu `reasoning_content`, ở mọi level trừ `none` (kể cả `default`/chưa set); history không bị sửa, chỉ body của request được đổi.
-- `REASONING_EFFORT` là level **khởi đầu** cho phiên; đổi giữa phiên bằng `/thinking`. Để trống hay `default` nghĩa là không gửi field nào để model tự quyết; với `REASONING_FORMAT=deepseek` và request có `tools`, lượt tool-call vẫn mang placeholder `reasoning_content: " "` ở mọi level trừ `none` (kể cả `default`/chưa set).
-- Level gửi nguyên cho mọi model, không có allowlist model: gateway không nhận (ví dụ OpenAI không nhận `max`) thì trả 400 và harness hiện lỗi đó. Nếu thế, `/thinking default` để bỏ field, hoặc sửa `REASONING_EFFORT` trong file.
-- Đổi model giữa phiên (`/model`) **không** xoá level và **không** sửa lịch sử; model mới không nhận field có thể trả 400. Reasoning cũ trong history vẫn được gửi lại (DeepSeek và OpenRouter bắt buộc thế khi request còn `tools`), nên đổi sang model không hiểu field đó có thể hỏng lượt tiếp theo — `/thinking default` hoặc khởi động lại phiên là cách sạch nhất.
-- Reasoning không bao giờ hiện ra màn hình; nó chỉ đi vòng trong history.
+- `REASONING_FORMAT` picks the **shape of the body** and **can only be set in the config file** (cannot be changed mid-session): `openai` sends `reasoning_effort` (OpenAI, vLLM, LiteLLM, Gemini OpenAI-compat and most gateways), `deepseek` additionally sends the `thinking.type` toggle, `openrouter` sends the `reasoning` object (the path to Claude/Gemini through OpenRouter). Defaults to `openai`.
+- With the `deepseek` format, when the request has `tools` the harness inserts `reasoning_content: " "` for an assistant message **that has `tool_calls`** and lacks `reasoning_content`, at every level except `none` (including `default`/unset); history is not modified, only the body of the request is changed.
+- `REASONING_EFFORT` is the **starting** level for the session; change it mid-session with `/thinking`. Leaving it empty or `default` means no field is sent so the model decides; with `REASONING_FORMAT=deepseek` and a request that has `tools`, the tool-call turn still carries the `reasoning_content: " "` placeholder at every level except `none` (including `default`/unset).
+- The level is sent as-is to every model, there is no model allowlist: a gateway that does not accept it (for example OpenAI does not accept `max`) returns 400 and the harness shows that error. If so, `/thinking default` to drop the field, or edit `REASONING_EFFORT` in the file.
+- Changing the model mid-session (`/model`) does **not** clear the level and does **not** modify history; the new model may return 400 if it does not accept the field. Old reasoning in history is still sent back (DeepSeek and OpenRouter require that when the request still has `tools`), so switching to a model that does not understand that field may break the next turn — `/thinking default` or restarting the session is the cleanest way.
+- Reasoning never appears on screen; it only travels around inside history.
 
-Tuỳ chọn (đơn vị ms, số nguyên >= 0, `0` = không đặt timer): `IDLE_TIMEOUT_MS` (im lặng tối đa giữa chừng khi stream, mặc định 120000) và `CONNECT_TIMEOUT_MS` (chờ header tối đa, mặc định bằng `IDLE_TIMEOUT_MS`; tăng lên khi model local mở đầu chậm).
+Options (unit ms, integer >= 0, `0` = do not set a timer): `IDLE_TIMEOUT_MS` (maximum silence mid-stream, default 120000) and `CONNECT_TIMEOUT_MS` (maximum wait for headers, default equal to `IDLE_TIMEOUT_MS`; raise it when a local model starts slowly).
 
-## Chạy
+## Running
 
 ```sh
 bun install
-bun link        # một lần: tạo lệnh `harness` trên máy
-cd đường/dẫn/dự/án
-harness         # hoặc: harness --config /đường/dẫn/file.env
+bun link        # once: creates the `harness` command on the machine
+cd path/to/project
+harness         # or: harness --config /path/to/file.env
 ```
 
-`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/agent-sdk/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (các tool đọc/ghi/tìm file chỉ làm việc trong đó; `shell` thì không bị giới hạn ngoài bước hỏi trước); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè <đường dẫn>? [y/N]` trước, và chỉ thay đúng 3 biến `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (các dòng khác trong file, gồm biến tuỳ chọn và giá trị nhiều dòng, được giữ nguyên). Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Bảng đầy đủ các tổ hợp `--config` / `--setup` nằm ở [docs/architecture.md](docs/architecture.md) §8. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong cùng tài liệu).
+`~/.bun/bin` must be in `PATH`. If you do not want `bun link`, then from the project directory run `bun --no-env-file /path/to/agent-sdk/src/index.ts`. Run the harness right inside the project directory you need to work in: that is the agent's `cwd` (the file read/write/search tools only work there; `shell` is not limited beyond the approval step); `bun run start` in the harness directory makes the `cwd` the harness repo itself. If the `--config` flag points to a file that does not exist, the harness reports an error and exits (does not ask 3 questions, does not create a file): use `harness --config /path/to/file.env --setup` to create it, or `harness --setup` to (re)write the default configuration; if the file already exists the harness asks `overwrite <path>? [y/N]` first, and replaces exactly the 3 variables `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (other lines in the file, including optional variables and multi-line values, are kept as-is). Only when there is no flag and the default file does not exist does the first-run question step run by itself. The full table of `--config` / `--setup` combinations is in [docs/architecture.md](docs/architecture.md) §8. Do not run the harness in an untrusted repo (see "Known risks" in the same document).
 
-## Tính năng dự kiến
+## Planned features
 
-| Phần | Mô tả |
+| Part | Description |
 |---|---|
-| Agent loop | Gọi model → chạy tool → lặp, tối đa 50 lượt |
-| Streaming | In text ngay khi model trả về (SSE) |
+| Agent loop | Call the model → run tools → repeat, up to 50 turns |
+| Streaming | Print text as soon as the model returns it (SSE) |
 | Tool calling | 4 tools: `read`, `write`, `shell`, `search` |
-| Steering | Gõ khi agent đang chạy để chen ngang, đổi hướng |
-| Follow-up | Xếp hàng việc tiếp theo, chạy khi việc hiện tại xong |
-| Memory | `AGENTS.md` (dài hạn) + lịch sử phiên JSONL (`/resume`) |
-| Context | Cắt output → rút gọn tool result cũ → nén bằng LLM |
+| Steering | Type while the agent is running to cut in and change direction |
+| Follow-up | Queue the next piece of work, run it when the current one is done |
+| Memory | `AGENTS.md` (long-term) + JSONL session history (`/resume`) |
+| Context | Truncate output → prune old tool results → compact with an LLM |
 
-Chi tiết: [docs/architecture.md](docs/architecture.md).
+Details: [docs/architecture.md](docs/architecture.md).
 
-## Lệnh trong REPL
+## REPL commands
 
-Đã có:
+Available:
 
-| Lệnh | Tác dụng |
+| Command | Effect |
 |---|---|
-| `/model <tên>` | Đổi model cho phần còn lại của phiên (giữ lịch sử, không ghi file); `/model` một mình in model hiện tại |
-| `/thinking [level]` | Đặt mức reasoning cho các request sau (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`); `/thinking` một mình in format + level hiện tại. Không ghi file |
-| `/exit` | Thoát |
-| `Ctrl+C` | Đang chạy một lượt: dừng lượt. Đang rảnh: thoát |
-| gõ khi agent đang chạy | Chen ngang (steering); tiền tố `>>` để xếp hàng làm tiếp (follow-up) |
+| `/model <name>` | Change the model for the rest of the session (keeps history, writes no file); `/model` alone prints the current model |
+| `/thinking [level]` | Set the reasoning level for subsequent requests (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`); `/thinking` alone prints the current format + level. Does not write a file |
+| `/exit` | Quit |
+| `Ctrl+C` | During a turn: stop the turn. Idle: quit |
+| typing while the agent is running | Cut in (steering); prefix `>>` to queue it for later (follow-up) |
 
-Một lệnh là cả dòng và không gì khác: đúng `/exit`, đúng `/model`, đúng `/thinking`, hoặc một trong chúng kèm đúng MỘT token không có khoảng trắng (như `/model deepseek-chat`, `/model org/model:tag`, `/thinking high`). Mọi dòng khác bắt đầu bằng `/` (ví dụ `/tmp đầy rồi, dọn giúp`, `/model đang trả về 404, tại sao?`, `/thinking about it`, `/exit ngay nhé`) được gửi cho model như một prompt bình thường (hoặc steering lúc đang chạy).
+A command is the whole line and nothing else: exactly `/exit`, exactly `/model`, exactly `/thinking`, or one of them plus exactly ONE token with no whitespace (such as `/model deepseek-chat`, `/model org/model:tag`, `/thinking high`). Every other line starting with `/` (for example `/tmp is full, help me clean it up`, `/model is returning 404, why?`, `/thinking about it`, `/exit right now`) is sent to the model as an ordinary prompt (or as steering while running).
 
-Dự kiến: `/clear` (xóa lịch sử), `/compact` (nén context), `/resume` (mở lại phiên cũ), `/undo` (trả file về bản commit gần nhất).
+Planned: `/clear` (clear history), `/compact` (compact context), `/resume` (reopen an old session), `/undo` (revert files to the nearest commit).
 
-## Giấy phép
+## License
 
 Copyright 2026 Bach Vi.
 
-Phát hành theo [Apache License 2.0](LICENSE). Xem thêm [NOTICE](NOTICE).
+Released under the [Apache License 2.0](LICENSE). See also [NOTICE](NOTICE).

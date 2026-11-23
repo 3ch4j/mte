@@ -1,85 +1,85 @@
-# Kế hoạch: mức reasoning + lệnh `/thinking`
+# Plan: reasoning levels + the `/thinking` command
 
-> Trạng thái: đã chốt hướng 2026-11-23 (1.A, 2.A, 3.A, 4.A); owner chốt bổ sung 2026-11-23 sau review vòng 1 (A1, A2, C1 — xem `docs/fix-reasoning-r1.md`); owner chốt H3 sau review vòng 2 (xem `docs/fix-reasoning-r2.md`); **đã implement** trên branch `feat/reasoning-effort` (slices 1-6). Bằng chứng: chưa có — xem §10.
+> Status: direction decided 2026-11-23 (1.A, 2.A, 3.A, 4.A); owner added decisions 2026-11-23 after review round 1 (A1, A2, C1 — see `docs/fix-reasoning-r1.md`); owner decided H3 after review round 2 (see `docs/fix-reasoning-r2.md`); **implemented** on branch `feat/reasoning-effort` (slices 1-6). Evidence: none yet — see §10.
 > Branch: `feat/reasoning-effort`.
-> Ghi chú: `origin/feat/provider-flex` (EXTRA_BODY/EXTRA_HEADERS) **không** vào main, nên PR này **không** thêm `EXTRA_BODY`; khi level unset thì không gửi field nào.
+> Notes: `origin/feat/provider-flex` (EXTRA_BODY/EXTRA_HEADERS) does **not** go into main, so this PR does **not** add `EXTRA_BODY`; when the level is unset, no field is sent.
 
-## 1. Mục tiêu
+## 1. Goal
 
-- Thêm mức reasoning/thinking cho model qua endpoint OpenAI-compatible hiện có.
-- Điều khiển bằng lệnh `/thinking` trong REPL (session-only, giống `/model`), và bằng `REASONING_EFFORT` trong `.env` làm giá trị khởi đầu.
-- Không phá loop tool: reasoning mà router trả về phải được giữ đúng sequence và gửi lại theo luật của provider (sanitize outbound khi cần).
-- Không hiển thị reasoning ra UI. "Hiển thị reasoning" vẫn nằm ở mục "Để sau" của roadmap.
+- Add reasoning/thinking levels for the model through the existing OpenAI-compatible endpoint.
+- Controlled by the `/thinking` command in the REPL (session-only, like `/model`), and by `REASONING_EFFORT` in `.env` as the initial value.
+- Do not break the tool loop: reasoning returned by the router must be kept in the correct sequence and sent back per the provider's rules (sanitize outbound when needed).
+- Do not show reasoning in the UI. "Show reasoning" stays in the roadmap's "Later" section.
 
-## 2. Không nằm trong phạm vi
+## 2. Out of scope
 
-- API riêng của Anthropic/Gemini (Responses API, Messages API): architecture đã defer. Anthropic/Gemini đi qua OpenRouter hoặc router khác.
-- Hiển thị `reasoning_content`/`reasoning_details` cho người dùng.
-- Token budget chính xác (`budget_tokens`) cho Anthropic. V1 chỉ có level; gateway tự map. Gateway cần JSON khác thì dùng `EXTRA_BODY`.
+- Anthropic/Gemini's own APIs (Responses API, Messages API): architecture already deferred them. Anthropic/Gemini go through OpenRouter or another router.
+- Showing `reasoning_content`/`reasoning_details` to the user.
+- Exact token budget (`budget_tokens`) for Anthropic. V1 only has the level; the gateway maps it. A gateway that needs different JSON uses `EXTRA_BODY`.
 - `max_tokens`/`max_completion_tokens` config.
 - `/clear`, `/resume`, `/undo`, context pruning.
-- Tự xoá level khi `/model` đổi model. **Không làm.** Người dùng giữ level; gateway không nhận thì trả 400 và lỗi hiện ra bình thường.
-- Retry/backoff khi 400.
+- Clearing the level automatically when `/model` changes the model. **Not doing it.** The user keeps the level; a gateway that does not accept it returns 400 and the error shows up normally.
+- Retry/backoff on 400.
 
-## 3. Vì sao không chỉ là "thêm một field JSON"
+## 3. Why it is not just "adding a JSON field"
 
-Request thì đúng là chỉ thêm vài field. Nhưng harness luôn gửi `tools` trong mọi request, nên:
+The request really does only add a few fields. But the harness always sends `tools` in every request, so:
 
-- **DeepSeek thinking + tools**: phải gửi lại `reasoning_content` của *mọi* assistant turn trước đó, kể cả turn không gọi tool. Thiếu → `400`. ([docs](https://api-docs.deepseek.com/guides/thinking_mode/))
-- **OpenRouter + Claude/Gemini**: phải gửi lại `reasoning_details` đúng sequence gốc và giữ `signature`; trước khi gửi, sanitize theo SDK OpenRouter (bỏ text thiếu signature, dedupe, giữ `[]` — §7.5). Streaming phải merge fragment đúng; sai → `Invalid signature in thinking block`/`Corrupted thought signature`. ([docs](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens), [issue](https://github.com/OpenRouterTeam/ai-sdk-provider/issues/423))
-- Các SDK đã từng sai đúng chỗ merge này: ([1](https://github.com/OpenRouterTeam/ai-sdk-provider/issues/519), [2](https://github.com/agno-agi/agno/issues/8794)).
+- **DeepSeek thinking + tools**: must send back the `reasoning_content` of *every* previous assistant turn, including turns that did not call a tool. Missing → `400`. ([docs](https://api-docs.deepseek.com/guides/thinking_mode/))
+- **OpenRouter + Claude/Gemini**: must send back `reasoning_details` in the exact original sequence and keep the `signature`; before sending, sanitize per the OpenRouter SDK (drop text without a signature, dedupe, keep `[]` — §7.5). Streaming must merge fragments correctly; wrong → `Invalid signature in thinking block`/`Corrupted thought signature`. ([docs](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens), [issue](https://github.com/OpenRouterTeam/ai-sdk-provider/issues/423))
+- SDKs have gotten exactly this merge wrong before: ([1](https://github.com/OpenRouterTeam/ai-sdk-provider/issues/519), [2](https://github.com/agno-agi/agno/issues/8794)).
 
-Vì vậy PR này gồm **hai lớp**:
+So this PR has **two layers**:
 
 1. Request knob: `/thinking` + `REASONING_EFFORT`/`REASONING_FORMAT`.
-2. Transport: nhận reasoning từ SSE, gắn vào assistant message, gửi lại trong history.
+2. Transport: receive reasoning from SSE, attach it to the assistant message, send it back in history.
 
-Lớp 2 độc lập với `/thinking`: kể cả `/thinking default`, reasoning cũ trong history vẫn phải được echo — đó là luật của provider khi có `tools`.
+Layer 2 is independent of `/thinking`: even with `/thinking default`, old reasoning in history must still be echoed — that is the provider's rule when `tools` are present.
 
-## 4. Hợp đồng cấu hình
+## 4. Config contract
 
-| Biến | Giá trị | Mặc định | Ghi chú |
+| Variable | Values | Default | Notes |
 |---|---|---|---|
-| `REASONING_FORMAT` | `openai`, `deepseek`, `openrouter` | `openai` | Shape của body. Env-only, không đổi bằng lệnh. |
-| `REASONING_EFFORT` | `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | unset | Giá trị khởi đầu cho session; `/thinking` override. `default` = không gửi field. |
+| `REASONING_FORMAT` | `openai`, `deepseek`, `openrouter` | `openai` | Shape of the body. Env-only, cannot be changed by command. |
+| `REASONING_EFFORT` | `default`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | unset | Initial value for the session; `/thinking` overrides. `default` = no field sent. |
 
-Quy tắc parse:
+Parse rules:
 
-- Trim + lowercase. Không có khoảng trắng bên trong.
-- `REASONING_EFFORT` rỗng hoặc `default` → coi như unset.
-- `REASONING_FORMAT` lạ → lỗi khởi động, nêu tên biến và giá trị.
-- `REASONING_EFFORT` lạ → lỗi khởi động, nêu tên biến và giá trị.
-- `REASONING_FORMAT` set mà `REASONING_EFFORT` chưa set: **hợp lệ**. Chưa gửi field nào cho đến khi `/thinking <level>`.
-- Level hợp lệ nhưng gateway không hỗ trợ: harness gửi nguyên; gateway có thể trả 400 hoặc tự map sang mức gần nhất (OpenRouter/vLLM), harness không tự đoán và không phát hiện remap. Không dùng một ví dụ model cụ thể làm hợp đồng.
+- Trim + lowercase. No whitespace inside.
+- Empty `REASONING_EFFORT` or `default` → treated as unset.
+- Unknown `REASONING_FORMAT` → startup error, naming the variable and the value.
+- Unknown `REASONING_EFFORT` → startup error, naming the variable and the value.
+- `REASONING_FORMAT` set but `REASONING_EFFORT` not set: **valid**. No field is sent until `/thinking <level>`.
+- Valid level but the gateway does not support it: the harness sends it as-is; the gateway may return 400 or map it to the nearest level itself (OpenRouter/vLLM); the harness does not guess and does not detect a remap. Do not use a specific model example as the contract.
 
-## 5. Lệnh `/thinking`
+## 5. `/thinking` command
 
-Là command của REPL, cùng luật strict với `/model`: **cả dòng** mới là lệnh.
+It is a REPL command, with the same strict rule as `/model`: **the whole line** is the command.
 
-| Lệnh | Hành vi |
+| Command | Behavior |
 |---|---|
-| `/thinking` | In `thinking: <format> · <level>`, hoặc `thinking: <format> · default (no field sent)` |
-| `/thinking high` | Đặt level cho các request sau; không ghi `.env` |
-| `/thinking default` | Bỏ field; model tự quyết |
-| `/thinking none` | Tắt tường minh, map theo format (xem §6) |
-| `/thinking hgih` | In lỗi, giữ level cũ |
-| `/thinking about it` | Là prompt gửi model, không phải lệnh |
-| `/thinking high now` | Là prompt (chỉ nhận đúng một token) |
-| `/thinking` khi đang chạy | Được; request kế tiếp trong cùng lượt dùng level mới, giống `/model` |
+| `/thinking` | Prints `thinking: <format> · <level>`, or `thinking: <format> · default (no field sent)` |
+| `/thinking high` | Sets the level for subsequent requests; does not write `.env` |
+| `/thinking default` | Drops the field; the model decides |
+| `/thinking none` | Explicitly disables, mapped by format (see §6) |
+| `/thinking hgih` | Prints an error, keeps the old level |
+| `/thinking about it` | Is a prompt sent to the model, not a command |
+| `/thinking high now` | Is a prompt (accepts exactly one token) |
+| `/thinking` while running | Allowed; the next request in the same turn uses the new level, like `/model` |
 
-`/thinking` áp cho **mọi model**, không auto-detect theo tên model. `REASONING_FORMAT` quyết định shape body: provider nhận `reasoning_effort` (OpenAI/vLLM/LiteLLM/Gemini OpenAI-compat) dùng `openai`, DeepSeek dùng `deepseek`, OpenRouter dùng `openrouter`.
+`/thinking` applies to **every model**, no auto-detect by model name. `REASONING_FORMAT` decides the body shape: providers that accept `reasoning_effort` (OpenAI/vLLM/LiteLLM/Gemini OpenAI-compat) use `openai`, DeepSeek uses `deepseek`, OpenRouter uses `openrouter`.
 
-Chi tiết:
+Details:
 
-- `routeInput` thêm regex `^\/thinking(?:\s+(\S+))?$`; `Input.name` thêm `"thinking"`.
-- Paste nhiều dòng không bao giờ là lệnh (luật `routeBlock` giữ nguyên).
-- Level đã validate in ra qua `clean()`; level chưa validate chỉ được xuất hiện trong thông báo lỗi, và cũng qua `clean()` (chặn ESC/Cf).
-- Lệnh không đổi history, không xoá reasoning cũ, không đổi `REASONING_FORMAT`, không ghi file.
-- `/model` giữ nguyên `cfg.reasoningEffort`.
-- `REASONING_FORMAT` là env-only: `/thinking` dùng cho mọi model, nhưng đổi sang provider cần shape khác (DeepSeek ↔ OpenRouter ↔ openai) phải khởi động lại với format đó. Không auto-detect theo tên model; nếu provider nhận `reasoning_effort`, format `openai` là đường chung.
-- Level là thuộc tính của model; đổi model sang model không nhận field có thể 400. README ghi rõ: dùng `/thinking default` hoặc khởi động lại nếu gặp.
+- `routeInput` adds the regex `^\/thinking(?:\s+(\S+))?$`; `Input.name` adds `"thinking"`.
+- Multi-line paste is never a command (the `routeBlock` rule stays as-is).
+- A validated level is printed through `clean()`; an unvalidated level may only appear in the error message, and also through `clean()` (blocks ESC/Cf).
+- The command does not change history, does not delete old reasoning, does not change `REASONING_FORMAT`, does not write files.
+- `/model` keeps `cfg.reasoningEffort` unchanged.
+- `REASONING_FORMAT` is env-only: `/thinking` works for every model, but switching to a provider that needs a different shape (DeepSeek ↔ OpenRouter ↔ openai) requires restarting with that format. No auto-detect by model name; if the provider accepts `reasoning_effort`, format `openai` is the common path.
+- Level is a property of the model; switching to a model that does not accept the field may return 400. The README states clearly: use `/thinking default` or restart if you hit that.
 
-Chuỗi UI đề xuất (tiếng Anh, theo convention hiện tại):
+Proposed UI strings (English, per the current convention):
 
 ```
 thinking: openai · high
@@ -87,11 +87,11 @@ thinking: openai · default (no field sent)
 thinking: unknown level "hgih" (use default|none|minimal|low|medium|high|xhigh|max)
 ```
 
-## 6. Mapping body
+## 6. Body mapping
 
-Level đã set:
+Level set:
 
-| Format | Body thêm vào |
+| Format | Body added |
 |---|---|
 | `openai` | `{ "reasoning_effort": "<level>" }` |
 | `deepseek` | `{ "reasoning_effort": "<level>", "thinking": { "type": "enabled" } }` |
@@ -99,224 +99,224 @@ Level đã set:
 
 Level `none`:
 
-| Format | Body thêm vào |
+| Format | Body added |
 |---|---|
 | `openai` | `{ "reasoning_effort": "none" }` |
 | `deepseek` | `{ "thinking": { "type": "disabled" } }` |
 | `openrouter` | `{ "reasoning": { "effort": "none" } }` |
 
-Level `default`/unset: không thêm field nào.
+Level `default`/unset: no field added.
 
-- `openai` cũng phủ vLLM, LiteLLM và phần lớn gateway (vLLM nhận `reasoning_effort` top-level). Gemini OpenAI-compat nhận `reasoning_effort`, nhưng Gemini 3+ trả thought signature trong `tool_calls[].extra_content` và bắt buộc echo lại; `ToolCall` giữ field này (đã chốt 4.A), nên tool loop trực tiếp với Gemini 3+ dùng được.
-- `deepseek` dùng toggle `thinking.type`: DeepSeek cũng nhận `reasoning_effort: "none"`, nhưng khi có `thinking` thì `type` thắng; `none` gửi `thinking.disabled`, các level khác gửi `thinking.enabled` + `reasoning_effort`.
-- `openrouter` dùng object `reasoning`; đây là đường tới Claude/Gemini sau OpenRouter.
-- Không có allowlist model: level gửi cho mọi model; provider không nhận thì 400 hoặc remap (không tự đoán).
-- Ollama native `think` và các knob lạ khác: dùng `EXTRA_BODY`; không thêm format nếu chưa cần.
-- **Thứ tự merge body**: defaults → `EXTRA_BODY` (nếu có) → reasoning fragment. Khi level được set, reasoning thắng các key của nó; khi level unset, `EXTRA_BODY` được tự do set. `OWNED_BODY` (`model`, `messages`, `tools`, `stream`) vẫn bất khả xâm phạm.
-- **Đọc cfg mỗi request**, không cache fragment lúc `createProvider`. `createProvider(cfg)` đã đọc `cfg.model` mỗi request; `/thinking` phải hoạt động cùng cơ chế. Đây là invariant có test riêng.
+- `openai` also covers vLLM, LiteLLM and most gateways (vLLM accepts `reasoning_effort` at top level). Gemini OpenAI-compat accepts `reasoning_effort`, but Gemini 3+ returns a thought signature in `tool_calls[].extra_content` and requires it to be echoed back; `ToolCall` keeps this field (decided 4.A), so a tool loop directly with Gemini 3+ works.
+- `deepseek` uses the `thinking.type` toggle: DeepSeek also accepts `reasoning_effort: "none"`, but when `thinking` is present, `type` wins; `none` sends `thinking.disabled`, other levels send `thinking.enabled` + `reasoning_effort`.
+- `openrouter` uses the `reasoning` object; this is the path to Claude/Gemini behind OpenRouter.
+- No model allowlist: the level is sent for every model; a provider that does not accept it returns 400 or remaps (no guessing).
+- Ollama native `think` and other odd knobs: use `EXTRA_BODY`; do not add a format until needed.
+- **Body merge order**: defaults → `EXTRA_BODY` (if present) → reasoning fragment. When the level is set, reasoning wins over its keys; when the level is unset, `EXTRA_BODY` is free to set them. `OWNED_BODY` (`model`, `messages`, `tools`, `stream`) remains inviolable.
+- **Read cfg on every request**, do not cache the fragment in `createProvider`. `createProvider(cfg)` already reads `cfg.model` on every request; `/thinking` must work through the same mechanism. This is an invariant with its own test.
 
-## 7. Transport reasoning
+## 7. Reasoning transport
 
-### 7.1 Kiểu dữ liệu
+### 7.1 Data types
 
-Thêm optional vào `AssistantMessage`:
+Add optional fields to `AssistantMessage`:
 
 ```ts
 reasoning_content?: string;       // DeepSeek
 reasoning?: string;               // OpenRouter, vLLM
-reasoning_details?: object[];     // OpenRouter, opaque; không định nghĩa type vendor
+reasoning_details?: object[];     // OpenRouter, opaque; no vendor type defined
 ```
 
-`ToolCall` thêm optional `extra_content?: object` (Gemini 3+ thought signature; giữ nguyên vendor field, không parse). Không đổi `Message`/`Provider` signature. Agent đã push nguyên object `reply` vào history (`agent.ts`), nên các field này tự động được gửi lại ở request sau.
+`ToolCall` adds optional `extra_content?: object` (Gemini 3+ thought signature; keeps the vendor field as-is, no parsing). No change to the `Message`/`Provider` signature. The agent already pushes the whole `reply` object into history (`agent.ts`), so these fields are automatically sent back on the next request.
 
-### 7.2 Gom từ SSE
+### 7.2 Collecting from SSE
 
-- `delta.reasoning_content` (string) → nối vào `reasoning_content`.
-- `delta.reasoning` (string) → nối vào `reasoning`.
-- `delta.reasoning_details` (array) → merge theo §7.3.
-- `delta.tool_calls[].extra_content` (object) → giữ nguyên trên `ToolCall` tương ứng; không parse/đổi; không xoá giá trị đã có.
-- Giá trị không phải string/array/object: bỏ qua, không crash.
-- Reasoning **không bao giờ** phát thành `AgentEvent.text`; `content` chỉ đến từ `delta.content`.
-- `done.message` chỉ chứa field khi có nội dung (string khác rỗng); riêng `reasoning_details` phải giữ `[]` nếu stream đã gửi field (DeepSeek V4 thinking trả `[]` và cần echo lại), chỉ bỏ khi stream không gửi. `delta.reasoning_details` không phải array → bỏ qua hoàn toàn, không lưu/echo (OpenRouter providers có thể trả 500 nếu assistant message mang string `reasoning_details`).
-- Nếu router gửi cả `reasoning` và `reasoning_content`, giữ cả hai đúng như nhận; không tự chọn một.
-- DeepSeek: `reasoning_content` rỗng/không có vẫn không lưu; khi gửi request với `tools` và thinking đang bật, provider chèn placeholder `" "` theo §7.4.
+- `delta.reasoning_content` (string) → appended to `reasoning_content`.
+- `delta.reasoning` (string) → appended to `reasoning`.
+- `delta.reasoning_details` (array) → merged per §7.3.
+- `delta.tool_calls[].extra_content` (object) → kept as-is on the corresponding `ToolCall`; no parsing/changing; does not clear an existing value.
+- A value that is not a string/array/object: ignored, no crash.
+- Reasoning is **never** emitted as `AgentEvent.text`; `content` comes only from `delta.content`.
+- `done.message` contains a field only when it has content (non-empty string); `reasoning_details` is the exception and must keep `[]` if the stream sent the field (DeepSeek V4 thinking returns `[]` and needs it echoed), and is dropped only when the stream did not send it. `delta.reasoning_details` that is not an array → ignored entirely, not stored/echoed (OpenRouter providers may return 500 if an assistant message carries a string `reasoning_details`).
+- If the router sends both `reasoning` and `reasoning_content`, keep both exactly as received; do not choose one.
+- DeepSeek: an empty/missing `reasoning_content` is still not stored; when sending a request with `tools` and thinking on, the provider inserts the `" "` placeholder per §7.4.
 
-### 7.3 Merge `reasoning_details`
+### 7.3 Merging `reasoning_details`
 
-OpenRouter stream mỗi chunk một phần của array; phải dựng lại đúng sequence mà non-streaming sẽ trả. Không dùng `index` làm key: trong stream `index` thường luôn `0`, và fragment chỉ có `signature` có thể không có `index`/`id`.
+OpenRouter streams one part of the array per chunk; the exact sequence that non-streaming would return must be reconstructed. Do not use `index` as a key: in the stream `index` is usually always `0`, and a signature-only fragment may have no `index`/`id`.
 
-Thuật toán (theo SDK OpenRouter):
+Algorithm (per the OpenRouter SDK):
 
-- Duyệt từng detail trong từng chunk theo thứ tự xuất hiện.
+- Walk each detail in each chunk in order of appearance.
 - `reasoning.text`:
-  - Nếu detail cuối là `reasoning.text` và **chưa có** `signature` → nối `text`, điền `signature`/`format`/`id` nếu thiếu.
-  - Nếu detail cuối đã có `signature` → push detail mới (một thinking block mới).
-  - Fragment chỉ có `signature` (không `text`) đi theo nhánh trên: nó đóng block text đang mở **kể cả khi fragment mang `id` khác**; block giữ `id` đầu tiên của nó; nếu không có text detail chưa sign thì push.
-- `reasoning.summary`: nếu detail cuối là `reasoning.summary` → nối `summary`, điền `format`; nếu không → push.
-- `reasoning.encrypted`: push nguyên blob; chỉ nối `data` khi cùng `id` (fragment của cùng blob); không nối khác `id`.
-- Type khác: push nguyên.
-- Không dùng `index` làm key; không sắp xếp lại; không dedupe trong lúc merge.
-- **Luật `id` chung (owner chốt 2026-11-23, review r2 H3):** hai fragment cùng type mà **cả hai** có `id` và `id` khác nhau thì là hai block, ở mọi type, trước mọi luật nối ở trên. Fragment không có `id` thì vẫn nối vào block đang mở. Ngoại lệ: `reasoning.encrypted` chỉ nối khi cả hai cùng `id` thật, nên fragment không `id` đến sau blob có `id` mở block mới; fragment chỉ có `signature` luôn đóng block text đang mở bất kể `id` (việc tách theo `id` không áp cho nó); hai `id` dạng object/array là cùng `id` khi nội dung JSON giống nhau (cùng dạng canonical với dedupe §7.5), không so tham chiếu.
-- **Field thiếu (review r2 H1):** `null`, `undefined` và `""` đều tính là thiếu. Chuỗi rỗng không phải `id`, không đóng text block như một `signature`, và không chặn giá trị thật đến ở chunk sau.
-- Sau merge, đánh lại `index` tuần tự `0..n-1` để khớp sequence non-streaming; nếu §7.5 lọc/dedupe, đánh lại lần cuối sau sanitize; giữ nguyên thứ tự.
-- `id`/`format`: giữ giá trị đầu; nếu thiếu thì điền từ chunk sau. Cùng luật cho `tool_calls[].extra_content` **đệ quy ở mọi độ sâu**: key đã có không bị thay, key còn thiếu được lấy từ chunk sau; mảng là lá (không merge theo phần tử); input của cả hai phía không bị sửa, kết quả là object mới (review r2 H2, r3 D3).
-- Test phải so sequence đã merge với message non-streaming tương ứng; fixture bắt buộc: all-zero `index`, signature-only không `index`, text/encrypted/text, nhiều encrypted khác `id`.
+  - If the last detail is `reasoning.text` and **has no** `signature` → append `text`, fill in `signature`/`format`/`id` if missing.
+  - If the last detail already has `signature` → push a new detail (a new thinking block).
+  - A signature-only fragment (no `text`) follows the branch above: it closes the open text block **even when the fragment carries a different `id`**; the block keeps its first `id`; if there is no unsigned text detail, push it.
+- `reasoning.summary`: if the last detail is `reasoning.summary` → append `summary`, fill in `format`; otherwise → push.
+- `reasoning.encrypted`: push the blob as-is; only append `data` when the `id` is the same (fragment of the same blob); do not append across different `id`s.
+- Other types: push as-is.
+- Do not use `index` as a key; do not reorder; do not dedupe during merge.
+- **General `id` rule (owner decided 2026-11-23, review r2 H3):** two fragments of the same type where **both** have an `id` and the `id`s differ are two blocks, for every type, before any of the append rules above. A fragment with no `id` still appends to the open block. Exceptions: `reasoning.encrypted` only appends when both share a real `id`, so a fragment with no `id` arriving after a blob with an `id` opens a new block; a signature-only fragment always closes the open text block regardless of `id` (splitting by `id` does not apply to it); two `id`s of object/array form are the same `id` when their JSON content is equal (same canonical form as the §7.5 dedupe), not compared by reference.
+- **Missing fields (review r2 H1):** `null`, `undefined` and `""` all count as missing. The empty string is not an `id`, does not close a text block like a `signature`, and does not block a real value arriving in a later chunk.
+- After merge, renumber `index` sequentially `0..n-1` to match the non-streaming sequence; if §7.5 filters/dedupes, renumber a final time after sanitize; keep the order.
+- `id`/`format`: keep the first value; fill in from a later chunk if missing. Same rule for `tool_calls[].extra_content` **recursively at every depth**: an existing key is not replaced, a missing key is taken from a later chunk; arrays are leaves (no per-element merge); the input on both sides is not modified, the result is a new object (review r2 H2, r3 D3).
+- Tests must compare the merged sequence with the corresponding non-streaming message; mandatory fixtures: all-zero `index`, signature-only without `index`, text/encrypted/text, several encrypted with different `id`.
 
-### 7.4 History và các nhánh đặc biệt
+### 7.4 History and the special branches
 
-- **DeepSeek placeholder (đã chốt 2.A):** khi request đang bật thinking (`format=deepseek`, level khác `none`, **bao gồm `default`/unset**) và có `tools`, với assistant message **có `tool_calls`** và thiếu `reasoning_content` (zero-reasoning, hoặc turn tool-call sinh ra khi `/thinking none`), provider chèn `reasoning_content: " "` khi gửi request. Không sửa history; agent.ts không đổi. Khi `/thinking none`, không chèn. Turn trả lời bình thường (không `tool_calls`) không chèn; hand-test nếu DeepSeek vẫn 400 thì mở lại quyết định. Empty string bị route OpenRouter/DeepSeek từ chối; hand-test cả direct và OpenRouter.
-- Assistant message có `content: null` + `tool_calls`: vẫn mang reasoning field.
-- Nhánh blank-content của agent (`{ ...reply, content: null }`) giữ nguyên reasoning field.
-- Backfill tool result / rollback user turn không đụng reasoning field.
-- Reply chỉ có reasoning, `content` rỗng, không tool_call: vẫn là lỗi `empty` hiện có, không lưu.
-- `finish_reason` `length`/`content_filter`: giữ hành vi hiện tại.
-- Abort giữa stream: không lưu gì, như hiện tại.
-- Context pruning (bước 4, sau này) **không được** bỏ reasoning field khỏi assistant message khi request còn `tools`: DeepSeek 400, OpenRouter mất signature. Ghi invariant này vào architecture §6 khi implement.
-- `/model` không xoá reason field trong history. Đổi model giữa session với history reasoning có thể 400; README cảnh báo, không tự sửa history.
-- OpenRouter có thể trả `reasoning.encrypted` đã `[REDACTED]` khi streaming. Ta gửi lại nguyên trạng, **không strip blob**; nếu gateway thật từ chối thì đó là giới hạn đã biết, ghi trong docs. Hand-test với router thật trước khi merge.
-- OpenRouter + Gemini: `reasoning.encrypted` là thought signature gắn với upstream provider. OpenRouter đổi upstream giữa các lượt tool có thể trả 400 (`Thought signature is not valid`); đây là giới hạn phía OpenRouter, harness không tự sửa được. Ghi docs; hand-test cả cùng upstream và đổi upstream. Nếu cần pin upstream thì phải có `EXTRA_BODY` (§11). Không strip `reasoning.encrypted`; strip sẽ mất continuity.
+- **DeepSeek placeholder (decided 2.A):** when the request has thinking on (`format=deepseek`, level other than `none`, **including `default`/unset**) and `tools` are present, for an assistant message **with `tool_calls`** that is missing `reasoning_content` (zero-reasoning, or a tool-call turn produced while `/thinking none`), the provider inserts `reasoning_content: " "` when sending the request. History is not modified; agent.ts does not change. With `/thinking none`, nothing is inserted. A normal answering turn (no `tool_calls`) gets nothing inserted; hand-test if DeepSeek still returns 400, then reopen the decision. The empty string is rejected by the OpenRouter/DeepSeek routes; hand-test both direct and OpenRouter.
+- An assistant message with `content: null` + `tool_calls`: still carries the reasoning fields.
+- The agent's blank-content branch (`{ ...reply, content: null }`) keeps the reasoning fields.
+- Backfilling a tool result / rolling back a user turn does not touch the reasoning fields.
+- A reply with only reasoning, empty `content`, no tool_call: still the existing `empty` error, not stored.
+- `finish_reason` `length`/`content_filter`: keep the current behavior.
+- Abort mid-stream: store nothing, as today.
+- Context pruning (step 4, later) **must not** drop reasoning fields from an assistant message while the request still has `tools`: DeepSeek 400, OpenRouter loses the signature. Write this invariant into architecture §6 when implementing.
+- `/model` does not clear reasoning fields in history. Changing models mid-session with reasoning history may return 400; the README warns, no automatic history fix.
+- OpenRouter may return `reasoning.encrypted` already `[REDACTED]` when streaming. We send it back as-is, **do not strip the blob**; if a real gateway rejects it, that is a known limitation, documented in the docs. Hand-test with a real router before merge.
+- OpenRouter + Gemini: `reasoning.encrypted` is a thought signature tied to the upstream provider. OpenRouter switching upstream between tool turns may return 400 (`Thought signature is not valid`); this is an OpenRouter-side limitation, the harness cannot fix it. Document it; hand-test both the same upstream and a changed upstream. If upstream pinning is needed, it requires `EXTRA_BODY` (§11). Do not strip `reasoning.encrypted`; stripping loses continuity.
 
 ### 7.5 Replay sanitize (OpenRouter)
 
-Không echo thô `reasoning_details`; SDK OpenRouter lọc và dedupe để tránh 400. Áp dụng khi format `openrouter`:
+Do not echo `reasoning_details` raw; the OpenRouter SDK filters and dedupes to avoid 400. Applies when the format is `openrouter`:
 
-- `reasoning_details` không phải array → bỏ field.
-- Bỏ `reasoning.text` có `format` `anthropic-claude-v1` hoặc `google-gemini-v1` mà thiếu `signature`; `format` null/undefined mặc định là `anthropic-claude-v1` (`DEFAULT_REASONING_FORMAT`), nên cũng bị bỏ; `format: "unknown"` giữ nguyên. Gemini dựa vào `reasoning.encrypted` cho multi-turn.
-- Dedupe toàn bộ history theo canonical key: `reasoning.summary` → `summary`; `reasoning.encrypted` → `id` nếu có, ngược lại `data`; `reasoning.text` → `text` nếu là chuỗi **không rỗng**, ngược lại `signature` (bám SDK; chuỗi rỗng không bao giờ làm key, ở mọi type); entry không có key → bỏ. `id`/`format` bằng `""` tính như thiếu (`""` của `format` → mặc định Claude); `id` giữ nguyên kiểu, nên `0` và `"0"` là hai key khác nhau (review r2 H1).
-- Giữ `reasoning_details: []` nếu stream đã gửi field, kể cả sau khi lọc hết.
-- Sau khi lọc/dedupe, đánh lại `index` tuần tự trên danh sách còn lại (không để lỗ hổng index).
-- Chỉ bỏ `reasoning` string khi `reasoning_details` gốc **không rỗng** và sanitize lọc hết. `reasoning_details: []` do router gửi sẵn → giữ nguyên mọi string. Message chỉ có string, không có `reasoning_details` (vLLM/OpenRouter string-only) → giữ string. `reasoning_content` **không bao giờ** bị bỏ, ở mọi format.
-- Không strip `reasoning.encrypted` của Gemini khi replay; nó là blob cần thiết (xem giới hạn upstream §7.4).
+- `reasoning_details` that is not an array → drop the field.
+- Drop `reasoning.text` whose `format` is `anthropic-claude-v1` or `google-gemini-v1` when `signature` is missing; a null/undefined `format` defaults to `anthropic-claude-v1` (`DEFAULT_REASONING_FORMAT`), so it is also dropped; `format: "unknown"` is kept as-is. Gemini relies on `reasoning.encrypted` for multi-turn.
+- Dedupe the whole history by canonical key: `reasoning.summary` → `summary`; `reasoning.encrypted` → `id` if present, otherwise `data`; `reasoning.text` → `text` if it is a **non-empty** string, otherwise `signature` (following the SDK; the empty string is never a key, for any type); an entry with no key → dropped. `id`/`format` equal to `""` count as missing (`""` for `format` → defaults to Claude); `id` keeps its type, so `0` and `"0"` are two different keys (review r2 H1).
+- Keep `reasoning_details: []` if the stream sent the field, even after everything was filtered out.
+- After filtering/deduping, renumber `index` sequentially over the remaining list (no index gaps left).
+- Drop the `reasoning` string only when the original `reasoning_details` was **non-empty** and sanitize filtered everything out. `reasoning_details: []` sent by the router itself → keep every string unchanged. A message with only strings and no `reasoning_details` (vLLM/OpenRouter string-only) → keep the strings. `reasoning_content` is **never** dropped, in any format.
+- Do not strip Gemini's `reasoning.encrypted` on replay; it is a required blob (see the upstream limitation in §7.4).
 
-Đây là luật outbound của SDK OpenRouter (`convert-to-openrouter-chat-messages.ts`, `ReasoningDetailsDuplicateTracker`); test L2/L4 phải khóa.
+These are the OpenRouter SDK's outbound rules (`convert-to-openrouter-chat-messages.ts`, `ReasoningDetailsDuplicateTracker`); L2/L4 tests must lock them in.
 
 ### 7.6 Known gaps
 
-- `/thinking` in `default (no field sent)` kể cả khi `REASONING_FORMAT=deepseek` gửi placeholder `reasoning_content`; chuỗi bị plan và test khoá, đổi cùng lúc cả hai nếu cần.
+- `/thinking` prints `default (no field sent)` even when `REASONING_FORMAT=deepseek` sends the `reasoning_content` placeholder; the string is locked by the plan and the tests, change both at once if needed.
 
-## 8. File và slice
+## 8. Files and slices
 
-| Slice | File | Nội dung |
+| Slice | File | Contents |
 |---|---|---|
-| 1 | `src/reasoning.ts` (mới) | `bodyFor(format, level)`; `mergeReasoningDetails()`; `sanitizeReasoningForReplay(messages)`; `withDeepSeekPlaceholders(messages)`; pure, không I/O |
-| 2 | `src/provider.ts` | Áp fragment mỗi request; gom reasoning + `extra_content`; sanitize history + DeepSeek placeholder trước khi gửi; `done.message` mang field; không emit text |
-| 3 | `src/ui.ts` | `Input.name` thêm `thinking`; `routeInput` regex strict |
-| 4 | `src/index.ts` | `loadConfig` đọc/validate; case `thinking`; in trạng thái; không ghi file |
-| 5 | `src/agent.ts` | Không cần sửa logic; kiểm tra `AssistantMessage`/`ToolCall.extra_content` chảy qua đúng; placeholder ở provider, không lưu marker |
+| 1 | `src/reasoning.ts` (new) | `bodyFor(format, level)`; `mergeReasoningDetails()`; `sanitizeReasoningForReplay(messages)`; `withDeepSeekPlaceholders(messages)`; pure, no I/O |
+| 2 | `src/provider.ts` | Apply the fragment on every request; collect reasoning + `extra_content`; sanitize history + DeepSeek placeholder before sending; `done.message` carries the fields; do not emit text |
+| 3 | `src/ui.ts` | `Input.name` adds `thinking`; `routeInput` strict regex |
+| 4 | `src/index.ts` | `loadConfig` reads/validates; `thinking` case; prints the state; does not write files |
+| 5 | `src/agent.ts` | No logic change needed; verify `AssistantMessage`/`ToolCall.extra_content` flows through correctly; placeholder lives in the provider, no marker stored |
 | 6 | docs | `.env.example`, `README.md`, `docs/architecture.md` §1 + §6, `docs/roadmap.md` |
 
-Thứ tự: 1 → 2 → 3/4 → docs. Slice 2 là chỗ dễ hỏng loop tool nhất; test e2e phải khóa.
+Order: 1 → 2 → 3/4 → docs. Slice 2 is where the tool loop is most likely to break; e2e tests must lock it in.
 
-## 9. Test plan (coordinator viết, L1–L4)
+## 9. Test plan (written by the coordinator, L1–L4)
 
-Fake router phải **enforce luật thật**, không chỉ trả data. Nếu fake router không 400 khi thiếu echo, suite sẽ pass dù code sai.
+The fake router must **enforce the real rules**, not just return data. If the fake router does not 400 when the echo is missing, the suite will pass even if the code is wrong.
 
-### L1 — hợp đồng cơ bản
+### L1 — contract basics
 
-- Unset effort → body không có `reasoning_effort`/`reasoning`/`thinking`.
-- 3 format × (`high`, `none`) map đúng body.
-- `default` không gửi field.
-- Provider đọc cfg mỗi request: gọi 2 lần, đổi `cfg.reasoningEffort` ở giữa, body khác nhau.
-- `delta.reasoning_content` không lọt vào `text`; `delta.content` vẫn stream đúng thứ tự.
-- Stream chỉ có `delta.reasoning` (vLLM/OpenRouter) vẫn tạo `done.message.reasoning`; field này không lọt vào `text`.
-- `done.message` mang `reasoning_content`; request kế tiếp có field đó trong assistant message.
-- `/thinking`, `/thinking high`, `/thinking default` route đúng; `/thinking` in đúng chuỗi.
+- Unset effort → body has no `reasoning_effort`/`reasoning`/`thinking`.
+- 3 formats × (`high`, `none`) map to the correct body.
+- `default` sends no field.
+- Provider reads cfg on every request: call twice, change `cfg.reasoningEffort` in between, bodies differ.
+- `delta.reasoning_content` does not leak into `text`; `delta.content` still streams in order.
+- A stream with only `delta.reasoning` (vLLM/OpenRouter) still produces `done.message.reasoning`; this field does not leak into `text`.
+- `done.message` carries `reasoning_content`; the next request has that field in the assistant message.
+- `/thinking`, `/thinking high`, `/thinking default` route correctly; `/thinking` prints the exact string.
 
-### L2 — format và framing
+### L2 — format and framing
 
-> Các test `reasoning_details` khóa §7.3 + §7.5.
+> The `reasoning_details` tests lock §7.3 + §7.5.
 
-- SSE cắt giữa JSON/UTF-8; nhiều delta reasoning nối đúng thứ tự; delta rỗng/null bỏ qua.
-- `reasoning_details` merge theo shape stream thật: text fragments cùng `index: 0`, rồi fragment chỉ có `signature` không `index`/`id` → một text detail đủ text + signature; text/encrypted/text tách đúng theo type transition; nhiều `reasoning.summary` cùng `index: 0` → một summary; hai `reasoning.encrypted` khác `id` → hai blob nguyên vẹn, không nối `data`; nhiều object trong một chunk; `signature` có giá trị rồi `null` (mutant overwrite); `index` đánh lại tuần tự sau merge; thứ tự giữ nguyên.
-- DeepSeek e2e: 3 lượt model + thêm một user prompt sau lượt trả lời cuối (4 request) để test cả turn không gọi tool. Fake server 400 nếu một turn **đã sinh ra** `reasoning_content` mà request sau thiếu nó, hoặc nếu một assistant message **có `tool_calls`** trong history gửi `""`/thiếu field khi request bật thinking + `tools`; turn trả lời bình thường thiếu field không bị 400. Zero-reasoning tool-call turn → provider gửi `reasoning_content: " "`; `/thinking none` → không chèn placeholder; hand-test direct + OpenRouter.
-- OpenRouter e2e: fake server 400 nếu một detail đã có `signature` mà replay thiếu/đổi signature, hoặc sequence bị đổi thứ tự/thiếu detail. Không bắt buộc signature cho `reasoning.encrypted` hoặc model không trả signature (Gemini/GLM); so từng fixture với message non-streaming tương ứng.
-- OpenRouter replay sanitize (§7.5): Gemini text+encrypted → text thiếu signature bị bỏ, encrypted còn; Anthropic unsigned text bị bỏ, signed còn; text không `format` + không signature bị bỏ; `format: "unknown"` + không signature giữ nguyên; duplicate id/text/summary across messages → chỉ một; details gốc khác rỗng bị lọc hết → bỏ `reasoning` string, giữ `reasoning_content`; `reasoning_details: []` gốc → giữ cả hai string; hai lượt `text: ""` khác signature → còn cả hai; message chỉ có `reasoning` (không details, string-only) → giữ; `reasoning_details: []` giữ; string `reasoning_details` bị bỏ.
-- Gemini 3+ direct: `tool_calls[].extra_content.google.thought_signature` đi từ stream vào `done.message.tool_calls` và request sau; fake server 400 nếu thiếu/đổi; test cả `content: null` + `tool_calls`.
-- Fixture bắt buộc cho mutation: summary nhiều fragment; hai encrypted blob khác `id`; signature value → null; stream toàn `index: 0`; assistant `content: null` + `tool_calls`; `reasoning`-only; DeepSeek request thứ 4; zero-reasoning tool-call turn.
-- Tool loop: reasoning của **mọi** assistant turn được echo, không chỉ lượt cuối.
-- `/thinking` strict: `/thinking about it`, `/thinking high now`, block nhiều dòng là prompt; lệnh chạy được khi busy.
-- Env: trim/case; format lạ lỗi; effort lạ lỗi; format không kèm effort hợp lệ.
+- SSE cut mid-JSON/UTF-8; multiple reasoning deltas append in order; empty/null deltas ignored.
+- `reasoning_details` merge against the real stream shape: text fragments with `index: 0`, then a signature-only fragment with no `index`/`id` → one text detail with the full text + signature; text/encrypted/text split correctly on type transitions; several `reasoning.summary` with `index: 0` → one summary; two `reasoning.encrypted` with different `id` → two intact blobs, `data` not appended; several objects in one chunk; `signature` with a value and then `null` (overwrite mutant); `index` renumbered sequentially after merge; order preserved.
+- DeepSeek e2e: 3 model turns + one extra user prompt after the last answering turn (4 requests), so the non-tool turn is covered too. The fake server 400s if a turn **produced** `reasoning_content` and the next request lacks it, or if an assistant message **with `tool_calls`** in history sends `""`/misses the field while the request has thinking on + `tools`; a normal answering turn missing the field is not 400. Zero-reasoning tool-call turn → provider sends `reasoning_content: " "`; `/thinking none` → no placeholder inserted; hand-test direct + OpenRouter.
+- OpenRouter e2e: the fake server 400s if a detail that had `signature` is replayed with a missing/changed signature, or if the sequence is reordered/missing a detail. A signature is not required for `reasoning.encrypted` or for a model that does not return one (Gemini/GLM); compare each fixture with the corresponding non-streaming message.
+- OpenRouter replay sanitize (§7.5): Gemini text+encrypted → text without signature dropped, encrypted kept; Anthropic unsigned text dropped, signed kept; text with no `format` + no signature dropped; `format: "unknown"` + no signature kept; duplicate id/text/summary across messages → only one; original details non-empty and all filtered out → drop the `reasoning` string, keep `reasoning_content`; original `reasoning_details: []` → keep both strings; two turns with `text: ""` and different signatures → both kept; a message with only `reasoning` (no details, string-only) → kept; `reasoning_details: []` kept; a string `reasoning_details` dropped.
+- Gemini 3+ direct: `tool_calls[].extra_content.google.thought_signature` travels from the stream into `done.message.tool_calls` and the next request; the fake server 400s if it is missing/changed; test both `content: null` + `tool_calls`.
+- Mandatory fixtures for mutation: multi-fragment summary; two encrypted blobs with different `id`; signature value → null; an all-`index: 0` stream; assistant `content: null` + `tool_calls`; `reasoning`-only; DeepSeek's 4th request; zero-reasoning tool-call turn.
+- Tool loop: reasoning from **every** assistant turn is echoed, not just the last turn.
+- `/thinking` strict: `/thinking about it`, `/thinking high now`, a multi-line block are prompts; the command works while busy.
+- Env: trim/case; unknown format errors; unknown effort errors; format without effort is valid.
 
-### L3 — lỗi và phục hồi
+### L3 — errors and recovery
 
-- Lỗi giữa stream sau khi đã có reasoning → error event, không lưu assistant, prompt sau chạy được.
-- Abort giữa reasoning → không lưu gì; prompt sau chạy được.
-- Reply chỉ có reasoning, content rỗng → `empty` error, không lưu.
-- HTTP 400 khi echo → error text có status + body (clipped).
-- `/thinking hgih` → in lỗi, level cũ giữ nguyên; request sau không đổi.
-- `/thinking` khi format `deepseek` + `none` → `thinking: { type: "disabled" }`.
-- `/thinking none` sau một lượt thinking (history còn `reasoning_content`/`reasoning_details`) + request sau có `tools`: body đúng level mới; ghi nhận hành vi thật; theo quyết định §11, không tự strip history khi chưa chốt.
-- DeepSeek zero-reasoning tool-call turn: history có `tool_calls` nhưng không `reasoning_content`; request sau có `tools` + thinking bật → body có `reasoning_content: " "`; `/thinking none` → không chèn; không gửi `""`.
-- DeepSeek turn trả lời bình thường (không `tool_calls`) thiếu `reasoning_content` → **không** chèn placeholder; body giữ nguyên.
-- `finish_reason=length` với reasoning → error event như hiện tại, reply vẫn xử lý theo luật hiện có.
+- Mid-stream error after reasoning has already arrived → error event, no assistant stored, the next prompt works.
+- Abort mid-reasoning → nothing stored; the next prompt works.
+- A reply with only reasoning, empty content → `empty` error, not stored.
+- HTTP 400 on echo → error text includes status + body (clipped).
+- `/thinking hgih` → prints an error, the old level stays; the next request is unchanged.
+- `/thinking` with format `deepseek` + `none` → `thinking: { type: "disabled" }`.
+- `/thinking none` after a thinking turn (history still has `reasoning_content`/`reasoning_details`) + a next request with `tools`: body matches the new level; record the actual behavior; per the §11 decision, no automatic history strip until decided.
+- DeepSeek zero-reasoning tool-call turn: history has `tool_calls` but no `reasoning_content`; the next request has `tools` + thinking on → body has `reasoning_content: " "`; `/thinking none` → nothing inserted; never send `""`.
+- DeepSeek normal answering turn (no `tool_calls`) missing `reasoning_content` → **no** placeholder inserted; body unchanged.
+- `finish_reason=length` with reasoning → error event as today, the reply is still handled by the existing rules.
 
-### L4 — edge thực tế
+### L4 — real-world edges
 
-- Usage-only chunk; router không gửi `[DONE]`; reasoning đến sau `finish_reason` trong cửa sổ drain.
-- `reasoning_content` và `content` trong cùng một chunk; thứ tự text giữ nguyên.
-- `reasoning_details` thiếu `id`/`format`; signature-only không `index`; nhiều object/chunk.
-- `reasoning_details` là string/object (không phải array) → bỏ, không lưu/echo; request sau không 500.
-- `extra_content` của Gemini còn nguyên qua nhánh `content: null` + `tool_calls` và request sau.
-- Reasoning rất lớn (vài trăm KB) không bị clip, không crash; chỉ tốn context.
-- `/model` giữ level; history cũ vẫn echo (pin hành vi, kể cả khi đó là ca xấu).
-- `/thinking` nhiều lần liên tiếp; body cuối khớp level cuối.
-- Cả `reasoning` và `reasoning_content` cùng có → echo cả hai, không tự chọn.
-- Model trả `reasoning: null`/`reasoning_content: null` → bỏ qua.
+- Usage-only chunk; router does not send `[DONE]`; reasoning arriving after `finish_reason` inside the drain window.
+- `reasoning_content` and `content` in the same chunk; text order preserved.
+- `reasoning_details` missing `id`/`format`; signature-only without `index`; several objects/chunk.
+- `reasoning_details` is a string/object (not an array) → dropped, not stored/echoed; the next request does not 500.
+- Gemini's `extra_content` survives the `content: null` + `tool_calls` branch and the next request.
+- Very large reasoning (hundreds of KB) is not clipped, does not crash; it only costs context.
+- `/model` keeps the level; old history is still echoed (pins the behavior, even when that is the bad case).
+- `/thinking` several times in a row; the final body matches the final level.
+- Both `reasoning` and `reasoning_content` present → echo both, do not choose one.
+- Model returns `reasoning: null`/`reasoning_content: null` → ignored.
 
-### Mutation tối thiểu phải bắt
+### Minimum mutations that must be caught
 
-- Bỏ echo reasoning; chỉ echo lượt cuối; bỏ field ở nhánh blank-content.
-- Đổi tên field (`reasoning_content` ↔ `reasoning`).
-- Map sai format; gửi field khi unset; cache fragment lúc `createProvider`.
-- Merge details sai key; merge theo `index` thay vì type transition; signature-only không index tạo detail mới; overwrite `signature` bằng null (value → null); không nối `summary`; nối `data` của encrypted khác `id`; không đánh lại `index`.
-- Không filter text thiếu signature; không default `format` nullish thành `anthropic-claude-v1`; không dedupe; giữ `reasoning` khi details gốc khác rỗng bị lọc hết; bỏ string khi `[]` gốc; bỏ `reasoning_content`; dedupe theo `text: ""`; bỏ `[]`; echo string `reasoning_details`; bỏ `reasoning` string khi message không có `reasoning_details` (string-only).
-- Không chèn DeepSeek placeholder; không chèn khi level `default`/unset; chèn khi `/thinking none`; dùng `""`; chèn vào turn không có `tool_calls`.
-- Bỏ `extra_content` của tool_calls; đổi/parse field.
-- Emit reasoning thành `text`.
-- Tự xoá level khi `/model`.
-- Allowlist level sai (nhận `hgih`).
+- Dropping the reasoning echo; echoing only the last turn; dropping the fields in the blank-content branch.
+- Renaming fields (`reasoning_content` ↔ `reasoning`).
+- Wrong format mapping; sending a field when unset; caching the fragment in `createProvider`.
+- Merging details with the wrong key; merging by `index` instead of type transition; signature-only without index creating a new detail; overwriting `signature` with null (value → null); not appending `summary`; appending `data` across different encrypted `id`s; not renumbering `index`.
+- Not filtering text without signature; not defaulting a nullish `format` to `anthropic-claude-v1`; not deduping; keeping `reasoning` when original details were non-empty but filtered out; dropping the string when the original was `[]`; dropping `reasoning_content`; deduping by `text: ""`; dropping `[]`; echoing a string `reasoning_details`; dropping the `reasoning` string when the message has no `reasoning_details` (string-only).
+- Not inserting the DeepSeek placeholder; not inserting for level `default`/unset; inserting with `/thinking none`; using `""`; inserting into a turn without `tool_calls`.
+- Dropping `extra_content` from tool_calls; changing/parsing the field.
+- Emitting reasoning as `text`.
+- Clearing the level on `/model`.
+- Wrong level allowlist (accepting `hgih`).
 
-## 10. Bằng chứng trước khi merge
+## 10. Evidence before merge
 
-- `bun test` 3 lần, `bun run typecheck`, CI log của head commit.
-- Screenshot test + CI.
-- Bảng pass/fail + duration từng level, mutation score.
-- Bảng chi tiết từng mutant: test nào bắt.
-- Hand-test (không đưa vào CI, không gọi router thật trong test):
-  - DeepSeek thinking + ít nhất 2 vòng tool.
-  - DeepSeek zero-reasoning tool-call turn + `/thinking none` → `/thinking high`, cả direct và OpenRouter (placeholder `" "`).
-  - OpenRouter Claude + tool round (signature-only fragment không index).
-  - OpenRouter Gemini + tool round, cùng upstream và đổi upstream.
+- `bun test` 3 times, `bun run typecheck`, the CI log of the head commit.
+- Screenshot of the tests + CI.
+- pass/fail + duration table per level, mutation score.
+- Detailed table per mutant: which test catches it.
+- Hand-test (not in CI, no real router calls in tests):
+  - DeepSeek thinking + at least 2 tool rounds.
+  - DeepSeek zero-reasoning tool-call turn + `/thinking none` → `/thinking high`, both direct and OpenRouter (placeholder `" "`).
+  - OpenRouter Claude + tool round (signature-only fragment without index).
+  - OpenRouter Gemini + tool round, same upstream and changed upstream.
   - Gemini 3+ direct OpenAI-compat + tool round (`extra_content` thought signature).
-  - `/thinking high` → `/thinking default` → request kế tiếp.
-  - Đổi `/model` khi đang bật level.
+  - `/thinking high` → `/thinking default` → next request.
+  - Changing `/model` while the level is on.
 
-## 11. Đã chốt / còn mở
+## 11. Decided / open
 
-**Đã chốt**
+**Decided**
 
-- `/thinking` là command session-only, áp cho **mọi model**; không ghi `.env`. Không auto-detect theo tên model.
-- `REASONING_FORMAT` env-only quyết định shape body: `openai` (`reasoning_effort`), `deepseek` (`thinking` + `reasoning_effort`), `openrouter` (`reasoning.effort`). Provider nhận `reasoning_effort` (OpenAI/vLLM/LiteLLM/Gemini OpenAI-compat) dùng `openai`; DeepSeek dùng `deepseek`; OpenRouter dùng `openrouter`.
-- `/model` **không** xoá level, không sửa history.
-- 3 format: `openai`, `deepseek`, `openrouter`; giữ `deepseek` vì `thinking.type` nói rõ mode (dù `reasoning_effort: "none"` cũng tắt được).
-- Round-trip reasoning nằm trong cùng PR, gồm OpenRouter.
-- Không hiển thị reasoning.
-- Provider đọc cfg mỗi request.
-- **OpenRouter (1.A):** §7.3 merge type-transition + renumber `index` + encrypted cùng `id`; §7.5 replay sanitize (filter unsigned Anthropic/Gemini text, dedupe canonical key, giữ `[]`, bỏ `reasoning` chỉ khi details gốc khác rỗng bị lọc hết, không bao giờ bỏ `reasoning_content`).
-- **DeepSeek zero-reasoning (2.A):** provider chèn placeholder `" "` khi request bật thinking + `tools` và assistant message **có `tool_calls`** thiếu `reasoning_content`; turn trả lời bình thường không chèn; không sửa history; `agent.ts` không đổi.
-- **CLAUDE.md item 7 (3.A):** giữ wording head-commit pinning; approval chỉ valid cho head commit hiện tại, push mới phải xin lại.
+- `/thinking` is a session-only command, applies to **every model**; does not write `.env`. No auto-detect by model name.
+- `REASONING_FORMAT` env-only decides the body shape: `openai` (`reasoning_effort`), `deepseek` (`thinking` + `reasoning_effort`), `openrouter` (`reasoning.effort`). Providers that accept `reasoning_effort` (OpenAI/vLLM/LiteLLM/Gemini OpenAI-compat) use `openai`; DeepSeek uses `deepseek`; OpenRouter uses `openrouter`.
+- `/model` does **not** clear the level, does not modify history.
+- 3 formats: `openai`, `deepseek`, `openrouter`; keep `deepseek` because `thinking.type` states the mode explicitly (even though `reasoning_effort: "none"` also turns it off).
+- Reasoning round-trip is in the same PR, including OpenRouter.
+- No reasoning display.
+- Provider reads cfg on every request.
+- **OpenRouter (1.A):** §7.3 merge by type transition + renumber `index` + encrypted with the same `id`; §7.5 replay sanitize (filter unsigned Anthropic/Gemini text, dedupe by canonical key, keep `[]`, drop `reasoning` only when original details were non-empty and all filtered out, never drop `reasoning_content`).
+- **DeepSeek zero-reasoning (2.A):** the provider inserts the `" "` placeholder when the request has thinking on + `tools` and an assistant message **with `tool_calls`** lacks `reasoning_content`; a normal answering turn gets none; history is not modified; `agent.ts` does not change.
+- **CLAUDE.md item 7 (3.A):** keep the head-commit pinning wording; approval is only valid for the current head commit, a new push requires a fresh approval.
 - **Gemini 3+ direct OpenAI-compat (4.A):** `ToolCall.extra_content` passthrough + test.
-- `xhigh`/`max` nằm trong allowlist; gateway có thể 400 hoặc remap.
-- Không thêm alias `off` cho `none`.
-- Không in level `/thinking` trên status bar.
-- `[REDACTED]` của OpenRouter: gửi nguyên + ghi docs; nếu hand-test fail thì PR riêng.
+- `xhigh`/`max` are in the allowlist; a gateway may 400 or remap.
+- No `off` alias for `none`.
+- Do not print the `/thinking` level on the status bar.
+- OpenRouter's `[REDACTED]`: send as-is + document; if the hand-test fails, a separate PR.
 
-**Còn mở (bàn lượt sau)**
+**Open (discuss next round)**
 
-- `/thinking none` khi history còn reasoning: hand-test; nếu 400 thì chọn strip history khi tắt hẳn, hoặc yêu cầu restart/`/clear` và ghi docs. Hiện tại: **không** tự sửa history (theo quyết định trên).
-- `feat/provider-flex` **đã quyết**: không vào main trong PR này, nên không thêm `EXTRA_BODY`; muốn pin upstream Gemini thì phải mở PR riêng có `EXTRA_BODY`.
+- `/thinking none` while history still has reasoning: hand-test; if 400, either strip history when turning it off completely, or require restart/`/clear` and document it. Currently: **no** automatic history fix (per the decision above).
+- `feat/provider-flex` **decided**: not going into main in this PR, so no `EXTRA_BODY` is added; to pin Gemini upstream, a separate PR with `EXTRA_BODY` is needed.
 
-## 12. Tham chiếu
+## 12. References
 
 - DeepSeek Thinking Mode: https://api-docs.deepseek.com/guides/thinking_mode/
 - OpenRouter Reasoning Tokens: https://openrouter.ai/docs/guides/best-practices/reasoning-tokens

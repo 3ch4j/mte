@@ -1,150 +1,150 @@
-# Review vòng 1: PR reasoning (`/thinking`)
+# Review round 1: reasoning PR (`/thinking`)
 
-> Phạm vi: commit `ad7a87c` (`feat(reasoning): /thinking levels + reasoning round-trip in history`; sau rebase lên `main` là `d297547`), so với `feat/append-tool-web-access`; spec đối chiếu là `docs/plan-reasoning.md` (commit `53266c3`).
-> File được review: `src/reasoning.ts`, `src/provider.ts`, `src/index.ts`, `src/ui.ts`, `test/reasoning.test.ts`, docs (`.env.example`, `README.md`, `docs/architecture.md`, `docs/roadmap.md`, `docs/plan-reasoning.md`).
-> Trạng thái lúc review: `bun test test/reasoning.test.ts` 49 pass, `bun run typecheck` sạch.
-> Đây là vòng 1/3 (CLAUDE.md, Feature workflow, mục 3). Vòng 2 chỉ review diff mới sau vòng này và không báo lại các mục ở đây.
+> Scope: commit `ad7a87c` (`feat(reasoning): /thinking levels + reasoning round-trip in history`; after the rebase onto `main` it is `d297547`), against `feat/append-tool-web-access`; the spec compared against is `docs/plan-reasoning.md` (commit `53266c3`).
+> Files reviewed: `src/reasoning.ts`, `src/provider.ts`, `src/index.ts`, `src/ui.ts`, `test/reasoning.test.ts`, docs (`.env.example`, `README.md`, `docs/architecture.md`, `docs/roadmap.md`, `docs/plan-reasoning.md`).
+> State at review time: `bun test test/reasoning.test.ts` 49 pass, `bun run typecheck` clean.
+> This is round 1/3 (CLAUDE.md, Feature workflow, item 3). Round 2 reviews only the new diff after this round and does not re-report the items here.
 
-## Tóm tắt
+## Summary
 
-| # | Nhóm | Mức | Chỗ | Một dòng |
+| # | Group | Severity | Location | One line |
 |---|---|---|---|---|
-| A1 | Replay sanitize OpenRouter | important | `src/reasoning.ts:90` | Dedupe `reasoning.text` theo `text` làm mất block đã ký khác nhau mà trùng text (nhất là `text: ""`) |
-| A2 | Replay sanitize OpenRouter | important | `src/reasoning.ts:119-122` | `reasoning_details: []` mà router gửi sẵn vẫn kéo theo việc xoá `reasoning`/`reasoning_content` |
-| A3 | Replay sanitize OpenRouter | nit | `src/reasoning.ts:89-90` | Key dạng chuỗi có prefix nên đụng nhau (`text:sig:X` = text `"sig:X"`) |
-| B1 | Merge stream | important | `src/reasoning.ts:57-61`, `52-56` | Fragment encrypted cùng `id` mà không có `data` bị push thành detail thứ hai; summary/encrypted không điền `id`/`format` |
-| B2 | Merge stream | important | `src/provider.ts:180` | `extra_content` bị fragment sau ghi đè (kể cả `{}`/mảng), trái comment và §7.2 |
-| C1 | DeepSeek placeholder | important | `src/provider.ts:87` | Level `default` không chèn placeholder, nhưng spec ghi "level khác `none`" |
-| D1-D4 | Làm gọn code | nit | `provider.ts`, `index.ts`, `reasoning.ts` | Cast sai kiểu, logic level lặp, 3 nhánh print trùng nhau, merge copy-paste |
-| E1 | Test | nit | `test/reasoning.test.ts` | Thiếu test cho handler `/thinking` ở `index.ts`, fake router không trả 400, có test chỉ tự kiểm chính nó |
-| F1 | Docs/comment cũ | nit | `ui.ts:28`, `architecture.md:61,63,474`, `reasoning.ts:117` | Comment/docs chưa cập nhật hoặc nói ngược |
-| G1-G4 | Quy ước CLAUDE.md | nit | nhánh, `provider.ts:97`, `roadmap.md`, `plan-reasoning.md:3` | Nhánh không tách từ `main`; luật "phần chung"; thứ tự roadmap; sign-off |
+| A1 | OpenRouter replay sanitize | important | `src/reasoning.ts:90` | Deduping `reasoning.text` by `text` drops different signed blocks that share text (especially `text: ""`) |
+| A2 | OpenRouter replay sanitize | important | `src/reasoning.ts:119-122` | A `reasoning_details: []` sent by the router still drags along the deletion of `reasoning`/`reasoning_content` |
+| A3 | OpenRouter replay sanitize | nit | `src/reasoning.ts:89-90` | Prefixed string keys collide (`text:sig:X` = text `"sig:X"`) |
+| B1 | Stream merge | important | `src/reasoning.ts:57-61`, `52-56` | An encrypted fragment with the same `id` but no `data` is pushed as a second detail; summary/encrypted do not fill `id`/`format` |
+| B2 | Stream merge | important | `src/provider.ts:180` | `extra_content` is overwritten by a later fragment (even `{}`/an array), contrary to the comment and §7.2 |
+| C1 | DeepSeek placeholder | important | `src/provider.ts:87` | The `default` level does not insert the placeholder, but the spec says "any level other than `none`" |
+| D1-D4 | Code cleanup | nit | `provider.ts`, `index.ts`, `reasoning.ts` | Wrong cast, duplicated level logic, 3 identical print branches, copy-paste merge |
+| E1 | Tests | nit | `test/reasoning.test.ts` | Missing tests for the `/thinking` handler in `index.ts`, the fake router never returns 400, and one test only checks itself |
+| F1 | Outdated docs/comments | nit | `ui.ts:28`, `architecture.md:61,63,474`, `reasoning.ts:117` | Comments/docs not updated or saying the opposite |
+| G1-G4 | CLAUDE.md conventions | nit | branch, `provider.ts:97`, `roadmap.md`, `plan-reasoning.md:3` | Branch not cut from `main`; the "shared subset" rule; roadmap order; sign-off |
 
-Các mục A2, C1 (và thứ tự key ở A1) là chỗ code làm **đúng một cách đọc của spec** nhưng có ca hỏng thật: cần owner chốt lại câu chữ trong plan trước khi sửa (CLAUDE.md: không vá khi spec chưa đồng ý).
+Items A2, C1 (and the key order in A1) are places where the code does **one reading of the spec correctly** but there are real failing cases: the owner needs to settle the wording in the plan before fixing (CLAUDE.md: no patching while the spec has not agreed).
 
 ---
 
-## Nhóm A: Replay sanitize OpenRouter (`sanitizeReasoningForReplay` / `canonicalKey`)
+## Group A: OpenRouter replay sanitize (`sanitizeReasoningForReplay` / `canonicalKey`)
 
-### A1. Dedupe theo `text` xoá cả những thinking block đã ký nhưng là block khác — important
+### A1. Deduping by `text` drops thinking blocks that are signed but are different blocks — important
 
-- **Chỗ**: `src/reasoning.ts:90`
+- **Location**: `src/reasoning.ts:90`
   ```ts
   if (d.type === "reasoning.text") return typeof d.text === "string" ? `text:${d.text}` : typeof d.signature === "string" ? `text:sig:${d.signature}` : undefined;
   ```
-- **Lỗi**: key ưu tiên `text`, kể cả khi `text` là `""`. Hai block khác nhau (signature khác nhau) mà cùng text sẽ cùng key, nên block sau bị bỏ khỏi replay. Claude ở chế độ ẩn thinking trả `text: ""` + `signature` cho mọi lượt, nên mọi lượt sau lượt đầu đều mất block của mình. `reasoning.summary` có `summary: ""` (dòng 88) cũng bị gộp như vậy.
-- **Kịch bản** (đã chạy thử): history có `[{text:"",signature:"S1"}]` rồi `[{text:"",signature:"S2"}]`, sanitize ra `[[S1], []]`. Lượt tool đang chạy bị thiếu thinking block đã ký, Anthropic qua OpenRouter trả 400 ở request kế tiếp.
-- **Hướng sửa**: lấy `signature` làm key trước nếu có (mỗi block có signature riêng, và bản lặp thật thì có cùng signature), sau đó mới tới `text` **không rỗng**. Chuỗi rỗng không bao giờ được làm key. Plan §7.5 đang ghi "`text` nếu có, ngược lại `signature`", nên cần owner đồng ý đổi câu đó (hoặc ít nhất định nghĩa "có" là không rỗng). Thêm fixture: hai lượt cùng `text: ""`, signature khác nhau, sau sanitize phải còn cả hai.
+- **Bug**: the key prioritizes `text`, even when `text` is `""`. Two different blocks (different signatures) with the same text get the same key, so the later block is dropped from replay. Claude in hidden thinking mode returns `text: ""` + `signature` for every turn, so every turn after the first loses its block. `reasoning.summary` with `summary: ""` (line 88) gets merged the same way.
+- **Scenario** (tried out): history has `[{text:"",signature:"S1"}]` then `[{text:"",signature:"S2"}]`, sanitize yields `[[S1], []]`. The in-flight tool turn is missing its signed thinking block, and Anthropic through OpenRouter returns 400 on the next request.
+- **Fix direction**: take `signature` as the key first when present (each block has its own signature, and a genuine repeat has the same signature), then `text` **non-empty**. An empty string must never be a key. Plan §7.5 currently says "`text` if present, otherwise `signature`", so the owner needs to agree to change that sentence (or at least define "present" as non-empty). Add a fixture: two turns with the same `text: ""` and different signatures, after sanitize both must remain.
 
-### A2. `reasoning_details: []` từ router vẫn xoá chuỗi reasoning — important (spec tự mâu thuẫn)
+### A2. `reasoning_details: []` from the router still deletes the reasoning string — important (the spec contradicts itself)
 
-- **Chỗ**: `src/reasoning.ts:119-122`
+- **Location**: `src/reasoning.ts:119-122`
   ```ts
   if (!cleaned.length) {
     delete out.reasoning;
     delete out.reasoning_content;
   }
   ```
-- **Lỗi**: luật này xoá chuỗi cả khi mảng **vốn đã rỗng từ stream**, tức là không có detail nào bị lọc, nên chẳng có gì đang "che bóng" cho chuỗi. Plan §7.2 nói DeepSeek V4 thinking trả `[]` và cần echo lại. Nếu đi qua OpenRouter (`REASONING_FORMAT=openrouter`), lượt đó bị mất `reasoning`, mà DeepSeek thinking + `tools` thì cần reasoning của lượt trước. Ngoài ra §7.5 kết thúc bằng "DeepSeek `reasoning_content` theo policy §7.4, không áp luật này", nhưng code vẫn xoá `reasoning_content`.
-- **Kịch bản** (đã chạy thử): `{reasoning_content:"rc", reasoning_details:[]}` sau sanitize chỉ còn `{reasoning_details:[]}`.
-- **Hướng sửa**: chỉ xoá chuỗi khi mảng gốc **khác rỗng** mà sanitize lọc hết: `if (m.reasoning_details.length && !cleaned.length)`. Giữ `reasoning_content` theo đúng câu cuối của §7.5. Vì §7.5 ghi "(kể cả `[]`)", cần owner chốt câu nào thắng; hand-test DeepSeek qua OpenRouter + tool round để quyết.
-- **Comment liên quan** (`reasoning.ts:117-118`): "or the route sees the reasoning twice" nói ngược. Khi details đã mất thì không có gì bị gửi hai lần; lý do thật là chuỗi chưa ký sẽ thành thinking block không chữ ký, và Claude trả 400. Sửa comment cùng lúc.
+- **Bug**: this rule deletes the string even when the array **was already empty from the stream**, i.e. no detail was filtered out, so nothing is "shadowing" the string. Plan §7.2 says DeepSeek V4 thinking returns `[]` and it needs echoing back. If the turn goes through OpenRouter (`REASONING_FORMAT=openrouter`), that turn loses `reasoning`, while DeepSeek thinking + `tools` needs the previous turn's reasoning. Also §7.5 ends with "DeepSeek `reasoning_content` follows policy §7.4, this rule does not apply", but the code still deletes `reasoning_content`.
+- **Scenario** (tried out): `{reasoning_content:"rc", reasoning_details:[]}` after sanitize is only `{reasoning_details:[]}`.
+- **Fix direction**: only delete the string when the original array was **non-empty** and sanitize filtered everything out: `if (m.reasoning_details.length && !cleaned.length)`. Keep `reasoning_content` per the last sentence of §7.5. Since §7.5 says "(including `[]`)", the owner must settle which sentence wins; hand-test DeepSeek through OpenRouter + a tool round to decide.
+- **Related comment** (`reasoning.ts:117-118`): "or the route sees the reasoning twice" says the opposite. Once the details are gone nothing is sent twice; the real reason is that an unsigned string becomes an unsigned thinking block, and Claude returns 400. Fix the comment at the same time.
 
-### A3. Key dạng chuỗi có prefix đụng nhau — nit
+### A3. Prefixed string keys collide — nit
 
-- **Chỗ**: `src/reasoning.ts:89-90`: `` `text:${text}` `` và `` `text:sig:${signature}` `` dùng chung một không gian key.
-- **Kịch bản** (đã chạy thử): một detail có text `"sig:X"` và một detail khác chỉ có signature `"X"` cho cùng key, nên detail sau bị dedupe mất.
-- **Hướng sửa**: `JSON.stringify([d.type, value])` làm key. Gộp với A1 thành một hàm ngắn (xem D4).
+- **Location**: `src/reasoning.ts:89-90`: `` `text:${text}` `` and `` `text:sig:${signature}` `` share one key space.
+- **Scenario** (tried out): one detail with text `"sig:X"` and another detail with only signature `"X"` produce the same key, so the latter is deduped away.
+- **Fix direction**: `JSON.stringify([d.type, value])` as the key. Merge with A1 into one short function (see D4).
 
 ---
 
-## Nhóm B: Merge stream (`mergeReasoningDetails`, `extra_content`)
+## Group B: Stream merge (`mergeReasoningDetails`, `extra_content`)
 
-### B1. Encrypted cùng `id` mà không có `data` bị push thành detail mới; summary/encrypted không điền `id`/`format` — important
+### B1. Encrypted with the same `id` but no `data` is pushed as a new detail; summary/encrypted do not fill `id`/`format` — important
 
-- **Chỗ**: `src/reasoning.ts:59-61`
+- **Location**: `src/reasoning.ts:59-61`
   ```ts
   const sameBlob = last?.type === "reasoning.encrypted" && !absent(frag.id) && last.id === frag.id;
   if (sameBlob && typeof frag.data === "string") last.data = ... + frag.data;
   else acc.push(frag);
   ```
-  và `src/reasoning.ts:52-56` (summary chỉ `fill` mỗi `format`, không `fill` `id`).
-- **Lỗi**: điều kiện "cùng blob" bị trộn với "có `data`". Một fragment cùng `id` chỉ mang `format`/`index` rơi vào `else` và bị push thành detail thứ hai, không có `data`. Plan §7.3 đòi "id/format: giữ giá trị đầu; nếu thiếu thì điền từ chunk sau" cho mọi loại, nhưng encrypted không điền gì và summary không điền `id`.
-- **Kịch bản** (đã chạy thử): `[{encrypted,id:e1,data:AAA}]` rồi `[{encrypted,id:e1,format:"anthropic-claude-v1"}]` cho ra 2 detail (`index` 0 và 1). Như vậy không khớp với message non-streaming (đúng 1 blob có `format`). Với format `openai`/`deepseek` thì mảng này được echo thô, không qua dedupe.
-- **Hướng sửa**: tách "fragment này có nối tiếp block cuối không" (`continues(last, frag)`) ra khỏi "nối field nào". Khi nối tiếp thì append field thân (`text`/`summary`/`data`) nếu là chuỗi, rồi `fill` `signature`/`format`/`id` cho mọi loại. Bản table-driven ở D4 sửa luôn lỗi này. Thêm fixture "encrypted cùng id, fragment sau chỉ có format".
+  and `src/reasoning.ts:52-56` (summary only `fill`s `format`, never `id`).
+- **Bug**: the "same blob" condition is mixed with "has `data`". A fragment with the same `id` carrying only `format`/`index` falls into the `else` and is pushed as a second detail with no `data`. Plan §7.3 requires "id/format: keep the first value; if missing, fill from a later chunk" for every type, but encrypted fills nothing and summary does not fill `id`.
+- **Scenario** (tried out): `[{encrypted,id:e1,data:AAA}]` then `[{encrypted,id:e1,format:"anthropic-claude-v1"}]` produces 2 details (`index` 0 and 1). That does not match the non-streaming message (exactly 1 blob with `format`). With format `openai`/`deepseek` this array is echoed raw, without dedupe.
+- **Fix direction**: separate "does this fragment continue the last block" (`continues(last, frag)`) from "which field continues". When it continues, append the body field (`text`/`summary`/`data`) if it is a string, then `fill` `signature`/`format`/`id` for every type. The table-driven version in D4 fixes this bug too. Add a fixture "encrypted with the same id, the later fragment carries only format".
 
-### B2. `extra_content` bị fragment sau ghi đè — important
+### B2. `extra_content` is overwritten by a later fragment — important
 
-- **Chỗ**: `src/provider.ts:179-180`
+- **Location**: `src/provider.ts:179-180`
   ```ts
   // Kept verbatim (Gemini 3+ thought signature): an existing value is never cleared by a later fragment.
   if (typeof t.extra_content === "object" && t.extra_content !== null) call.extra_content = t.extra_content;
   ```
-- **Lỗi**: comment nói giá trị cũ không bao giờ bị xoá, nhưng code gán đè mỗi lần thấy object. Một fragment sau với `extra_content: {}` (hoặc chỉ có field khác) sẽ thay `{ google: { thought_signature } }`. Mảng cũng lọt qua vì `typeof [] === "object"`. Plan §7.2: "giữ nguyên… không xoá giá trị đã có".
-- **Kịch bản**: router chia một tool call ra nhiều chunk và gắn `extra_content` vào chunk đầu, chunk sau gửi `extra_content: {}`. Request kế tiếp mất thought signature, Gemini 3+ trả 400.
-- **Hướng sửa**: `call.extra_content ??= t.extra_content`, và loại mảng (`!Array.isArray(...)`, hoặc export `isObj` từ `reasoning.ts` rồi dùng). Thêm fixture hai chunk cho cùng một call.
+- **Bug**: the comment says an existing value is never cleared, but the code overwrites it every time it sees an object. A later fragment with `extra_content: {}` (or one carrying only a different field) replaces `{ google: { thought_signature } }`. Arrays slip through too because `typeof [] === "object"`. Plan §7.2: "keep it as is… do not clear an existing value".
+- **Scenario**: the router splits one tool call into several chunks and attaches `extra_content` to the first chunk, while a later chunk sends `extra_content: {}`. The next request loses the thought signature, and Gemini 3+ returns 400.
+- **Fix direction**: `call.extra_content ??= t.extra_content`, and exclude arrays (`!Array.isArray(...)`, or export `isObj` from `reasoning.ts` and use it). Add a fixture with two chunks for the same call.
 
 ---
 
-## Nhóm C: Điều kiện chèn DeepSeek placeholder
+## Group C: Condition for inserting the DeepSeek placeholder
 
-### C1. Level `default` (unset) không chèn `reasoning_content: " "` — important (cần chốt spec)
+### C1. The `default` (unset) level does not insert `reasoning_content: " "` — important (needs spec sign-off)
 
-- **Chỗ**: `src/provider.ts:87`
+- **Location**: `src/provider.ts:87`
   ```ts
   const thinkingOn = format === "deepseek" && !!level && level !== "none" && level !== "default";
   ```
-- **Lỗi**: plan §7.4 ghi điều kiện là "`format=deepseek`, level khác `none`", và L3 chỉ đòi "`/thinking none` → không chèn". Code loại thêm `default`. Nhưng `default` nghĩa là "không gửi field, model tự quyết", và `deepseek-reasoner` thì luôn suy nghĩ.
-- **Kịch bản**: `REASONING_FORMAT=deepseek`, `MODEL=deepseek-reasoner`, `/thinking none`, chạy vài lượt tool (các lượt này không có `reasoning_content`), rồi `/thinking default`. Model vẫn thinking, các assistant message có `tool_calls` thiếu `reasoning_content`, không được chèn placeholder, DeepSeek trả 400. Ca zero-reasoning với level unset cũng hỏng theo cùng cách.
-- **Hướng sửa**: chèn khi `format === "deepseek" && hasTools && level !== "none"` (đúng câu chữ spec). Nếu owner muốn giữ cách đọc hiện tại thì phải sửa §7.4 và README cho rõ "default = không chèn". Hand-test `deepseek-chat` + `default` để chắc `" "` không gây lỗi khi thinking tắt.
+- **Bug**: plan §7.4 states the condition as "`format=deepseek`, level other than `none`", and L3 only requires "`/thinking none` → no insertion". The code excludes `default` as well. But `default` means "send no field, the model decides", and `deepseek-reasoner` always thinks.
+- **Scenario**: `REASONING_FORMAT=deepseek`, `MODEL=deepseek-reasoner`, `/thinking none`, run a few tool turns (those turns have no `reasoning_content`), then `/thinking default`. The model still thinks, the assistant messages with `tool_calls` lack `reasoning_content`, no placeholder is inserted, and DeepSeek returns 400. The zero-reasoning case with an unset level fails the same way.
+- **Fix direction**: insert when `format === "deepseek" && hasTools && level !== "none"` (exactly the spec wording). If the owner wants to keep the current reading, then §7.4 and the README must be changed to say clearly "default = no insertion". Hand-test `deepseek-chat` + `default` to be sure `" "` does not cause an error when thinking is off.
 
 ---
 
-## Nhóm D: Làm gọn code (giữ nguyên hành vi, trừ khi ghi rõ)
+## Group D: Code cleanup (behavior unchanged unless stated)
 
-Bản dưới đã được áp thử vào một bản sao của `src/`: `bun run typecheck` sạch, `bun test test/reasoning.test.ts test/provider.test.ts test/agent.test.ts` 157 pass. Bản này cũng chứa luôn sửa B1, B2, A1/A3 (key) và C1 (đánh dấu ở từng mục). Chưa áp A2 vì còn chờ owner chốt spec.
+The version below was applied to a copy of `src/`: `bun run typecheck` clean, `bun test test/reasoning.test.ts test/provider.test.ts test/agent.test.ts` 157 pass. That version also contains the fixes for B1, B2, A1/A3 (key) and C1 (marked in each item). A2 is not applied yet because we are still waiting for the owner to settle the spec.
 
-### D1. `provider.ts:85-90`: cast sai kiểu + logic level lặp lại
+### D1. `provider.ts:85-90`: wrong cast + duplicated level logic
 
-- `messages as unknown as AssistantMessage[]` (dòng 88) là kiểu sai: mảng còn có message `system`/`user`/`tool`. Hai hàm generic đã nhận được `Message[]` mà không cần cast.
-- `thinkingOn` (dòng 87) lặp lại logic "level có hiệu lực" của `bodyFor`, và đặt tên như cờ chung trong khi chỉ là của DeepSeek.
-- Hướng: đưa toàn bộ phần chuẩn bị history ra một hàm thuần trong `reasoning.ts`, provider chỉ còn một dòng:
+- `messages as unknown as AssistantMessage[]` (line 88) is the wrong type: the array also contains `system`/`user`/`tool` messages. Two generic functions already accept `Message[]` without a cast.
+- `thinkingOn` (line 87) repeats `bodyFor`'s "effective level" logic, and is named like a general flag while it is DeepSeek-only.
+- Direction: move all the history preparation into one pure function in `reasoning.ts`, leaving the provider with a single line:
   ```ts
   // reasoning.ts
   export function outboundMessages<M extends { role: string; tool_calls?: object[]; reasoning?: string; reasoning_content?: string; reasoning_details?: object[] }>(
     messages: M[], format: Format, level: Effort | undefined, hasTools: boolean,
   ): M[] {
     let out = format === "openrouter" ? sanitizeReasoningForReplay(messages) : messages;
-    if (format === "deepseek" && hasTools && level !== "none") out = withDeepSeekPlaceholders(out); // C1: chờ chốt
+    if (format === "deepseek" && hasTools && level !== "none") out = withDeepSeekPlaceholders(out); // C1: pending sign-off
     return out;
   }
   // provider.ts
   messages: outboundMessages(messages, format, level, tools.length > 0),
   ```
-  (Nếu giữ cách đọc hiện tại của C1 thì thêm `&& !!level && level !== "default"` vào điều kiện.)
+  (If keeping C1's current reading, add `&& !!level && level !== "default"` to the condition.)
 
-### D2. `provider.ts:125-126, 169-172, 199, 208`: cờ `sawDetails` thừa
+### D2. `provider.ts:125-126, 169-172, 199, 208`: the redundant `sawDetails` flag
 
-- `let details` không bao giờ bị gán lại; `sawDetails` chỉ để phân biệt "chưa thấy mảng" với "mảng rỗng". `undefined` đã nói được điều đó:
+- `let details` is never reassigned; `sawDetails` only distinguishes "array not seen yet" from "empty array". `undefined` already says that:
   ```ts
   let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
   if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details);
   ...(details && { reasoning_details: renumberDetails(details) }),
   ```
-  Bỏ được dòng 199 `if (sawDetails) renumberDetails(details);`.
+  Removes line 199 `if (sawDetails) renumberDetails(details);`.
 
-### D3. `index.ts:51-60, 69, 511-528`: allowlist effort viết hai lần, cast `as Format`, ba nhánh print trùng nhau
+### D3. `index.ts:51-60, 69, 511-528`: the effort allowlist written twice, the `as Format` cast, three identical print branches
 
-- Thêm vào `reasoning.ts`: `export const EFFORTS: readonly Effort[] = ["default", ...LEVELS]` và `isEffort`. Sau đó:
+- Add to `reasoning.ts`: `export const EFFORTS: readonly Effort[] = ["default", ...LEVELS]` and `isEffort`. Then:
   ```ts
   const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || "openai";
   if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
   const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
   if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
-  // return { ..., reasoningFormat, reasoningEffort }  — type guard đã narrow, bỏ được `as Format`
+  // return { ..., reasoningFormat, reasoningEffort }  — the type guard has narrowed it, so `as Format` can go
   ```
-  Thông báo lỗi giữ đúng từng chữ như hiện tại.
-- Handler `/thinking`: `m.args` đã là đúng một token `\S+` (`routeInput`), nên `.trim()` thừa. Ba nhánh in cùng một chuỗi trạng thái:
+  Error messages keep exactly the same wording as now.
+- `/thinking` handler: `m.args` is already exactly one token `\S+` (`routeInput`), so `.trim()` is redundant. Three branches print the same status string:
   ```ts
   case "thinking": { // session-only, like /model: the file is never rewritten and a bad argument keeps the old level
     const level = m.args.toLowerCase();
@@ -157,11 +157,11 @@ Bản dưới đã được áp thử vào một bản sao của `src/`: `bun ru
     break;
   }
   ```
-  (Viết `if (level && !isEffort(level)) …; if (level) cfg.reasoningEffort = level` sẽ không typecheck được, vì TS không narrow qua `break`.)
+  (Writing `if (level && !isEffort(level)) …; if (level) cfg.reasoningEffort = level` will not typecheck, because TS does not narrow across `break`.)
 
-### D4. `reasoning.ts:38-64, 87-92`: ba nhánh merge copy-paste, key dedupe dạng chuỗi
+### D4. `reasoning.ts:38-64, 87-92`: three copy-pasted merge branches, string-shaped dedupe keys
 
-- Ba nhánh lặp cùng một mẫu `(typeof last.x === "string" ? last.x : "") + frag.x` và mỗi nhánh `fill` một bộ field khác nhau, nên mới sinh ra B1. Hướng table-driven (sửa luôn B1):
+- The three branches repeat the same pattern `(typeof last.x === "string" ? last.x : "") + frag.x` and each branch `fill`s a different set of fields, which is what produced B1. Table-driven direction (also fixes B1):
   ```ts
   const BODY: Record<string, string> = { "reasoning.text": "text", "reasoning.summary": "summary", "reasoning.encrypted": "data" };
   function continues(last: Detail | undefined, frag: Detail): last is Detail {
@@ -170,13 +170,13 @@ Bản dưới đã được áp thử vào một bản sao của `src/`: `bun ru
     if (frag.type === "reasoning.encrypted") return !absent(frag.id) && last.id === frag.id; // same blob only
     return frag.type === "reasoning.summary";
   }
-  // trong vòng lặp:
+  // inside the loop:
   const key = BODY[String(frag.type)];
   if (!key || !continues(last, frag)) { acc.push(frag); continue; } // new block, or unknown type untouched
   if (typeof frag[key] === "string") last[key] = (typeof last[key] === "string" ? last[key] : "") + frag[key];
   for (const k of ["signature", "format", "id"]) fill(last, frag, k);
   ```
-- `canonicalKey` (sửa A1 + A3):
+- `canonicalKey` (fixes A1 + A3):
   ```ts
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   const id =
@@ -189,59 +189,59 @@ Bản dưới đã được áp thử vào một bản sao của `src/`: `bun ru
 
 ---
 
-## Nhóm E: Test
+## Group E: Tests
 
-### E1. Thiếu test theo test plan §9 — nit
+### E1. Missing tests per test plan §9 — nit
 
-- Handler `/thinking` ở `src/index.ts:511-528` chưa có test nào: chuỗi in ra, giữ level cũ khi gặp `hgih`, `clean()` cho giá trị bị từ chối, chạy được khi busy, block nhiều dòng không phải lệnh. `test/reasoning.test.ts:136-141` mới chỉ test `routeInput`, và chỉ với `running=false`.
-- §9 đòi "Fake router phải enforce luật thật" (trả 400 khi thiếu echo hoặc signature bị đổi). Các test e2e hiện chỉ đọc `captured.body`; chưa có agent tool loop nào kiểm tra reasoning của **mọi** lượt được echo, hay DeepSeek đủ 4 request.
-- `test/reasoning.test.ts:409-413` ("survives the agent's content:null branch shape") không gọi `agent.ts`; nó chỉ spread một object rồi kiểm tra chính object đó, nên không bắt được mutant nào.
-- `test/reasoning.test.ts:486-502` abort sau 1ms, nên thường abort trước khi kết nối xong. Test này kiểm tra abort lúc fetch, không phải "abort giữa reasoning".
-- Header file ghi đây là test của implementer, còn suite black-box của coordinator chưa có (CLAUDE.md, mục "Independent tests"). Cần suite đó trước khi làm evidence. Fixture mới từ A1, A2, B1, B2, C1 nên vào suite đó.
+- The `/thinking` handler at `src/index.ts:511-528` has no test at all: the printed string, keeping the old level on `hgih`, `clean()` for a rejected value, working while busy, multi-line blocks not being commands. `test/reasoning.test.ts:136-141` only tests `routeInput`, and only with `running=false`.
+- §9 requires "the fake router must enforce the real rules" (return 400 when the echo is missing or a signature is altered). The current e2e tests only read `captured.body`; no agent tool loop checks that the reasoning of **every** turn is echoed, or that DeepSeek gets all 4 requests.
+- `test/reasoning.test.ts:409-413` ("survives the agent's content:null branch shape") does not call `agent.ts`; it just spreads an object and then checks that same object, so it cannot catch any mutant.
+- `test/reasoning.test.ts:486-502` aborts after 1ms, so it usually aborts before the connection completes. That test checks abort at fetch time, not "abort in the middle of reasoning".
+- The file header says this is the implementer's test, while the coordinator's black-box suite does not exist yet (CLAUDE.md, "Independent tests" item). That suite is needed before doing evidence. New fixtures from A1, A2, B1, B2, C1 should go into that suite.
 
 ---
 
-## Nhóm F: Docs / comment chưa cập nhật
+## Group F: Docs / comments not updated
 
 ### F1. — nit
 
-- `src/ui.ts:28-30`: comment vẫn liệt kê `"/exit", "/model" or "/model <one token>"`, chưa có `/thinking`.
-- `docs/architecture.md:474`: "Hai lệnh này chạy cả lúc đang có lượt" giờ là ba lệnh. Bullet `/thinking` ở dòng 476 có nói, nhưng câu ở 474 sai.
-- `docs/architecture.md:61`: plan §7.4 ghi "Ghi invariant này vào architecture **§6**", nhưng invariant đang nằm ở §1. §6 (`Context`, dòng 219-233) là chỗ người làm pruning sẽ đọc, và ở đó chưa có invariant này.
-- `docs/architecture.md:63`: câu "**Chỉ dùng phần chung** mà mọi router đều hiểu" ngay dưới các bullet reasoning, nên mâu thuẫn với chúng (xem G2).
-- `src/reasoning.ts:117-118`: comment nói ngược lý do (xem A2).
+- `src/ui.ts:28-30`: the comment still lists `"/exit", "/model" or "/model <one token>"`, with no `/thinking`.
+- `docs/architecture.md:474`: "These two commands run even while a turn is in progress" is now three commands. The `/thinking` bullet on line 476 does say so, but the sentence on 474 is wrong.
+- `docs/architecture.md:61`: plan §7.4 says "Write this invariant into architecture **§6**", but the invariant sits in §1. §6 (`Context`, lines 219-233) is where the person doing pruning will read, and the invariant is not there.
+- `docs/architecture.md:63`: the sentence "**Only the shared subset** that every router understands" sits directly under the reasoning bullets, so it contradicts them (see G2).
+- `src/reasoning.ts:117-118`: the comment states the opposite reason (see A2).
 
 ---
 
-## Nhóm G: Quy ước CLAUDE.md
+## Group G: CLAUDE.md conventions
 
-### G1. Nhánh không tách từ `main` — nit
+### G1. Branch not cut from `main` — nit
 
-- Luật (`CLAUDE.md:33`): "**Branch**: every new feature starts on its own branch off `main`."
-- `feat/reasoning-effort` nằm trên 6 commit chưa merge (và chưa push) của `feat/append-tool-web-access`/system prompt (`e8f92c9..53266c3`). `git diff origin/main...HEAD` ra 29 file, gồm cả `src/tools/web.ts` và `test/web.test.ts`. PR mở vào `main` sẽ kéo theo cả diff web, nên review và evidence bị trộn.
-- Hướng: merge PR web trước rồi rebase `feat/reasoning-effort` lên `main`; hoặc mở PR này với base là `feat/append-tool-web-access` và ghi rõ trong PR.
+- Rule (`CLAUDE.md:33`): "**Branch**: every new feature starts on its own branch off `main`."
+- `feat/reasoning-effort` sits on 6 unmerged (and unpushed) commits of `feat/append-tool-web-access`/system prompt (`e8f92c9..53266c3`). `git diff origin/main...HEAD` yields 29 files, including `src/tools/web.ts` and `test/web.test.ts`. A PR opened against `main` will drag in the web diff too, so review and evidence get mixed.
+- Direction: merge the web PR first and then rebase `feat/reasoning-effort` onto `main`; or open this PR with `feat/append-tool-web-access` as base and say so clearly in the PR.
 
-### G2. Luật "chỉ phần chung mọi router hiểu" — nit
+### G2. The "only the shared subset every router understands" rule — nit
 
-- Luật (`CLAUDE.md:17`): "Provider speaks only `/v1/chat/completions` with `stream: true`, and only the subset every router understands: …"
-- `src/provider.ts:97` (`...bodyFor(format, level)`) thêm `reasoning_effort`/`thinking`/`reasoning`. `src/provider.ts:206-208` echo field của vendor vào mọi assistant message, **với mọi format, kể cả khi `REASONING_*` không đặt**. Một router stream `reasoning`/`reasoning_content` mà lại từ chối field đó ở input sẽ bắt đầu trả 400 từ lượt thứ hai, trong khi người dùng không bật gì.
-- Plan đã chốt "Lớp 2 độc lập với `/thinking`", nên đây là sai lệch có chủ ý. Nhưng CLAUDE.md và `architecture.md:63` chưa được sửa. Hướng: cập nhật luật trong CLAUDE.md và architecture §1 (ghi ngoại lệ reasoning và lý do). Hoặc, nếu owner muốn, chỉ echo các field mà format đang chọn cần.
+- Rule (`CLAUDE.md:17`): "Provider speaks only `/v1/chat/completions` with `stream: true`, and only the subset every router understands: …"
+- `src/provider.ts:97` (`...bodyFor(format, level)`) adds `reasoning_effort`/`thinking`/`reasoning`. `src/provider.ts:206-208` echoes vendor fields into every assistant message, **for every format, even when `REASONING_*` is unset**. A router that streams `reasoning`/`reasoning_content` but rejects that field on input will start returning 400 from the second turn, while the user has enabled nothing.
+- The plan has settled on "Layer 2 is independent of `/thinking`", so this deviation is intentional. But CLAUDE.md and `architecture.md:63` have not been changed. Direction: update the rule in CLAUDE.md and architecture §1 (record the reasoning exception and the reason). Or, if the owner wants, only echo the fields the selected format needs.
 
-### G3. Thứ tự roadmap — nit
+### G3. Roadmap order — nit
 
-- Luật (`CLAUDE.md:7`): "Build in roadmap order: each step must run and be hand-testable before the next."
-- `docs/roadmap.md` thêm "Bước 2b" và tick đủ cả ba ô, trong khi Bước 2 còn hai ô chưa tick (`buildSystem()` phần động, nạp `AGENTS.md`). Hand-test §10 cũng chưa có ("Bằng chứng: chưa có"). Hướng: owner xác nhận việc chen 2b là chấp nhận được; chỉ tick ô sau khi hand-test xong.
+- Rule (`CLAUDE.md:7`): "Build in roadmap order: each step must run and be hand-testable before the next."
+- `docs/roadmap.md` adds "Step 2b" and ticks all three boxes, while Step 2 still has two unticked boxes (`buildSystem()` dynamic part, loading `AGENTS.md`). Hand-test §10 is also missing ("Evidence: none yet"). Direction: the owner confirms that inserting 2b is acceptable; only tick a box after the hand-test is done.
 
-### G4. Sign-off của plan không được ghi lại — nit (cần xác nhận)
+### G4. The plan's sign-off is not recorded — nit (needs confirmation)
 
-- Luật (`CLAUDE.md:24`): "No implementation starts until a written plan/spec is agreed… The owner signs off on it; only then does the implementer start coding."
-- `docs/plan-reasoning.md:3` ở `53266c3` ghi "chờ sign-off cuối trước khi implement. Chưa sửa code." Commit implement `ad7a87c` tự đổi dòng đó thành "đã implement" mà không ghi sign-off ở đâu. Nếu owner đã duyệt trong chat thì ghi ngày/commit duyệt vào dòng trạng thái.
+- Rule (`CLAUDE.md:24`): "No implementation starts until a written plan/spec is agreed… The owner signs off on it; only then does the implementer start coding."
+- `docs/plan-reasoning.md:3` at `53266c3` says "waiting for the final sign-off before implementing. No code changed yet." The implementation commit `ad7a87c` changed that line to "implemented" on its own without recording the sign-off anywhere. If the owner approved in chat, record the date/approval commit on the status line.
 
 ---
 
-## Thứ tự sửa đề xuất
+## Suggested fix order
 
-1. Owner chốt câu chữ spec cho A1 (thứ tự key), A2 (`[]` gốc), C1 (`default`), rồi coordinator thêm fixture vào suite black-box.
-2. Sửa nhóm B + A3 + D4 cùng lúc trong `reasoning.ts`: một hàm merge table-driven và một `canonicalKey`.
-3. D1/D2 (`provider.ts`) và D3 (`index.ts`, `EFFORTS`/`isEffort`): chỉ làm gọn, test hiện có vẫn phải pass nguyên.
-4. F1 docs, rồi G1 (rebase/base PR) trước khi làm evidence.
+1. Owner settles the spec wording for A1 (key order), A2 (original `[]`), C1 (`default`), then the coordinator adds fixtures to the black-box suite.
+2. Fix group B + A3 + D4 at the same time in `reasoning.ts`: one table-driven merge function and one `canonicalKey`.
+3. D1/D2 (`provider.ts`) and D3 (`index.ts`, `EFFORTS`/`isEffort`): cleanup only, the existing tests must still pass unchanged.
+4. F1 docs, then G1 (rebase/PR base) before doing evidence.

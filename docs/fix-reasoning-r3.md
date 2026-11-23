@@ -1,66 +1,66 @@
-# Fix sau review vòng 3: PR reasoning (`/thinking`)
+# Fixes after review round 3: reasoning PR (`/thinking`)
 
-> Nguồn: kết quả `/code-review xhigh` trên head `d2c7fed` (diff `63f79ec..ad02464` cộng fixture coordinator ở `d0c8d51`), 9 finding.
-> Spec: `docs/plan-reasoning.md`. Người sửa: implementer trên `feat/reasoning-effort`.
-> **Đây là vòng review cuối (3/3).** Theo CLAUDE.md không có vòng 4. Cách đóng PR nằm ở §3.
+> Source: the `/code-review xhigh` result on head `d2c7fed` (diff `63f79ec..ad02464` plus the coordinator fixtures at `d0c8d51`), 9 findings.
+> Spec: `docs/plan-reasoning.md`. Fixer: implementer on `feat/reasoning-effort`.
+> **This is the last review round (3/3).** Per CLAUDE.md there is no round 4. How to close the PR is in §3.
 
-## 0. Quyết định của owner (2026-11-23)
+## 0. Owner decisions (2026-11-23)
 
-Owner đã đồng ý cả ba đề xuất của coordinator:
+The owner agreed to all three coordinator proposals:
 
-| # | Câu hỏi | Quyết định |
+| # | Question | Decision |
 |---|---|---|
-| D1 | Sửa tiếp trên PR này, kiểm chứng thế nào khi không có vòng 4? | Sửa tiếp. Kiểm chứng bằng bằng chứng của coordinator (§3) và owner duyệt tay, không review lại bằng `/code-review`. |
-| D2 | Luật tách block khi `id` khác nhau (`reasoning.ts:41`) | **Giữ luật**, nhưng fragment chỉ có `signature` (không có `text`) **được miễn**: nó luôn đóng block text đang mở, kể cả khi `id` khác. |
-| D3 | `extra_content` chỉ merge một cấp (`provider.ts:171`) | **Merge đệ quy**, lá "thiếu" theo cùng luật `absent()`. Bỏ câu "giới hạn đã biết" ở plan và code. |
-| D4 | Dòng trạng thái `/thinking` in "no field sent" | **Không đổi** `src/index.ts`. Ghi nhận là khoảng hở đã biết (§1, nhóm 4). |
+| D1 | Keep fixing on this PR, and how to verify when there is no round 4? | Keep fixing. Verify with the coordinator evidence (§3) and a manual owner approval, without another `/code-review` pass. |
+| D2 | The rule that splits a block when `id` differs (`reasoning.ts:41`) | **Keep the rule**, but a fragment with only `signature` (no `text`) **is exempt**: it always closes the open text block, even when `id` differs. |
+| D3 | `extra_content` merges only one level (`provider.ts:171`) | **Recursive merge**, with a leaf "missing" per the same `absent()` rule. Remove the "known limitation" sentence from the plan and the code. |
+| D4 | The `/thinking` status line prints "no field sent" | **No change** to `src/index.ts`. Record it as a known gap (§1, group 4). |
 
-Phân loại 9 finding:
+Triage of the 9 findings:
 
-| # | Mức | File | Ai xử lý | Việc |
+| # | Level | File | Handled by | Work |
 |---|---|---|---|---|
-| 1 | important | `test/reasoning.coordinator.test.ts:39` | **Coordinator** | `typecheck` đỏ (TS2322) |
-| 2 | nit | `src/reasoning.ts:41` | Implementer | Miễn signature-only khỏi luật tách `id` (D2) |
-| 3 | nit | `src/provider.ts:171` | Implementer | Merge `extra_content` đệ quy (D3) |
-| 4 | nit | `src/reasoning.ts:81` | **Coordinator** | Thiếu test `format: ""` |
-| 5 | nit | `test/reasoning.coordinator.test.ts:139` | **Coordinator** | `serve()` làm rò server |
-| 6 | nit | `docs/plan-reasoning.md:159` | **Coordinator** (plan) | §7.3 mâu thuẫn với nhánh encrypted |
-| 7 | nit | `.env.example:13`, README, architecture | Implementer | Docs thiếu ngoại lệ `none` |
-| 8 | pre_existing | `src/index.ts:498` | Không sửa code | Ghi nhận khoảng hở (D4) |
-| 9 | nit | `src/reasoning.ts:41` | Implementer | So sánh `id` theo cùng dạng canonical với `canonicalKey` |
+| 1 | important | `test/reasoning.coordinator.test.ts:39` | **Coordinator** | `typecheck` red (TS2322) |
+| 2 | nit | `src/reasoning.ts:41` | Implementer | Exempt signature-only from the `id` split rule (D2) |
+| 3 | nit | `src/provider.ts:171` | Implementer | Recursive `extra_content` merge (D3) |
+| 4 | nit | `src/reasoning.ts:81` | **Coordinator** | Missing test for `format: ""` |
+| 5 | nit | `test/reasoning.coordinator.test.ts:139` | **Coordinator** | `serve()` leaks the server |
+| 6 | nit | `docs/plan-reasoning.md:159` | **Coordinator** (plan) | §7.3 conflicts with the encrypted branch |
+| 7 | nit | `.env.example:13`, README, architecture | Implementer | Docs missing the `none` exception |
+| 8 | pre_existing | `src/index.ts:498` | No code change | Record the gap (D4) |
+| 9 | nit | `src/reasoning.ts:41` | Implementer | Compare `id` in the same canonical form as `canonicalKey` |
 
-Các finding 2, 3, 9 cùng một gốc với r2: **luật "identity của một block" phải được áp đồng nhất ở merge và ở replay dedupe**. Sửa từ `continues` và `canonicalKey` ra ngoài, không vá riêng từng chỗ.
+Findings 2, 3 and 9 share the same root as r2: **the "identity of a block" rule must be applied uniformly in merge and in replay dedupe**. Fix from `continues` and `canonicalKey` outwards, not by patching each spot.
 
-## 0.1 Trạng thái hiện tại: implementer cần biết trước khi bắt đầu
+## 0.1 Current state: what the implementer needs to know before starting
 
-- **`bun run typecheck` đang đỏ trên head `d2c7fed`, và lỗi này không phải của implementer.** Nó nằm ở fixture của coordinator (`test/reasoning.coordinator.test.ts:39`, TS2322). Đừng sửa file đó. Hãy làm Nhóm 1 đến 4 như bình thường, rồi báo coordinator; đừng coi typecheck đỏ là do code của mình. Sau khi coordinator sửa, typecheck phải sạch.
-- **Phần của coordinator (§2) chưa làm tại thời điểm viết file này.** Các fixture cho D2, D3 và finding 9 cũng chưa có. Vì vậy test của implementer chưa bắt được các hành vi mới. Hãy bám vào mô tả hành vi trong §1 và hand-test ở §4, không chờ test đỏ để dẫn đường.
-- **Các test L2 "a new id is a new block" hiện có (dòng 81 đến 104 của file coordinator) không xung đột với D2.** Cả bốn test đều dùng fragment có `text` hoặc `summary`, nên ngoại lệ chỉ-signature không đụng tới chúng. Chúng phải vẫn xanh sau khi sửa. Nếu một test trong số đó đỏ, đó là dấu hiệu ngoại lệ đã mở rộng quá mức (xem Nhóm 1 mục 2), hãy thu hẹp lại thay vì báo test sai.
-- **Chưa có commit nào cho file này.** Coordinator sẽ commit nó cùng các fixture mới.
+- **`bun run typecheck` is red on head `d2c7fed`, and this error is not the implementer's.** It is in the coordinator fixture (`test/reasoning.coordinator.test.ts:39`, TS2322). Do not edit that file. Do Groups 1 to 4 as usual, then report to the coordinator; do not treat the red typecheck as caused by your own code. After the coordinator fixes it, typecheck must be clean.
+- **The coordinator part (§2) is not done at the time this file was written.** The fixtures for D2, D3 and finding 9 are missing too. So the implementer's tests cannot yet catch the new behaviors. Stick to the behavior descriptions in §1 and the hand-test in §4; do not wait for red tests to lead the way.
+- **The existing L2 "a new id is a new block" tests (lines 81 to 104 of the coordinator file) do not conflict with D2.** All four tests use fragments that have `text` or `summary`, so the signature-only exception does not touch them. They must stay green after the fix. If one of them goes red, that is a sign the exception was widened too far (see Group 1 item 2); narrow it instead of reporting the test as wrong.
+- **There is no commit for this file yet.** The coordinator will commit it together with the new fixtures.
 
-## 1. Việc của implementer
+## 1. Implementer work
 
-**Không sửa, không xoá file `test/reasoning.coordinator.test.ts`.** Nếu một test của coordinator có vẻ sai hoặc mâu thuẫn với mục dưới đây, báo coordinator, đừng làm cho test pass bằng cách lệch khỏi plan.
+**Do not modify and do not delete the file `test/reasoning.coordinator.test.ts`.** If a coordinator test looks wrong or conflicts with an item below, report to the coordinator; do not make the test pass by deviating from the plan.
 
-### Nhóm 1: Identity của block (`src/reasoning.ts`): finding 2 + 9
+### Group 1: Block identity (`src/reasoning.ts`): findings 2 + 9
 
-1. Thêm một hàm so sánh `id` dùng đúng dạng canonical mà `canonicalKey` đang dùng (`JSON.stringify`), rồi dùng nó ở **cả hai chỗ** trong `continues`: luật `id` chung và nhánh `reasoning.encrypted`. Hai `id` là object/array có cùng nội dung phải được coi là cùng `id`.
+1. Add a function that compares `id` using exactly the canonical form `canonicalKey` already uses (`JSON.stringify`), then use it in **both places** in `continues`: the shared `id` rule and the `reasoning.encrypted` branch. Two `id`s that are objects/arrays with the same content must count as the same `id`.
    ```ts
    // Two ids are the same when their JSON is the same, which is also how canonicalKey identifies them.
    const sameId = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
    ```
-2. Miễn fragment chỉ có `signature` khỏi luật tách `id` (D2). Fragment đó đóng block text đang mở dù `id` khác; `id` của block giữ giá trị đầu (đã đúng nhờ `fill`):
+2. Exempt signature-only fragments from the `id` split rule (D2). Such a fragment closes the open text block even when `id` differs; the block's `id` keeps the first value (already correct thanks to `fill`):
    ```ts
    // A signature-only fragment closes the open text block; it never starts a new one, whatever id it carries.
    const closesOpenText = frag.type === "reasoning.text" && absent(frag.text) && !absent(frag.signature);
    if (!closesOpenText && !absent(last.id) && !absent(frag.id) && !sameId(last.id, frag.id)) return false;
    ```
-   Chỉ miễn đúng trường hợp này. `reasoning.summary` và fragment text **có** `text` vẫn tách theo `id`. Đừng mở rộng sang type khác.
-3. Cập nhật comment của `mergeReasoningDetails` (đoạn "A fragment with a different `id`…") để nêu ngoại lệ signature-only.
+   Exempt exactly this case. `reasoning.summary` and text fragments that **do** have `text` still split by `id`. Do not extend this to other types.
+3. Update the `mergeReasoningDetails` comment (the "A fragment with a different `id`…" part) to state the signature-only exception.
 
-### Nhóm 2: `extra_content` đệ quy (`src/provider.ts`, `src/reasoning.ts`): finding 3
+### Group 2: Recursive `extra_content` (`src/provider.ts`, `src/reasoning.ts`): finding 3
 
-1. Export `absent` từ `reasoning.ts`, hoặc (ưu tiên) thêm một hàm export trong `reasoning.ts` và gọi nó từ `provider.ts`, để luật "thiếu" chỉ định nghĩa ở một chỗ:
+1. Export `absent` from `reasoning.ts`, or (preferred) add an exported function in `reasoning.ts` and call it from `provider.ts`, so the "missing" rule is defined in only one place:
    ```ts
    // Same rule as fill(), applied at every depth: a value already set is never replaced, a missing one is taken from `later`.
    export function mergeExtraContent(first: Record<string, unknown>, later: Record<string, unknown>): Record<string, unknown> {
@@ -72,56 +72,56 @@ Các finding 2, 3, 9 cùng một gốc với r2: **luật "identity của một 
      return out;
    }
    ```
-2. Trong `provider.ts:171`: nếu chưa có `call.extra_content` thì gán bản sao của `t.extra_content`; nếu đã có thì `call.extra_content = mergeExtraContent(call.extra_content, t.extra_content)`.
-3. Yêu cầu hành vi:
-   - Không mutate input của cả hai phía.
-   - Mảng được coi là lá (không merge theo phần tử).
-   - `{google:{}}` rồi `{google:{thought_signature:"ts"}}` phải ra `{google:{thought_signature:"ts"}}`.
-   - `{google:{thought_signature:"a"}}` rồi `{google:{thought_signature:"b"}}` giữ `"a"`.
-   - Một phía không phải object (chuỗi, `null`) không làm vỡ merge: giá trị đã có thắng, trừ khi nó thiếu.
-4. Sửa comment tại `provider.ts:171` cho khớp hành vi mới (bỏ ý "first-level").
+2. In `provider.ts:171`: if `call.extra_content` does not exist yet, assign a copy of `t.extra_content`; if it already exists, `call.extra_content = mergeExtraContent(call.extra_content, t.extra_content)`.
+3. Required behavior:
+   - Do not mutate the input on either side.
+   - Arrays count as leaves (no element-wise merge).
+   - `{google:{}}` then `{google:{thought_signature:"ts"}}` must produce `{google:{thought_signature:"ts"}}`.
+   - `{google:{thought_signature:"a"}}` then `{google:{thought_signature:"b"}}` keeps `"a"`.
+   - A side that is not an object (string, `null`) must not break the merge: the value already present wins, unless it is missing.
+4. Fix the comment at `provider.ts:171` to match the new behavior (drop the "first-level" idea).
 
-### Nhóm 3: Docs đã sai (finding 7)
+### Group 3: Docs that were wrong (finding 7)
 
-- `.env.example` (dưới `REASONING_EFFORT`): sửa thành "tool-call turns get the `reasoning_content: \" \"` placeholder at every level **except `none`**".
-- `README.md` dòng 32 và 43: các câu "default = send no field" thêm nửa câu cùng nội dung (với `REASONING_FORMAT=deepseek` và có tools thì lượt tool-call vẫn mang placeholder, trừ `none`).
-- `src/index.ts:53`: comment/help nào còn nói "default = send no field" thì thêm cùng nửa câu. **Không đổi chuỗi in ở `src/index.ts:498`** (D4).
-- `docs/architecture.md` (câu ở mục §1 đã thêm trong r2): bỏ cái ngoặc tiếng Anh dính vào câu tiếng Việt không liên quan; viết lại thành câu tiếng Việt riêng, nêu cùng ngoại lệ `none`.
+- `.env.example` (under `REASONING_EFFORT`): change to "tool-call turns get the `reasoning_content: \" \"` placeholder at every level **except `none`**".
+- `README.md` lines 32 and 43: to the "default = send no field" sentences add half a sentence with the same content (with `REASONING_FORMAT=deepseek` and tools, tool-call turns still carry the placeholder, except `none`).
+- `src/index.ts:53`: any comment/help that still says "default = send no field" gets the same half sentence. **Do not change the printed string at `src/index.ts:498`** (D4).
+- `docs/architecture.md` (the sentence in §1 added in r2): remove the English parenthesis stuck onto the unrelated Vietnamese sentence; rewrite it as its own Vietnamese sentence stating the same `none` exception.
 
-### Nhóm 4: Khoảng hở đã biết (finding 8, không sửa code)
+### Group 4: Known gap (finding 8, no code change)
 
-Không đổi `src/index.ts:498`. Thêm đúng một dòng vào mục "known gaps"/"shortcuts" của docs hiện có (nếu chưa có mục nào thì đặt cuối `docs/plan-reasoning.md` §7.6): "`/thinking` in `default (no field sent)` kể cả khi `REASONING_FORMAT=deepseek` gửi placeholder `reasoning_content`; chuỗi bị plan và test khoá, đổi cùng lúc cả hai nếu cần."
+Do not change `src/index.ts:498`. Add exactly one line to the "known gaps"/"shortcuts" section of the existing docs (if there is no such section, put it at the end of `docs/plan-reasoning.md` §7.6): "`/thinking` prints `default (no field sent)` even when `REASONING_FORMAT=deepseek` sends the `reasoning_content` placeholder; the string is locked by the plan and the test, so change both at the same time if needed."
 
-## 2. Việc của coordinator (implementer không làm)
+## 2. Coordinator work (the implementer does not do this)
 
-Ghi ở đây để implementer biết không phải việc của mình và không chờ.
+Recorded here so the implementer knows it is not their job and does not wait for it.
 
-1. **Finding 1 (chặn merge):** `const tool = { type: "function", … }` trong `test/reasoning.coordinator.test.ts:39` đổi thành `type: "function" as const` (hoặc khai báo `: ToolSchema`). Sau đó `bun run typecheck` phải sạch.
-2. **Finding 5:** `serve()` đẩy server vào một mảng, `afterEach` dừng hết mảng đó (hoặc dừng `server` cũ trước khi thay).
-3. **Finding 4:** thêm fixture L2 cho `format: ""`: text không signature bị bỏ, text có signature được giữ, `format: "unknown"` được giữ.
-4. **Finding 6:** sửa `docs/plan-reasoning.md` §7.3 theo D2, finding 9 và ngoại lệ encrypted: "fragment không có `id` thì vẫn nối vào block đang mở, **trừ `reasoning.encrypted`, chỉ nối khi cùng `id` thật**". Thêm một test đối chứng L2: encrypted không `id` đến sau encrypted có `id` thì thành block mới.
-5. Thêm fixture cho D2 (signature-only khác `id` vẫn đóng block đang mở; summary và text-có-`text` khác `id` vẫn tách), D3 (các ca ở Nhóm 2 mục 3), finding 9 (object `id` giống nhau được nối, và dedupe cùng kết quả với merge).
-6. Cập nhật plan §7.3 chỗ "ở mức key cấp một" thành merge đệ quy, và bỏ phần "giới hạn đã biết".
+1. **Finding 1 (merge blocker):** in `test/reasoning.coordinator.test.ts:39` change `const tool = { type: "function", … }` to `type: "function" as const` (or declare `: ToolSchema`). After that `bun run typecheck` must be clean.
+2. **Finding 5:** `serve()` pushes the server onto an array, and `afterEach` stops everything in that array (or stop the old `server` before replacing it).
+3. **Finding 4:** add an L2 fixture for `format: ""`: text without a signature is dropped, text with a signature is kept, `format: "unknown"` is kept.
+4. **Finding 6:** amend `docs/plan-reasoning.md` §7.3 per D2, finding 9 and the encrypted exception: "a fragment without `id` still appends to the open block, **except `reasoning.encrypted`, which appends only when the `id`s really are the same**". Add an L2 control test: encrypted without `id` arriving after encrypted with `id` becomes a new block.
+5. Add fixtures for D2 (signature-only with a different `id` still closes the open block; summary and text-with-`text` with a different `id` still split), D3 (the cases in Group 2 item 3), finding 9 (structurally equal object `id`s are appended, and dedupe gives the same result as merge).
+6. Update plan §7.3 where it says "at the first key level" to recursive merge, and remove the "known limitation" part.
 
-## 3. Điều kiện đóng PR (không có vòng 4)
+## 3. PR close conditions (no round 4)
 
-Làm theo thứ tự, mỗi bước xong mới sang bước sau:
+Follow in order; only move to the next step once the previous one is done:
 
-1. Implementer xong Nhóm 1 đến 4, push, báo coordinator.
-2. Coordinator làm mục §2, chạy: `bun test` 3 lần (0 fail), `bun run typecheck` (sạch), CI xanh trên head commit.
-3. Coordinator chạy lại mutation check với các mutant mới rút từ spec, tối thiểu:
-   - bỏ ngoại lệ signature-only (D2);
-   - `sameId` dùng `===` thay vì JSON;
-   - `mergeExtraContent` chỉ merge một cấp / first-wins thành last-wins / mutate input;
-   - `keepForReplay` quay về `d.format == null` (finding 4).
-   Mọi mutant không tương đương phải bị bắt. Sót thì thêm test rồi chạy lại.
-4. Coordinator publish artifact bằng chứng theo "Pass evidence" trong CLAUDE.md.
-5. **Owner duyệt tay diff của lần sửa này** (không chạy lại `/code-review`). Merge chỉ sau khi owner phê duyệt nêu rõ head commit hiện tại.
+1. The implementer finishes Groups 1 to 4, pushes, and reports to the coordinator.
+2. The coordinator does §2, runs: `bun test` 3 times (0 fail), `bun run typecheck` (clean), CI green on the head commit.
+3. The coordinator reruns the mutation check with new mutants drawn from the spec, at minimum:
+   - remove the signature-only exception (D2);
+   - `sameId` uses `===` instead of JSON;
+   - `mergeExtraContent` merges only one level / first-wins becomes last-wins / mutates the input;
+   - `keepForReplay` reverts to `d.format == null` (finding 4).
+   Every non-equivalent mutant must be caught. If one is missed, add a test and rerun.
+4. The coordinator publishes the evidence artifact per "Pass evidence" in CLAUDE.md.
+5. **The owner manually approves the diff of this fix** (no `/code-review` rerun). Merge only after the owner approval names the current head commit.
 
-Nếu ở bước 2 hoặc 3 lòi ra bug mới: dừng, báo owner, không mở vòng 4.
+If step 2 or 3 surfaces a new bug: stop, report to the owner, do not open round 4.
 
-## 4. Hand-test của implementer
+## 4. Implementer hand-test
 
-- Stream OpenRouter-style có `reasoning_details` text rồi chunk signature-only mang `id` khác: ra **một** detail có signature, không phải hai.
-- Hai chunk tool-call: `extra_content:{google:{}}` rồi `extra_content:{google:{thought_signature:"ts"}}`: request lượt sau mang `thought_signature`.
-- `REASONING_FORMAT=deepseek` ở `/thinking none` và `/thinking default`: kiểm tra nội dung docs mới khớp với những gì request thật gửi.
+- An OpenRouter-style stream with a text `reasoning_details` followed by a signature-only chunk carrying a different `id`: yields **one** detail with the signature, not two.
+- Two tool-call chunks: `extra_content:{google:{}}` then `extra_content:{google:{thought_signature:"ts"}}`: the next-turn request carries `thought_signature`.
+- `REASONING_FORMAT=deepseek` at `/thinking none` and `/thinking default`: check that the new docs content matches what the real request sends.

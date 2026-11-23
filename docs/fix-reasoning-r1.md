@@ -1,61 +1,61 @@
-# Fix sau review vòng 1: PR reasoning (`/thinking`)
+# Fixes after review round 1: reasoning PR (`/thinking`)
 
-> Nguồn: `docs/review-reasoning-r1.md` (review commit `ad7a87c`, vòng 1/3).
-> Spec: `docs/plan-reasoning.md`, đã cập nhật theo quyết định của owner ngày 2026-11-23 (§7.4, §7.5, §9, §11).
-> Người sửa: implementer trên `feat/reasoning-effort`. Coordinator viết fixture black-box cho mọi mục **important** trước khi implementer sửa.
-> Vòng 2 chỉ review diff của lần sửa này (CLAUDE.md, Feature workflow, mục 4).
+> Source: `docs/review-reasoning-r1.md` (review commit `ad7a87c`, round 1/3).
+> Spec: `docs/plan-reasoning.md`, updated per the owner's decisions on 2026-11-23 (§7.4, §7.5, §9, §11).
+> Fixer: implementer on `feat/reasoning-effort`. The coordinator writes black-box fixtures for every **important** item before the implementer fixes.
+> Round 2 reviews only the diff of this fix (CLAUDE.md, Feature workflow, item 4).
 
-## 0. Quyết định của owner (2026-11-23)
+## 0. Owner decisions (2026-11-23)
 
-| Mục | Câu chữ cũ | Câu chữ đã chốt |
+| Item | Old wording | Finalized wording |
 |---|---|---|
-| A1 (§7.5) | `reasoning.text` → `text` nếu có, ngược lại `signature` | `text` nếu là chuỗi **không rỗng**, ngược lại `signature`. Bám theo SDK OpenRouter. Chuỗi rỗng không bao giờ làm key, ở mọi type. |
-| A2 (§7.5) | Bỏ string khi đã có `reasoning_details` (kể cả `[]`) mà sanitize hết | Chỉ bỏ `reasoning` khi mảng gốc **không rỗng** và sanitize lọc hết. Với `[]` gốc thì giữ mọi string. `reasoning_content` không bao giờ bị bỏ. |
-| C1 (§7.4) | Placeholder khi `format=deepseek`, level khác `none` | Giữ nguyên câu đó và ghi rõ **bao gồm `default`/unset**. |
+| A1 (§7.5) | `reasoning.text` → `text` if present, otherwise `signature` | `text` if it is a **non-empty** string, otherwise `signature`. Follows the OpenRouter SDK. An empty string never becomes a key, for any type. |
+| A2 (§7.5) | Drop the string once `reasoning_details` already exists (including `[]`) but sanitize removes everything | Only drop `reasoning` when the original array is **non-empty** and sanitize filters everything out. With an original `[]`, keep every string. `reasoning_content` is never dropped. |
+| C1 (§7.4) | Placeholder when `format=deepseek`, level other than `none` | Keep that sentence and state explicitly that it **includes `default`/unset**. |
 
-Hệ quả của A1: hai block khác signature mà cùng text **không rỗng** vẫn bị gộp, đúng như SDK làm. Đây là hành vi đã chấp nhận, không phải bug.
+Consequence of A1: two blocks with different signatures but the same **non-empty** text are still merged, exactly as the SDK does. This is accepted behavior, not a bug.
 
 ---
 
-## 1. Danh sách bug và hướng sửa
+## 1. Bug list and fix approach
 
-### Nhóm A: Replay sanitize OpenRouter (`src/reasoning.ts`)
+### Group A: OpenRouter replay sanitize (`src/reasoning.ts`)
 
-**A1. Dedupe theo `text: ""` làm mất block đã ký** (important)
-- Chỗ: `src/reasoning.ts:88-90` (`canonicalKey`).
-- Lỗi: `text: ""` (Claude ẩn thinking) và `summary: ""` vẫn được dùng làm key. Vì vậy các block của những lượt sau bị gộp vào block của lượt đầu.
-- Sửa: dùng helper `str(v)`, chỉ trả về chuỗi khi chuỗi đó không rỗng:
+**A1. Dedupe on `text: ""` loses signed blocks** (important)
+- Location: `src/reasoning.ts:88-90` (`canonicalKey`).
+- Bug: `text: ""` (Claude hidden thinking) and `summary: ""` are still used as keys. As a result, blocks from later turns get merged into the first turn's block.
+- Fix: use a helper `str(v)` that returns the string only when that string is non-empty:
   ```ts
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   const id =
     d.type === "reasoning.summary" ? str(d.summary)
     : d.type === "reasoning.encrypted" ? (absent(d.id) ? str(d.data) : String(d.id))
-    : d.type === "reasoning.text" ? (str(d.text) ?? str(d.signature))   // bám SDK: text trước
+    : d.type === "reasoning.text" ? (str(d.text) ?? str(d.signature))   // follows the SDK: text first
     : undefined;
-  return id === undefined ? undefined : JSON.stringify([d.type, id]);    // sửa luôn A3
+  return id === undefined ? undefined : JSON.stringify([d.type, id]);    // also fixes A3 here
   ```
-  Lưu ý: đoạn code trong review r1 (D4) đặt `signature` trước. Đoạn đó **đã bị thay** bằng thứ tự ở trên.
+  Note: the code snippet in review r1 (D4) puts `signature` first. That snippet **has been replaced** by the order above.
 
-**A2. `reasoning_details: []` gốc vẫn kéo theo xoá string** (important)
-- Chỗ: `src/reasoning.ts:117-122`.
-- Lỗi: code xoá `reasoning` và `reasoning_content` mỗi khi `cleaned` rỗng, kể cả khi mảng gốc vốn đã là `[]`.
-- Sửa:
+**A2. An original `reasoning_details: []` still triggers string deletion** (important)
+- Location: `src/reasoning.ts:117-122`.
+- Bug: the code deletes `reasoning` and `reasoning_content` whenever `cleaned` is empty, even when the original array was already `[]`.
+- Fix:
   ```ts
   // An unsigned string would replay as an unsigned thinking block (Claude 400) once
   // its signed details were all filtered out. A router-sent [] filtered nothing.
   if (m.reasoning_details.length && !cleaned.length) delete out.reasoning;
   ```
-  Không còn dòng `delete out.reasoning_content`. Comment cũ ở dòng 117-118 nêu lý do ngược với thực tế, nên thay bằng comment trên.
+  There is no longer a `delete out.reasoning_content` line. The old comment at lines 117-118 gives a reason opposite to reality, so replace it with the comment above.
 
-**A3. Key dạng chuỗi có prefix bị đụng nhau** (nit)
-- Chỗ: `src/reasoning.ts:89-90`.
-- Sửa: key là `JSON.stringify([d.type, id])`. Đã gộp vào đoạn sửa A1.
+**A3. Prefixed string keys collide** (nit)
+- Location: `src/reasoning.ts:89-90`.
+- Fix: the key is `JSON.stringify([d.type, id])`. Already folded into the A1 fix.
 
-### Nhóm B: Merge stream
+### Group B: Stream merge
 
-**B1. Encrypted cùng `id` nhưng không có `data` bị push thành detail mới; summary và encrypted không điền `id`/`format`** (important)
-- Chỗ: `src/reasoning.ts:44-64` (`mergeReasoningDetails`).
-- Sửa: tách việc "fragment có nối tiếp block cuối không" ra khỏi việc "nối field nào", rồi dùng một bảng chung cho mọi type:
+**B1. Encrypted with the same `id` but no `data` is pushed as a new detail; summary and encrypted do not fill `id`/`format`** (important)
+- Location: `src/reasoning.ts:44-64` (`mergeReasoningDetails`).
+- Fix: split "does the fragment continue the last block" from "which field to append", then use one shared table for every type:
   ```ts
   const BODY: Record<string, string> = { "reasoning.text": "text", "reasoning.summary": "summary", "reasoning.encrypted": "data" };
   function continues(last: Detail | undefined, frag: Detail): last is Detail {
@@ -64,94 +64,94 @@ Hệ quả của A1: hai block khác signature mà cùng text **không rỗng** 
     if (frag.type === "reasoning.encrypted") return !absent(frag.id) && last.id === frag.id;
     return frag.type === "reasoning.summary";
   }
-  // vòng lặp
+  // loop
   const key = BODY[String(frag.type)];
   if (!key || !continues(last, frag)) { acc.push(frag); continue; }
   if (typeof frag[key] === "string") last[key] = (typeof last[key] === "string" ? last[key] : "") + frag[key];
   for (const k of ["signature", "format", "id"]) fill(last, frag, k);
   ```
-  Bản này thay cả ba nhánh copy-paste (D4).
+  This version replaces all three copy-pasted branches (D4).
 
-**B2. `extra_content` bị fragment sau ghi đè** (important)
-- Chỗ: `src/provider.ts:179-180`.
-- Sửa: export `isObj` từ `reasoning.ts`, rồi viết:
+**B2. `extra_content` overwritten by a later fragment** (important)
+- Location: `src/provider.ts:179-180`.
+- Fix: export `isObj` from `reasoning.ts`, then write:
   ```ts
   if (isObj(t.extra_content)) call.extra_content ??= t.extra_content; // first value wins (Gemini 3+ thought signature)
   ```
-  `isObj` phải loại mảng.
+  `isObj` must reject arrays.
 
-### Nhóm C: DeepSeek placeholder
+### Group C: DeepSeek placeholder
 
-**C1. Level `default`/unset không chèn `reasoning_content: " "`** (important)
-- Chỗ: `src/provider.ts:87`.
-- Sửa: điều kiện mới là `format === "deepseek" && hasTools && level !== "none"`, viết bên trong `outboundMessages` (xem D1). Sửa README: placeholder được chèn ở mọi level trừ `none`.
+**C1. Level `default`/unset does not insert `reasoning_content: " "`** (important)
+- Location: `src/provider.ts:87`.
+- Fix: the new condition is `format === "deepseek" && hasTools && level !== "none"`, written inside `outboundMessages` (see D1). Update the README: the placeholder is inserted at every level except `none`.
 
-### Nhóm D: Làm gọn code (không đổi hành vi, ngoài các bug ở trên)
+### Group D: Code cleanup (no behavior change, beyond the bugs above)
 
-| # | Chỗ | Việc |
+| # | Location | Work |
 |---|---|---|
-| D1 | `src/provider.ts:85-90` | Bỏ cast `as unknown as AssistantMessage[]` và bỏ `thinkingOn`. Thêm `outboundMessages(messages, format, level, hasTools)` vào `reasoning.ts`; provider gọi hàm này trong một dòng. |
-| D2 | `src/provider.ts:125-126, 169-172, 199, 208` | Bỏ `sawDetails`. Khai báo `let details: Detail[] \| undefined`, merge vào `(details ??= [])` và emit `...(details && { reasoning_details: renumberDetails(details) })`. |
-| D3 | `src/index.ts:51-60, 69, 511-528` | Export `EFFORTS` và `isEffort` từ `reasoning.ts`. Trong `loadConfig`, để type guard tự narrow và bỏ `as Format`. Handler `/thinking` gộp ba lần `print` trạng thái thành một. Giữ nguyên từng chữ của các thông báo lỗi. |
-| D4 | `src/reasoning.ts:38-64, 87-92` | Merge dùng bảng như B1 và `canonicalKey` như A1. |
+| D1 | `src/provider.ts:85-90` | Remove the `as unknown as AssistantMessage[]` cast and remove `thinkingOn`. Add `outboundMessages(messages, format, level, hasTools)` to `reasoning.ts`; the provider calls this function in one line. |
+| D2 | `src/provider.ts:125-126, 169-172, 199, 208` | Remove `sawDetails`. Declare `let details: Detail[] \| undefined`, merge into `(details ??= [])` and emit `...(details && { reasoning_details: renumberDetails(details) })`. |
+| D3 | `src/index.ts:51-60, 69, 511-528` | Export `EFFORTS` and `isEffort` from `reasoning.ts`. In `loadConfig`, let the type guard narrow and drop `as Format`. The `/thinking` handler merges three status `print` calls into one. Keep every word of the error messages unchanged. |
+| D4 | `src/reasoning.ts:38-64, 87-92` | Merge uses the table as in B1 and `canonicalKey` as in A1. |
 
-Đoạn code đầy đủ của D1-D3 nằm trong `docs/review-reasoning-r1.md`, nhóm D.
+The full code for D1-D3 is in `docs/review-reasoning-r1.md`, group D.
 
-### Nhóm E: Test (coordinator)
+### Group E: Tests (coordinator)
 
-Coordinator viết suite black-box `test/reasoning.coordinator.test.ts` từ plan, chia các level L1-L4. Suite phải có:
-- Fixture cho A1, A2, B1, B2, C1. Bảng ở §2 ghi rõ fixture nào cho bug nào.
-- Test handler `/thinking`, gồm: các chuỗi in ra; giá trị `hgih` bị từ chối và level cũ được giữ; `clean()` cho giá trị bị từ chối; lệnh chạy được khi đang busy.
-- Fake router trả 400 khi thiếu echo hoặc signature bị đổi. Agent chạy tool loop thật (DeepSeek đủ 4 request) và mọi lượt phải được echo.
-- Hai test cũ cần thay: test `content:null` ở `test/reasoning.test.ts:409` (test này không gọi `agent.ts`) và test abort ở `:486` (abort lúc 1ms nên rơi vào lúc fetch, chưa tới reasoning). Test abort mới phải abort sau khi đã nhận được ít nhất một chunk reasoning.
+The coordinator writes the black-box suite `test/reasoning.coordinator.test.ts` from the plan, split into levels L1-L4. The suite must have:
+- Fixtures for A1, A2, B1, B2, C1. The table in §2 states which fixture is for which bug.
+- Tests for the `/thinking` handler, including: the printed strings; the value `hgih` is rejected and the old level is kept; `clean()` for rejected values; the command runs while busy.
+- A fake router that returns 400 when the echo is missing or the signature changed. The agent runs a real tool loop (DeepSeek's full 4 requests) and every turn must be echoed.
+- Two old tests need replacing: the `content:null` test at `test/reasoning.test.ts:409` (this test does not call `agent.ts`) and the abort test at `:486` (abort at 1ms so it lands during fetch, before reasoning). The new abort test must abort after at least one reasoning chunk has been received.
 
-### Nhóm F: Docs và comment
+### Group F: Docs and comments
 
-- `src/ui.ts:28-30`: thêm `/thinking` vào comment.
-- `docs/architecture.md:474`: đổi "Hai lệnh" thành "Ba lệnh".
-- `docs/architecture.md:61`: chuyển invariant về pruning sang §6 Context.
-- `docs/architecture.md:63` và `CLAUDE.md:17`: ghi ngoại lệ reasoning vào luật "phần chung mọi router hiểu" (G2).
-- `src/reasoning.ts:117-118`: comment mới như ở A2.
+- `src/ui.ts:28-30`: add `/thinking` to the comment.
+- `docs/architecture.md:474`: change "Two commands" to "Three commands".
+- `docs/architecture.md:61`: move the pruning invariant to §6 Context.
+- `docs/architecture.md:63` and `CLAUDE.md:17`: record the reasoning exception in the "common subset every router understands" rule (G2).
+- `src/reasoning.ts:117-118`: new comment as in A2.
 
-### Nhóm G: Quy ước CLAUDE.md (owner quyết, không phải code)
+### Group G: CLAUDE.md conventions (owner decision, not code)
 
-- **G1 (đã xong 2026-11-23):** owner chọn rebase riêng reasoning lên `main`, không chờ nhánh web. Nhánh giờ chỉ có 4 commit reasoning (`9ab2db7`, `d297547`, `dcacd40`, `0c8f6a4`). Nhánh web (`e8f92c9`, `f8fbfad`) đi PR riêng từ `main`; `b02ad5a` (system prompt tĩnh) chờ owner chọn so với PR #11.
-- **G2:** cập nhật luật trong CLAUDE.md và architecture §1 (nằm chung với F).
-- **G3 (đã xong 2026-11-23):** owner chấp nhận 2b là ngoại lệ thứ tự; đã ghi dưới tiêu đề Bước 2b trong `docs/roadmap.md`. PR chỉ merge sau hand-test §10; chưa làm Bước 3 khi Bước 2 chưa tick đủ.
-- **G4:** sign-off được ghi ở dòng trạng thái của `plan-reasoning.md` (đã ghi trong commit này).
+- **G1 (done 2026-11-23):** the owner chose to rebase reasoning separately onto `main`, without waiting for the web branch. The branch now has only 4 reasoning commits (`9ab2db7`, `d297547`, `dcacd40`, `0c8f6a4`). The web branch (`e8f92c9`, `f8fbfad`) goes as its own PR from `main`; `b02ad5a` (static system prompt) waits for the owner to decide versus PR #11.
+- **G2:** update the rule in CLAUDE.md and architecture §1 (together with F).
+- **G3 (done 2026-11-23):** the owner accepted 2b as a sequencing exception; it has been recorded under the Step 2b heading in `docs/roadmap.md`. The PR merges only after the §10 hand-test; do not do Step 3 while Step 2 is not fully ticked.
+- **G4:** sign-off is recorded on the status line of `plan-reasoning.md` (already recorded in this commit).
 
 ---
 
-## 2. Mục tiêu hoàn thành: khi nào một bug được coi là hết
+## 2. Definition of done: when a bug counts as closed
 
-Mỗi bug **important** chỉ được đóng khi đủ cả ba điều kiện:
-1. Fixture tương ứng trong bảng dưới **fail trên `d297547`** (bản rebase của `ad7a87c`) và **pass sau khi sửa**.
-2. Mutant tương ứng (đưa bug trở lại) bị chính fixture đó bắt.
-3. Toàn bộ test cũ vẫn pass mà không phải sửa expected value. Nếu bắt buộc phải sửa expected value, coordinator và implementer phải đồng ý và ghi lý do trong PR.
+Each **important** bug is closed only when all three conditions hold:
+1. The corresponding fixture in the table below **fails on `d297547`** (the rebase of `ad7a87c`) and **passes after the fix**.
+2. The corresponding mutant (reintroducing the bug) is caught by that same fixture.
+3. All old tests still pass without having to change any expected value. If an expected value must be changed, the coordinator and the implementer must agree and record the reason in the PR.
 
-| Bug | Fixture (input → kết quả phải có) | Mutant phải bị bắt |
+| Bug | Fixture (input → required result) | Mutant that must be caught |
 |---|---|---|
-| A1 | OpenRouter: lượt 1 `[{type:text, text:"", signature:"S1"}]`, lượt 2 `[{type:text, text:"", signature:"S2"}]` → sau sanitize **mỗi lượt còn đúng block của nó**. Thêm: hai lượt cùng `text:"abc"` khác signature → chỉ còn lượt đầu (pin hành vi SDK). Thêm: `summary:""` → bị bỏ. | Key dùng `text` kể cả khi là `""`; đặt `signature` trước `text`. |
-| A2 | `{reasoning:"r", reasoning_content:"rc", reasoning_details:[]}` → giữ nguyên cả hai string và `[]`. `{reasoning:"r", reasoning_content:"rc", reasoning_details:[unsigned claude text]}` → bỏ `reasoning`, **giữ** `reasoning_content`, còn `[]`. | Xoá string khi `[]` gốc; xoá `reasoning_content`; không xoá `reasoning` khi đã lọc hết. |
-| A3 | Lượt 1 `[{text:"sig:X", signature:"Q"}]`, lượt 2 `[{signature:"X"}]` (Anthropic) → cả hai còn. | Key dạng `prefix:value`. |
-| B1 | Stream `[{encrypted, id:"e1", data:"AAA"}]` rồi `[{encrypted, id:"e1", format:"anthropic-claude-v1"}]` → **1** detail `{data:"AAA", format:"anthropic-claude-v1", index:0}`. Summary: chunk sau mang `id` → được điền vào. | Push khi fragment không có `data`; không `fill` `id`/`format` cho summary hoặc encrypted. |
-| B2 | Một tool call trải qua hai chunk: chunk đầu `extra_content:{google:{thought_signature:"ts"}}`, chunk sau `extra_content:{}` → `done.message` và request kế tiếp mang `ts`. Một chunk `extra_content:[]` → không được gán. | Gán đè (`=`); chấp nhận mảng. |
-| C1 | `format=deepseek`, level `default` và level unset, có `tools`, history có message `tool_calls` thiếu `reasoning_content` → body gửi đi có `reasoning_content:" "`. Level `none` → không chèn. Không có `tools` → không chèn. | `thinkingOn` loại `default`; chèn khi `none`; chèn khi không có tools. |
+| A1 | OpenRouter: turn 1 `[{type:text, text:"", signature:"S1"}]`, turn 2 `[{type:text, text:"", signature:"S2"}]` → after sanitize **each turn keeps exactly its own block**. Plus: two turns with the same `text:"abc"` and different signatures → only the first turn remains (pins the SDK behavior). Plus: `summary:""` → dropped. | Key uses `text` even when it is `""`; `signature` placed before `text`. |
+| A2 | `{reasoning:"r", reasoning_content:"rc", reasoning_details:[]}` → keeps both strings and `[]`. `{reasoning:"r", reasoning_content:"rc", reasoning_details:[unsigned claude text]}` → drops `reasoning`, **keeps** `reasoning_content`, result is `[]`. | Delete the string when the original is `[]`; delete `reasoning_content`; do not delete `reasoning` after everything was filtered out. |
+| A3 | Turn 1 `[{text:"sig:X", signature:"Q"}]`, turn 2 `[{signature:"X"}]` (Anthropic) → both remain. | Key shaped `prefix:value`. |
+| B1 | Stream `[{encrypted, id:"e1", data:"AAA"}]` then `[{encrypted, id:"e1", format:"anthropic-claude-v1"}]` → **1** detail `{data:"AAA", format:"anthropic-claude-v1", index:0}`. Summary: a later chunk carries `id` → it is filled in. | Push when the fragment has no `data`; do not `fill` `id`/`format` for summary or encrypted. |
+| B2 | One tool call spanning two chunks: first chunk `extra_content:{google:{thought_signature:"ts"}}`, later chunk `extra_content:{}` → `done.message` and the next request carry `ts`. A chunk `extra_content:[]` → must not be assigned. | Overwrite (`=`); accept arrays. |
+| C1 | `format=deepseek`, level `default` and level unset, with `tools`, history has a `tool_calls` message missing `reasoning_content` → the outgoing body has `reasoning_content:" "`. Level `none` → not inserted. No `tools` → not inserted. | `thinkingOn` excludes `default`; inserts when `none`; inserts when there are no tools. |
 
-**PR được coi là sạch lỗi của vòng 1 khi đủ cả các điều kiện sau:**
-- [ ] Mọi fixture ở bảng trên nằm trong suite coordinator và đều pass.
-- [ ] Mutation score bằng 100% trên các mutant ở bảng trên và các mutant trong plan §9. Mutant nào sống sót thì phải thêm test rồi chạy lại.
-- [ ] `bun test` pass 3 lần liên tiếp, `bun run typecheck` sạch, CI xanh trên head commit.
-- [ ] Nhóm D đã xong: không còn `as unknown as`, `sawDetails`, `thinkingOn`, và không còn allowlist effort thứ hai trong `index.ts`.
-- [ ] Nhóm F đã xong. (G1 và G3 owner đã quyết.)
-- [ ] Hand-test §10 với router thật, ít nhất gồm: OpenRouter + Claude, một tool round với thinking ẩn (A1); DeepSeek direct, chuỗi `/thinking none` → tool → `/thinking default` → tool (C1); DeepSeek qua OpenRouter + tool round (A2). Không request nào được trả 400.
-- [ ] Review vòng 2, chỉ trên diff mới, không còn finding mức important. Nếu vẫn còn lỗi sau vòng 3, dừng lại và báo owner (không có vòng 4).
-- [ ] Có artifact pass evidence theo CLAUDE.md, sau đó owner approve trên head commit.
+**The PR counts as free of round-1 bugs when all of the following hold:**
+- [ ] Every fixture in the table above is in the coordinator suite and passes.
+- [ ] Mutation score of 100% on the mutants in the table above and the mutants in plan §9. Any surviving mutant means adding a test and rerunning.
+- [ ] `bun test` passes 3 times in a row, `bun run typecheck` is clean, CI is green on the head commit.
+- [ ] Group D is done: no `as unknown as`, `sawDetails`, `thinkingOn` remain, and no second effort allowlist remains in `index.ts`.
+- [ ] Group F is done. (The owner has already decided G1 and G3.)
+- [ ] Hand-test §10 with real routers, at least: OpenRouter + Claude, one tool round with hidden thinking (A1); DeepSeek direct, the sequence `/thinking none` → tool → `/thinking default` → tool (C1); DeepSeek through OpenRouter + tool round (A2). No request may return 400.
+- [ ] Review round 2, on the new diff only, with no important findings left. If bugs remain after round 3, stop and report to the owner (no round 4).
+- [ ] There is a pass-evidence artifact per CLAUDE.md, then the owner approves on the head commit.
 
-## 3. Thứ tự làm
+## 3. Order of work
 
-1. Coordinator viết fixture §2 vào suite black-box và xác nhận chúng **fail** trên `d297547`.
-2. Implementer sửa A1, A3, B1 và D4 trong `reasoning.ts` (merge dùng bảng và `canonicalKey`), rồi sửa A2.
-3. Implementer sửa B2, C1, D1 và D2 trong `provider.ts`, D3 trong `index.ts`.
-4. Implementer sửa F (docs và comment).
-5. Chạy hand-test, rồi review vòng 2.
+1. The coordinator writes the §2 fixtures into the black-box suite and confirms they **fail** on `d297547`.
+2. The implementer fixes A1, A3, B1 and D4 in `reasoning.ts` (merge using the table and `canonicalKey`), then fixes A2.
+3. The implementer fixes B2, C1, D1 and D2 in `provider.ts`, D3 in `index.ts`.
+4. The implementer fixes F (docs and comments).
+5. Run the hand-test, then review round 2.

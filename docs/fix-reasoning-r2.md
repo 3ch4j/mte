@@ -1,69 +1,69 @@
-# Fix sau review vòng 2: PR reasoning (`/thinking`)
+# Fixes after review round 2: reasoning PR (`/thinking`)
 
-> Nguồn: `docs/review-reasoning-r2.md` (diff `dcacd40..63f79ec`, vòng 2/3).
-> Spec: `docs/plan-reasoning.md`, đã sửa §7.3 và §7.5 theo quyết định của owner ở §0.
-> Người sửa: implementer trên `feat/reasoning-effort`. Fixture của coordinator: `test/reasoning.coordinator.test.ts` (đã viết, đang đỏ).
-> Vòng 3 là vòng cuối và chỉ review diff của lần sửa này. Nếu còn lỗi important sau vòng 3 thì dừng lại và báo owner.
+> Source: `docs/review-reasoning-r2.md` (diff `dcacd40..63f79ec`, round 2/3).
+> Spec: `docs/plan-reasoning.md`, with §7.3 and §7.5 amended per the owner's decisions in §0.
+> Fixer: implementer on `feat/reasoning-effort`. Coordinator fixtures: `test/reasoning.coordinator.test.ts` (already written, currently red).
+> Round 3 is the last round and reviews only the diff of this fix. If important bugs remain after round 3, stop and report to the owner.
 
-## 0. Phân loại của coordinator và quyết định của owner (2026-11-23)
+## 0. Coordinator triage and owner decisions (2026-11-23)
 
-| # | Mức | Phân loại | Lý do |
+| # | Level | Triage | Reason |
 |---|---|---|---|
-| H1 | important | **Hợp lệ, phải sửa** | Vi phạm câu owner đã chốt ở r1 ("chuỗi rỗng không bao giờ làm key, ở mọi type"). Đã tái hiện. |
-| H2 | important | **Hợp lệ, phải sửa** | Regression do `??=` của B2 gây ra. Đi ngược §7.3 ("giữ giá trị đầu, thiếu thì điền từ chunk sau"). |
-| H3 | pre_existing | **Hợp lệ, sửa trong vòng này** | Owner chọn luật `id` chung, áp cho mọi type. §7.3 đã được ghi lại (xem plan). |
-| H4 | nit | Hợp lệ, chỉ sửa docs | Chuỗi in của `/thinking` giữ nguyên vì plan và test đã khoá nó. Chỉ thêm nửa câu vào docs. |
-| H5 | nit | Hợp lệ, chỉ sửa comment | Không đổi hành vi. |
+| H1 | important | **Valid, must fix** | Violates the sentence the owner finalized in r1 ("an empty string never becomes a key, for any type"). Reproduced. |
+| H2 | important | **Valid, must fix** | Regression caused by the `??=` from B2. Goes against §7.3 ("keep the first value, fill in from a later chunk when missing"). |
+| H3 | pre_existing | **Valid, fix in this round** | The owner chose a shared `id` rule, applied to every type. §7.3 has been rewritten accordingly (see plan). |
+| H4 | nit | Valid, docs only | The `/thinking` output strings stay unchanged because the plan and the tests lock them. Only add half a sentence to the docs. |
+| H5 | nit | Valid, comment only | No behavior change. |
 
-Không finding nào mâu thuẫn với quyết định thiết kế trước đó. Không finding nào lặp lại vòng 1.
+No finding conflicts with a previous design decision. No finding repeats round 1.
 
-Cả ba bug code (H1, H2, H3) có cùng một gốc: **luật "field thiếu" và luật "nối block" không được áp đồng nhất**. Vì vậy sửa từ một chỗ (`absent` và `continues`) ra ngoài, không vá riêng từng nhánh.
+All three code bugs (H1, H2, H3) share one root: **the "missing field" rule and the "append block" rule are not applied uniformly**. So fix from one place (`absent` and `continues`) outwards, instead of patching individual branches.
 
-## 1. Việc của implementer
+## 1. Implementer work
 
-### Nhóm 1: Field thiếu và identity (`src/reasoning.ts`): H1 + H3
+### Group 1: Missing fields and identity (`src/reasoning.ts`): H1 + H3
 
-1. Định nghĩa "thiếu" ở một chỗ duy nhất:
+1. Define "missing" in a single place:
    ```ts
    // A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
    const absent = (v: unknown) => v == null || v === "";
    ```
-   Dòng này sửa luôn `continues` (text, encrypted) và `fill`. Sau khi đổi, `withDeepSeekPlaceholders` có thể rút gọn điều kiện thành `!absent(m.reasoning_content)`. Hành vi giữ nguyên, vì test placeholder hiện có vẫn phải pass.
-2. Luật `id` chung trong `continues`, đặt trước các nhánh theo type:
+   This line also fixes `continues` (text, encrypted) and `fill`. After the change, `withDeepSeekPlaceholders` can simplify the condition to `!absent(m.reasoning_content)`. Behavior stays the same, since the existing placeholder tests must still pass.
+2. A shared `id` rule in `continues`, placed before the per-type branches:
    ```ts
    if (!absent(last.id) && !absent(frag.id) && last.id !== frag.id) return false; // a new id is a new block, for every type
    ```
-3. `canonicalKey`: bỏ `String(d.id)` và giữ kiểu gốc (`: d.id`), khai báo `const id: unknown`. `JSON.stringify([d.type, id])` sẽ phân biệt `0` với `"0"`.
-4. Cập nhật comment của `mergeReasoningDetails` (đoạn "a summary keeps appending…") để có thêm luật `id`.
+3. `canonicalKey`: drop `String(d.id)` and keep the original type (`: d.id`), declaring `const id: unknown`. `JSON.stringify([d.type, id])` will then distinguish `0` from `"0"`.
+4. Update the `mergeReasoningDetails` comment (the "a summary keeps appending…" part) to also cover the `id` rule.
 
-### Nhóm 2: `extra_content` (`src/provider.ts:171`): H2
+### Group 2: `extra_content` (`src/provider.ts:171`): H2
 
 ```ts
 // Same rule as the details' fill(): a key already set is never replaced, a missing key is taken from a later fragment.
 if (isObj(t.extra_content)) call.extra_content = { ...t.extra_content, ...call.extra_content };
 ```
-Giới hạn đã biết: merge chỉ ở key cấp một. Nếu hand-test gặp `{google:{}}` rồi mới tới `{google:{thought_signature}}` thì báo lại coordinator, đừng tự đổi sang merge đệ quy.
+Known limitation: merging is only at the first key level. If the hand-test hits `{google:{}}` followed by `{google:{thought_signature}}`, report back to the coordinator; do not switch to recursive merge on your own.
 
-### Nhóm 3: Docs và comment: H4 + H5
+### Group 3: Docs and comments: H4 + H5
 
-- `.env.example:11` và `docs/architecture.md:465`: thêm "(with `REASONING_FORMAT=deepseek` and tools, tool-call turns still get the `reasoning_content: \" \"` placeholder)". Không đổi `src/index.ts:498`.
-- `test/reasoning.test.ts:448`: sửa comment thành `// an unsigned string would replay as an unsigned thinking block (Claude 400)`. Đây là test của implementer nên được tự sửa.
-- `src/ui.ts:28`: chuyển ví dụ `org/m:tag` lên ngay sau `"/model <one token>"`.
+- `.env.example:11` and `docs/architecture.md:465`: add "(with `REASONING_FORMAT=deepseek` and tools, tool-call turns still get the `reasoning_content: \" \"` placeholder)". Do not change `src/index.ts:498`.
+- `test/reasoning.test.ts:448`: change the comment to `// an unsigned string would replay as an unsigned thinking block (Claude 400)`. This is the implementer's own test, so it may be edited freely.
+- `src/ui.ts:28`: move the `org/m:tag` example to right after `"/model <one token>"`.
 
-## 2. Điều kiện đóng bug
+## 2. Bug closure conditions
 
-| Bug | Fixture trong `test/reasoning.coordinator.test.ts` | Mutant phải bị bắt |
+| Bug | Fixture in `test/reasoning.coordinator.test.ts` | Mutant that must be caught |
 |---|---|---|
-| H1 | L2 "an empty string counts as missing" (3 test); L4 "replay dedupe keys" (2 test đỏ, cộng 1 test đối chứng) | `absent` chỉ kiểm `== null`; `canonicalKey` dùng `String(d.id)`; `fill` không coi `""` là thiếu |
-| H2 | L4 "split tool call extra_content" (2 test đỏ, cộng 1 test "key đã có không bị thay") | `??=` (first-wins); `=` (last-wins); spread ngược thứ tự `{...call, ...t}` |
-| H3 | L2 "a new id is a new block" (2 test đỏ, cộng 2 test đối chứng: không tách khi thiếu `id`, encrypted cùng `id` vẫn nối) | Luật `id` chỉ áp cho summary; tách cả khi fragment không có `id`; bỏ luật `id` |
+| H1 | L2 "an empty string counts as missing" (3 tests); L4 "replay dedupe keys" (2 failing tests, plus 1 control test) | `absent` checks only `== null`; `canonicalKey` uses `String(d.id)`; `fill` does not treat `""` as missing |
+| H2 | L4 "split tool call extra_content" (2 failing tests, plus 1 test "an existing key is not replaced") | `??=` (first-wins); `=` (last-wins); spread with reversed order `{...call, ...t}` |
+| H3 | L2 "a new id is a new block" (2 failing tests, plus 2 control tests: no split when `id` is missing, encrypted with the same `id` still appends) | `id` rule applied only to summary; split even when the fragment has no `id`; remove the `id` rule |
 
-Trạng thái trên `63f79ec`: **9 fail / 4 pass**. Các test pass là test đối chứng, khoá lại hành vi không được đổi.
+Status on `63f79ec`: **9 fail / 4 pass**. The passing tests are control tests, pinning behavior that must not change.
 
-PR sạch lỗi vòng 2 khi:
-- [ ] Toàn bộ 13 test trong `test/reasoning.coordinator.test.ts` pass. Không sửa và không xoá test nào của coordinator; nếu thấy test sai thì báo coordinator.
-- [ ] `bun test` toàn bộ pass, không đổi expected value của test cũ. Riêng test `a split tool call keeps the first extra_content…` vẫn phải pass.
-- [ ] `bun run typecheck` sạch.
-- [ ] Một commit `fix(reasoning): address review round 2` cho Nhóm 1-3, push lên `feat/reasoning-effort`, rồi báo coordinator. Owner chạy `/simplify` và `/code-review` vòng 3 trên diff mới.
+The PR is clean of round-2 bugs when:
+- [ ] All 13 tests in `test/reasoning.coordinator.test.ts` pass. Do not modify and do not delete any coordinator test; if a test looks wrong, report it to the coordinator.
+- [ ] `bun test` fully passes, with no expected value of an old test changed. In particular the test `a split tool call keeps the first extra_content…` must still pass.
+- [ ] `bun run typecheck` is clean.
+- [ ] One commit `fix(reasoning): address review round 2` for Groups 1-3, pushed to `feat/reasoning-effort`, then report to the coordinator. The owner runs `/simplify` and `/code-review` round 3 on the new diff.
 
-Ghi chú của coordinator: suite black-box đầy đủ theo r1 E1 (test handler `/thinking`, fake router trả 400, test abort sau chunk reasoning) **vẫn còn nợ** và sẽ được bổ sung vào cùng file này trước khi làm pass evidence. Fixture r2 được viết sau khi coordinator đã đọc `src/reasoning.ts` để phân loại, nên không hoàn toàn black-box. Các expected value lấy từ plan §7.3/§7.5 đã sửa, không lấy từ code.
+Coordinator note: the full black-box suite from r1 E1 (tests for the `/thinking` handler, a fake router returning 400, the abort test after a reasoning chunk) **is still owed** and will be added to this same file before pass evidence. The r2 fixtures were written after the coordinator had read `src/reasoning.ts` in order to triage, so they are not fully black-box. The expected values come from the amended plan §7.3/§7.5, not from the code.

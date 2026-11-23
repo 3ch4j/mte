@@ -1,67 +1,67 @@
-# Kết quả fix review vòng 2: PR reasoning (`/thinking`)
+# Results of the review round 2 fixes: reasoning PR (`/thinking`)
 
-> Ngày: 2026-11-23. Branch `feat/reasoning-effort`.
-> Base trước fix: `d0c8d51` (triage review vòng 2 + fixture coordinator).
-> Fix commit hiện tại: `ad02464` (`fix(reasoning): address review round 2`), thay cho `7bb78d5` sau khi amend
-> một comment (force-with-lease, branch chưa có PR/approval). Remote `origin/feat/reasoning-effort` khớp `ad02464`.
-> Nguồn: `docs/review-reasoning-r2.md`, `docs/fix-reasoning-r2.md`, `docs/plan-reasoning.md` §7.3/§7.5,
+> Date: 2026-11-23. Branch `feat/reasoning-effort`.
+> Base before the fix: `d0c8d51` (review round 2 triage + coordinator fixtures).
+> Current fix commit: `ad02464` (`fix(reasoning): address review round 2`), replacing `7bb78d5` after amending
+> one comment (force-with-lease, the branch has no PR/approval yet). Remote `origin/feat/reasoning-effort` matches `ad02464`.
+> Sources: `docs/review-reasoning-r2.md`, `docs/fix-reasoning-r2.md`, `docs/plan-reasoning.md` §7.3/§7.5,
 > fixture `test/reasoning.coordinator.test.ts`.
-> Trạng thái: Nhóm 1-3 đã sửa, commit và push. 13/13 fixture coordinator pass, `bun test` toàn bộ pass.
-> `bun run typecheck` **còn đỏ ở một lỗi nằm trong fixture của coordinator** (xem §6); chưa có mutation grading,
-> hand-test §10, pass-evidence hay review vòng 3.
+> Status: Groups 1-3 are fixed, committed and pushed. 13/13 coordinator fixtures pass, the full `bun test` passes.
+> `bun run typecheck` **is still red on one error inside the coordinator's fixture** (see §6); there is no mutation grading,
+> no hand-test §10, no pass evidence and no review round 3 yet.
 
-## 1. Bối cảnh và phạm vi
+## 1. Context and scope
 
-Review vòng 2 (`dcacd40..63f79ec`) phân loại 5 finding; owner chốt:
+Review round 2 (`dcacd40..63f79ec`) classified 5 findings; the owner decided:
 
-| # | Mức | Quyết định | Nhóm sửa |
+| # | Severity | Decision | Fix group |
 |---|---|---|---|
-| H1 | important | Hợp lệ, phải sửa: chuỗi rỗng không bao giờ là key/identity, ở mọi type | Nhóm 1 |
-| H2 | important | Hợp lệ, phải sửa: regression do `??=` của B2; `extra_content` phải giữ key đã có, điền key còn thiếu | Nhóm 2 |
-| H3 | pre_existing | Sửa trong vòng này: luật `id` chung cho mọi type | Nhóm 1 |
-| H4 | nit | Chỉ sửa docs; chuỗi in của `/thinking` giữ nguyên | Nhóm 3 |
-| H5 | nit | Chỉ sửa comment; không đổi hành vi | Nhóm 3 |
+| H1 | important | Valid, must fix: an empty string is never a key/identity, for every type | Group 1 |
+| H2 | important | Valid, must fix: a regression from B2's `??=`; `extra_content` must keep keys already present and fill missing keys | Group 2 |
+| H3 | pre_existing | Fix in this round: the `id` rule shared by every type | Group 1 |
+| H4 | nit | Docs only; the printed `/thinking` string stays as is | Group 3 |
+| H5 | nit | Comment only; no behavior change | Group 3 |
 
-Ràng buộc đã giữ:
+Constraints kept:
 
-- Không sửa, không xoá test nào trong `test/reasoning.coordinator.test.ts`.
-- Không đổi expected value của bất kỳ test cũ nào. `test/reasoning.test.ts` chỉ đổi đúng một comment.
-- Sửa từ gốc chung (`absent`, luật `id`, luật merge `extra_content`) thay vì vá riêng từng nhánh.
+- No test in `test/reasoning.coordinator.test.ts` was changed or deleted.
+- No expected value of any old test changed. `test/reasoning.test.ts` changed exactly one comment.
+- Fixed from the shared root (`absent`, the `id` rule, the `extra_content` merge rule) instead of patching each branch separately.
 
-## 2. Tóm tắt bug đã sửa
+## 2. Summary of fixed bugs
 
-| Bug | Cách sửa | Fixture bắt |
+| Bug | Fix | Caught by fixture |
 |---|---|---|
-| H1 | `absent(v)` = `v == null \|\| v === ""`; dùng chung cho `continues`, `fill`, `canonicalKey`, `keepForReplay`, `withDeepSeekPlaceholders` | L2 H1 (3 test); L4 H1 (2 test + 1 control) |
-| H2 | `extra_content` merge theo key cấp một, first-wins: `{ ...fragment, ...đã có }` | L4 H2 (2 test + 1 control) |
-| H3 | Luật `id` chung trong `continues`, đặt trước mọi nhánh type: cả hai có `id` khác nhau → block mới | L2 H3 (2 test + 2 control) |
-| H4 | Thêm nửa câu placeholder DeepSeek vào `.env.example` và `docs/architecture.md`; không đổi `/thinking` | — |
-| H5 | Sửa comment `src/ui.ts`; sửa comment test implementer-owned | — |
+| H1 | `absent(v)` = `v == null \|\| v === ""`; shared by `continues`, `fill`, `canonicalKey`, `keepForReplay`, `withDeepSeekPlaceholders` | L2 H1 (3 tests); L4 H1 (2 tests + 1 control) |
+| H2 | `extra_content` merged per top-level key, first-wins: `{ ...fragment, ...existing }` | L4 H2 (2 tests + 1 control) |
+| H3 | Shared `id` rule in `continues`, placed before every type branch: both have different `id`s → new block | L2 H3 (2 tests + 2 controls) |
+| H4 | Added the DeepSeek placeholder half-sentence to `.env.example` and `docs/architecture.md`; `/thinking` unchanged | — |
+| H5 | Fixed the `src/ui.ts` comment; fixed the implementer-owned test comment | — |
 
-Không finding nào mâu thuẫn quyết định thiết kế trước đó; không finding nào lặp vòng 1.
+No finding conflicted with an earlier design decision; no finding repeated round 1.
 
-## 3. Chi tiết thay đổi
+## 3. Change details
 
 ### 3.1. H1 + H3 — `src/reasoning.ts`
 
-**Một định nghĩa "thiếu" duy nhất** (`src/reasoning.ts:20-21`):
+**A single definition of "missing"** (`src/reasoning.ts:20-21`):
 
 ```ts
 // A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
 const absent = (v: unknown) => v == null || v === "";
 ```
 
-Hệ quả:
+Consequences:
 
-- `fill()` không đổi code nhưng tự nhận luật mới: `id: ""`/`format: ""` ở fragment đầu được điền từ fragment sau.
-- `signature: ""` không còn đóng text block; signature thật đến sau vẫn điền được.
-- `canonicalKey` coi `id: ""` là thiếu và fallback sang `data` (encrypted) hoặc `signature` (text).
-- `keepForReplay` coi `format: ""` là thiếu → mặc định `anthropic-claude-v1` (comment đã sửa thành
+- `fill()` has no code change but inherits the new rule: `id: ""`/`format: ""` on the first fragment are filled from a later fragment.
+- `signature: ""` no longer closes a text block; a real signature arriving later can still fill it.
+- `canonicalKey` treats `id: ""` as missing and falls back to `data` (encrypted) or `signature` (text).
+- `keepForReplay` treats `format: ""` as missing → defaults to `anthropic-claude-v1` (the comment now reads
   "null/undefined/empty", `src/reasoning.ts:77`).
-- `withDeepSeekPlaceholders` rút gọn còn `if (!absent(m.reasoning_content)) return m;`
-  (`src/reasoning.ts:129-133`). Hành vi giữ nguyên: `null`/`undefined`/`""` đều nhận placeholder `" "`.
+- `withDeepSeekPlaceholders` shrinks to `if (!absent(m.reasoning_content)) return m;`
+  (`src/reasoning.ts:129-133`). Behavior unchanged: `null`/`undefined`/`""` all get the `" "` placeholder.
 
-**Luật `id` chung** (`src/reasoning.ts:39-45`), đặt sau check type và trước mọi nhánh:
+**The shared `id` rule** (`src/reasoning.ts:39-45`), placed after the type check and before every branch:
 
 ```ts
 function continues(last: Detail | undefined, frag: Detail): last is Detail {
@@ -73,13 +73,13 @@ function continues(last: Detail | undefined, frag: Detail): last is Detail {
 }
 ```
 
-- Summary/text khác `id` → hai block (trước đây text chỉ tách theo signature).
-- Fragment không có `id` (hoặc `id: ""`) không kích hoạt luật tách, nên vẫn nối block đang mở.
-- Encrypted vẫn giữ luật riêng: chỉ nối khi fragment có `id` thật và trùng `id` của blob đang mở. Vì vậy comment
-  `mergeReasoningDetails` được viết rõ lại (`src/reasoning.ts:47-51`): `id` thiếu/rỗng không kích hoạt luật tách,
-  nhưng encrypted vẫn cần cùng `id` thật.
+- Summary/text with a different `id` → two blocks (previously text split only by signature).
+- A fragment without an `id` (or with `id: ""`) does not trigger the split rule, so it still continues the open block.
+- Encrypted keeps its own rule: it continues only when the fragment has a real `id` that matches the open blob's `id`. So the
+  comment of `mergeReasoningDetails` is rewritten to state this explicitly (`src/reasoning.ts:47-51`): a missing/empty `id` does not trigger the split rule,
+  but encrypted still needs the same real `id`.
 
-**`canonicalKey` giữ kiểu gốc của `id`** (`src/reasoning.ts:87-93`):
+**`canonicalKey` keeps `id`'s original type** (`src/reasoning.ts:87-93`):
 
 ```ts
 function canonicalKey(d: Detail): string | undefined {
@@ -93,9 +93,9 @@ function canonicalKey(d: Detail): string | undefined {
 }
 ```
 
-- `0` và `"0"` cho hai key khác nhau (`["reasoning.encrypted",0]` vs `["reasoning.encrypted","0"]`).
-- `id: ""` không phải key: encrypted fallback sang `data`, nên hai blob khác data đều được giữ.
-- Chuỗi rỗng không bao giờ làm key ở mọi type (`str()` vẫn là chốt chặn cho summary/text).
+- `0` and `"0"` give two different keys (`["reasoning.encrypted",0]` vs `["reasoning.encrypted","0"]`).
+- `id: ""` is not a key: encrypted falls back to `data`, so two blobs with different data are both kept.
+- An empty string is never a key for any type (`str()` remains the guard for summary/text).
 
 ### 3.2. H2 — `src/provider.ts:171`
 
@@ -103,43 +103,43 @@ function canonicalKey(d: Detail): string | undefined {
 if (isObj(t.extra_content)) call.extra_content = { ...t.extra_content, ...call.extra_content }; // a key already set is never replaced; a missing key is taken from a later fragment
 ```
 
-- Key đã có trong `call.extra_content` thắng; key còn thiếu được điền từ fragment sau.
-- `{}` ở fragment đầu không chặn signature đến sau (fixture "`{}` first, thought signature later").
-- Key không liên quan (`trace`) và key `google` cùng tồn tại.
-- Cùng key `google` xuất hiện hai lần: giá trị đầu giữ nguyên.
-- `extra_content: []` vẫn bị loại bởi `isObj` (test cũ vẫn pass).
+- A key already present in `call.extra_content` wins; a missing key is filled from a later fragment.
+- `{}` on the first fragment does not block a signature arriving later (fixture "`{}` first, thought signature later").
+- An unrelated key (`trace`) and the `google` key coexist.
+- When the same `google` key appears twice, the first value is kept.
+- `extra_content: []` is still dropped by `isObj` (the old test still passes).
 
-**Giới hạn đã biết (theo đúng fix doc, không tự đổi):** merge chỉ ở key cấp một. Chuỗi
-`{ google: {} }` rồi `{ google: { thought_signature: "..." } }` sẽ giữ `{ google: {} }` và làm mất signature bên
-trong. Nếu hand-test gặp trường hợp này, báo coordinator; không tự chuyển sang merge đệ quy trong PR này.
+**Known limitation (per the fix doc, not changed unilaterally):** merging is top-level keys only. The sequence
+`{ google: {} }` then `{ google: { thought_signature: "..." } }` keeps `{ google: {} }` and loses the signature inside.
+If the hand-test hits this case, report it to the coordinator; do not switch to recursive merge in this PR.
 
-### 3.3. H4 + H5 — docs và comment
+### 3.3. H4 + H5 — docs and comments
 
-| File | Thay đổi |
+| File | Change |
 |---|---|
-| `.env.example:13` | Thêm dòng: `# With REASONING_FORMAT=deepseek and tools, tool-call turns still get the reasoning_content: " " placeholder.` |
-| `docs/architecture.md:465` | Cuối bullet `/thinking`: thêm `(with REASONING_FORMAT=deepseek and tools, tool-call turns still get the reasoning_content: " " placeholder)`. Không đổi `src/index.ts`. |
-| `src/ui.ts:28` | Chuyển ví dụ `org/m:tag` lên ngay sau `"/model <one token>"`, giữ nguyên phần còn lại của comment. |
-| `test/reasoning.test.ts:448` | Comment thành `// an unsigned string would replay as an unsigned thinking block (Claude 400)`. Không đổi `expect`. |
+| `.env.example:13` | Added the line: `# With REASONING_FORMAT=deepseek and tools, tool-call turns still get the reasoning_content: " " placeholder.` |
+| `docs/architecture.md:465` | At the end of the `/thinking` bullet: added `(with REASONING_FORMAT=deepseek and tools, tool-call turns still get the reasoning_content: " " placeholder)`. `src/index.ts` unchanged. |
+| `src/ui.ts:28` | Moved the `org/m:tag` example to right after `"/model <one token>"`, keeping the rest of the comment as is. |
+| `test/reasoning.test.ts:448` | Comment becomes `// an unsigned string would replay as an unsigned thinking block (Claude 400)`. `expect` unchanged. |
 
-## 4. File thay đổi trong fix commit
+## 4. Files changed in the fix commit
 
 `git show --stat ad02464`:
 
-| File | +/− | Nội dung |
+| File | +/− | Content |
 |---|---|---|
-| `src/reasoning.ts` | +9 −6 | H1 + H3 + comment |
+| `src/reasoning.ts` | +9 −6 | H1 + H3 + comments |
 | `src/provider.ts` | +1 −1 | H2 |
 | `.env.example` | +1 | H4 |
 | `docs/architecture.md` | +1 −1 | H4 |
 | `src/ui.ts` | +1 −1 | H5 |
-| `test/reasoning.test.ts` | +1 −1 | H5, chỉ comment |
+| `test/reasoning.test.ts` | +1 −1 | H5, comment only |
 
-Tổng: 6 file, 14 insertion, 10 deletion.
+Total: 6 files, 14 insertions, 10 deletions.
 
-## 5. Bằng chứng chạy
+## 5. Run evidence
 
-### 5.1. Trước fix (`d0c8d51`)
+### 5.1. Before the fix (`d0c8d51`)
 
 ```text
 bun test test/reasoning.coordinator.test.ts
@@ -160,9 +160,9 @@ bun run typecheck
 Found 1 error in 1 file, checked 22 files
 ```
 
-9 fail đều nằm trong `test/reasoning.coordinator.test.ts`; 4 pass là các test đối chứng.
+All 9 failures are inside `test/reasoning.coordinator.test.ts`; the 4 passes are the control tests.
 
-### 5.2. Sau fix (`ad02464`)
+### 5.2. After the fix (`ad02464`)
 
 ```text
 bun test test/reasoning.coordinator.test.ts
@@ -172,7 +172,7 @@ bun test test/reasoning.coordinator.test.ts
 Ran 13 tests across 1 file. [26.00ms]
 ```
 
-`bun test` toàn bộ trên `ad02464`:
+Full `bun test` on `ad02464`:
 
 ```text
  634 pass
@@ -182,7 +182,7 @@ Ran 13 tests across 1 file. [26.00ms]
 Ran 635 tests across 10 files. [135.89s]
 ```
 
-`bun run typecheck` trên `ad02464`:
+`bun run typecheck` on `ad02464`:
 
 ```text
 $ bun check
@@ -196,7 +196,7 @@ Found 1 error in 1 file, checked 22 files [64.14ms]
 error: script "typecheck" exited with code 1
 ```
 
-### 5.3. 13 fixture của coordinator
+### 5.3. The coordinator's 13 fixtures
 
 | # | Level | Test | Bug |
 |---|---|---|---|
@@ -214,56 +214,55 @@ error: script "typecheck" exited with code 1
 | 12 | L4 | an unrelated key first does not block a later signature; both are kept | H2 |
 | 13 | L4 | a key already set is never replaced by a later fragment | H2 control |
 
-## 6. Blocker: `bun run typecheck` đỏ ở fixture coordinator
+## 6. Blocker: `bun run typecheck` red on the coordinator fixture
 
-- File: `test/reasoning.coordinator.test.ts`, dòng 41 khai báo `const tool = { type: "function", ... }`; lỗi
-  surface ở dòng 45 khi truyền `[tool]` vào `createProvider`.
-- Nguyên nhân: TypeScript widen `type` thành `string`; `ToolSchema` yêu cầu literal `"function"`.
-- Lỗi có từ `d0c8d51` (commit fixture), không do fix này và không nằm trong code PR.
-- Tối thiểu cần coordinator sửa trong fixture (implementer không tự sửa test coordinator):
-  `type: "function" as const`, hoặc annotate `const tool: ToolSchema`.
-- Sau khi sửa fixture, cần chạy lại `bun run typecheck`; hiện không còn lỗi type nào khác trong 22 file được check.
-- Vì lỗi này, điều kiện "typecheck sạch" của fix doc **chưa đạt**; pass-evidence chưa thể chốt.
+- File: `test/reasoning.coordinator.test.ts`, line 41 declares `const tool = { type: "function", ... }`; the error
+  surfaces at line 45 when passing `[tool]` into `createProvider`.
+- Cause: TypeScript widens `type` to `string`; `ToolSchema` requires the literal `"function"`.
+- The error exists since `d0c8d51` (the fixture commit), is not caused by this fix and is not in the PR code.
+- The minimum the coordinator must change in the fixture (the implementer does not touch coordinator tests):
+  `type: "function" as const`, or annotate `const tool: ToolSchema`.
+- After fixing the fixture, `bun run typecheck` must be rerun; there are currently no other type errors in the 22 checked files.
+- Because of this error, the fix doc's "clean typecheck" condition **is not met**; pass evidence cannot be finalized yet.
 
-## 7. Feedback sau báo cáo lần đầu
+## 7. Feedback after the first report
 
-1. **Comment `mergeReasoningDetails` sai cho encrypted** (nit): hợp lệ. Câu cũ nói chung "missing/empty `id` never
-   splits a block", trong khi nhánh encrypted vẫn push blob mới khi `frag.id` thiếu/rỗng. Đã sửa thành hai câu rõ
-   nghĩa (`src/reasoning.ts:50-51`) và amend vào commit `ad02464`; `7bb78d5` không còn trên remote.
-2. **Comment `keepForReplay` còn "null/undefined"**: phản hồi cũ. Comment đã thành
-   "A null/undefined/empty `format`..." ngay trong commit đầu; không cần sửa thêm.
+1. **The `mergeReasoningDetails` comment is wrong for encrypted** (nit): valid. The old sentence said broadly "missing/empty `id` never
+   splits a block", while the encrypted branch still pushes a new blob when `frag.id` is missing/empty. Changed to two sentences that state it clearly
+   (`src/reasoning.ts:50-51`) and amended into commit `ad02464`; `7bb78d5` is no longer on the remote.
+2. **The `keepForReplay` comment still says "null/undefined"**: stale response. The comment became
+   "A null/undefined/empty `format`..." in the first commit already; no further change needed.
 
-Amend chỉ đổi comment, không đổi logic; suite coordinator được chạy lại trên `ad02464` và vẫn 13/13.
+The amend changed only comments, not logic; the coordinator suite was rerun on `ad02464` and is still 13/13.
 
-## 8. Hạn chế và rủi ro đã biết
+## 8. Known limitations and risks
 
-- **H2 chỉ merge key cấp một** (mục 3.2). Không đệ quy theo quyết định của fix doc.
-- **H3 so sánh `id` bằng `!==`**: `0` và `"0"` tách đúng; hai object `id` cùng nội dung nhưng khác reference sẽ bị
-  coi là khác id. Router thực tế dùng string/số nguyên; chưa có fixture cho object id.
-- **`canonicalKey` dùng `JSON.stringify`**: `NaN`/`Infinity` đều thành `null` trong array, nên hai id không hữu hạn
-  khác nhau có thể đụng key; `null`/`undefined`/`""` đã được `absent` xử lý trước đó. Chưa có fixture; rủi ro lý
-  thuyết với dữ liệu router thật.
-- **Chưa hand-test §10**: OpenRouter + Claude, DeepSeek direct, DeepSeek qua OpenRouter, Gemini 3+ thought signature.
-- **Chưa có mutation grading, screenshots hay pass-evidence**: coordinator sở hữu; phải chạy lại sau khi fixture
-  typecheck được sửa (head sẽ đổi).
+- **H2 merges top-level keys only** (section 3.2). No recursion, per the fix doc's decision.
+- **H3 compares `id` with `!==`**: `0` and `"0"` split correctly; two `id` objects with the same content but different references count as
+  different ids. Real routers use strings/integers; there is no fixture for object ids.
+- **`canonicalKey` uses `JSON.stringify`**: `NaN`/`Infinity` both become `null` in the array, so two different non-finite ids
+  can collide; `null`/`undefined`/`""` are handled by `absent` beforehand. No fixture; a theoretical risk with real router data.
+- **Hand-test §10 not done**: OpenRouter + Claude, DeepSeek direct, DeepSeek via OpenRouter, Gemini 3+ thought signature.
+- **No mutation grading, screenshots or pass evidence yet**: the coordinator owns them; they must be rerun after the fixture
+  typecheck is fixed (the head will change).
 
-## 9. Bàn giao
+## 9. Hand-off
 
 - **Coordinator:**
-  - Sửa typecheck trong `test/reasoning.coordinator.test.ts` (`as const`/`ToolSchema`).
-  - Bổ sung suite black-box còn nợ theo ghi chú cuối `docs/fix-reasoning-r2.md`: handler `/thinking`, fake router
-    trả 400, abort sau chunk reasoning.
-  - Chấm mutation theo bảng §2 của fix doc; chạy lại 3 lần `bun test`, typecheck và CI trên head mới; chụp log.
+  - Fix the typecheck in `test/reasoning.coordinator.test.ts` (`as const`/`ToolSchema`).
+  - Add the black-box suite still owed per the closing note of `docs/fix-reasoning-r2.md`: the `/thinking` handler, a fake router
+    returning 400, abort after a reasoning chunk.
+  - Grade mutations per the fix doc's §2 table; rerun `bun test` 3 times, typecheck and CI on the new head; capture the logs.
   - Hand-test §10.
-- **Owner:** `/simplify` rồi `/code-review` vòng 3 trên diff mới (tối đa 3 vòng; nếu còn important sau vòng 3 thì
-  dừng và báo owner).
-- **Chưa merge.** Không có approval nào; mọi push mới đều cần evidence và approval mới trên đúng head commit.
+- **Owner:** `/simplify` then `/code-review` round 3 on the new diff (at most 3 rounds; if anything important remains after round 3,
+  stop and report to the owner).
+- **Not merged yet.** There is no approval; every new push needs fresh evidence and a fresh approval on the exact head commit.
 
-## 10. Lịch sử commit
+## 10. Commit history
 
-| Commit | Nội dung | Ghi chú |
+| Commit | Content | Notes |
 |---|---|---|
-| `d0c8d51` | docs(reasoning): triage review round 2 + coordinator fixtures | base trước fix; fixture đang đỏ 9/13, typecheck đỏ |
-| `7bb78d5` | fix(reasoning): address review round 2 | bản push đầu; bị thay bởi amend |
-| `ad02464` | fix(reasoning): address review round 2 | head hiện tại; remote khớp; amend chỉ đổi comment H3 |
-| báo cáo này | docs(reasoning): report review round 2 results | commit tài liệu tách riêng sau `ad02464` |
+| `d0c8d51` | docs(reasoning): triage review round 2 + coordinator fixtures | base before the fix; fixtures red 9/13, typecheck red |
+| `7bb78d5` | fix(reasoning): address review round 2 | first pushed version; replaced by the amend |
+| `ad02464` | fix(reasoning): address review round 2 | current head; remote matches; the amend only changed the H3 comment |
+| this report | docs(reasoning): report review round 2 results | separate docs commit after `ad02464` |

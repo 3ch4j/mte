@@ -1,54 +1,54 @@
-# Báo cáo sửa review vòng 3: PR reasoning (`/thinking`)
+# Review round 3 fix report: reasoning PR (`/thinking`)
 
-> Ngày: 2026-11-23. Branch: `feat/reasoning-effort`.
-> Nguồn: `docs/fix-reasoning-r3.md` (review vòng 3/3, không có vòng 4).
-> Commit sửa code/docs: `897841f8554ddb6c1ddb9a2b90f8b664923f9b41`.
-> Commit bổ sung fixture: `b6c94e52607c5b9601dd0331ee0cb39b0d596710` (sau advisory về mutation gap; đã push).
-> Đã push cả hai lên `origin/feat/reasoning-effort`.
-> Phạm vi: cả phần implementer (§1 Nhóm 1–4) và phần coordinator (§2), theo yêu cầu của owner trong phiên này.
+> Date: 2026-11-23. Branch: `feat/reasoning-effort`.
+> Source: `docs/fix-reasoning-r3.md` (review round 3/3, no round 4).
+> Code/docs fix commit: `897841f8554ddb6c1ddb9a2b90f8b664923f9b41`.
+> Fixture addition commit: `b6c94e52607c5b9601dd0331ee0cb39b0d596710` (after the advisory about the mutation gap; already pushed).
+> Both have been pushed to `origin/feat/reasoning-effort`.
+> Scope: both the implementer part (§1 Groups 1–4) and the coordinator part (§2), per the owner's request in this session.
 
-## 1. Kết quả theo 9 finding
+## 1. Results by the 9 findings
 
-| # | Mức | Nội dung | Trạng thái | Bằng chứng |
+| # | Level | Item | Status | Evidence |
 |---|---|---|---|---|
-| 1 | important | `typecheck` đỏ do fixture coordinator (TS2322) | Đã sửa | thêm `as const`; `bun run typecheck` sạch |
-| 2 | nit | Miễn signature-only khỏi luật tách `id` (D2) | Đã sửa | L2 D2: một detail khi signature-only khác `id`, cộng hai control pin hai vế của `closesOpenText` |
-| 3 | nit | `extra_content` merge đệ quy (D3) | Đã sửa | L4 D3: `{google:{}}` + `{google:{thought_signature}}` |
-| 4 | nit | Thiếu fixture `format: ""` | Đã sửa | 3 test L2: không signature bị bỏ, có signature giữ, `"unknown"` giữ |
-| 5 | nit | `serve()` làm rò server | Đã sửa | mảng `servers`, `afterEach` dừng hết |
-| 6 | nit | Plan §7.3 mâu thuẫn nhánh encrypted | Đã sửa | §7.3 nêu ngoại lệ encrypted + signature-only |
-| 7 | nit | Docs thiếu ngoại lệ `none` | Đã sửa | `.env.example`, `README.md`, `src/index.ts`, `docs/architecture.md` |
-| 8 | pre_existing | Dòng trạng thái `/thinking` nói `no field sent` | Không sửa code (D4) | ghi known gap ở §7.6 của plan |
-| 9 | nit | So sánh `id` cùng dạng canonical với `canonicalKey` | Đã sửa | `sameId` dùng `JSON.stringify`; fixture object `id` |
+| 1 | important | `typecheck` red due to the coordinator fixture (TS2322) | Fixed | added `as const`; `bun run typecheck` clean |
+| 2 | nit | Exempt signature-only from the `id` split rule (D2) | Fixed | L2 D2: one detail when signature-only differs by `id`, plus two control tests pinning both sides of `closesOpenText` |
+| 3 | nit | Recursive `extra_content` merge (D3) | Fixed | L4 D3: `{google:{}}` + `{google:{thought_signature}}` |
+| 4 | nit | Missing `format: ""` fixture | Fixed | 3 L2 tests: no signature dropped, with signature kept, `"unknown"` kept |
+| 5 | nit | `serve()` leaks the server | Fixed | `servers` array, `afterEach` stops all |
+| 6 | nit | Plan §7.3 conflicts with the encrypted branch | Fixed | §7.3 states the encrypted + signature-only exceptions |
+| 7 | nit | Docs missing the `none` exception | Fixed | `.env.example`, `README.md`, `src/index.ts`, `docs/architecture.md` |
+| 8 | pre_existing | `/thinking` status line says `no field sent` | No code change (D4) | known gap recorded in plan §7.6 |
+| 9 | nit | Compare `id` in the same canonical form as `canonicalKey` | Fixed | `sameId` uses `JSON.stringify`; fixture with object `id` |
 
-## 2. Thay đổi chính
+## 2. Main changes
 
 ### Code
 
 - `src/reasoning.ts`
-  - `sameId(a, b)` so `JSON.stringify`; dùng ở luật `id` chung và nhánh `reasoning.encrypted`.
-  - `continues`: thêm `closesOpenText`; fragment chỉ có `signature` đóng block text đang mở bất kể `id`, block giữ `id` đầu tiên.
-  - `mergeExtraContent(first, later)`: merge đệ quy ở mọi độ sâu, first-wins, mảng là lá, không mutate input.
+  - `sameId(a, b)` compares `JSON.stringify`; used in the shared `id` rule and the `reasoning.encrypted` branch.
+  - `continues`: added `closesOpenText`; a signature-only fragment closes the open text block regardless of `id`, and the block keeps the first `id`.
+  - `mergeExtraContent(first, later)`: recursive merge at every depth, first-wins, arrays are leaves, no input mutation.
 - `src/provider.ts`
-  - Dùng `mergeExtraContent` cho `tool_calls[].extra_content`; bỏ merge một cấp.
+  - Uses `mergeExtraContent` for `tool_calls[].extra_content`; the one-level merge is gone.
 - `test/reasoning.coordinator.test.ts`
-  - Sửa `type: "function" as const`.
-  - `serve()` đẩy server vào mảng; `afterEach` dừng tất cả.
-  - Thêm 16 fixture (13 test cũ giữ nguyên → 29 test): D2 (gồm hai control cho từng vế `closesOpenText`), D3, finding 9, `format: ""`.
+  - Changed to `type: "function" as const`.
+  - `serve()` pushes the server onto an array; `afterEach` stops all of them.
+  - Added 16 fixtures (the 13 old tests unchanged → 29 tests): D2 (including two control tests for each side of `closesOpenText`), D3, finding 9, `format: ""`.
 - Docs
-  - `docs/plan-reasoning.md`: §7.3 (D2, encrypted, object `id`, merge đệ quy) và §7.6 known gap.
-  - `.env.example`, `README.md`, `src/index.ts:53`, `docs/architecture.md`: placeholder DeepSeek ở mọi level trừ `none`.
-  - Không đổi chuỗi in `/thinking` tại `src/index.ts` (D4).
+  - `docs/plan-reasoning.md`: §7.3 (D2, encrypted, object `id`, recursive merge) and §7.6 known gap.
+  - `.env.example`, `README.md`, `src/index.ts:53`, `docs/architecture.md`: DeepSeek placeholder at every level except `none`.
+  - No change to the `/thinking` output string at `src/index.ts` (D4).
 
-### Hành vi được khoá
+### Pinned behavior
 
-- Text + fragment signature-only mang `id` khác → **một** detail có signature, `id` của block đầu.
-- Fragment `reasoning.encrypted` không `id` đến sau blob có `id` → block mới.
-- `extra_content` lồng nhau được điền ở mọi độ sâu; giá trị đã có không bị thay; mảng không merge theo phần tử.
-- `reasoning.text` có `format: ""` được coi là Claude mặc định: không signature thì bị lọc, có signature thì giữ.
-- Hai `id` object/array cùng nội dung JSON được coi là cùng `id` ở cả merge và dedupe.
+- Text + signature-only fragment carrying a different `id` → **one** detail with the signature, `id` of the first block.
+- A `reasoning.encrypted` fragment without `id` arriving after a blob with `id` → a new block.
+- Nested `extra_content` is filled at every depth; a value already present is never replaced; arrays are not merged element-wise.
+- A `reasoning.text` with `format: ""` counts as Claude default: without a signature it is filtered out, with a signature it is kept.
+- Two object/array `id`s with the same JSON content count as the same `id` in both merge and dedupe.
 
-## 3. Bằng chứng
+## 3. Evidence
 
 ### Typecheck
 
@@ -58,70 +58,70 @@ $ bun check
 ✓ No type errors in 22 files [57.92ms]
 ```
 
-### Toàn bộ test, 3 lần
+### Full suite, 3 runs
 
-| Lần | Pass | Skip | Fail | Expect calls | Files | Thời gian |
+| Run | Pass | Skip | Fail | Expect calls | Files | Time |
 |---|---|---|---|---|---|---|
 | 1 | 650 | 1 | 0 | 192349 | 10 | 136.11s |
 | 2 | 650 | 1 | 0 | 192349 | 10 | 136.27s |
 | 3 | 650 | 1 | 0 | 192349 | 10 | 136.01s |
 
-Lệnh: `bun test` (exit 0 cả ba lần). Tổng: 651 test, 10 file.
+Command: `bun test` (exit 0 on all three runs). Total: 651 tests, 10 files.
 
-### Theo level (lọc `^L1 `…`^L4 ` trên hai file reasoning)
+### By level (filtering `^L1 `…`^L4 ` over the two reasoning files)
 
-| Level | Pass | Fail | Thời gian |
+| Level | Pass | Fail | Time |
 |---|---|---|---|
 | L1 contract basics | 8 | 0 | 85ms |
 | L2 format and framing | 49 | 0 | 344ms |
 | L3 errors and recovery | 8 | 0 | 26ms |
 | L4 real-world edges | 25 | 0 | 119ms |
 
-Đây là thời gian của filtered run trên `test/reasoning.test.ts` + `test/reasoning.coordinator.test.ts`, không phải toàn bộ suite.
+This is the time of the filtered run over `test/reasoning.test.ts` + `test/reasoning.coordinator.test.ts`, not the full suite.
 
 ### Mutation check
 
-Tám mutant rút từ spec; chạy trên bản copy ở `/tmp/mut-r3` và `/tmp/mut-r3b` để không chạm worktree. Hai mutant M7/M8 sống sót ở suite 27 test đầu tiên; sau khi thêm hai fixture control, mỗi mutant fail đúng một test.
+Eight mutants drawn from the spec; run on copies at `/tmp/mut-r3` and `/tmp/mut-r3b` so the worktree is not touched. Two mutants M7/M8 survived in the first suite of 27 tests; after adding two control fixtures, each mutant fails exactly one test.
 
-| Mã | Mutant | Test bắt được | Kết quả |
+| Code | Mutant | Caught by test | Result |
 |---|---|---|---|
-| M1 | Bỏ miễn signature-only: `closesOpenText = false` | L2 D2 "a signature-only fragment with a different id signs the open block…" | Bắt (1 fail) |
-| M2 | `sameId` dùng `===` thay vì `JSON.stringify` | L4 finding 9 "two encrypted fragments with structurally equal object ids are one blob" | Bắt (1 fail) |
-| M3 | `mergeExtraContent` chỉ merge một cấp | L4 D3 "an empty nested object…", "a nested missing key is filled", "inputs are not mutated…" | Bắt (3 fail) |
-| M4 | first-wins → last-wins | L4 H2 "a key already set…", L4 D3 "a nested value already set…", "arrays are leaves", hai test non-object, "inputs are not mutated…" | Bắt (6 fail) |
-| M5 | `mergeExtraContent` mutate input (`out = first`) | L4 D3 "inputs are not mutated and the result is a new object" | Bắt (1 fail) |
-| M6 | `keepForReplay` quay về `d.format == null` | L2 finding 4 "a text block with format \"\" and no signature is dropped" | Bắt (1 fail) |
-| M7 | Bỏ `!absent(frag.signature)` khỏi `closesOpenText` | L2 D2 "a text-less, signature-less fragment with a different id does not close the open block" | Bắt (1 fail; sống sót trước fixture) |
-| M8 | Bỏ `absent(frag.text)` khỏi `closesOpenText` | L2 D2 "a text fragment with a signature and a different id starts a new block…" | Bắt (1 fail; sống sót trước fixture) |
+| M1 | Remove the signature-only exemption: `closesOpenText = false` | L2 D2 "a signature-only fragment with a different id signs the open block…" | Caught (1 fail) |
+| M2 | `sameId` uses `===` instead of `JSON.stringify` | L4 finding 9 "two encrypted fragments with structurally equal object ids are one blob" | Caught (1 fail) |
+| M3 | `mergeExtraContent` merges only one level | L4 D3 "an empty nested object…", "a nested missing key is filled", "inputs are not mutated…" | Caught (3 fail) |
+| M4 | first-wins → last-wins | L4 H2 "a key already set…", L4 D3 "a nested value already set…", "arrays are leaves", two non-object tests, "inputs are not mutated…" | Caught (6 fail) |
+| M5 | `mergeExtraContent` mutates the input (`out = first`) | L4 D3 "inputs are not mutated and the result is a new object" | Caught (1 fail) |
+| M6 | `keepForReplay` reverts to `d.format == null` | L2 finding 4 "a text block with format \"\" and no signature is dropped" | Caught (1 fail) |
+| M7 | Remove `!absent(frag.signature)` from `closesOpenText` | L2 D2 "a text-less, signature-less fragment with a different id does not close the open block" | Caught (1 fail; survived before the fixture) |
+| M8 | Remove `absent(frag.text)` from `closesOpenText` | L2 D2 "a text fragment with a signature and a different id starts a new block…" | Caught (1 fail; survived before the fixture) |
 
-**Mutation score: 8/8 = 100%.** Không mutant tương đương nào bị tính là sót.
+**Mutation score: 8/8 = 100%.** No equivalent mutant was counted as a miss.
 
 ### Hand-test (§4)
 
-1. Stream text rồi signature-only khác `id`: được khoá ở mức merge bằng fixture L2 D2 (chưa chạy lại qua SSE; fixture merge là đúng chỗ xử lý).
-2. Hai chunk tool-call `{google:{}}` rồi `{google:{thought_signature:"ts"}}`: có test provider chạy SSE thật, kiểm cả `done.message` và body request lượt sau.
-3. `REASONING_FORMAT=deepseek` + `/thinking default`/`none`: hành vi placeholder đã có test provider; docs đã sửa khớp. Không có router/API key thật trong phiên nên không hand-test live.
+1. Text stream then signature-only with a different `id`: pinned at the merge level by the L2 D2 fixture (not rerun over SSE; the merge fixture is the right place for this logic).
+2. Two tool-call chunks `{google:{}}` then `{google:{thought_signature:"ts"}}`: a provider test runs a real SSE, checking both `done.message` and the next-turn request body.
+3. `REASONING_FORMAT=deepseek` + `/thinking default`/`none`: the placeholder behavior already has a provider test; the docs have been fixed to match. There is no real router/API key in this session, so no live hand-test.
 
-## 4. Điều kiện đóng PR
+## 4. PR close conditions
 
-- [x] Implementer xong Nhóm 1–4.
-- [x] Coordinator xong §2 (fixture, typecheck, plan).
-- [x] `bun test` 3 lần: 0 fail.
-- [x] `bun run typecheck`: sạch.
+- [x] Implementer finished Groups 1–4.
+- [x] Coordinator finished §2 (fixtures, typecheck, plan).
+- [x] `bun test` 3 runs: 0 fail.
+- [x] `bun run typecheck`: clean.
 - [x] Mutation check: 8/8.
-- [x] Đã push head `b6c94e5` lên `origin/feat/reasoning-effort`.
-- [ ] **CI xanh trên head commit: không có run nào.** Repo có `.github/workflows/ci.yml` nhưng chỉ chạy khi có `pull_request` hoặc push lên `main`; branch hiện không có PR (`gh pr list --head feat/reasoning-effort --state all` trả `[]`). Vì vậy không thể tuyên bố CI xanh; đây là bằng chứng còn thiếu theo CLAUDE.md.
-- [ ] Owner duyệt tay head cuối cùng (commit báo cáo cập nhật là head kế tiếp của `b6c94e5`). Chưa merge; không có vòng 4.
+- [x] Pushed head `b6c94e5` to `origin/feat/reasoning-effort`.
+- [ ] **CI green on the head commit: there are no runs.** The repo has `.github/workflows/ci.yml` but it only runs on `pull_request` or a push to `main`; the branch currently has no PR (`gh pr list --head feat/reasoning-effort --state all` returns `[]`). So CI green cannot be claimed; this is the evidence still missing per CLAUDE.md.
+- [ ] The owner manually approves the final head (the commit that updates this report is the head following `b6c94e5`). Not merged; no round 4.
 
 ## 5. Known gap (D4)
 
-`/thinking` in `default (no field sent)` kể cả khi `REASONING_FORMAT=deepseek` gửi placeholder `reasoning_content`; chuỗi bị plan và test khoá, đổi cùng lúc cả hai nếu cần.
+`/thinking` prints `default (no field sent)` even when `REASONING_FORMAT=deepseek` sends the `reasoning_content` placeholder; the string is locked by the plan and the test, so change both at the same time if needed.
 
-Ghi tại `docs/plan-reasoning.md` §7.6; không đổi `src/index.ts` hay test.
+Recorded in `docs/plan-reasoning.md` §7.6; no change to `src/index.ts` or the tests.
 
-## 6. Ghi chú
+## 6. Notes
 
-- Ảnh chụp màn hình không tạo được từ phiên terminal này; log test/typecheck ở trên là bản text thay thế. Pass evidence theo CLAUDE.md vì thế **chưa đầy đủ** (thiếu CI log + ảnh).
-- PR chưa tồn tại trên GitHub, nên bước "CI xanh" và "GitHub approval trên head commit" chưa thực hiện được; owner cần mở PR hoặc duyệt trực tiếp theo quy trình hiện tại.
-- Không sửa test nào của coordinator ngoài việc thêm fixture/sửa lỗi hạ tầng; 13 test cũ giữ nguyên expected value.
-- Sau advisory của reviewer, đã xác nhận hai mutant conjunct của `closesOpenText` sống sót ở suite cũ (27/27 pass), thêm hai fixture và chạy lại toàn bộ; bảng 6/6 cũ đã được thay bằng 8/8.
+- Screenshots cannot be produced from this terminal session; the test/typecheck logs above are the text substitute. Pass evidence per CLAUDE.md is therefore **not complete** (missing CI log + images).
+- The PR does not exist on GitHub yet, so the "CI green" and "GitHub approval on the head commit" steps cannot be done; the owner needs to open the PR or approve directly per the current process.
+- No coordinator test was modified beyond adding fixtures/fixing infrastructure bugs; the 13 old tests keep their expected values.
+- After the reviewer's advisory, confirmed that two conjunct mutants of `closesOpenText` survived in the old suite (27/27 pass), added two fixtures and reran everything; the old 6/6 table has been replaced by 8/8.

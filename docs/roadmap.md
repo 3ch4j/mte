@@ -1,45 +1,45 @@
-# Lộ trình
+# Roadmap
 
-Build theo thứ tự, mỗi bước chạy được và test tay được trước khi sang bước sau.
+Build in order, each step must run and be hand-testable before moving on to the next.
 
-## Bước 1: Lõi chạy được
+## Step 1: A working core
 
-- [x] `provider.ts`: streaming `/v1/chat/completions`, gom tool_calls theo mảnh
+- [x] `provider.ts`: streaming `/v1/chat/completions`, accumulating tool_calls from fragments
 - [x] `agent.ts`: loop, tool execution, steering, follow-up, abort
 - [x] `tools/`: `read`, `write`, `shell`, `search`
-- [x] `index.ts` + `ui.ts`: REPL tối thiểu, kiểm tra git khi khởi động, xác nhận `[y/n/a]`
-- [x] Test: provider giả theo kịch bản (loop, steering, follow-up, abort); server SSE giả (tool_calls chia mảnh)
-- [x] `term.ts`: thanh prompt ghim đáy (vùng cuộn, sửa dòng, lịch sử, paste, dòng trạng thái); chế độ dòng giữ nguyên khi không phải TTY (PR 7)
-- [x] Định dạng dễ đọc: header gọn, `◆` cho câu trả lời của model, khối tool cùng lề (PR 10)
+- [x] `index.ts` + `ui.ts`: minimal REPL, git check at startup, `[y/n/a]` confirmation
+- [x] Test: scripted fake provider (loop, steering, follow-up, abort); fake SSE server (tool_calls split into fragments)
+- [x] `term.ts`: prompt bar pinned to the bottom (scroll region, line editing, history, paste, status line); line mode kept as-is when not a TTY (PR 7)
+- [x] Readable formatting: compact header, `◆` for the model's answer, tool block with the same margin (PR 10)
 
-## Bước 2: System prompt và memory dài hạn
+## Step 2: System prompt and long-term memory
 
 - [ ] `system.md` + `prompt.ts` (`buildSystem`)
-- [ ] Nạp `~/.harness/AGENTS.md` và `<cwd>/AGENTS.md`
+- [ ] Load `~/.harness/AGENTS.md` and `<cwd>/AGENTS.md`
 
-## Bước 2b: Mức reasoning (`/thinking`)
+## Step 2b: Reasoning level (`/thinking`)
 
-> Ngoại lệ thứ tự: chen trước khi Bước 2 xong vì độc lập với Bước 2 (không dựa vào system prompt hay `AGENTS.md`); owner duyệt 2026-11-23. Ô đã tick trong PR nhưng PR chỉ merge sau hand-test (plan-reasoning §10). Chưa bắt đầu Bước 3 khi Bước 2 chưa tick đủ.
+> Ordering exception: inserted before Step 2 is done because it is independent of Step 2 (does not depend on the system prompt or `AGENTS.md`); owner approved 2026-11-23. The box was ticked in the PR but the PR only merges after the hand-test (plan-reasoning §10). Do not start Step 3 while Step 2 is not fully ticked.
 
-- [x] `reasoning.ts`: `bodyFor()` + merge `reasoning_details` + sanitize replay + DeepSeek placeholder
-- [x] `provider.ts`: fragment mỗi request, gom reasoning + `extra_content`, echo lại trong history
+- [x] `reasoning.ts`: `bodyFor()` + `reasoning_details` merge + replay sanitize + DeepSeek placeholder
+- [x] `provider.ts`: fragment per request, accumulate reasoning + `extra_content`, echo back in history
 - [x] `/thinking` + `REASONING_FORMAT`/`REASONING_EFFORT`
 
-## Bước 3: Phiên làm việc
+## Step 3: Sessions
 
-- [ ] `session.ts`: ghi JSONL theo từng message
+- [ ] `session.ts`: write JSONL per message
 - [ ] `/resume`, `/clear`, `/undo`
 
-## Bước 4: Context
+## Step 4: Context
 
-- [ ] Đếm token (`usage` hoặc ước lượng)
-- [ ] Prune tool result cũ
-- [ ] Compact bằng LLM + `/compact`
+- [ ] Count tokens (`usage` or estimate)
+- [ ] Prune old tool results
+- [ ] Compact with an LLM + `/compact`
 
-## Để sau (chỉ làm khi thật sự cần)
+## Later (only when really needed)
 
-- Responses API / API riêng của Anthropic, Gemini
+- Responses API / Anthropic's, Gemini's own API
 - Retry/backoff
-- Hiển thị reasoning
-- Ink hoặc OpenTUI
-- Plugin tools nạp từ thư mục
+- Show reasoning
+- Ink or OpenTUI
+- Plugin tools loaded from a directory
