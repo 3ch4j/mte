@@ -21,6 +21,10 @@ export const edit: Tool = {
     const path = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
+    // JSON allows a lone surrogate ("\udE00"). As old_string it would match half of a real emoji's pair, and the write would
+    // save the other half as U+FFFD while still reporting "edited"; refuse both strings before any match is attempted.
+    if (!oldS.isWellFormed()) throw new Error(`argument "old_string" is not valid UTF-16 text`);
+    if (!newS.isWellFormed()) throw new Error(`argument "new_string" is not valid UTF-16 text`);
     // Argument errors come before any file-system work, so a bad call cannot even look at the file.
     if (oldS === "") throw new Error(`argument "old_string" must not be empty`);
     if (oldS === newS) throw new Error(`old_string and new_string are identical; nothing to change`);

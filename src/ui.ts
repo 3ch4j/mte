@@ -111,7 +111,7 @@ function oneLine(label: string, text: string): string {
 export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
   return oneLine(`● ${call.function.name} `, argText(call, cwd));
 }
-// §7c block head: `$ command`, `read path`, `write real-target`, `search pattern`, else `name arguments`.
+// §7c block head: `$ command`, `read path`, `write real-target`, `edit real-target`, `search pattern`, else `name arguments`.
 export function formatToolHead(call: ToolCall, cwd = process.cwd()): string {
   const name = call.function.name;
   const label = name === "shell" ? "$ " : name === "write" ? "write " : name === "read" ? "read " : name === "search" ? "search " : `${name} `;
@@ -226,7 +226,7 @@ export function blockRows(text: string, width: number): string[] {
   return rows;
 }
 
-// §7c compact approval question: the tool and its main argument (write: the real target), one row, arg cut to 40 columns.
+// §7c compact approval question: the tool and its main argument (write, edit: the real target), one row, arg cut to 40 columns.
 // `[a]lways` is offered only for a tool that may be remembered.
 // Cut to n display columns (not code units: a CJK argument is two columns a glyph), with … as the last column.
 const shortWidth = (s: string, n: number) => {
@@ -248,7 +248,9 @@ export function formatAsk(call: ToolCall, alwaysable: boolean, cwd = process.cwd
 }
 
 // §7c approval block text: the argument appears ONCE. shell: `$ ` + the whole wrapped command (no short repeat); write:
-// `write <real target>` (wrapped by the block writer, never cut) then the `+` lines; other tools: the head alone, args cut 500.
+// `write <real target>` (wrapped by the block writer, never cut) then the `+` lines; edit: `edit <real target>` (also wrapped
+// whole) then up to 3 `-` lines and 3 `+` lines, a cut side ends in `(-N more lines)` / `(+N more lines)`, and an empty side
+// says what the tool will do instead (refuse the match, or delete it); other tools: the head alone, args cut 500.
 // `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
 export function formatApprovalBlock(call: ToolCall, cwd = process.cwd()): string {
   const a = argsOf(call);
