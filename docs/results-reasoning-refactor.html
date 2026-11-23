@@ -62,20 +62,20 @@
 <h1>Reasoning refactor review: fixes and test evidence</h1>
 <p class="meta">
   Date: 2026-11-23 &middot; Branch: <code>feat/reasoning-effort</code> &middot;
-  Base head: <code>05de247</code> &middot; Measured code/test head: <code>5b6a5b5</code> (pushed) &middot;
+  Base head: <code>05de247</code> &middot; Measured code/test head: <code>b01ae1b</code> (pushed) &middot;
   Environment: Bun 1.4.5, Linux 7.2.15-1-omarchy x86_64, 16 vCPU
 </p>
 <p class="meta">
   Instruction artifact: <code>docs/review-reasoning-refactor.md</code>.
   Code/test commits: <code>641242d</code> (refactor), <code>4fc4a94</code> (B1, C1, D1, docs),
-  <code>5b6a5b5</code> (extra guards). This report is the only later change; the code and tests it
-  measures are byte-identical to <code>5b6a5b5</code>.
+  <code>5b6a5b5</code> (extra guards), <code>b01ae1b</code> (full 400 hint pin). This report is the
+  only later change; the code and tests it measures are byte-identical to <code>b01ae1b</code>.
 </p>
 
 <div class="cards">
-  <div class="card"><div class="k">Full suite</div><div class="v ok">664 pass &middot; 1 skip &middot; 0 fail</div><div class="small">3/3 green runs, 136.2 s each</div></div>
-  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 56.78 ms</div></div>
-  <div class="card"><div class="k">Mutation score</div><div class="v ok">12 / 12</div><div class="small">100% non-equivalent caught</div></div>
+  <div class="card"><div class="k">Full suite</div><div class="v ok">664 pass &middot; 1 skip &middot; 0 fail</div><div class="small">3/3 green runs, 136.1&ndash;141.3 s</div></div>
+  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 60.22 ms</div></div>
+  <div class="card"><div class="k">Mutation score</div><div class="v ok">13 / 13</div><div class="small">100% non-equivalent caught</div></div>
   <div class="card"><div class="k">CI</div><div class="v warn">Not run</div><div class="small">branch has no pull request</div></div>
 </div>
 
@@ -103,7 +103,7 @@
       <td>A1</td>
       <td>Refactor outside the pass evidence.</td>
       <td><span class="badge ok">Fixed locally</span></td>
-      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code>; both are pushed. Fresh evidence for the new head is this report. Opening the PR, the CI run and the owner approval remain owner steps.</td>
+      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code> and <code>b01ae1b</code>; all are pushed. Fresh evidence for the new head is this report. Opening the PR, the CI run and the owner approval remain owner steps.</td>
     </tr>
     <tr>
       <td>B1</td>
@@ -115,7 +115,7 @@
       <td>C1</td>
       <td>One level allowlist for every format; a rejected level was hard to identify.</td>
       <td><span class="badge ok">Addressed (diagnostics)</span></td>
-      <td><code>/thinking</code> now prints a second line with the harness allowlist and "the route may accept fewer"; an HTTP 400 while an explicit level was sent appends <code>reasoning: &lt;format&gt; · &lt;level&gt;</code> plus the allowlist after the error body. No per-format enforcement was invented: plan §6 says no model allowlist, no guessing. Six mutants caught.</td>
+      <td><code>/thinking</code> now prints a second line with the harness allowlist and "the route may accept fewer"; an HTTP 400 while an explicit level was sent appends <code>reasoning: &lt;format&gt; · &lt;level&gt;</code> plus the allowlist after the error body. No per-format enforcement was invented: plan §6 says no model allowlist, no guessing. Seven mutants caught.</td>
     </tr>
     <tr>
       <td>C2</td>
@@ -133,7 +133,7 @@
       <td>D2</td>
       <td>Full suite is slow (about 136 s; evidence runs it three times).</td>
       <td><span class="badge ok">Measured, no change</span></td>
-      <td>The CI job timeout is 10 min and each level is a separate step. The slowest measured step is L4 at 89.44 s; the whole suite is 136.2 s over 10 files. Sampling was not needed and no coordinator test was touched.</td>
+      <td>The CI job timeout is 10 min and each level is a separate step. The slowest measured step is L4 at 89.63 s; the whole suite is 136.1&ndash;141.3 s over 10 files. Sampling was not needed and no coordinator test was touched.</td>
     </tr>
   </tbody>
 </table>
@@ -141,18 +141,20 @@
 <h2>3. Verification</h2>
 
 <h3>Full suite, three runs</h3>
-<p>Command: <code>bun test</code> in the repository root, sequentially on head <code>5b6a5b5</code>.</p>
+<p>Command: <code>bun test</code> in the repository root, sequentially on head <code>b01ae1b</code>.</p>
 <table>
   <thead><tr><th>Run</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Files</th><th class="num">Duration</th><th class="num">Exit</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,399</td><td class="num">10</td><td class="num">136.25 s</td><td class="num">0</td></tr>
-    <tr><td>2</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,399</td><td class="num">10</td><td class="num">136.21 s</td><td class="num">0</td></tr>
-    <tr><td>3</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,399</td><td class="num">10</td><td class="num">136.24 s</td><td class="num">0</td></tr>
+    <tr><td>1</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,398</td><td class="num">10</td><td class="num">141.33 s</td><td class="num">0</td></tr>
+    <tr><td>2</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,398</td><td class="num">10</td><td class="num">136.14 s</td><td class="num">0</td></tr>
+    <tr><td>3</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,398</td><td class="num">10</td><td class="num">136.49 s</td><td class="num">0</td></tr>
   </tbody>
 </table>
 <p class="small">
-  The skip is the pre-existing Windows-only condition in <code>test/tools.test.ts</code>
-  ("search path is matched case-insensitively where the filesystem is"), not a new skip.
+  The skip is the pre-existing platform guard in <code>test/tools.test.ts</code>
+  (<code>test.skipIf(process.platform === "linux")</code> on "search path is matched case-insensitively
+  where the filesystem is"): the test is skipped on Linux, whose filesystem is case-sensitive. It is
+  not a new skip.
   This head has 10 more passing tests than <code>05de247</code> (654 &rarr; 664): three coordinator
   B1 tests, three C1/L3 tests, two B1/L4 guards, one <code>formatThinking</code> pin and one
   explicit-default guard.
@@ -164,10 +166,10 @@
   <thead><tr><th>Level</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Duration</th></tr></thead>
   <tbody>
     <tr><td>L1 contract basics</td><td class="num">102</td><td class="num">0</td><td class="num">0</td><td class="num">500</td><td class="num">6.10 s</td></tr>
-    <tr><td>L2 format and framing</td><td class="num">163</td><td class="num">0</td><td class="num">0</td><td class="num">4,955</td><td class="num">13.61 s</td></tr>
-    <tr><td>L3 errors and recovery</td><td class="num">150</td><td class="num">0</td><td class="num">0</td><td class="num">131,762</td><td class="num">27.28 s</td></tr>
-    <tr><td>L4 real-world edges</td><td class="num">249</td><td class="num">1</td><td class="num">0</td><td class="num">55,182</td><td class="num">89.44 s</td></tr>
-    <tr><th>Total</th><th class="num">664</th><th class="num">1</th><th class="num">0</th><th class="num">192,399</th><th class="num">136.49 s</th></tr>
+    <tr><td>L2 format and framing</td><td class="num">163</td><td class="num">0</td><td class="num">0</td><td class="num">4,955</td><td class="num">13.64 s</td></tr>
+    <tr><td>L3 errors and recovery</td><td class="num">150</td><td class="num">0</td><td class="num">0</td><td class="num">131,761</td><td class="num">27.34 s</td></tr>
+    <tr><td>L4 real-world edges</td><td class="num">249</td><td class="num">1</td><td class="num">0</td><td class="num">55,182</td><td class="num">89.63 s</td></tr>
+    <tr><th>Total</th><th class="num">664</th><th class="num">1</th><th class="num">0</th><th class="num">192,398</th><th class="num">136.75 s</th></tr>
   </tbody>
 </table>
 <p class="small">
@@ -182,7 +184,7 @@
 
  116 pass
  0 fail
- 284 expect() calls
+ 283 expect() calls
 Ran 116 tests across 2 files. [6.81s]</pre>
 
 <h3>Typecheck</h3>
@@ -211,9 +213,10 @@ $ bun check
     <tr><td>C1-M10</td><td>Hint omits the format and level</td><td class="ok">Caught</td><td>"a 400 with a level sent appends the format, the level and the full allowlist"</td></tr>
     <tr><td>C1-M11</td><td>Confirmation drops the levels line</td><td class="ok">Caught</td><td>"formatThinking pins the two-line confirmation"</td></tr>
     <tr><td>C1-M12</td><td>Confirmation drops the <code>default (no field sent)</code> spelling</td><td class="ok">Caught</td><td>"formatThinking pins the two-line confirmation"</td></tr>
+    <tr><td>C1-M13</td><td>Hint keeps the format and level but drops the allowlist</td><td class="ok">Caught</td><td>"a 400 with a level sent appends the format, the level and the full allowlist"</td></tr>
   </tbody>
 </table>
-<p><strong>Mutation score: 12 / 12 non-equivalent mutants caught (100%).</strong></p>
+<p><strong>Mutation score: 13 / 13 non-equivalent mutants caught (100%).</strong></p>
 
 <h2>5. Logs</h2>
 
@@ -224,8 +227,8 @@ $ bun check
  664 pass
  1 skip
  0 fail
- 192399 expect() calls
-Ran 665 tests across 10 files. [136.25s]</pre>
+ 192398 expect() calls
+Ran 665 tests across 10 files. [141.33s]</pre>
 </details>
 
 <details>
@@ -234,15 +237,15 @@ Ran 665 tests across 10 files. [136.25s]</pre>
  664 pass
  1 skip
  0 fail
- 192399 expect() calls
-Ran 665 tests across 10 files. [136.21s]
+ 192398 expect() calls
+Ran 665 tests across 10 files. [136.14s]
 
 run 3:
  664 pass
  1 skip
  0 fail
- 192399 expect() calls
-Ran 665 tests across 10 files. [136.24s]</pre>
+ 192398 expect() calls
+Ran 665 tests across 10 files. [136.49s]</pre>
 </details>
 
 <details>
@@ -259,28 +262,28 @@ L2:
  502 filtered out
  0 fail
  4955 expect() calls
-Ran 163 tests across 10 files. [13.61s]
+Ran 163 tests across 10 files. [13.64s]
 
 L3:
  150 pass
  515 filtered out
  0 fail
- 131762 expect() calls
-Ran 150 tests across 10 files. [27.28s]
+ 131761 expect() calls
+Ran 150 tests across 10 files. [27.34s]
 
 L4:
  249 pass
  1 skip
  0 fail
  55182 expect() calls
-Ran 250 tests across 10 files. [89.44s]</pre>
+Ran 250 tests across 10 files. [89.63s]</pre>
 </details>
 
 <details>
   <summary>Level-membership guard (CI step)</summary>
   <pre>bun test v1.4.5 (a7733435c)
 
-error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 665 tests) [27.00ms]</pre>
+error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 665 tests) [24.00ms]</pre>
 </details>
 
 <details>
@@ -293,7 +296,7 @@ levels: default|none|minimal|low|medium|high|xhigh|max (the route may accept few
 </details>
 
 <details>
-  <summary>Mutation run (12 mutants, all caught)</summary>
+  <summary>Mutation run (13 mutants, all caught)</summary>
   <pre>B1-M1 old index ?? 0: CAUGHT (2 fail)
 B1-M2 split whenever an id appears: CAUGHT (1 fail)
 B1-M3 never split on a new id: CAUGHT (1 fail)
@@ -305,7 +308,8 @@ C1-M8 hint on every status: CAUGHT (1 fail)
 C1-M9 hint for default too: CAUGHT (1 fail)
 C1-M10 hint omits format and level: CAUGHT (1 fail)
 C1-M11 confirmation drops the levels line: CAUGHT (1 fail)
-C1-M12 confirmation drops the default spelling: CAUGHT (1 fail)</pre>
+C1-M12 confirmation drops the default spelling: CAUGHT (1 fail)
+C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
 </details>
 
 <h2>6. Limits and owner steps</h2>
@@ -330,7 +334,7 @@ C1-M12 confirmation drops the default spelling: CAUGHT (1 fail)</pre>
   </li>
   <li>
     <strong>No merge and no approval.</strong> The measured code/test head is
-    <code>5b6a5b5</code>. This report is a docs-only commit after it, so any approval must name the
+    <code>b01ae1b</code>. This report is a docs-only commit after it, so any approval must name the
     final branch head (the report commit) and come after this artifact exists. Per CLAUDE.md, any
     new push voids an earlier approval.
   </li>
