@@ -58,7 +58,7 @@ It is a REPL command, with the same strict rule as `/model`: **the whole line** 
 
 | Command | Behavior |
 |---|---|
-| `/thinking` | Prints `thinking: <format> · <level>`, or `thinking: <format> · default (no field sent)` |
+| `/thinking` | Prints two lines: `thinking: <format> · <level>` (or `thinking: <format> · default (no field sent)`), then `levels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)` |
 | `/thinking high` | Sets the level for subsequent requests; does not write `.env` |
 | `/thinking default` | Drops the field; the model decides |
 | `/thinking none` | Explicitly disables, mapped by format (see §6) |
@@ -78,12 +78,15 @@ Details:
 - `/model` keeps `cfg.reasoningEffort` unchanged.
 - `REASONING_FORMAT` is env-only: `/thinking` works for every model, but switching to a provider that needs a different shape (DeepSeek ↔ OpenRouter ↔ openai) requires restarting with that format. No auto-detect by model name; if the provider accepts `reasoning_effort`, format `openai` is the common path.
 - Level is a property of the model; switching to a model that does not accept the field may return 400. The README states clearly: use `/thinking default` or restart if you hit that.
+- The confirmation also prints the harness allowlist; the harness still has no per-format/model allowlist and never guesses, and a route may accept fewer.
 
 Proposed UI strings (English, per the current convention):
 
 ```
 thinking: openai · high
+levels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)
 thinking: openai · default (no field sent)
+levels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)
 thinking: unknown level "hgih" (use default|none|minimal|low|medium|high|xhigh|max)
 ```
 
@@ -111,6 +114,7 @@ Level `default`/unset: no field added.
 - `deepseek` uses the `thinking.type` toggle: DeepSeek also accepts `reasoning_effort: "none"`, but when `thinking` is present, `type` wins; `none` sends `thinking.disabled`, other levels send `thinking.enabled` + `reasoning_effort`.
 - `openrouter` uses the `reasoning` object; this is the path to Claude/Gemini behind OpenRouter.
 - No model allowlist: the level is sent for every model; a provider that does not accept it returns 400 or remaps (no guessing).
+- When an HTTP 400 comes back while an explicit level was sent, the provider's error message appends, after the clipped error body, ` (reasoning: <format> · <level>; levels: default|none|minimal|low|medium|high|xhigh|max; the route may accept fewer)`; this names what was sent so a rejected level is identifiable. No body mapping changes.
 - Ollama native `think` and other odd knobs: use `EXTRA_BODY`; do not add a format until needed.
 - **Body merge order**: defaults → `EXTRA_BODY` (if present) → reasoning fragment. When the level is set, reasoning wins over its keys; when the level is unset, `EXTRA_BODY` is free to set them. `OWNED_BODY` (`model`, `messages`, `tools`, `stream`) remains inviolable.
 - **Read cfg on every request**, do not cache the fragment in `createProvider`. `createProvider(cfg)` already reads `cfg.model` on every request; `/thinking` must work through the same mechanism. This is an invariant with its own test.

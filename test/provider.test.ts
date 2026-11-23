@@ -286,6 +286,43 @@ describe("L4 real-world edges", () => {
     for (const id of [...turn1, ...turn2]) expect(id.length).toBeLessThanOrEqual(40);
   });
 
+  // Routers that omit `index` (Gemini's OpenAI-compatible route is one) still send parallel calls: a new non-empty id marks a new call.
+  test("splits parallel tool calls by id when the router sends no index", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ id: "b", type: "function", function: { name: "search", arguments: '{"pattern":"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls.map((c: any) => [c.id, c.function.name])).toEqual([["a", "read"], ["b", "search"]]);
+    for (const c of done.tool_calls) expect(() => JSON.parse(c.function.arguments)).not.toThrow();
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+    expect(JSON.parse(done.tool_calls[1].function.arguments)).toEqual({ pattern: "y" });
+  });
+
+  test("without an index, a chunk with no id keeps extending the latest call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("without an index, the same id repeated on every chunk stays one call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
   test("abort stops a stream that is still open", async () => {
     const url = serveRaw([chunk({ content: "first" })], { close: false });
     const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model" });

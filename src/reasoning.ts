@@ -21,7 +21,8 @@ export const isObj = (v: unknown): v is Detail => typeof v === "object" && v !==
 // A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
 const absent = (v: unknown) => v == null || v === "";
 
-// The fields one request adds for the current level. Undefined means "send nothing" (level unset or `default`).
+// The fields one request adds for the current level. Undefined means "send nothing" (level unset or `default`), which
+// leaves the model to decide, and lets a future EXTRA_BODY own those keys instead.
 export function bodyFor(format: Format, level: Effort | undefined): Record<string, unknown> | undefined {
   if (!level || level === "default") return undefined;
   if (format === "openai") return { reasoning_effort: level };

@@ -10,7 +10,7 @@ import { createProvider, type ToolCall } from "./provider.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
+import { blockRows, clean, formatApprovalBlock, formatAsk, formatThinking, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
@@ -491,10 +491,11 @@ async function main() {
           const level = m.args.toLowerCase();
           if (isEffort(level)) cfg.reasoningEffort = level;
           else if (level) {
+            // The rejected value came from the user's own line: it is cleaned like every other echoed input.
             print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
             break;
           }
-          print(`thinking: ${cfg.reasoningFormat} · ${cfg.reasoningEffort === "default" ? "default (no field sent)" : cfg.reasoningEffort}\n`);
+          print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
           break;
         }
         default: {

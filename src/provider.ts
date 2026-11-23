@@ -1,8 +1,10 @@
 // Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
-import { DEFAULT_FORMAT, bodyFor, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
+
+const emptyCall = (): ToolCall => ({ id: "", type: "function", function: { name: "", arguments: "" } });
 
 // The reasoning fields are opaque vendor data. The agent pushes the provider's message into history as it is, so whatever
 // arrives here is echoed on the next request; keeping the shape exact is what keeps a tool loop alive.
@@ -80,7 +82,8 @@ export function createProvider(cfg: {
   return async function* (messages, tools, signal) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the format.
+    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
+    // format. Anything bodyFor returns stays out of the body when the level is unset.
     const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
     const level = cfg.reasoningEffort;
     const body = {
@@ -110,7 +113,12 @@ export function createProvider(cfg: {
         if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
         throw e;
       }).finally(() => clearTimeout(t));
-      throw new Error(`HTTP ${res.status}: ${clip(text)}`);
+      // A gateway that rejects the reasoning field answers 400 with a body that does not name it; only a level actually
+      // sent can be the cause, so `default`/unset stays silent.
+      const hint = res.status === 400 && level && level !== "default"
+        ? ` (reasoning: ${format} · ${level}; levels: ${EFFORTS.join("|")}; the route may accept fewer)`
+        : "";
+      throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);
     }
     if (!res.body) throw new Error("Stream closed with no data");
 
@@ -118,7 +126,7 @@ export function createProvider(cfg: {
     let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
     let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
     let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
-    const calls: ToolCall[] = []; // indexed by delta index; may be sparse
+    const calls: ToolCall[] = []; // one call per slot: by delta index when the router sends one (may be sparse), else appended
     let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
     let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
     let sawData = false;
@@ -162,8 +170,13 @@ export function createProvider(cfg: {
       if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
       if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
       for (const t of delta.tool_calls ?? []) {
-        // shortcut: missing `index` is treated as 0, so a router that omits it for parallel calls would merge them; upgrade if one shows up
-        const call = (calls[t.index ?? 0] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
+        // No `index` (Gemini's compatible route sends none): a chunk with no id extends the latest call, the same id repeated
+        // does too, and only a different non-empty id starts a new one.
+        let call = t.index !== undefined ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
+        if (!call || (t.index === undefined && t.id && call.id && t.id !== call.id)) {
+          call = emptyCall();
+          calls.push(call);
+        }
         if (t.id) call.id = t.id;
         if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
         if (t.function?.arguments) call.function.arguments += t.function.arguments;

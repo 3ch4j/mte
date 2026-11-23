@@ -15,7 +15,7 @@ import {
   withDeepSeekPlaceholders,
   type Detail,
 } from "../src/reasoning.ts";
-import { routeInput } from "../src/ui.ts";
+import { formatThinking, routeInput } from "../src/ui.ts";
 
 type Captured = { body: any };
 let server: ReturnType<typeof Bun.serve> | undefined;
@@ -141,6 +141,15 @@ describe("L1 contract basics (reasoning)", () => {
     expect(routeInput("/thinking high", false)).toEqual({ kind: "command", name: "thinking", args: "high" });
     expect(routeInput("/thinking about it", false)).toEqual({ kind: "prompt", text: "/thinking about it" });
     expect(routeInput("/thinking high now", false)).toEqual({ kind: "prompt", text: "/thinking high now" });
+  });
+
+  test("formatThinking pins the two-line confirmation; default is spelled out as no field sent", () => {
+    expect(formatThinking("openai", "high")).toBe(
+      "thinking: openai · high\nlevels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)",
+    );
+    expect(formatThinking("deepseek", "default")).toBe(
+      "thinking: deepseek · default (no field sent)\nlevels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)",
+    );
   });
 
   test("isEffort accepts every allowlisted level plus default, and EFFORTS lists them all", () => {
@@ -606,6 +615,59 @@ describe("L3 errors and recovery (reasoning)", () => {
     await agent.prompt("hi");
     expect(String(errors[0]!.message)).toContain("HTTP 400");
     expect(String(errors[0]!.message)).toContain("Invalid signature");
+  });
+
+  test("a 400 with a level sent appends the format, the level and the full allowlist after the body", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        return new Response("Unsupported reasoning_effort: max", { status: 400 });
+      },
+    });
+    const { createAgent } = await import("../src/agent.ts");
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "k", model: "m", reasoningFormat: "deepseek", reasoningEffort: "max" });
+    const errors: any[] = [];
+    const agent = createAgent({ provider: p, tools: [], cwd: process.cwd(), approve: async () => "yes", onEvent: (e) => (e.type === "error" ? errors.push(e.error) : undefined) });
+    await agent.prompt("hi");
+    const message = String(errors[0]!.message);
+    expect(message).toContain("HTTP 400");
+    expect(message).toContain("Unsupported reasoning_effort: max");
+    expect(message).toContain("reasoning: deepseek · max");
+    expect(message).toContain("the route may accept fewer");
+  });
+
+  test("a 400 with the level unset adds no reasoning hint", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        return new Response("Bad request", { status: 400 });
+      },
+    });
+    const { createAgent } = await import("../src/agent.ts");
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "k", model: "m" });
+    const errors: any[] = [];
+    const agent = createAgent({ provider: p, tools: [], cwd: process.cwd(), approve: async () => "yes", onEvent: (e) => (e.type === "error" ? errors.push(e.error) : undefined) });
+    await agent.prompt("hi");
+    const message = String(errors[0]!.message);
+    expect(message).toContain("HTTP 400");
+    expect(message).not.toContain("reasoning:");
+  });
+
+  test("a 500 never gets the reasoning hint, even with a level sent", async () => {
+    server = Bun.serve({
+      port: 0,
+      async fetch() {
+        return new Response("Internal error", { status: 500 });
+      },
+    });
+    const { createAgent } = await import("../src/agent.ts");
+    const p = createProvider({ baseUrl: `http://localhost:${server.port}/v1`, apiKey: "k", model: "m", reasoningFormat: "openai", reasoningEffort: "high" });
+    const errors: any[] = [];
+    const agent = createAgent({ provider: p, tools: [], cwd: process.cwd(), approve: async () => "yes", onEvent: (e) => (e.type === "error" ? errors.push(e.error) : undefined) });
+    await agent.prompt("hi");
+    const message = String(errors[0]!.message);
+    expect(message).toContain("HTTP 500");
+    expect(message).not.toContain("reasoning:");
   });
 
   test("an abort mid-reasoning ends the stream with an abort, never a done message", async () => {

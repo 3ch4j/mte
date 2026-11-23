@@ -41,7 +41,7 @@ CONTEXT_WINDOW=128000
 - `REASONING_FORMAT` picks the **shape of the body** and **can only be set in the config file** (cannot be changed mid-session): `openai` sends `reasoning_effort` (OpenAI, vLLM, LiteLLM, Gemini OpenAI-compat and most gateways), `deepseek` additionally sends the `thinking.type` toggle, `openrouter` sends the `reasoning` object (the path to Claude/Gemini through OpenRouter). Defaults to `openai`.
 - With the `deepseek` format, when the request has `tools` the harness inserts `reasoning_content: " "` for an assistant message **that has `tool_calls`** and lacks `reasoning_content`, at every level except `none` (including `default`/unset); history is not modified, only the body of the request is changed.
 - `REASONING_EFFORT` is the **starting** level for the session; change it mid-session with `/thinking`. Leaving it empty or `default` means no field is sent so the model decides; with `REASONING_FORMAT=deepseek` and a request that has `tools`, the tool-call turn still carries the `reasoning_content: " "` placeholder at every level except `none` (including `default`/unset).
-- The level is sent as-is to every model, there is no model allowlist: a gateway that does not accept it (for example OpenAI does not accept `max`) returns 400 and the harness shows that error. If so, `/thinking default` to drop the field, or edit `REASONING_EFFORT` in the file.
+- The level is sent as-is to every model, there is no model allowlist: a gateway that does not accept it (for example OpenAI does not accept `max`) returns 400 and the harness shows that error, naming the active format and level plus the harness allowlist (`default|none|minimal|low|medium|high|xhigh|max`; the route may accept fewer), so a rejected level is identifiable. If so, `/thinking default` to drop the field, or edit `REASONING_EFFORT` in the file.
 - Changing the model mid-session (`/model`) does **not** clear the level and does **not** modify history; the new model may return 400 if it does not accept the field. Old reasoning in history is still sent back (DeepSeek and OpenRouter require that when the request still has `tools`), so switching to a model that does not understand that field may break the next turn — `/thinking default` or restarting the session is the cleanest way.
 - Reasoning never appears on screen; it only travels around inside history.
 
@@ -79,7 +79,7 @@ Available:
 | Command | Effect |
 |---|---|
 | `/model <name>` | Change the model for the rest of the session (keeps history, writes no file); `/model` alone prints the current model |
-| `/thinking [level]` | Set the reasoning level for subsequent requests (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`); `/thinking` alone prints the current format + level. Does not write a file |
+| `/thinking [level]` | Set the reasoning level for subsequent requests (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`); `/thinking` alone prints the current format, level and level allowlist. Does not write a file |
 | `/exit` | Quit |
 | `Ctrl+C` | During a turn: stop the turn. Idle: quit |
 | typing while the agent is running | Cut in (steering); prefix `>>` to queue it for later (follow-up) |

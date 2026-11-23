@@ -6,6 +6,7 @@ import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
+import { EFFORTS } from "./reasoning.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
@@ -49,6 +50,13 @@ export function routeBlock(lines: string[], running: boolean): Input | null {
   const text = lines.join("\n");
   const m = routeInput(text, running);
   return lines.length === 1 || m?.kind !== "command" ? m : { kind: running ? "steer" : "prompt", text: text.trim() };
+}
+
+// The /thinking confirmation: what the next request will send, and the levels this harness knows. Two plain lines, so the
+// caller's one print call and its tests see the same text (the level allowlist is ui's only dependency on reasoning.ts).
+export function formatThinking(format: string, effort: string): string {
+  const level = effort === "default" ? "default (no field sent)" : effort;
+  return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
 }
 
 const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", search: "pattern" };
