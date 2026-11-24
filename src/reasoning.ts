@@ -79,7 +79,11 @@ export function mergeReasoningDetails(acc: Detail[], incoming: unknown): void {
     const last = acc.at(-1);
     const key = BODY[String(frag.type)];
     if (!key || !continues(last, frag)) { acc.push(frag); continue; } // new block, or unknown type untouched
-    if (typeof frag[key] === "string") last[key] = (typeof last[key] === "string" ? last[key] : "") + frag[key];
+    // A router may repeat the whole encrypted blob in a later chunk (or twice in one array). Its data then equals the
+    // blob's accumulated data, so appending would double the signature and Gemini answers "Corrupted thought signature".
+    // The same id with different data is still a real continuation and still appends.
+    const repeat = key === "data" && typeof frag.data === "string" && frag.data === last.data;
+    if (!repeat && typeof frag[key] === "string") last[key] = (typeof last[key] === "string" ? last[key] : "") + frag[key];
     for (const k of ["signature", "format", "id"]) fill(last, frag, k);
   }
 }
