@@ -61,23 +61,25 @@
 
 <h1>Reasoning refactor review: fixes and test evidence</h1>
 <p class="meta">
-  Date: 2026-11-23 &middot; Branch: <code>feat/reasoning-effort</code> &middot;
-  Base head: <code>05de247</code> &middot; Measured code/test head: <code>b01ae1b</code> (pushed) &middot;
-  Environment: Bun 1.4.5, Linux 7.2.15-1-omarchy x86_64, 16 vCPU
+  Date: 2026-11-23, refreshed 2026-11-24 &middot; Branch: <code>feat/reasoning-effort</code> &middot;
+  Base head: <code>05de247</code> &middot; Measured code/test head: <code>c6f5d8f</code> (local, not
+  pushed) &middot; Environment: Bun 1.4.5, Linux 7.2.15-1-omarchy x86_64, 16 vCPU
 </p>
 <p class="meta">
   Instruction artifact: <code>docs/review-reasoning-refactor.md</code>.
   Code/test commits: <code>641242d</code> (refactor), <code>4fc4a94</code> (B1, C1, D1, docs),
-  <code>5b6a5b5</code> (extra guards), <code>b01ae1b</code> (full 400 hint pin). Only docs changed
-  after it: this report and the artifact cleanup; the code and tests it measures are byte-identical
-  to <code>b01ae1b</code>.
+  <code>5b6a5b5</code> (extra guards), <code>b01ae1b</code> (full 400 hint pin), <code>7aff90e</code>
+  (null index and index-less split tests), <code>4f821d0</code> (the split fix) and
+  <code>c6f5d8f</code> (three tests after the surviving mutants). Only docs changed after
+  <code>c6f5d8f</code>: this report; the code and tests it measures are the pushed
+  <code>b01ae1b</code> tree plus those three commits.
 </p>
 
 <div class="cards">
-  <div class="card"><div class="k">Full suite</div><div class="v ok">664 pass &middot; 1 skip &middot; 0 fail</div><div class="small">3/3 green runs, 136.1&ndash;141.3 s</div></div>
-  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 60.22 ms</div></div>
-  <div class="card"><div class="k">Mutation score</div><div class="v ok">13 / 13</div><div class="small">100% non-equivalent caught</div></div>
-  <div class="card"><div class="k">CI</div><div class="v warn">Not run</div><div class="small">branch has no pull request</div></div>
+  <div class="card"><div class="k">Full suite</div><div class="v ok">677 pass &middot; 1 skip &middot; 0 fail</div><div class="small">3/3 green runs, 136.6&ndash;141.2 s</div></div>
+  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 48.45 ms</div></div>
+  <div class="card"><div class="k">Mutation score</div><div class="v ok">23 / 23</div><div class="small">100% non-equivalent caught</div></div>
+  <div class="card"><div class="k">CI</div><div class="v warn">Blocked</div><div class="small">PR #13 is open; GitHub Actions blocked by account billing since 2026-11-23</div></div>
 </div>
 
 <h2>1. Problem statement</h2>
@@ -104,7 +106,7 @@
       <td>A1</td>
       <td>Refactor outside the pass evidence.</td>
       <td><span class="badge ok">Fixed locally</span></td>
-      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code> and <code>b01ae1b</code>; all are pushed. Fresh evidence for the new head is this report. Opening the PR, the CI run and the owner approval remain owner steps.</td>
+      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code> and <code>b01ae1b</code>; those are pushed. Then <code>7aff90e</code> (tests), <code>4f821d0</code> (split fix) and <code>c6f5d8f</code> (three tests after the surviving mutants) are local and not yet pushed. Fresh evidence for the measured head is this report. The CI run and the owner approval remain owner steps.</td>
     </tr>
     <tr>
       <td>B1</td>
@@ -142,13 +144,13 @@
 <h2>3. Verification</h2>
 
 <h3>Full suite, three runs</h3>
-<p>Command: <code>bun test</code> in the repository root, sequentially on head <code>b01ae1b</code>.</p>
+<p>Command: <code>bun test</code> in the repository root, sequentially on head <code>c6f5d8f</code>.</p>
 <table>
   <thead><tr><th>Run</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Files</th><th class="num">Duration</th><th class="num">Exit</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,398</td><td class="num">10</td><td class="num">141.33 s</td><td class="num">0</td></tr>
-    <tr><td>2</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,398</td><td class="num">10</td><td class="num">136.14 s</td><td class="num">0</td></tr>
-    <tr><td>3</td><td class="num">664</td><td class="num">1</td><td class="num">0</td><td class="num">192,398</td><td class="num">10</td><td class="num">136.49 s</td><td class="num">0</td></tr>
+    <tr><td>1</td><td class="num">677</td><td class="num">1</td><td class="num">0</td><td class="num">192,438</td><td class="num">10</td><td class="num">136.58 s</td><td class="num">0</td></tr>
+    <tr><td>2</td><td class="num">677</td><td class="num">1</td><td class="num">0</td><td class="num">192,438</td><td class="num">10</td><td class="num">136.95 s</td><td class="num">0</td></tr>
+    <tr><td>3</td><td class="num">677</td><td class="num">1</td><td class="num">0</td><td class="num">192,438</td><td class="num">10</td><td class="num">141.21 s</td><td class="num">0</td></tr>
   </tbody>
 </table>
 <p class="small">
@@ -156,9 +158,11 @@
   (<code>test.skipIf(process.platform === "linux")</code> on "search path is matched case-insensitively
   where the filesystem is"): the test is skipped on Linux, whose filesystem is case-sensitive. It is
   not a new skip.
-  This head has 10 more passing tests than <code>05de247</code> (654 &rarr; 664): three coordinator
-  B1 tests, three C1/L3 tests, two B1/L4 guards, one <code>formatThinking</code> pin and one
-  explicit-default guard.
+  This head has 23 more passing tests than <code>05de247</code> (654 &rarr; 677): the first ten are
+  three coordinator B1 tests, three C1/L3 tests, two B1/L4 guards, one <code>formatThinking</code>
+  pin and one explicit-default guard (the <code>664</code> head); the next ten are the
+  <code>index: null</code> and index-less split tests (<code>7aff90e</code>); the last three pin the
+  split-rule mutants that survived the first mutation run (<code>c6f5d8f</code>).
 </p>
 
 <h3>By level</h3>
@@ -169,35 +173,37 @@
     <tr><td>L1 contract basics</td><td class="num">102</td><td class="num">0</td><td class="num">0</td><td class="num">500</td><td class="num">6.10 s</td></tr>
     <tr><td>L2 format and framing</td><td class="num">163</td><td class="num">0</td><td class="num">0</td><td class="num">4,955</td><td class="num">13.64 s</td></tr>
     <tr><td>L3 errors and recovery</td><td class="num">150</td><td class="num">0</td><td class="num">0</td><td class="num">131,761</td><td class="num">27.34 s</td></tr>
-    <tr><td>L4 real-world edges</td><td class="num">249</td><td class="num">1</td><td class="num">0</td><td class="num">55,182</td><td class="num">89.63 s</td></tr>
-    <tr><th>Total</th><th class="num">664</th><th class="num">1</th><th class="num">0</th><th class="num">192,398</th><th class="num">136.75 s</th></tr>
+    <tr><td>L4 real-world edges</td><td class="num">262</td><td class="num">1</td><td class="num">0</td><td class="num">55,222</td><td class="num">89.36 s</td></tr>
+    <tr><th>Total</th><th class="num">677</th><th class="num">1</th><th class="num">0</th><th class="num">192,438</th><th class="num">136.25 s</th></tr>
   </tbody>
 </table>
 <p class="small">
   Every test belongs to a level: the CI guard
   <code>bun test -t '^(?!L[1-4] )'</code> reports
-  <code>error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 665 tests)</code>
+  <code>error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 678 tests)</code>
   and no <code>Ran N tests</code> summary. The per-level counts add up to the full-suite total.
 </p>
 
 <h3>Targeted provider + reasoning suite</h3>
 <pre>bun test test/provider.test.ts test/reasoning.test.ts
 
- 116 pass
+ 129 pass
  0 fail
- 283 expect() calls
-Ran 116 tests across 2 files. [6.81s]</pre>
+ 323 expect() calls
+Ran 129 tests across 2 files. [6.95s]</pre>
 
 <h3>Typecheck</h3>
 <pre>$ bun run typecheck
 $ bun check
-✓ No type errors in 22 files [56.78ms]</pre>
+✓ No type errors in 22 files [48.45ms]</pre>
 
 <h2>4. Mutation check</h2>
 <p>
   Run on a scratch copy (<code>/tmp/mut-refactor</code>) with the final tests. Each mutant is a
   single behaviour change; <code>bun test test/provider.test.ts test/reasoning.test.ts</code> was run
-  after each one and restored at the end. Every non-equivalent mutant is caught.
+  after each one and restored at the end. Every non-equivalent mutant is caught. The S rows target the
+  index-less split rule and come from a second run on a scratch copy (coordinator) with the new tests:
+  the first pass killed 7 of 10, three tests were added (<code>c6f5d8f</code>) and the rerun killed all 10.
 </p>
 <table>
   <thead><tr><th>#</th><th>Mutant</th><th>Result</th><th>Caught by</th></tr></thead>
@@ -215,9 +221,19 @@ $ bun check
     <tr><td>C1-M11</td><td>Confirmation drops the levels line</td><td class="ok">Caught</td><td>"formatThinking pins the two-line confirmation"</td></tr>
     <tr><td>C1-M12</td><td>Confirmation drops the <code>default (no field sent)</code> spelling</td><td class="ok">Caught</td><td>"formatThinking pins the two-line confirmation"</td></tr>
     <tr><td>C1-M13</td><td>Hint keeps the format and level but drops the allowlist</td><td class="ok">Caught</td><td>"a 400 with a level sent appends the format, the level and the full allowlist"</td></tr>
+    <tr><td>S1</td><td><code>Number.isInteger(t.index)</code> &rarr; <code>t.index !== undefined</code> (null treated as an index)</td><td class="ok">Caught</td><td>"index: null on a single call keeps the call" (+4 more <code>index: null</code> tests)</td></tr>
+    <tr><td>S2</td><td><code>Number.isInteger(t.index)</code> &rarr; <code>t.index != null</code></td><td class="ok">Caught</td><td>"a non-integer index (a string) counts as missing, so a new id splits the call"</td></tr>
+    <tr><td>S3</td><td>drop the name split (old rule)</td><td class="ok">Caught</td><td>"without an index, an id-less named call followed by an id + name is two calls"</td></tr>
+    <tr><td>S4</td><td>drop the chunk-name conjunct</td><td class="ok">Caught</td><td>"without an index, an id-only chunk after a named id-less call extends it"</td></tr>
+    <tr><td>S5</td><td>drop the latest-call-name conjunct</td><td class="ok">Caught</td><td>"without an index, a name and id arriving after a nameless id-less start stay one call"</td></tr>
+    <tr><td>S6</td><td>drop the non-empty-id guard</td><td class="ok">Caught</td><td>"without an index, a chunk with no id keeps extending the latest call" (+6 more)</td></tr>
+    <tr><td>S7</td><td>a different id does not split</td><td class="ok">Caught</td><td>"splits parallel tool calls by id when the router sends no index"</td></tr>
+    <tr><td>S8</td><td>index-less extends <code>calls[0]</code> instead of <code>calls.at(-1)</code></td><td class="ok">Caught</td><td>"index: null after two indexed calls extends the latest call, not slot 0"</td></tr>
+    <tr><td>S9</td><td>split also on indexed chunks</td><td class="ok">Caught</td><td>"an indexed slot keeps one call when the id arrives after the name"</td></tr>
+    <tr><td>S10</td><td>any id splits an id-less call</td><td class="ok">Caught</td><td>"without an index, a name and id arriving after a nameless id-less start stay one call"</td></tr>
   </tbody>
 </table>
-<p><strong>Mutation score: 13 / 13 non-equivalent mutants caught (100%).</strong></p>
+<p><strong>Mutation score: 23 / 23 non-equivalent mutants caught (100%).</strong></p>
 
 <h2>5. Logs</h2>
 
@@ -225,66 +241,66 @@ $ bun check
   <summary>Full suite, run 1 (runs 2 and 3 are identical except the duration)</summary>
   <pre>bun test v1.4.5 (a7733435c)
 
- 664 pass
+ 677 pass
  1 skip
  0 fail
- 192398 expect() calls
-Ran 665 tests across 10 files. [141.33s]</pre>
+ 192438 expect() calls
+Ran 678 tests across 10 files. [136.58s]</pre>
 </details>
 
 <details>
   <summary>Full suite, run 2 and run 3</summary>
   <pre>run 2:
- 664 pass
+ 677 pass
  1 skip
  0 fail
- 192398 expect() calls
-Ran 665 tests across 10 files. [136.14s]
+ 192438 expect() calls
+Ran 678 tests across 10 files. [136.95s]
 
 run 3:
- 664 pass
+ 677 pass
  1 skip
  0 fail
- 192398 expect() calls
-Ran 665 tests across 10 files. [136.49s]</pre>
+ 192438 expect() calls
+Ran 678 tests across 10 files. [141.21s]</pre>
 </details>
 
 <details>
   <summary>Per-level suites</summary>
   <pre>L1:
  102 pass
- 563 filtered out
+ 576 filtered out
  0 fail
  500 expect() calls
-Ran 102 tests across 10 files. [6.10s]
+Ran 102 tests across 10 files. [6.09s]
 
 L2:
  163 pass
- 502 filtered out
+ 515 filtered out
  0 fail
  4955 expect() calls
-Ran 163 tests across 10 files. [13.64s]
+Ran 163 tests across 10 files. [13.59s]
 
 L3:
  150 pass
- 515 filtered out
+ 528 filtered out
  0 fail
  131761 expect() calls
-Ran 150 tests across 10 files. [27.34s]
+Ran 150 tests across 10 files. [27.21s]
 
 L4:
- 249 pass
+ 262 pass
  1 skip
  0 fail
- 55182 expect() calls
-Ran 250 tests across 10 files. [89.63s]</pre>
+ 55222 expect() calls
+Ran 263 tests across 10 files. [89.36s]</pre>
 </details>
 
 <details>
   <summary>Level-membership guard (CI step)</summary>
   <pre>bun test v1.4.5 (a7733435c)
 
-error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 665 tests) [24.00ms]</pre>
+error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 678 tests) [21.00ms]</pre>
 </details>
 
 <details>
@@ -297,7 +313,7 @@ levels: default|none|minimal|low|medium|high|xhigh|max (the route may accept few
 </details>
 
 <details>
-  <summary>Mutation run (13 mutants, all caught)</summary>
+  <summary>Mutation run, B1 and C1 mutants (13, all caught)</summary>
   <pre>B1-M1 old index ?? 0: CAUGHT (2 fail)
 B1-M2 split whenever an id appears: CAUGHT (1 fail)
 B1-M3 never split on a new id: CAUGHT (1 fail)
@@ -313,13 +329,31 @@ C1-M12 confirmation drops the default spelling: CAUGHT (1 fail)
 C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
 </details>
 
+<details>
+  <summary>Mutation run, split-rule mutants S1&ndash;S10 (10, all caught on the rerun)</summary>
+  <pre>S1 Number.isInteger -> t.index !== undefined: CAUGHT
+S2 Number.isInteger -> t.index != null: CAUGHT
+S3 drop the name split (old rule): CAUGHT
+S4 drop the chunk-name conjunct: CAUGHT
+S5 drop the latest-call-name conjunct: CAUGHT
+S6 drop the non-empty-id guard: CAUGHT
+S7 a different id does not split: CAUGHT
+S8 index-less extends calls[0] instead of calls.at(-1): CAUGHT
+S9 split also on indexed chunks: CAUGHT
+S10 any id splits an id-less call: CAUGHT
+
+First pass: 7/10 killed. Three tests were then added to test/provider.test.ts
+(c6f5d8f) and the rerun killed 10/10. Per-mutant fail counts were not printed.</pre>
+</details>
+
 <h2>6. Limits and owner steps</h2>
 <ul>
   <li>
-    <strong>No CI run exists for this head.</strong> The workflow triggers only on
-    <code>pull_request</code> or a push to <code>main</code>; the branch has no pull request
-    (<code>gh run list --branch feat/reasoning-effort</code> is empty). Opening the PR or approving
-    directly remains the owner's call.
+    <strong>No CI run exists for this head.</strong> PR #13 is open, but all three checks fail at
+    startup: GitHub Actions is blocked by account billing since 2026-11-23, so no job has run (job logs
+    are not retrievable from this environment). The workflow also triggers only on
+    <code>pull_request</code> or a push to <code>main</code>. Re-running or approving directly remains
+    the owner's call.
   </li>
   <li>
     <strong>No screenshots were produced.</strong> This terminal session cannot capture the test
@@ -332,7 +366,9 @@ C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
     signal absent nothing tells a second call from a continuation, so the glued arguments are invalid JSON
     and the model sees one result for two calls. A non-numeric <code>index</code> (e.g. <code>null</code>) now
     counts as missing, and an id-bearing chunk with a name opens a new call after a named id-less call
-    (owner-agreed A2 rule); no test can distinguish a fully signal-less stream.
+    (owner-agreed A2 rule). Owner-accepted consequence (2026-11-24): a chunk that carries a name but no
+    id, followed by a chunk with an id and the same name, becomes two calls. No test can distinguish a
+    fully signal-less stream.
   </li>
   <li>
     <strong>C2 is unchanged.</strong> The DeepSeek placeholder rule is still plan §7.4's decision
@@ -343,9 +379,9 @@ C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
   </li>
   <li>
     <strong>No merge and no approval.</strong> The measured code/test head is
-    <code>b01ae1b</code>. Every commit after it is docs-only, so any approval must name the final
-    branch head and come after this artifact exists. Per CLAUDE.md, any new push voids an earlier
-    approval.
+    <code>c6f5d8f</code> (local, not pushed; the remote branch head is <code>319a494</code>). Every
+    commit after it is docs-only, so any approval must name the final branch head and come after this
+    artifact exists. Per CLAUDE.md, any new push voids an earlier approval.
   </li>
 </ul>
 
