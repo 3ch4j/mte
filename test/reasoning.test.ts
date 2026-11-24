@@ -7,6 +7,7 @@ import {
   EFFORTS,
   LEVELS,
   bodyFor,
+  insertsPlaceholder,
   isEffort,
   mergeExtraContent,
   mergeReasoningDetails,
@@ -73,6 +74,30 @@ async function run(
 }
 
 const tool = { type: "function", function: { name: "read", description: "d", parameters: {} } };
+
+// A history with one assistant tool-call turn that has no reasoning_content: the DeepSeek placeholder goes into it.
+const withToolTurn = (): Message[] => [
+  user[0]!,
+  { role: "assistant", content: null, tool_calls: [{ id: "c", type: "function", function: { name: "read", arguments: "{}" } }] },
+];
+
+// Runs one request that answers with an error status and returns the message the provider throws (the 400 hint lives there).
+async function error400(opts: { format?: any; effort?: any; status?: number; tools?: any[]; messages?: Message[] }): Promise<string> {
+  server = Bun.serve({ port: 0, async fetch() { return new Response("Bad request", { status: opts.status ?? 400 }); } });
+  const p = createProvider({
+    baseUrl: `http://localhost:${server.port}/v1`,
+    apiKey: "k",
+    model: "m",
+    reasoningFormat: opts.format,
+    reasoningEffort: opts.effort,
+  });
+  try {
+    for await (const _ of p(opts.messages ?? user, opts.tools ?? [], new AbortController().signal)) void _;
+  } catch (e) {
+    return String((e as Error).message);
+  }
+  throw new Error("expected the request to fail");
+}
 
 // ---------------------------------------------------------------- L1
 describe("L1 contract basics (reasoning)", () => {
@@ -686,6 +711,76 @@ describe("L3 errors and recovery (reasoning)", () => {
     expect(message).not.toContain("reasoning:");
   });
 
+  test("a 400 with the level unset and a DeepSeek placeholder names reasoning_content and /thinking none", async () => {
+    const message = await error400({ format: "deepseek", tools: [tool], messages: withToolTurn() });
+    expect(message).toContain("HTTP 400");
+    expect(message).toContain("the reasoning_content placeholder may be the cause");
+    expect(message).toContain("sent format deepseek");
+    expect(message).toContain("levels: default|none|minimal|low|medium|high|xhigh|max");
+    expect(message).toContain("Try /thinking none to stop the placeholder");
+    expect(message).not.toContain("the reasoning level may be the cause"); // no level was sent
+    expect(message).not.toContain("/thinking default"); // it would not stop the placeholder
+  });
+
+  test("a 400 with an explicit default level and a placeholder still names the placeholder", async () => {
+    const message = await error400({ format: "deepseek", effort: "default", tools: [tool], messages: withToolTurn() });
+    expect(message).toContain("the reasoning_content placeholder may be the cause");
+    expect(message).toContain("Try /thinking none to stop the placeholder");
+  });
+
+  test("a 400 with both a level and a placeholder does not offer /thinking default alone as the fix", async () => {
+    const message = await error400({ format: "deepseek", effort: "high", tools: [tool], messages: withToolTurn() });
+    expect(message).toContain("sent format deepseek, level high");
+    expect(message).toContain("reasoning_content placeholder");
+    expect(message).toContain("/thinking none to stop the placeholder");
+    expect(message).toContain("/thinking default drops only the level field"); // not "send no field": the placeholder stays
+  });
+
+  test("a 400 with both names /thinking default only at the drop that leaves the placeholder", async () => {
+    const message = await error400({ format: "deepseek", effort: "high", tools: [tool], messages: withToolTurn() });
+    expect(message).not.toContain("/thinking default to send no field"); // that would be a fix that does not work
+    expect(message).toContain("the placeholder stays");
+  });
+
+  test("a 400 with the level and no placeholder keeps the level-only hint", async () => {
+    const message = await error400({ format: "deepseek", effort: "high" }); // no tools: nothing inserted
+    expect(message).toContain("the reasoning level may be the cause: sent format deepseek, level high");
+    expect(message).toContain("Try /thinking default to send no field");
+    expect(message).not.toContain("reasoning_content");
+  });
+
+  test("a 400 with tools but no inserted placeholder adds no hint at default", async () => {
+    // A tool-call turn that already has its own reasoning_content: nothing is inserted, so nothing is named.
+    const asst: AssistantMessage = {
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "c", type: "function", function: { name: "read", arguments: "{}" } }],
+      reasoning_content: "real",
+    };
+    const message = await error400({ format: "deepseek", tools: [tool], messages: [user[0]!, asst] });
+    expect(message).toContain("HTTP 400");
+    expect(message).not.toContain("may be the cause");
+  });
+
+  test("a 400 with tools and no tool-call turn adds no hint at default", async () => {
+    const message = await error400({ format: "deepseek", tools: [tool] });
+    expect(message).toContain("HTTP 400");
+    expect(message).not.toContain("may be the cause");
+  });
+
+  test("a 400 with /thinking none is not named as a placeholder cause", async () => {
+    const message = await error400({ format: "deepseek", effort: "none", tools: [tool], messages: withToolTurn() });
+    expect(message).toContain("HTTP 400");
+    expect(message).toContain("sent format deepseek, level none");
+    expect(message).not.toContain("reasoning_content"); // none inserts no placeholder
+  });
+
+  test("a 500 never gets the placeholder hint", async () => {
+    const message = await error400({ format: "deepseek", status: 500, tools: [tool], messages: withToolTurn() });
+    expect(message).toContain("HTTP 500");
+    expect(message).not.toContain("may be the cause");
+  });
+
   test("an abort mid-reasoning ends the stream with an abort, never a done message", async () => {
     const baseUrl = serve([delta({ reasoning_content: "x" }), delta({ reasoning_content: "y" }), delta({ content: "z" }), DONE]);
     const p = createProvider({ baseUrl, apiKey: "k", model: "m" });
@@ -770,6 +865,24 @@ describe("L4 real-world edges (reasoning)", () => {
     expect(out[1]!.reasoning_content).toBe(" ");
     expect("reasoning_content" in out[2]!).toBe(false);
     expect("reasoning_content" in out[3]!).toBe(false);
+  });
+
+  test("insertsPlaceholder is true only when the request really inserts one", () => {
+    const toolTurn = { role: "assistant", tool_calls: [{}] };
+    const hasReal = { role: "assistant", tool_calls: [{}], reasoning_content: "real" };
+    const plain = { role: "assistant" };
+    // deepseek + tools + a level other than `none` + a turn that lacks the field
+    expect(insertsPlaceholder([toolTurn] as any, "deepseek", "high", true)).toBe(true);
+    expect(insertsPlaceholder([toolTurn] as any, "deepseek", "default", true)).toBe(true); // default/unset still owes the echo
+    expect(insertsPlaceholder([toolTurn] as any, "deepseek", undefined, true)).toBe(true);
+    // nothing is inserted: no tools, level `none`, the field is already there, or no tool-call turn
+    expect(insertsPlaceholder([toolTurn] as any, "deepseek", "high", false)).toBe(false);
+    expect(insertsPlaceholder([toolTurn] as any, "deepseek", "none", true)).toBe(false);
+    expect(insertsPlaceholder([hasReal] as any, "deepseek", "high", true)).toBe(false);
+    expect(insertsPlaceholder([plain] as any, "deepseek", "high", true)).toBe(false);
+    // another format never inserts it
+    expect(insertsPlaceholder([toolTurn] as any, "openai", "high", true)).toBe(false);
+    expect(insertsPlaceholder([toolTurn] as any, "openrouter", "high", true)).toBe(false);
   });
 
   test("repeated /thinking values leave the last one in effect", async () => {

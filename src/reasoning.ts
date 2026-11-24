@@ -146,18 +146,25 @@ export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]):
   });
 }
 
+// The one turn that owes DeepSeek the placeholder: an assistant message that called a tool and has no `reasoning_content`
+// (`""` counts as missing too).
+const needsPlaceholder = (m: Replayable) => m.role === "assistant" && !!m.tool_calls?.length && absent(m.reasoning_content);
+
 // DeepSeek with thinking on rejects a tool-call turn that has no `reasoning_content`, and it rejects "" as well: a single
 // space is the placeholder that route accepts. History is not modified; this only shapes the request body.
 export function withDeepSeekPlaceholders<M extends Replayable>(messages: M[]): M[] {
-  return messages.map((m) =>
-    m.role === "assistant" && m.tool_calls?.length && absent(m.reasoning_content) ? { ...m, reasoning_content: " " } : m,
-  );
+  return messages.map((m) => (needsPlaceholder(m) ? { ...m, reasoning_content: " " } : m));
+}
+
+// Whether THIS request really carries the placeholder the harness inserted, which is what the 400 hint may name. Tools alone
+// insert nothing, and neither does a tool-call turn that already has its own `reasoning_content`.
+export function insertsPlaceholder<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): boolean {
+  return format === "deepseek" && hasTools && level !== "none" && messages.some(needsPlaceholder);
 }
 
 // History shaping per format: OpenRouter needs its replay sanitize, and DeepSeek needs the placeholder at every level except
 // `none` (including `default`/unset) whenever tools are in play (plan §7.4). The agent's history is never modified.
 export function outboundMessages<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): M[] {
-  let out = format === "openrouter" ? sanitizeReasoningForReplay(messages) : messages;
-  if (format === "deepseek" && hasTools && level !== "none") out = withDeepSeekPlaceholders(out);
-  return out;
+  const out = format === "openrouter" ? sanitizeReasoningForReplay(messages) : messages;
+  return insertsPlaceholder(out, format, level, hasTools) ? withDeepSeekPlaceholders(out) : out;
 }

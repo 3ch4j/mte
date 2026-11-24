@@ -1,5 +1,5 @@
 // Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
-import { DEFAULT_FORMAT, EFFORTS, bodyFor, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
@@ -32,6 +32,23 @@ export type Provider = (
   tools: ToolSchema[],
   signal: AbortSignal,
 ) => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
+
+// Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
+// schema answer 400 too). So the hint names only what the harness itself ADDED to this request, as a POSSIBLE cause, and
+// offers the command that really removes each thing it names: `/thinking default` drops the level field, but only
+// `/thinking none` stops the DeepSeek placeholder — at `default` it is still sent when the request has tools.
+function reasoningHint(format: Format, level: Effort | undefined, placeholder: boolean): string {
+  const levelSent = !!level && level !== "default";
+  if (!levelSent && !placeholder) return "";
+  const levels = `levels: ${EFFORTS.join("|")}; a route may accept fewer`;
+  if (levelSent && placeholder) {
+    return ` (the reasoning level and the inserted reasoning_content placeholder may be the cause: sent format ${format}, level ${level}, plus the placeholder on tool-call turns; ${levels}. Try /thinking none to stop the placeholder; /thinking default drops only the level field, and the placeholder stays)`;
+  }
+  if (placeholder) {
+    return ` (the reasoning_content placeholder may be the cause: sent format ${format} with the placeholder on tool-call turns; ${levels}. Try /thinking none to stop the placeholder)`;
+  }
+  return ` (the reasoning level may be the cause: sent format ${format}, level ${level}; ${levels}. Try /thinking default to send no field)`;
+}
 
 const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
@@ -86,14 +103,17 @@ export function createProvider(cfg: {
     // format. Anything bodyFor returns stays out of the body when the level is unset.
     const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
     const level = cfg.reasoningEffort;
+    const hasTools = tools.length > 0;
     const body = {
       model: cfg.model,
-      messages: outboundMessages(messages, format, level, tools.length > 0),
+      messages: outboundMessages(messages, format, level, hasTools),
       ...(tools.length && { tools }), // some routers reject `tools: []`
       stream: true,
       stream_options: { include_usage: true },
       ...bodyFor(format, level),
     };
+    // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
+    const placeholder = insertsPlaceholder(messages, format, level, hasTools);
     // Stalled network: abort our own fetch. A user abort still comes through `signal`.
     const idle = new AbortController();
     const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
@@ -113,12 +133,10 @@ export function createProvider(cfg: {
         if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
         throw e;
       }).finally(() => clearTimeout(t));
-      // Any 400 can reach here: a route that rejects the reasoning field answers 400 without naming it, but so do context
-      // overflow and a bad tool schema. The hint names what was sent as a POSSIBLE cause; `default`/unset sends no field,
-      // so it stays silent.
-      const hint = res.status === 400 && level && level !== "default"
-        ? ` (the reasoning level may be the cause: sent format ${format}, level ${level}; levels: ${EFFORTS.join("|")}; a route may accept fewer. Try /thinking default to send no field)`
-        : "";
+      // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
+      // tool schema answer 400 too). The hint names only what the harness itself ADDED to this request, as a POSSIBLE
+      // cause; it stays silent when nothing was added (level unset/`default` and no placeholder).
+      const hint = res.status === 400 ? reasoningHint(format, level, placeholder) : "";
       throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);
     }
     if (!res.body) throw new Error("Stream closed with no data");
