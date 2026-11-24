@@ -77,7 +77,7 @@ Details:
 - The command does not change history, does not delete old reasoning, does not change `REASONING_FORMAT`, does not write files.
 - `/model` keeps `cfg.reasoningEffort` unchanged.
 - `REASONING_FORMAT` is env-only: `/thinking` works for every model, but switching to a provider that needs a different shape (DeepSeek ↔ OpenRouter ↔ openai) requires restarting with that format. No auto-detect by model name; if the provider accepts `reasoning_effort`, format `openai` is the common path.
-- Level is a property of the model; switching to a model that does not accept the field may return 400. The README states clearly that `/thinking default` drops the level field, while old reasoning already in history (and the DeepSeek placeholder) is only left behind by restarting the session.
+- Level is a property of the model; switching to a model that does not accept the field may return 400. The README states clearly that `/thinking default` drops only the level field: old reasoning already in history is still echoed, and only restarting the session (an empty history) leaves it behind; with `REASONING_FORMAT=deepseek` + `tools` the `reasoning_content: " "` placeholder is also still sent, and only `/thinking none` stops it.
 - The confirmation also prints the harness allowlist; the harness still has no per-format/model allowlist and never guesses, and a route may accept fewer.
 
 Proposed UI strings (English, per the current convention):
