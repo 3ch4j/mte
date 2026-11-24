@@ -4,7 +4,7 @@
 
 ```
 src/
-├── index.ts        # CLI: config, --setup wizard, REPL, git check, /model /exit (later: /resume /compact /clear /undo)
+├── index.ts        # CLI: config, --setup wizard, REPL, git check, /model /thinking /exit (later: /resume /compact /clear /undo)
 ├── agent.ts        # agent loop, tool execution, steering, follow-up, abort
 ├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions
 ├── context.ts      # token counting, prune, compact
