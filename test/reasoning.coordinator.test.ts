@@ -292,3 +292,36 @@ describe("L4 real-world edges: extra_content merges at every depth (D3)", () => 
     expect(out).toEqual({ google: { thought_signature: "ts" }, trace: { id: 1 }, tags: ["a"], fresh: { on: true } });
   });
 });
+
+// ---------------------------------------------------------------- L4
+// Round 1 review of 7960fea, finding 4: a router that repeats the whole encrypted blob (same id, same data) must not double it.
+describe("L4 real-world edges: a repeated encrypted blob is not doubled (review r1 #4)", () => {
+  test("same id and same data twice stays one blob with the data once", () => {
+    const out = merged([{ type: ENC, id: "tool_1", data: "ABC" }], [{ type: ENC, id: "tool_1", data: "ABC" }]);
+    expect(out).toEqual([{ type: ENC, id: "tool_1", data: "ABC" }]);
+  });
+
+  test("the repeat is caught after a real continuation too (compared with the joined data)", () => {
+    const out = merged(
+      [{ type: ENC, id: "e1", data: "AB" }],
+      [{ type: ENC, id: "e1", data: "C" }],
+      [{ type: ENC, id: "e1", data: "ABC" }],
+    );
+    expect(out.map((d) => d.data)).toEqual(["ABC"]);
+  });
+
+  test("same id with new data still appends", () => {
+    const out = merged([{ type: ENC, id: "tool_1", data: "ABC" }], [{ type: ENC, id: "tool_1", data: "DEF" }]);
+    expect(out.map((d) => d.data)).toEqual(["ABCDEF"]);
+  });
+
+  test("a different id with the same data is a second blob, not a repeat", () => {
+    const out = merged([{ type: ENC, id: "a", data: "ABC" }], [{ type: ENC, id: "b", data: "ABC" }]);
+    expect(out.map((d) => [d.id, d.data])).toEqual([["a", "ABC"], ["b", "ABC"]]);
+  });
+
+  test("a repeat inside one chunk array is caught as well", () => {
+    const out = merged([{ type: ENC, id: "tool_1", data: "ABC" }, { type: ENC, id: "tool_1", data: "ABC" }]);
+    expect(out.map((d) => d.data)).toEqual(["ABC"]);
+  });
+});
