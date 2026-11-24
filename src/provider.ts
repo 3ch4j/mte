@@ -113,10 +113,11 @@ export function createProvider(cfg: {
         if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
         throw e;
       }).finally(() => clearTimeout(t));
-      // A gateway that rejects the reasoning field answers 400 with a body that does not name it; only a level actually
-      // sent can be the cause, so `default`/unset stays silent.
+      // Any 400 can reach here: a route that rejects the reasoning field answers 400 without naming it, but so do context
+      // overflow and a bad tool schema. The hint names what was sent as a POSSIBLE cause; `default`/unset sends no field,
+      // so it stays silent.
       const hint = res.status === 400 && level && level !== "default"
-        ? ` (reasoning: ${format} · ${level}; levels: ${EFFORTS.join("|")}; the route may accept fewer)`
+        ? ` (the reasoning level may be the cause: sent format ${format}, level ${level}; levels: ${EFFORTS.join("|")}; a route may accept fewer. Try /thinking default to send no field)`
         : "";
       throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);
     }

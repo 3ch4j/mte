@@ -632,7 +632,7 @@ describe("L3 errors and recovery (reasoning)", () => {
     const message = String(errors[0]!.message);
     expect(message).toContain("HTTP 400");
     expect(message).toContain("Unsupported reasoning_effort: max");
-    expect(message).toContain("(reasoning: deepseek · max; levels: default|none|minimal|low|medium|high|xhigh|max; the route may accept fewer)");
+    expect(message).toContain("(the reasoning level may be the cause: sent format deepseek, level max; levels: default|none|minimal|low|medium|high|xhigh|max; a route may accept fewer. Try /thinking default to send no field)");
   });
 
   test("a 400 with the level unset adds no reasoning hint", async () => {

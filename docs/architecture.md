@@ -44,7 +44,7 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - Read SSE: `data:` lines, ending at `[DONE]`
 - `delta.content` → emit a `text` event immediately
 - `delta.tool_calls` arrive in pieces, grouped by `index`: `arguments` are **appended**, `name` is **overwritten** (some routers send the name repeatedly). An `index` that is not an integer (omitted, or `null` as some routers send) counts as missing. Without an `index`, a non-empty `id` starts a new call when it differs from the latest call's id, or when the latest call has no id but already has a name and the chunk carries one too; every other chunk extends the latest call
-- An HTTP 400 while a reasoning level is set appends ` (reasoning: <format> · <level>; levels: default|none|minimal|low|medium|high|xhigh|max; the route may accept fewer)` after the clipped error body: there is no per-format allowlist, the harness names what it sent instead of guessing. No hint when the level is `default`/unset or for non-400 statuses
+- An HTTP 400 while a reasoning level is set appends ` (the reasoning level may be the cause: sent format <format>, level <level>; levels: default|none|minimal|low|medium|high|xhigh|max; a route may accept fewer. Try /thinking default to send no field)` after the clipped error body: any 400 can also be context overflow or a bad tool schema, so there is no per-format allowlist and the harness names what it sent as a possible cause instead of guessing. No hint when the level is `default`/unset or for non-400 statuses
 - A chunk with `{ error }` → throw
 - `AbortSignal` so Ctrl+C can stop it
 - The `done` event's `finishReason` is the last non-empty `finish_reason` (`null` if the router only sends `[DONE]`)
