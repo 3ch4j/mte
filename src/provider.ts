@@ -170,10 +170,12 @@ export function createProvider(cfg: {
       if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
       if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
       for (const t of delta.tool_calls ?? []) {
-        // No `index` (Gemini's compatible route sends none): a chunk with no id extends the latest call, the same id repeated
-        // does too, and only a different non-empty id starts a new one.
-        let call = t.index !== undefined ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
-        if (!call || (t.index === undefined && t.id && call.id && t.id !== call.id)) {
+        // An integer `index` picks the slot (the normal case). Without one (Gemini's compatible route sends none, some
+        // routers send null) the chunk extends the latest call, except that a non-empty id starts a new call when the
+        // latest has a different id, or has no id but already has a name and the chunk carries one too.
+        const indexed = Number.isInteger(t.index);
+        let call = indexed ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
+        if (!call || (!indexed && t.id && (call.id ? t.id !== call.id : call.function.name && t.function?.name))) {
           call = emptyCall();
           calls.push(call);
         }

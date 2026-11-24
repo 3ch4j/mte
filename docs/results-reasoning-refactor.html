@@ -110,7 +110,7 @@
       <td>B1</td>
       <td>Parallel tool calls without <code>index</code> were merged (<code>src/provider.ts</code>).</td>
       <td><span class="badge ok">Fixed</span></td>
-      <td>When <code>index</code> is absent, a new non-empty <code>id</code> that differs from the latest call's id opens a new slot; a chunk with no id, or the same id repeated, extends the latest call. Indexed chunks still use their slot. The three coordinator L4 tests pass; two implementer L4 guards pin the first-chunk-without-id and mixed indexed/index-less cases.</td>
+      <td>An <code>index</code> that is not an integer (absent or <code>null</code>) counts as missing. Without one, a non-empty <code>id</code> opens a new slot when it differs from the latest call's id, or when the latest call has no id but already has a name and the chunk carries one too; every other chunk extends the latest call. Indexed chunks still use their slot. The coordinator L4 tests pass; two implementer L4 guards pin the first-chunk-without-id and mixed indexed/index-less cases.</td>
     </tr>
     <tr>
       <td>C1</td>
@@ -327,11 +327,12 @@ C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
     transcript above are the substitute. The HTML itself is self-contained.
   </li>
   <li>
-    <strong>One B1 limit remains.</strong> Parallel tool calls that carry neither <code>index</code>
-    nor <code>id</code> still merge into the latest call: with both signals absent nothing tells a
-    second call from a continuation, so the glued arguments are invalid JSON and the model sees one
-    result for two calls. The id-based split only fires on a different non-empty id, and no test can
-    distinguish such a stream.
+    <strong>One B1 limit remains.</strong> Parallel tool calls whose chunks carry neither <code>index</code>
+    nor <code>id</code> and no new <code>name</code> still merge into the latest call: with every grouping
+    signal absent nothing tells a second call from a continuation, so the glued arguments are invalid JSON
+    and the model sees one result for two calls. A non-numeric <code>index</code> (e.g. <code>null</code>) now
+    counts as missing, and an id-bearing chunk with a name opens a new call after a named id-less call
+    (owner-agreed A2 rule); no test can distinguish a fully signal-less stream.
   </li>
   <li>
     <strong>C2 is unchanged.</strong> The DeepSeek placeholder rule is still plan §7.4's decision

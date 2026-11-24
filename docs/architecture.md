@@ -43,7 +43,7 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - Body: `model`, `messages`, `tools`, `stream: true`, `stream_options: { include_usage: true }`
 - Read SSE: `data:` lines, ending at `[DONE]`
 - `delta.content` → emit a `text` event immediately
-- `delta.tool_calls` arrive in pieces, grouped by `index`: `arguments` are **appended**, `name` is **overwritten** (some routers send the name repeatedly). When a router omits `index` (Gemini's OpenAI-compatible route does), a non-empty `id` that differs from the latest call's id starts a new call; a chunk with no `id`, or the same `id` repeated, extends the latest call
+- `delta.tool_calls` arrive in pieces, grouped by `index`: `arguments` are **appended**, `name` is **overwritten** (some routers send the name repeatedly). An `index` that is not an integer (omitted, or `null` as some routers send) counts as missing. Without an `index`, a non-empty `id` starts a new call when it differs from the latest call's id, or when the latest call has no id but already has a name and the chunk carries one too; every other chunk extends the latest call
 - An HTTP 400 while a reasoning level is set appends ` (reasoning: <format> · <level>; levels: default|none|minimal|low|medium|high|xhigh|max; the route may accept fewer)` after the clipped error body: there is no per-format allowlist, the harness names what it sent instead of guessing. No hint when the level is `default`/unset or for non-400 statuses
 - A chunk with `{ error }` → throw
 - `AbortSignal` so Ctrl+C can stop it
