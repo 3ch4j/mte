@@ -449,6 +449,42 @@ describe("L4 real-world edges", () => {
     expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
   });
 
+  test("without an index, an id-only chunk after a named id-less call extends it", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(done.tool_calls[0].function.name).toBe("read");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("a non-integer index (a string) counts as missing, so a new id splits the call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: "0", id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ index: "0", id: "b", type: "function", function: { name: "read", arguments: '{"path":"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(2);
+    expect(done.tool_calls.map((c: any) => JSON.parse(c.function.arguments).path)).toEqual(["x", "y"]);
+  });
+
+  test("an indexed slot keeps one call when the id arrives after the name", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: 0, type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
   test("abort stops a stream that is still open", async () => {
     const url = serveRaw([chunk({ content: "first" })], { close: false });
     const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model" });
