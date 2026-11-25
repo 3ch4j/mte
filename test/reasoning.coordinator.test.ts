@@ -4,8 +4,8 @@
 // Round 3 fixtures: D2 (a signature-only fragment closes the open text block, whatever its id), D3 (extra_content merges at
 // every depth), finding 9 (an object id is compared by content), and format "" (missing, so it defaults to Claude).
 import { afterEach, describe, expect, test } from "bun:test";
-import { createProvider, type AssistantMessage, type Message } from "../src/provider.ts";
-import { mergeExtraContent, mergeReasoningDetails, sanitizeReasoningForReplay, type Detail } from "../src/reasoning.ts";
+import { createProvider, type AssistantMessage, type Message, type ToolSchema } from "../src/provider.ts";
+import { mergeExtraContent, mergeReasoningDetails, sanitizeReasoningForReplay, type Detail, type Effort, type Format } from "../src/reasoning.ts";
 
 const servers: ReturnType<typeof Bun.serve>[] = [];
 let lastBody: any;
@@ -323,5 +323,332 @@ describe("L4 real-world edges: a repeated encrypted blob is not doubled (review 
   test("a repeat inside one chunk array is caught as well", () => {
     const out = merged([{ type: ENC, id: "tool_1", data: "ABC" }, { type: ENC, id: "tool_1", data: "ABC" }]);
     expect(out.map((d) => d.data)).toEqual(["ABC"]);
+  });
+});
+
+// ================================================================ Round 3 (PR #13)
+// Contract: docs/task-reasoning-r3-tests.md. C1: the replay sanitize runs in every reasoningFormat (issue #18); the
+// format decides only the body shape and the DeepSeek placeholder. C2: the level-only hint under deepseek + tools.
+// Written black-box from the contract, without reading the round 3 src diff.
+
+const R3_FORMATS: (Format | undefined)[] = [undefined, "openai", "deepseek", "openrouter"];
+const fmtLabel = (f: Format | undefined) => f ?? "unset";
+const toolTurn = (over: Partial<AssistantMessage> = {}): AssistantMessage => ({
+  role: "assistant",
+  content: null,
+  tool_calls: [{ id: "c", type: "function", function: { name: "read", arguments: "{}" } }],
+  ...over,
+});
+const assistant = (fields: Record<string, unknown>): Message => ({ role: "assistant", content: "x", ...fields }) as unknown as Message;
+const unsigned = (format: string) => ({ type: TEXT, text: "unsigned", format });
+
+const NEW_ADVICE = "Try /thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns";
+const LEVELS_LIST = "levels: default|none|minimal|low|medium|high|xhigh|max; a route may accept fewer";
+const oldLevelHint = (format: Format, level: Effort) =>
+  `(the reasoning level may be the cause: sent format ${format}, level ${level}; ${LEVELS_LIST}. Try /thinking default to send no field)`;
+
+// One request through the fake SSE router; returns the assistant turns exactly as they went on the wire (parsed JSON).
+async function replay(messages: Message[], opts: { format?: Format; effort?: Effort; tools?: ToolSchema[] } = {}) {
+  const baseUrl = serve([delta({ content: "ok" }), DONE]);
+  const p = createProvider({ baseUrl, apiKey: "sk-test", model: "m", reasoningFormat: opts.format, reasoningEffort: opts.effort });
+  for await (const e of p(messages, opts.tools ?? [], new AbortController().signal)) void e;
+  return (lastBody.messages as any[]).filter((m: any) => m.role === "assistant");
+}
+
+function serveError(status: number, body: string) {
+  const s = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      lastBody = await req.json();
+      return new Response(body, { status });
+    },
+  });
+  servers.push(s);
+  return `http://localhost:${s.port}/v1`;
+}
+
+// One failing request; returns the message the provider throws (the 400 hint lives there).
+async function errorAt(status: number, opts: { format?: Format; effort?: Effort; tools?: ToolSchema[]; messages?: Message[]; body?: string } = {}) {
+  const baseUrl = serveError(status, opts.body ?? "Bad request");
+  const p = createProvider({ baseUrl, apiKey: "k", model: "m", reasoningFormat: opts.format, reasoningEffort: opts.effort });
+  try {
+    for await (const e of p(opts.messages ?? [user], opts.tools ?? [], new AbortController().signal)) void e;
+  } catch (e) {
+    return String((e as Error).message);
+  }
+  throw new Error("expected the request to fail");
+}
+
+// ---------------------------------------------------------------- L1
+// Contract C1.1 and C1.2: issue #18 — the sanitize ran only for openrouter; it must run for every format.
+describe("L1 contract basics: the replay sanitize runs in every format (C1.1, C1.2)", () => {
+  for (const format of R3_FORMATS) {
+    test(`an unsigned Claude text is dropped, format ${fmtLabel(format)}`, async () => {
+      const sent = await replay([user, assistant({ reasoning_details: [unsigned("anthropic-claude-v1")] })], { format });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].reasoning_details).toEqual([]);
+    });
+
+    test(`an unsigned Gemini text is dropped, format ${fmtLabel(format)}`, async () => {
+      const sent = await replay([user, assistant({ reasoning_details: [unsigned("google-gemini-v1")] })], { format });
+      expect(sent[0].reasoning_details).toEqual([]);
+    });
+
+    test(`a signed text and an encrypted blob are sent unchanged, format ${fmtLabel(format)}`, async () => {
+      const details = [
+        { type: TEXT, text: "signed", signature: "S", format: "anthropic-claude-v1", index: 0 },
+        { type: ENC, id: "e1", data: "blob", index: 1 },
+      ];
+      const sent = await replay([user, assistant({ reasoning_details: details })], { format });
+      expect(sent[0].reasoning_details).toEqual(details);
+    });
+  }
+});
+
+// ---------------------------------------------------------------- L1
+// Contract C2.1: a level was sent, no placeholder was inserted, and the request has tools.
+describe("L1 contract basics: the deepseek level-only hint with tools (C2.1)", () => {
+  test("level none with a tool-call turn names the level, not the placeholder", async () => {
+    const msg = await errorAt(400, { format: "deepseek", effort: "none", tools: [tool], messages: [user, toolTurn()] });
+    expect(msg).toContain("HTTP 400");
+    expect(msg).not.toContain("send no field");
+    expect(msg).toContain("sent format deepseek, level none");
+    expect(msg).toContain(LEVELS_LIST);
+    expect(msg).toContain(NEW_ADVICE);
+  });
+});
+
+// ---------------------------------------------------------------- L2
+// Contract C1.5 and C1.6: a message without the field is untouched; a non-array field is dropped.
+describe("L2 format and framing: the history shape the sanitize must preserve (C1.5, C1.6)", () => {
+  for (const format of R3_FORMATS) {
+    test(`a message without reasoning_details is sent unchanged, format ${fmtLabel(format)}`, async () => {
+      const asst = { role: "assistant", content: "answer", reasoning: "R", reasoning_content: "RC" };
+      const sent = await replay([user, asst as any], { format });
+      expect(sent[0]).toEqual(asst);
+    });
+
+    test(`a router-sent reasoning_details: [] is kept with both strings, format ${fmtLabel(format)}`, async () => {
+      const asst = { role: "assistant", content: "answer", reasoning: "R", reasoning_content: "RC", reasoning_details: [] };
+      const sent = await replay([user, asst as any], { format });
+      expect(sent[0]).toEqual(asst);
+    });
+
+    test(`a string reasoning_details is dropped, format ${fmtLabel(format)}`, async () => {
+      const sent = await replay([user, assistant({ reasoning: "R", reasoning_content: "RC", reasoning_details: "junk" })], { format });
+      expect("reasoning_details" in sent[0]).toBe(false);
+      expect(sent[0].reasoning).toBe("R");
+      expect(sent[0].reasoning_content).toBe("RC");
+    });
+
+    test(`an object reasoning_details is dropped, format ${fmtLabel(format)}`, async () => {
+      const sent = await replay([user, assistant({ reasoning_details: { type: TEXT, text: "unsigned" } })], { format });
+      expect("reasoning_details" in sent[0]).toBe(false);
+    });
+  }
+
+  test("other keys are unchanged too: a tool-call turn without the field keeps its calls", async () => {
+    const asst = toolTurn({ reasoning: "R" });
+    const sent = await replay([user, asst], { format: "openai", tools: [tool] });
+    expect(sent[0]).toEqual(asst);
+  });
+
+  test("the unset format is openai for the body and sanitizes the same way", async () => {
+    const sent = await replay([user, assistant({ reasoning_details: [unsigned("anthropic-claude-v1")] })], { effort: "high", tools: [tool] });
+    expect(sent[0].reasoning_details).toEqual([]);
+    expect(lastBody.reasoning_effort).toBe("high");
+    expect(lastBody.thinking).toBeUndefined();
+    expect(lastBody.reasoning).toBeUndefined();
+  });
+});
+
+// ---------------------------------------------------------------- L2
+// Contract C2.3: every other 400 keeps the exact old text.
+describe("L2 format and framing: every other 400 keeps the old level-only text (C2.3)", () => {
+  const cases: [string, Format, ToolSchema[]][] = [
+    ["openai with tools", "openai", [tool]],
+    ["openai without tools", "openai", []],
+    ["openrouter with tools", "openrouter", [tool]],
+    ["openrouter without tools", "openrouter", []],
+    ["deepseek without tools", "deepseek", []],
+  ];
+  for (const [name, format, tools] of cases) {
+    test(`${name} keeps the exact old text`, async () => {
+      const msg = await errorAt(400, { format, effort: "high", tools });
+      expect(msg).toContain(oldLevelHint(format, "high"));
+      expect(msg).not.toContain("drop the level field");
+    });
+  }
+});
+
+// ---------------------------------------------------------------- L3
+// Contract C2.1, C2.2, C2.4: the new hint only promises what the harness really does, and the old hints stay.
+describe("L3 errors and recovery: the deepseek hint names only what was added (C2.1, C2.2, C2.4)", () => {
+  test("level max with tools but no tool-call turn gets the new hint", async () => {
+    const msg = await errorAt(400, { format: "deepseek", effort: "max", tools: [tool] });
+    expect(msg).not.toContain("send no field");
+    expect(msg).toContain("sent format deepseek, level max");
+    expect(msg).toContain(LEVELS_LIST);
+    expect(msg).toContain(NEW_ADVICE);
+  });
+
+  test("level none never names the placeholder as the cause (C2.2)", async () => {
+    const msg = await errorAt(400, { format: "deepseek", effort: "none", tools: [tool], messages: [user, toolTurn()] });
+    expect(msg).not.toContain("placeholder may be the cause");
+    expect(msg).not.toContain("the inserted reasoning_content placeholder");
+    expect(msg).not.toContain("send no field");
+  });
+
+  test("nothing added means no hint: unset and default with no tool-call turn", async () => {
+    const unset = await errorAt(400, { format: "deepseek", tools: [tool] });
+    const dflt = await errorAt(400, { format: "deepseek", effort: "default", tools: [tool] });
+    for (const msg of [unset, dflt]) {
+      expect(msg).toContain("HTTP 400");
+      expect(msg).not.toContain("may be the cause");
+      expect(msg).not.toContain("Try /thinking");
+    }
+  });
+
+  test("a 500 gets no hint even when a level and tools were sent (C2.4)", async () => {
+    const msg = await errorAt(500, { format: "deepseek", effort: "max", tools: [tool] });
+    expect(msg).toContain("HTTP 500");
+    expect(msg).not.toContain("may be the cause");
+    expect(msg).not.toContain("Try /thinking");
+  });
+
+  test("the placeholder-only and both hints are unchanged (C2.4)", async () => {
+    const placeholderOnly = await errorAt(400, { format: "deepseek", tools: [tool], messages: [user, toolTurn()] });
+    expect(placeholderOnly).toContain("the reasoning_content placeholder may be the cause");
+    expect(placeholderOnly).toContain("Try /thinking none to stop the placeholder");
+    expect(placeholderOnly).not.toContain("/thinking default");
+
+    const both = await errorAt(400, { format: "deepseek", effort: "high", tools: [tool], messages: [user, toolTurn()] });
+    expect(both).toContain("sent format deepseek, level high");
+    expect(both).toContain("reasoning_content placeholder");
+    expect(both).toContain("/thinking none to stop the placeholder");
+    expect(both).toContain("/thinking default drops only the level field");
+    expect(both).toContain("the placeholder stays");
+    expect(both).not.toContain("/thinking default to send no field");
+    expect(both).not.toContain("drop the level field;");
+  });
+
+  test("the 400 still carries the router body", async () => {
+    const msg = await errorAt(400, {
+      format: "deepseek",
+      effort: "none",
+      tools: [tool],
+      messages: [user, toolTurn()],
+      body: '{"error":{"message":"deepseek rejected reasoning_content"}}',
+    });
+    expect(msg).toContain("HTTP 400");
+    expect(msg).toContain("deepseek rejected reasoning_content");
+  });
+});
+
+// ---------------------------------------------------------------- L4
+// Contract C1.3: dedupe spans the history and runs in every format.
+describe("L4 real-world edges: dedupe across turns in every format (C1.3)", () => {
+  for (const format of R3_FORMATS) {
+    test(`the same encrypted id in two turns is sent once, format ${fmtLabel(format)}`, async () => {
+      const sent = await replay(
+        [
+          user,
+          assistant({ reasoning_details: [{ type: ENC, id: "e1", data: "A" }] }),
+          { role: "user", content: "again" },
+          assistant({ reasoning_details: [{ type: ENC, id: "e1", data: "A" }] }),
+        ],
+        { format },
+      );
+      expect(sent.map((m) => m.reasoning_details.length)).toEqual([1, 0]);
+    });
+  }
+});
+
+// ---------------------------------------------------------------- L4
+// Contract C1.4: reasoning is a shadow of the details; reasoning_content is DeepSeek's echo.
+describe("L4 real-world edges: a filtered-out history drops reasoning, never reasoning_content (C1.4)", () => {
+  for (const format of R3_FORMATS) {
+    test(`format ${fmtLabel(format)}`, async () => {
+      const sent = await replay(
+        [user, assistant({ reasoning: "R", reasoning_content: "RC", reasoning_details: [unsigned("anthropic-claude-v1")] })],
+        { format },
+      );
+      expect(sent[0].reasoning_details).toEqual([]);
+      expect("reasoning" in sent[0]).toBe(false);
+      expect(sent[0].reasoning_content).toBe("RC");
+    });
+  }
+});
+
+// ---------------------------------------------------------------- L4
+// Contract C1.7: the DeepSeek placeholder and the sanitize apply to the same message.
+describe("L4 real-world edges: the deepseek placeholder and the sanitize on one message (C1.7)", () => {
+  const history = () => [user, toolTurn({ reasoning_details: [unsigned("anthropic-claude-v1")] })];
+
+  for (const level of ["high", "max"] as const) {
+    test(`level ${level} inserts " " and drops the unsigned text on the same message`, async () => {
+      const sent = await replay(history(), { format: "deepseek", effort: level, tools: [tool] });
+      expect(sent[0].reasoning_content).toBe(" ");
+      expect(sent[0].reasoning_details).toEqual([]);
+    });
+  }
+
+  test("default/unset still inserts the placeholder and still sanitizes", async () => {
+    const sent = await replay(history(), { format: "deepseek", tools: [tool] });
+    expect(sent[0].reasoning_content).toBe(" ");
+    expect(sent[0].reasoning_details).toEqual([]);
+  });
+
+  test("level none inserts no placeholder but still sanitizes (control)", async () => {
+    const sent = await replay(history(), { format: "deepseek", effort: "none", tools: [tool] });
+    expect(sent[0].reasoning_content).toBeUndefined();
+    expect(sent[0].reasoning_details).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------- L4
+// Contract C1.8: the agent's history is the source of truth and is never modified by a request.
+describe("L4 real-world edges: the history is never modified (C1.8)", () => {
+  for (const format of R3_FORMATS) {
+    test(`format ${fmtLabel(format)}`, async () => {
+      const messages: Message[] = [
+        user,
+        toolTurn({ reasoning: "R", reasoning_details: [unsigned("anthropic-claude-v1"), { type: ENC, id: "e1", data: "A" }] }),
+        { role: "user", content: "next" },
+      ];
+      const before = JSON.stringify(messages);
+      await replay(messages, { format, effort: "high", tools: [tool] });
+      expect(JSON.stringify(messages)).toBe(before);
+    });
+  }
+});
+
+// ---------------------------------------------------------------- L4
+// Contract C1: a realistic mixed history under the default format.
+describe("L4 real-world edges: a long mixed history under openai", () => {
+  test("string-only, signed, encrypted, [] and a repeated blob each keep their rule", async () => {
+    const signed = { type: TEXT, text: "signed", signature: "S", format: "anthropic-claude-v1", index: 0 };
+    const enc = { type: ENC, id: "e1", data: "BLOB", index: 1 };
+    const sent = await replay(
+      [
+        user,
+        assistant({ content: "one", reasoning: "r1", reasoning_content: "rc1" }),
+        { role: "user", content: "u2" },
+        assistant({ content: "two", reasoning: "r2", reasoning_details: [unsigned("google-gemini-v1"), signed, enc] }),
+        { role: "user", content: "u3" },
+        assistant({ content: "three", reasoning: "r3", reasoning_content: "rc3", reasoning_details: [] }),
+        { role: "user", content: "u4" },
+        assistant({ content: "four", reasoning: "r4", reasoning_content: "rc4", reasoning_details: [{ type: ENC, id: "e1", data: "BLOB" }] }),
+      ],
+      { format: "openai" },
+    );
+    expect(sent).toHaveLength(4);
+    expect(sent[0]).toEqual({ role: "assistant", content: "one", reasoning: "r1", reasoning_content: "rc1" });
+    expect(sent[1].reasoning_details).toEqual([signed, enc]);
+    expect(sent[1].reasoning).toBe("r2");
+    expect(sent[2]).toEqual({ role: "assistant", content: "three", reasoning: "r3", reasoning_content: "rc3", reasoning_details: [] });
+    expect(sent[3].reasoning_details).toEqual([]);
+    expect("reasoning" in sent[3]).toBe(false);
+    expect(sent[3].reasoning_content).toBe("rc4");
   });
 });
