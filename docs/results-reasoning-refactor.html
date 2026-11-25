@@ -61,24 +61,24 @@
 
 <h1>Reasoning refactor review: fixes and test evidence</h1>
 <p class="meta">
-  Date: 2026-11-23, refreshed 2026-11-24 &middot; Branch: <code>feat/reasoning-effort</code> &middot;
-  Base head: <code>05de247</code> &middot; Measured code/test head: <code>c6f5d8f</code> (local, not
+  Date: 2026-11-25 &middot; Branch: <code>feat/reasoning-effort</code> &middot;
+  Base head: <code>05de247</code> &middot; Measured code/test head: <code>eae6b16d9b</code> (local, not
   pushed) &middot; Environment: Bun 1.4.5, Linux 7.2.15-1-omarchy x86_64, 16 vCPU
 </p>
 <p class="meta">
-  Instruction artifact: <code>docs/review-reasoning-refactor.md</code>.
-  Code/test commits: <code>641242d</code> (refactor), <code>4fc4a94</code> (B1, C1, D1, docs),
-  <code>5b6a5b5</code> (extra guards), <code>b01ae1b</code> (full 400 hint pin), <code>7aff90e</code>
-  (null index and index-less split tests), <code>4f821d0</code> (the split fix) and
-  <code>c6f5d8f</code> (three tests after the surviving mutants). Only docs changed after
-  <code>c6f5d8f</code>: this report; the code and tests it measures are the pushed
-  <code>b01ae1b</code> tree plus those three commits.
+  This refresh covers PR #13 review round 3: issue #18 (the replay sanitize ran only for
+  <code>REASONING_FORMAT=openrouter</code>) and the <code>deepseek</code> + <code>tools</code> level-only
+  400 hint. Superseded rounds: <code>c6f5d8f</code> (the refactor review measured before); then the
+  r1/r2 fixes and tests (<code>18782f0</code>, <code>a0b0980</code>, <code>9f08bc6</code>,
+  <code>88b9a43</code>); the docs-only commits <code>7960fea</code>, <code>b908b02</code>,
+  <code>8b00d3b</code>, <code>cdac5e0</code>, <code>52bd5db</code>, <code>1142977</code>; and
+  <code>eae6b16d9b</code>, the round 3 fixes this report measures.
 </p>
 
 <div class="cards">
-  <div class="card"><div class="k">Full suite</div><div class="v ok">677 pass &middot; 1 skip &middot; 0 fail</div><div class="small">3/3 green runs, 136.6&ndash;141.2 s</div></div>
-  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 48.45 ms</div></div>
-  <div class="card"><div class="k">Mutation score</div><div class="v ok">23 / 23</div><div class="small">100% non-equivalent caught</div></div>
+  <div class="card"><div class="k">Full suite</div><div class="v warn">690 pass &middot; 1 skip &middot; 2 fail</div><div class="small">3/3 identical runs, 149.3&ndash;155.6 s: #22 and one stale test assertion</div></div>
+  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 110.33 ms</div></div>
+  <div class="card"><div class="k">Mutation (rules unchanged)</div><div class="v ok">23 / 23</div><div class="small">Measured at <code>c6f5d8f</code>; round 3 mutants are the coordinator's</div></div>
   <div class="card"><div class="k">CI</div><div class="v warn">Blocked</div><div class="small">PR #13 is open; GitHub Actions blocked by account billing since 2026-11-23</div></div>
 </div>
 
@@ -87,6 +87,15 @@
   The review found a behaviour-neutral refactor that was not covered by the pass evidence, one real
   routing bug, two design risks, two maintainability nits and a slow suite. This report records what
   was fixed, what was deliberately left to the owner/coordinator, and the evidence for the final head.
+</p>
+<p>
+  Round 3 (this refresh) has two fixes. Issue #18 was a regression against <code>main</code>: the
+  <code>reasoning_details</code> replay sanitize only ran when the format was <code>openrouter</code>, so a
+  user pointing <code>OPENAI_BASE_URL</code> at OpenRouter without setting a format echoed the raw streamed
+  array (unsigned Claude/Gemini text, duplicates) and could get a 400 on the next tool turn. Second, with
+  <code>REASONING_FORMAT=deepseek</code> and <code>tools</code>, the level-only HTTP 400 hint offered
+  <code>/thinking default</code> as "send no field" although <code>default</code> still inserts the
+  <code>reasoning_content: " "</code> placeholder.
 </p>
 <table>
   <thead><tr><th>Level</th><th>What it checks</th><th>Why it matters</th></tr></thead>
@@ -103,10 +112,22 @@
   <thead><tr><th>#</th><th>Finding</th><th>Status</th><th>What changed / why</th></tr></thead>
   <tbody>
     <tr>
+      <td>#18</td>
+      <td>The replay sanitize ran only for <code>REASONING_FORMAT=openrouter</code>; <code>openai</code>/<code>deepseek</code> echoed raw <code>reasoning_details</code> (a regression vs <code>main</code>).</td>
+      <td><span class="badge ok">Fixed</span></td>
+      <td><code>outboundMessages</code> now runs <code>sanitizeReasoningForReplay</code> in every format; the format picks only the request-body shape and the DeepSeek placeholder. The §7.5 rules are unchanged (same signature filter, dedupe key, <code>[]</code> handling; <code>reasoning_content</code> is never dropped) and DeepSeek still inserts the placeholder after the sanitize. Docs: plan §7.5/§11 1.A, architecture §1, README, <code>.env.example</code>, source comments. Commit <code>eae6b16d9b</code>.</td>
+    </tr>
+    <tr>
+      <td>R3-2</td>
+      <td>With <code>REASONING_FORMAT=deepseek</code> and <code>tools</code>, the level-only 400 hint said <code>Try /thinking default to send no field</code> although <code>default</code> still sends the <code>reasoning_content: " "</code> placeholder.</td>
+      <td><span class="badge ok">Fixed</span></td>
+      <td><code>reasoningHint</code> now receives <code>hasTools</code>; for <code>deepseek</code> + <code>tools</code> the level-only hint ends <code>Try /thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns</code>. Every other case keeps its exact text (<code>openai</code>/<code>openrouter</code>, <code>deepseek</code> without tools, placeholder-only, both, no hint). Docs: plan §6, architecture §1. Commit <code>eae6b16d9b</code>.</td>
+    </tr>
+    <tr>
       <td>A1</td>
       <td>Refactor outside the pass evidence.</td>
       <td><span class="badge ok">Fixed locally</span></td>
-      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code> and <code>b01ae1b</code>; those are pushed. Then <code>7aff90e</code> (tests), <code>4f821d0</code> (split fix) and <code>c6f5d8f</code> (three tests after the surviving mutants) are local and not yet pushed. Fresh evidence for the measured head is this report. The CI run and the owner approval remain owner steps.</td>
+      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code> and <code>b01ae1b</code> (pushed); the r1/r2 fixes, their tests and this round's commits are local and not pushed (remote head <code>319a494</code>). Fresh evidence for the measured head <code>eae6b16d9b</code> is this report. The CI run and the owner approval remain owner steps.</td>
     </tr>
     <tr>
       <td>B1</td>
@@ -134,9 +155,9 @@
     </tr>
     <tr>
       <td>D2</td>
-      <td>Full suite is slow (about 136 s; evidence runs it three times).</td>
+      <td>Full suite is slow (about 155 s; evidence runs it three times).</td>
       <td><span class="badge ok">Measured, no change</span></td>
-      <td>The CI job timeout is 10 min and each level is a separate step. The slowest measured step is L4 at 89.63 s; the whole suite is 136.1&ndash;141.3 s over 10 files. Sampling was not needed and no coordinator test was touched.</td>
+      <td>The CI job timeout is 10 min and each level is a separate step. The slowest measured step is L4 at 102.97 s; the whole suite is 149.3&ndash;155.6 s over 10 files. Sampling was not needed and no coordinator test was touched.</td>
     </tr>
   </tbody>
 </table>
@@ -144,13 +165,13 @@
 <h2>3. Verification</h2>
 
 <h3>Full suite, three runs</h3>
-<p>Command: <code>bun test</code> in the repository root, sequentially on head <code>c6f5d8f</code>.</p>
+<p>Command: <code>bun test</code> in the repository root, run sequentially on head <code>eae6b16d9b</code>.</p>
 <table>
   <thead><tr><th>Run</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Files</th><th class="num">Duration</th><th class="num">Exit</th></tr></thead>
   <tbody>
-    <tr><td>1</td><td class="num">677</td><td class="num">1</td><td class="num">0</td><td class="num">192,438</td><td class="num">10</td><td class="num">136.58 s</td><td class="num">0</td></tr>
-    <tr><td>2</td><td class="num">677</td><td class="num">1</td><td class="num">0</td><td class="num">192,438</td><td class="num">10</td><td class="num">136.95 s</td><td class="num">0</td></tr>
-    <tr><td>3</td><td class="num">677</td><td class="num">1</td><td class="num">0</td><td class="num">192,438</td><td class="num">10</td><td class="num">141.21 s</td><td class="num">0</td></tr>
+    <tr><td>1</td><td class="num">690</td><td class="num">1</td><td class="num">2</td><td class="num">192,478</td><td class="num">10</td><td class="num">149.33 s</td><td class="num">1</td></tr>
+    <tr><td>2</td><td class="num">690</td><td class="num">1</td><td class="num">2</td><td class="num">192,478</td><td class="num">10</td><td class="num">154.85 s</td><td class="num">1</td></tr>
+    <tr><td>3</td><td class="num">690</td><td class="num">1</td><td class="num">2</td><td class="num">192,478</td><td class="num">10</td><td class="num">155.64 s</td><td class="num">1</td></tr>
   </tbody>
 </table>
 <p class="small">
@@ -158,11 +179,15 @@
   (<code>test.skipIf(process.platform === "linux")</code> on "search path is matched case-insensitively
   where the filesystem is"): the test is skipped on Linux, whose filesystem is case-sensitive. It is
   not a new skip.
-  This head has 23 more passing tests than <code>05de247</code> (654 &rarr; 677): the first ten are
-  three coordinator B1 tests, three C1/L3 tests, two B1/L4 guards, one <code>formatThinking</code>
-  pin and one explicit-default guard (the <code>664</code> head); the next ten are the
-  <code>index: null</code> and index-less split tests (<code>7aff90e</code>); the last three pin the
-  split-rule mutants that survived the first mutation run (<code>c6f5d8f</code>).
+  The two failures are identical in all three runs and neither is in the round 3 code paths:
+  <code>test/term.test.ts:2588</code> is issue #22 (the 1 MB single-cluster timing test, unrelated to
+  this PR, fails on <code>main</code> too), and <code>test/reasoning.test.ts:775</code> is the one
+  existing assertion that pins the old hint text: it requires a <code>deepseek</code> + <code>tools</code>
+  level-only hint to contain no <code>reasoning_content</code>, which the new contract's wording
+  necessarily does (see §6). The test was left untouched, as the task requires for an existing test
+  that pins the old behaviour.
+  The suite has 693 tests now (690 pass + 1 skip + 2 fail) versus 678 at <code>c6f5d8f</code>: the 15
+  new tests came with the r1/r2 hint and repeated-blob fixes.
 </p>
 
 <h3>By level</h3>
@@ -170,40 +195,46 @@
 <table>
   <thead><tr><th>Level</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Duration</th></tr></thead>
   <tbody>
-    <tr><td>L1 contract basics</td><td class="num">102</td><td class="num">0</td><td class="num">0</td><td class="num">500</td><td class="num">6.10 s</td></tr>
-    <tr><td>L2 format and framing</td><td class="num">163</td><td class="num">0</td><td class="num">0</td><td class="num">4,955</td><td class="num">13.64 s</td></tr>
-    <tr><td>L3 errors and recovery</td><td class="num">150</td><td class="num">0</td><td class="num">0</td><td class="num">131,761</td><td class="num">27.34 s</td></tr>
-    <tr><td>L4 real-world edges</td><td class="num">262</td><td class="num">1</td><td class="num">0</td><td class="num">55,222</td><td class="num">89.36 s</td></tr>
-    <tr><th>Total</th><th class="num">677</th><th class="num">1</th><th class="num">0</th><th class="num">192,438</th><th class="num">136.25 s</th></tr>
+    <tr><td>L1 contract basics</td><td class="num">102</td><td class="num">0</td><td class="num">0</td><td class="num">500</td><td class="num">6.79 s</td></tr>
+    <tr><td>L2 format and framing</td><td class="num">163</td><td class="num">0</td><td class="num">0</td><td class="num">4,955</td><td class="num">14.99 s</td></tr>
+    <tr><td>L3 errors and recovery</td><td class="num">158</td><td class="num">0</td><td class="num">1</td><td class="num">131,788</td><td class="num">30.25 s</td></tr>
+    <tr><td>L4 real-world edges</td><td class="num">267</td><td class="num">1</td><td class="num">1</td><td class="num">55,235</td><td class="num">102.97 s</td></tr>
+    <tr><th>Total</th><th class="num">690</th><th class="num">1</th><th class="num">2</th><th class="num">192,478</th><th class="num">154.99 s</th></tr>
   </tbody>
 </table>
 <p class="small">
   Every test belongs to a level: the CI guard
   <code>bun test -t '^(?!L[1-4] )'</code> reports
-  <code>error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 678 tests)</code>
+  <code>error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 693 tests)</code>
   and no <code>Ran N tests</code> summary. The per-level counts add up to the full-suite total.
 </p>
 
 <h3>Targeted provider + reasoning suite</h3>
 <pre>bun test test/provider.test.ts test/reasoning.test.ts
 
- 129 pass
- 0 fail
- 323 expect() calls
-Ran 129 tests across 2 files. [6.95s]</pre>
+ 138 pass
+ 1 fail
+ 359 expect() calls
+Ran 139 tests across 2 files. [7.16s]</pre>
+<p class="small">
+  The one failure is <code>test/reasoning.test.ts:775</code> (the stale hint assertion described above);
+  the round 3 code paths themselves pass.
+</p>
 
 <h3>Typecheck</h3>
 <pre>$ bun run typecheck
 $ bun check
-✓ No type errors in 22 files [48.45ms]</pre>
+✓ No type errors in 22 files [110.33ms]</pre>
 
 <h2>4. Mutation check</h2>
 <p>
-  Run on a scratch copy (<code>/tmp/mut-refactor</code>) with the final tests. Each mutant is a
-  single behaviour change; <code>bun test test/provider.test.ts test/reasoning.test.ts</code> was run
-  after each one and restored at the end. Every non-equivalent mutant is caught. The S rows target the
+  Measured at <code>c6f5d8f</code> on a scratch copy (<code>/tmp/mut-refactor</code>) with the final tests.
+  Every mutant is a single behaviour change; <code>bun test test/provider.test.ts test/reasoning.test.ts</code>
+  was run after each one and restored at the end. Every non-equivalent mutant is caught. The S rows target the
   index-less split rule and come from a second run on a scratch copy (coordinator) with the new tests:
   the first pass killed 7 of 10, three tests were added (<code>c6f5d8f</code>) and the rerun killed all 10.
+  The round 3 changes touch the sanitize condition, not the sanitize function, and the hint branch;
+  their mutants are the coordinator's check and are not claimed here.
 </p>
 <table>
   <thead><tr><th>#</th><th>Mutant</th><th>Result</th><th>Caught by</th></tr></thead>
@@ -241,66 +272,86 @@ $ bun check
   <summary>Full suite, run 1 (runs 2 and 3 are identical except the duration)</summary>
   <pre>bun test v1.4.5 (a7733435c)
 
- 677 pass
+ 690 pass
  1 skip
- 0 fail
- 192438 expect() calls
-Ran 678 tests across 10 files. [136.58s]</pre>
+ 2 fail
+ 192478 expect() calls
+Ran 693 tests across 10 files. [149.33s]</pre>
 </details>
 
 <details>
   <summary>Full suite, run 2 and run 3</summary>
   <pre>run 2:
- 677 pass
+ 690 pass
  1 skip
- 0 fail
- 192438 expect() calls
-Ran 678 tests across 10 files. [136.95s]
+ 2 fail
+ 192478 expect() calls
+Ran 693 tests across 10 files. [154.85s]
 
 run 3:
- 677 pass
+ 690 pass
  1 skip
- 0 fail
- 192438 expect() calls
-Ran 678 tests across 10 files. [141.21s]</pre>
+ 2 fail
+ 192478 expect() calls
+Ran 693 tests across 10 files. [155.64s]</pre>
+</details>
+
+<details>
+  <summary>The two failures (identical in every run)</summary>
+  <pre>(fail) L4 real-world edges (PR 9 round 4: paste) &gt; [B] a 1 MB draft that is a single cluster:
+       an arrow or a delete is under 20 ms
+error: expect(received).toBeLessThan(expected)
+Expected: &lt; 20
+Received: 23.92867499998829
+      at &lt;anonymous&gt; (test/term.test.ts:2588:52)
+
+(fail) L3 errors and recovery (reasoning) &gt; a 400 with /thinking none is not named as a
+       placeholder cause
+error: expect(received).not.toContain(expected)
+Expected to not contain: "reasoning_content"
+Received: "HTTP 400: Bad request (the reasoning level may be the cause: sent format deepseek,
+level none; levels: default|none|minimal|low|medium|high|xhigh|max; a route may accept fewer.
+Try /thinking default to drop the level field; the reasoning_content placeholder is then sent
+on tool-call turns)"
+      at &lt;anonymous&gt; (test/reasoning.test.ts:775:25)</pre>
 </details>
 
 <details>
   <summary>Per-level suites</summary>
   <pre>L1:
  102 pass
- 576 filtered out
+ 591 filtered out
  0 fail
  500 expect() calls
-Ran 102 tests across 10 files. [6.09s]
+Ran 102 tests across 10 files. [6.79s]
 
 L2:
  163 pass
- 515 filtered out
+ 530 filtered out
  0 fail
  4955 expect() calls
-Ran 163 tests across 10 files. [13.59s]
+Ran 163 tests across 10 files. [14.99s]
 
 L3:
- 150 pass
- 528 filtered out
- 0 fail
- 131761 expect() calls
-Ran 150 tests across 10 files. [27.21s]
+ 158 pass
+ 534 filtered out
+ 1 fail
+ 131788 expect() calls
+Ran 159 tests across 10 files. [30.25s]
 
 L4:
- 262 pass
+ 267 pass
  1 skip
- 0 fail
- 55222 expect() calls
-Ran 263 tests across 10 files. [89.36s]</pre>
+ 1 fail
+ 55235 expect() calls
+Ran 269 tests across 10 files. [102.97s]</pre>
 </details>
 
 <details>
   <summary>Level-membership guard (CI step)</summary>
   <pre>bun test v1.4.5 (a7733435c)
 
-error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 678 tests) [21.00ms]</pre>
+error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 693 tests) [67.00ms]</pre>
 </details>
 
 <details>
@@ -378,10 +429,28 @@ First pass: 7/10 killed. Three tests were then added to test/provider.test.ts
     test.
   </li>
   <li>
+    <strong>Known failure: issue #22, unrelated to this PR.</strong> <code>test/term.test.ts:2588</code>
+    ("[B] a 1 MB draft that is a single cluster: an arrow or a delete is under 20 ms") exceeds its 20 ms
+    bound (23.9 ms in the captured run). The task states it also fails on <code>main</code> and files it
+    as issue #22; it is not part of PR #13 and was not touched. It is the L4 failure in every run.
+  </li>
+  <li>
+    <strong>Test conflict: <code>test/reasoning.test.ts:775</code> (needs agreement).</strong> The test
+    "a 400 with /thinking none is not named as a placeholder cause" asserts that the whole message does not
+    contain <code>reasoning_content</code>. The round 3 contract requires the <code>deepseek</code> +
+    <code>tools</code> level-only hint to say the placeholder is still sent on tool-call turns, and its
+    suggested wording names the field, so that assertion now pins the old text. The test was left
+    untouched, as the task requires for an existing test that pins the old behaviour. The minimal agreed
+    change is to narrow it to
+    <code>not.toContain("the reasoning_content placeholder may be the cause")</code>; until then it is the
+    L3 failure in every run.
+  </li>
+  <li>
     <strong>No merge and no approval.</strong> The measured code/test head is
-    <code>c6f5d8f</code> (local, not pushed; the remote branch head is <code>319a494</code>). Every
-    commit after it is docs-only, so any approval must name the final branch head and come after this
-    artifact exists. Per CLAUDE.md, any new push voids an earlier approval.
+    <code>eae6b16d9b</code> (local, not pushed; the remote branch head is <code>319a494</code>). Any
+    approval must name the final branch head and come after this artifact exists; this refresh is
+    committed after the measured head as a docs-only commit. Per CLAUDE.md, any new push voids an earlier
+    approval.
   </li>
 </ul>
 
