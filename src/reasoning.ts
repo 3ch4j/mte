@@ -119,8 +119,9 @@ function canonicalKey(d: Detail): string | undefined {
   return id === undefined ? undefined : JSON.stringify([d.type, id]); // an unknown type has no identity, so it is dropped
 }
 
-// Outbound-only sanitize for OpenRouter: the raw streamed array must not be echoed as-is. Returns NEW messages; the agent's
-// history is never touched. Rules come from the SDK's convert-to-openrouter-chat-messages.ts.
+// Outbound-only replay sanitize: the raw streamed array must not be echoed as-is. Runs in every format — the format decides
+// only the body shape and the DeepSeek placeholder. Returns NEW messages; the agent's history is never touched. Rules come
+// from the SDK's convert-to-openrouter-chat-messages.ts.
 export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]): M[] {
   const seen = new Set<string>();
   return messages.map((m) => {
@@ -162,9 +163,9 @@ export function insertsPlaceholder<M extends Replayable>(messages: M[], format: 
   return format === "deepseek" && hasTools && level !== "none" && messages.some(needsPlaceholder);
 }
 
-// History shaping per format: OpenRouter needs its replay sanitize, and DeepSeek needs the placeholder at every level except
+// History shaping: the replay sanitize runs in every format, then DeepSeek inserts the placeholder at every level except
 // `none` (including `default`/unset) whenever tools are in play (plan §7.4). The agent's history is never modified.
 export function outboundMessages<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): M[] {
-  const out = format === "openrouter" ? sanitizeReasoningForReplay(messages) : messages;
+  const out = sanitizeReasoningForReplay(messages);
   return insertsPlaceholder(out, format, level, hasTools) ? withDeepSeekPlaceholders(out) : out;
 }

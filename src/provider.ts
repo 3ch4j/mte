@@ -36,8 +36,9 @@ export type Provider = (
 // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
 // schema answer 400 too). So the hint names only what the harness itself ADDED to this request, as a POSSIBLE cause, and
 // offers the command that really removes each thing it names: `/thinking default` drops the level field, but only
-// `/thinking none` stops the DeepSeek placeholder — at `default` it is still sent when the request has tools.
-function reasoningHint(format: Format, level: Effort | undefined, placeholder: boolean): string {
+// `/thinking none` stops the DeepSeek placeholder — at `default` it is still sent when the request has tools, so the
+// level-only hint must not promise that `default` sends no field under `deepseek` with tools.
+function reasoningHint(format: Format, level: Effort | undefined, placeholder: boolean, hasTools: boolean): string {
   const levelSent = !!level && level !== "default";
   if (!levelSent && !placeholder) return "";
   const levels = `levels: ${EFFORTS.join("|")}; a route may accept fewer`;
@@ -47,7 +48,10 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
   if (placeholder) {
     return ` (the reasoning_content placeholder may be the cause: sent format ${format} with the placeholder on tool-call turns; ${levels}. Try /thinking none to stop the placeholder)`;
   }
-  return ` (the reasoning level may be the cause: sent format ${format}, level ${level}; ${levels}. Try /thinking default to send no field)`;
+  const drop = format === "deepseek" && hasTools
+    ? "/thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns"
+    : "/thinking default to send no field";
+  return ` (the reasoning level may be the cause: sent format ${format}, level ${level}; ${levels}. Try ${drop})`;
 }
 
 const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
@@ -136,7 +140,7 @@ export function createProvider(cfg: {
       // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
       // tool schema answer 400 too). The hint names only what the harness itself ADDED to this request, as a POSSIBLE
       // cause; it stays silent when nothing was added (level unset/`default` and no placeholder).
-      const hint = res.status === 400 ? reasoningHint(format, level, placeholder) : "";
+      const hint = res.status === 400 ? reasoningHint(format, level, placeholder, hasTools) : "";
       throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);
     }
     if (!res.body) throw new Error("Stream closed with no data");
