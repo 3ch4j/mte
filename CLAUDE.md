@@ -21,6 +21,8 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 
 ## Feature workflow (owner's standing rules)
 
+**Plan and spec first.** No implementation starts until a written plan/spec is agreed. A plan review, a chat discussion, or an idea in a message is **not** an approved spec. The plan belongs in `docs/plan-<feature>.md` and must state: the goal, what is out of scope, the exact contract (inputs, outputs, error messages), config/security/edge cases, the files and slices, the test plan, and the open decisions. The owner signs off on it; only then does the implementer start coding. The implementer may push back on the plan before starting, but must not "helpfully" begin while the plan is still being discussed.
+
 **Roles.** The owner and two Claude sessions work together:
 - **Owner**: runs `/simplify` and `/code-review` personally. Claude sessions never run them.
 - **Coordinator**: plans each PR, hands the plan to the implementer, writes the unit tests, triages the owner's review findings (valid vs. conflicting with a design decision, grouped by type), and gives feedback as a senior dev. It listens to the implementer's pushback and solves problems together with them, rather than only issuing orders.
@@ -34,7 +36,7 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
 6. **Fixing**: group bugs by type and pin down the affected area before changing code. Fix from that small area outward, keeping the logic consistent with the surrounding module and then the whole repo. No one-off patches.
-7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash`) without asking the owner. This is standing permission. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
+7. **Merge**: never merge without the owner's explicit approval, even when there are no bugs left and the pass evidence below is complete. Evidence is a prerequisite for asking, not permission to merge. The approval must name the PR's current head commit (or be a GitHub approval on that commit) and must come after the pass-evidence artifact exists; any new push voids it and requires fresh evidence and a fresh approval. After the owner explicitly approves the merge, the coordinator merges into `main` (`gh pr merge <n> --squash`). If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
 
 ## Test and evidence standard (owner's standing rules)
 
