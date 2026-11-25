@@ -772,7 +772,8 @@ describe("L3 errors and recovery (reasoning)", () => {
     const message = await error400({ format: "deepseek", effort: "none", tools: [tool], messages: withToolTurn() });
     expect(message).toContain("HTTP 400");
     expect(message).toContain("sent format deepseek, level none");
-    expect(message).not.toContain("reasoning_content"); // none inserts no placeholder
+    expect(message).not.toContain("placeholder may be the cause"); // none inserts no placeholder, so it is never blamed
+    expect(message).toContain("Try /thinking default to drop the level field"); // deepseek + tools: default brings the placeholder back
   });
 
   test("a 500 never gets the placeholder hint", async () => {
