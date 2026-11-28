@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "agent-sdk",
+      "name": "mte",
       "devDependencies": {
         "@types/bun": "latest",
       },

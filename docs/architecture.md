@@ -337,7 +337,7 @@ hello guys !
 ───────────────────────────────────────────────────────── ⠋ running
 › also run the tests▌
 ────────────────────────────────────────────────────────────────────
-~/agent-sdk                                                  deepseek-flash
+~/mte                                                        deepseek-flash
 ```
 
 Lúc đang hỏi duyệt, hàng nhập là `Allow shell: bun test?  [y]es [n]o [a]lways▌`; lệnh đầy đủ nằm trong khối xám phía trên, hiện đúng một lần.

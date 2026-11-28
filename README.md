@@ -1,4 +1,4 @@
-# agent-sdk
+# mte
 
 Một coding agent harness tối giản chạy trong terminal, viết bằng TypeScript trên [Bun](https://bun.com).
 Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/completions`**: OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...
@@ -42,7 +42,7 @@ cd đường/dẫn/dự/án
 harness         # hoặc: harness --config /đường/dẫn/file.env
 ```
 
-`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/agent-sdk/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (các tool đọc/ghi/tìm file chỉ làm việc trong đó; `shell` thì không bị giới hạn ngoài bước hỏi trước); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè <đường dẫn>? [y/N]` trước, và chỉ thay đúng 3 biến `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (các dòng khác trong file, gồm biến tuỳ chọn và giá trị nhiều dòng, được giữ nguyên). Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Bảng đầy đủ các tổ hợp `--config` / `--setup` nằm ở [docs/architecture.md](docs/architecture.md) §8. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong cùng tài liệu).
+`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/mte/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (các tool đọc/ghi/tìm file chỉ làm việc trong đó; `shell` thì không bị giới hạn ngoài bước hỏi trước); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè <đường dẫn>? [y/N]` trước, và chỉ thay đúng 3 biến `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (các dòng khác trong file, gồm biến tuỳ chọn và giá trị nhiều dòng, được giữ nguyên). Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Bảng đầy đủ các tổ hợp `--config` / `--setup` nằm ở [docs/architecture.md](docs/architecture.md) §8. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong cùng tài liệu).
 
 ## Tính năng dự kiến
 
@@ -72,9 +72,3 @@ Chi tiết: [docs/architecture.md](docs/architecture.md).
 Một lệnh là cả dòng và không gì khác: đúng `/exit`, đúng `/model`, hoặc `/model` kèm đúng MỘT tên không có khoảng trắng (như `/model deepseek-chat`, `/model org/model:tag`). Mọi dòng khác bắt đầu bằng `/` (ví dụ `/tmp đầy rồi, dọn giúp`, `/model đang trả về 404, tại sao?`, `/exit ngay nhé`) được gửi cho model như một prompt bình thường (hoặc steering lúc đang chạy).
 
 Dự kiến: `/clear` (xóa lịch sử), `/compact` (nén context), `/resume` (mở lại phiên cũ), `/undo` (trả file về bản commit gần nhất).
-
-## Giấy phép
-
-Copyright 2026 Bach Vi.
-
-Phát hành theo [Apache License 2.0](LICENSE). Xem thêm [NOTICE](NOTICE).
