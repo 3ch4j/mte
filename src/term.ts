@@ -1,6 +1,6 @@
 // The TTY screen: a scroll region on top, a prompt bar pinned to the bottom, and raw-mode line editing.
 // See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
-// Everything the harness prints in this mode goes through one write path (Term.write), never straight to stdout.
+// Everything mte prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { homedir } from "node:os";
 import { blockRows, clean, startsWithNl } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
