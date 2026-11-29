@@ -1,7 +1,7 @@
 {
   "name": "mte",
   "version": "0.0.0",
-  "description": "Minimal terminal coding agent harness for OpenAI-compatible endpoints",
+  "description": "Coding agent for Mechatronics and Robotics Engineers",
   "author": "Bach Vi",
   "module": "src/index.ts",
   "bin": { "mte": "src/index.ts" },
