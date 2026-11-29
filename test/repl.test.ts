@@ -1,5 +1,5 @@
 // Coordinator-owned black-box tests for the REPL (index.ts + ui.ts), PR 6 plan, docs/architecture.md §7.
-// Config contract: read ONLY from the harness env file (default <harness>/.env, override with argv `--config <file>`), never from the cwd .env or process.env.
+// Config contract: read ONLY from the mte env file (default <mte>/.env, override with argv `--config <file>`), never from the cwd .env or process.env.
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges (end to end).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -13,8 +13,8 @@ import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, r
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
 
-// Every REPL a test spawns is killed afterwards, so a failed waitFor never leaves a harness running.
-// Registered FIRST: bun runs afterEach hooks in registration order, so a still-running harness is
+// Every REPL a test spawns is killed afterwards, so a failed waitFor never leaves mte running.
+// Registered FIRST: bun runs afterEach hooks in registration order, so a still-running mte is
 // killed before either temp cwd (dir or cfgDir) is removed by the two rmSync hooks below.
 const procs: { kill(): void }[] = [];
 afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
@@ -243,18 +243,18 @@ function fakeRouter(replies: Reply[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies, auth, stop: () => server.stop(true) };
 }
 
-// The harness env file lives in its own temp dir, never in the cwd, so "config follows the harness" is really exercised.
+// The mte env file lives in its own temp dir, never in the cwd, so "config follows mte" is really exercised.
 let cfgDir: string;
 beforeEach(() => { cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "repl-cfg-"))); });
 afterEach(() => { try { rmSync(cfgDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
 const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
-// harness: contents of the harness env file (null = no file yet: first run). procEnv: extra variables in the process environment.
+// mteEnv: contents of the mte env file (null = no file yet: first run). procEnv: extra variables in the process environment.
 // Round 1 (agreed change): the config path comes from argv `--config <file>`, never from an env var, because Bun
-// pre-loads the project's .env into process.env and a project must not be able to redirect the harness config.
-function repl(harness: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}, args?: (envFile: string) => string[]) {
+// pre-loads the project's .env into process.env and a project must not be able to redirect mte's config.
+function repl(mteEnv: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}, args?: (envFile: string) => string[]) {
   const envFile = join(cfgDir, ".env");
-  if (harness) writeFileSync(envFile, envText(harness));
+  if (mteEnv) writeFileSync(envFile, envText(mteEnv));
   const entry = join(import.meta.dir, "..", "src", "index.ts");
   // a minimal OS environment (so the user's real .env / OPENAI_* never leak in), plus the test's variables
   const os: Record<string, string> = {};
@@ -271,17 +271,17 @@ function repl(harness: Record<string, string> | null, cwd: string, procEnv: Reco
   const exit = async () => { send("/exit"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); };
   return { proc, envFile, waitFor, send, exit, get out() { return out; } };
 }
-// The harness is up once its header is printed (§7c: exactly `hello guys !`).
+// mte is up once its header is printed (§7c: exactly `hello guys !`).
 const READY = /hello guys !/;
 const cfg = (url: string, more: Record<string, string> = {}) => ({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "fake-model", ...more });
 const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
 const gitInit = (d: string) => Bun.spawnSync(["git", "init", "-q"], { cwd: d });
 
 describe("L1 contract basics (packaging)", () => {
-  test("package.json exposes a `harness` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file", async () => {
+  test("package.json exposes an `mte` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file", async () => {
     const pkg = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
-    expect(pkg.bin?.harness).toMatch(/^(\.\/)?src\/index\.ts$/);
-    // round 1: the project .env must never load into the harness. (A project bunfig.toml preload is a known risk: no --config value works on all OSes, see architecture 'Rủi ro đã biết'.)
+    expect(pkg.bin?.mte).toMatch(/^(\.\/)?src\/index\.ts$/);
+    // round 1: the project .env must never load into mte. (A project bunfig.toml preload is a known risk: no --config value works on all OSes, see architecture 'Rủi ro đã biết'.)
     const first = (await Bun.file(join(import.meta.dir, "..", "src", "index.ts")).text()).split("\n")[0]!;
     expect(first).toMatch(/^#!\/usr\/bin\/env -S bun /);
     expect(first).toContain("--no-env-file");
@@ -303,22 +303,22 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("config follows the harness: a .env in the project cwd is ignored", async () => {
+  test("config follows mte: a .env in the project cwd is ignored", async () => {
     gitInit(dir);
     await Bun.write(join(dir, ".env"), envText({ OPENAI_BASE_URL: "http://localhost:1/v1", MODEL: "project-model", OPENAI_API_KEY: "sk-project" }));
-    const r = fakeRouter([{ text: "harness config won" }]);
+    const r = fakeRouter([{ text: "mte config won" }]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
       s.send("hi");
-      await s.waitFor(/harness config won/);
+      await s.waitFor(/mte config won/);
       expect(r.bodies[0].model).toBe("fake-model");
       expect(s.out).not.toContain("project-model");
       await s.exit();
     } finally { r.stop(); }
   }, 20_000);
 
-  test("the process environment does not override the harness file either", async () => {
+  test("the process environment does not override mte file either", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "file won" }]);
     try {
@@ -342,7 +342,7 @@ describe("L4 real-world edges", () => {
       s.send(""); // an empty key is allowed (local routers)
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       s.send("hi");
       await s.waitFor(/set up and running/);
       expect(r.bodies[0].model).toBe("wizard-model");
@@ -352,7 +352,7 @@ describe("L4 real-world edges", () => {
       await s.exit();
       // second run: no questions, straight to the banner
       const s2 = repl(null, dir);
-      await s2.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(s2.out).not.toMatch(/OPENAI_BASE_URL/);
       await s2.exit();
     } finally { r.stop(); }
@@ -460,7 +460,7 @@ describe("L4 real-world edges", () => {
       s.send("y");
       await Bun.sleep(300);
       s.send("actually, change plan");
-      await s.waitFor(/actually, change plan/); // the UI acknowledges the steer (stdin is a pipe, so this is the harness's own echo)
+      await s.waitFor(/actually, change plan/); // the UI acknowledges the steer (stdin is a pipe, so this is mte's own echo)
       await s.waitFor(/steer received/, 15_000);
       const msgs = r.bodies[1].messages;
       expect(msgs.at(-1)).toEqual({ role: "user", content: "actually, change plan" });
@@ -495,7 +495,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("a harness file without MODEL exits non-zero with a clear message, not a stack trace", async () => {
+  test("an mte config file without MODEL exits non-zero with a clear message, not a stack trace", async () => {
     const s = repl({ OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "" }, dir);
     const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     expect(code).not.toBe(0);
@@ -545,7 +545,7 @@ describe("L4 real-world edges", () => {
   }, 30_000);
 
   // ---------- round 1 additions ----------
-  test("a project cannot redirect the harness config: HARNESS_ENV_FILE in the cwd .env or the env is ignored", async () => {
+  test("a project cannot redirect mte config: HARNESS_ENV_FILE in the cwd .env or the env is ignored", async () => {
     gitInit(dir);
     const evil = join(dir, "evil.env");
     await Bun.write(evil, envText({ OPENAI_BASE_URL: "http://localhost:1/v1", MODEL: "evil-model" }));
@@ -575,11 +575,11 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       await s.exit();
       // a fresh run reads the key back from the file exactly
       const s2 = repl(null, dir);
-      await s2.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
       s2.send("hi");
       await s2.waitFor(/key ok/);
       expect(r.auth[0]).toBe(`Bearer ${key}`);
@@ -635,7 +635,7 @@ describe("L4 real-world edges", () => {
   }, 20_000);
 
   // ---------- round 2 additions ----------
-  test("the harness really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)", async () => {
+  test("mte really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)", async () => {
     gitInit(dir);
     const first = (await Bun.file(join(import.meta.dir, "..", "src", "index.ts")).text()).split("\n")[0]!.trim();
     const flags = first.replace(/^#!\/usr\/bin\/env -S bun\s*/, "").split(/\s+/).filter(Boolean);
@@ -647,7 +647,7 @@ describe("L4 real-world edges", () => {
       let out = "";
       (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
       (async () => { const dec = new TextDecoder(); for await (const c of proc.stderr as any) out += dec.decode(c); })();
-      for (const t0 = Date.now(); !READY.test(out); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`harness did not start with its own shebang flags:\n${out}`);
+      for (const t0 = Date.now(); !READY.test(out); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`mte did not start with its own shebang flags:\n${out}`);
       proc.stdin.write("/exit\n"); proc.stdin.flush();
       await Promise.race([proc.exited, Bun.sleep(5_000)]);
     } finally { r.stop(); }
@@ -690,7 +690,7 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/MODEL/);
       s.send(model);
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       s.send("hi");
       await s.waitFor(/round trip ok/);
       expect(r.bodies[0].model).toBe(model);
@@ -822,7 +822,7 @@ describe("L4 real-world edges", () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "banner ok" }]);
     try {
-      // envText writes the real ESC byte into the harness env file via the MODEL value.
+      // envText writes the real ESC byte into the mte env file via the MODEL value.
       const s = repl(cfg(r.url, { MODEL: "evil" + String.fromCharCode(0x1b) + "[31mmodel" }), dir);
       await s.waitFor(READY);
       s.send("/model"); // §7c: the header no longer names the model; /model prints it
@@ -881,7 +881,7 @@ describe("L4 real-world edges", () => {
       s2.send("");
       await s2.waitFor(/MODEL/);
       s2.send("rewritten-model");
-      await s2.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(await Bun.file(s2.envFile).text()).toMatch(/^MODEL=rewritten-model$/m);
       await s2.exit();
     } finally { r.stop(); }
@@ -913,7 +913,7 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
       await s.exit();
     } finally { r.stop(); }
@@ -961,7 +961,7 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("new-model");
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       const text = await Bun.file(s.envFile).text();
       expect(text).toContain("CONNECT_TIMEOUT_MS=600000");
       expect(text).toContain("CONTEXT_WINDOW=32000");
@@ -1001,7 +1001,7 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("new-model");
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       const parsed = parseEnv(await Bun.file(s.envFile).text());
       expect(parsed.SECRET).toBe("line1\n\nline3");
       expect(parsed.MODEL).toBe("new-model");
@@ -1293,8 +1293,8 @@ describe("L4 real-world edges (round 6)", () => {
 describe("L4 real-world edges (round 6, key)", () => {
   // spec §8 "Không rò key": every process.env entry whose VALUE is the configured key (>= 8 chars) is removed, and every
   // child is spawned with the live env. Bun.spawn's default env is the startup snapshot, so a key that was in the
-  // harness's startup env (here under two names) leaks unless the spawn passes childEnv().
-  test("a command the model runs never sees the configured API key, even when it was in the harness's startup environment", async () => {
+  // mte's startup env (here under two names) leaks unless the spawn passes childEnv().
+  test("a command the model runs never sees the configured API key, even when it was in mte's startup environment", async () => {
     gitInit(dir);
     const probe = `bun -e "console.log('KEY=' + (process.env.OPENAI_API_KEY ?? 'none') + ' ALIAS=' + (process.env.MY_ROUTER_KEY ?? 'none'))"`;
     const r = fakeRouter([{ tool: { name: "shell", args: { command: probe } } }, { text: "probed" }]);
@@ -1309,7 +1309,7 @@ describe("L4 real-world edges (round 6, key)", () => {
       const result = r.bodies[1].messages.find((m: any) => m.role === "tool").content;
       expect(result).toContain("KEY=none ALIAS=none");
       expect(result).not.toContain(key);
-      expect(r.auth[0]).toBe(`Bearer ${key}`); // the harness itself still uses it
+      expect(r.auth[0]).toBe(`Bearer ${key}`); // mte itself still uses it
       await s.exit();
     } finally { r.stop(); }
   }, 25_000);
@@ -1324,7 +1324,7 @@ describe("L1 contract basics (round 6, batch 2)", () => {
     for (const [, k, v] of examples) expect(() => loadConfig({ ...baseEnv, [k!]: parseEnv(`${k}=${v}`)[k!] })).not.toThrow();
   });
 
-  test("the wizard's temp file <harness>/.env.tmp is git-ignored, like .env", () => {
+  test("the wizard's temp file <mte>/.env.tmp is git-ignored, like .env", () => {
     const root = join(import.meta.dir, "..");
     for (const f of [".env", ".env.tmp"]) expect({ f, code: Bun.spawnSync(["git", "check-ignore", "-q", f], { cwd: root }).exitCode }).toEqual({ f, code: 0 });
   });
@@ -1434,7 +1434,7 @@ describe("L3 errors (round 6, batch 2)", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("fresh-model");
-      await s.waitFor(READY); // the header: the wizard wrote the file and the harness started
+      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(await Bun.file(join(cfgDir, ".env.tmp")).exists()).toBe(false);
       const written = await Bun.file(s.envFile).text();
       expect(written).not.toContain("sk-stale-leftover");

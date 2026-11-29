@@ -8,7 +8,7 @@ Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/com
 ## Mục tiêu
 
 - **Gọn**: không framework, không dependency ngoài Bun và git.
-- **Không khóa vào một nhà cung cấp**: đổi router chỉ bằng cách sửa file `.env` của harness.
+- **Không khóa vào một nhà cung cấp**: đổi router chỉ bằng cách sửa file `.env` của mte.
 - **Dễ dùng cho học sinh**: không cần cài Git Bash hay ripgrep; shell chạy giống nhau trên Windows, macOS, Linux.
 - **An toàn mặc định**: hỏi trước khi ghi file hoặc chạy lệnh; các tool đọc/ghi/tìm file không động vào file ngoài thư mục làm việc (lệnh `shell` thì chỉ được chặn bằng bước hỏi trước, nên hãy đọc kỹ lệnh trước khi cho phép).
 
@@ -20,7 +20,7 @@ Kết nối với bất kỳ endpoint nào tương thích **OpenAI `/v1/chat/com
 
 ## Cấu hình
 
-Cấu hình nằm ở file `.env` **của harness** (cạnh thư mục `src/`, hoặc đường dẫn sau cờ `--config <file>`), không phải `.env` của dự án bạn đang làm việc. Lần chạy đầu, nếu chưa có file, harness hỏi 3 câu rồi tự tạo. Hoặc tạo tay từ [`.env.example`](.env.example):
+Cấu hình nằm ở file `.env` **của mte** (cạnh thư mục `src/`, hoặc đường dẫn sau cờ `--config <file>`), không phải `.env` của dự án bạn đang làm việc. Lần chạy đầu, nếu chưa có file, mte hỏi 3 câu rồi tự tạo. Hoặc tạo tay từ [`.env.example`](.env.example):
 
 ```env
 OPENAI_BASE_URL=http://localhost:20128/v1
@@ -37,12 +37,12 @@ Tuỳ chọn (đơn vị ms, số nguyên >= 0, `0` = không đặt timer): `IDL
 
 ```sh
 bun install
-bun link        # một lần: tạo lệnh `harness` trên máy
+bun link        # một lần: tạo lệnh `mte` trên máy
 cd đường/dẫn/dự/án
-harness         # hoặc: harness --config /đường/dẫn/file.env
+mte             # hoặc: mte --config /đường/dẫn/file.env
 ```
 
-`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/tới/harness/src/index.ts`. Chạy harness ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (các tool đọc/ghi/tìm file chỉ làm việc trong đó; `shell` thì không bị giới hạn ngoài bước hỏi trước); `bun run start` trong thư mục harness thì `cwd` chính là repo harness. Nếu cờ `--config` trỏ tới file không có thì harness báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `harness --config /đường/dẫn/file.env --setup` để tạo, hoặc `harness --setup` để (viết lại) cấu hình mặc định; file đã có thì harness hỏi `ghi đè <đường dẫn>? [y/N]` trước, và chỉ thay đúng 3 biến `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (các dòng khác trong file, gồm biến tuỳ chọn và giá trị nhiều dòng, được giữ nguyên). Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Bảng đầy đủ các tổ hợp `--config` / `--setup` nằm ở [docs/architecture.md](docs/architecture.md) §8. Đừng chạy harness trong repo không tin cậy (xem "Rủi ro đã biết" trong cùng tài liệu).
+`~/.bun/bin` phải nằm trong `PATH`. Không muốn `bun link` thì từ thư mục dự án chạy `bun --no-env-file /đường/dẫn/tới/mte/src/index.ts`. Chạy mte ngay trong thư mục dự án cần làm việc: đó là `cwd` của agent (các tool đọc/ghi/tìm file chỉ làm việc trong đó; `shell` thì không bị giới hạn ngoài bước hỏi trước); `bun run start` trong thư mục mte thì `cwd` chính là repo mte. Nếu cờ `--config` trỏ tới file không có thì mte báo lỗi và thoát (không hỏi 3 câu, không tạo file): dùng `mte --config /đường/dẫn/file.env --setup` để tạo, hoặc `mte --setup` để (viết lại) cấu hình mặc định; file đã có thì mte hỏi `ghi đè <đường dẫn>? [y/N]` trước, và chỉ thay đúng 3 biến `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (các dòng khác trong file, gồm biến tuỳ chọn và giá trị nhiều dòng, được giữ nguyên). Chỉ khi không có cờ nào và file mặc định chưa tồn tại thì bước hỏi lần đầu tự chạy. Bảng đầy đủ các tổ hợp `--config` / `--setup` nằm ở [docs/architecture.md](docs/architecture.md) §8. Đừng chạy mte trong repo không tin cậy (xem "Rủi ro đã biết" trong cùng tài liệu).
 
 ## Tính năng dự kiến
 

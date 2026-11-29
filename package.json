@@ -4,7 +4,7 @@
   "description": "Minimal terminal coding agent harness for OpenAI-compatible endpoints",
   "author": "Bach Vi",
   "module": "src/index.ts",
-  "bin": { "harness": "src/index.ts" },
+  "bin": { "mte": "src/index.ts" },
   "type": "module",
   "private": true,
   "scripts": {

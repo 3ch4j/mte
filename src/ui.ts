@@ -91,7 +91,7 @@ export const startsWithNl = (s: string) => /^(?:\x1b\[[0-9;:?]*[@-~])*\n/.test(s
 // cost no more than a short one. Collapsing can shrink the head, so it is widened until it is long enough on its own (more than
 // W characters, so `short` cuts at the same place as on the whole text) or the whole argument has been used: same result as
 // processing everything.
-// `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which the harness never
+// `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which mte never
 // changes, so a caller that omits it still shows the real target instead of the path the model typed.
 // The one argument a head shows: the key argument for the four tools; write shows the real target, not the string the model
 // typed (`innocent/x` where `innocent` links to `.git/hooks` is a hook write); anything else shows its raw arguments.
