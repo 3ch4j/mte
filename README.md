@@ -1,42 +1,25 @@
 # mte
 
-Coding agent cho kỹ sư Cơ điện tử và Robotics, chạy trong terminal, viết bằng TypeScript trên [Bun](https://bun.com).
-Dùng được với mọi endpoint tương thích **OpenAI `/v1/chat/completions`** (OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...).
+A coding agent for Mechatronics and Robotics Engineers. It runs in the terminal, is built with TypeScript on [Bun](https://bun.com), and works with any **OpenAI-compatible `/v1/chat/completions`** endpoint (OmniRoute, 9router, OpenRouter, LiteLLM, Ollama...).
 
-> **Đang xây dựng** theo [lộ trình](docs/roadmap.md): lõi đã chạy (provider, agent loop, 4 tool, REPL); system prompt, phiên làm việc và quản lý context chưa có.
+## Configuration
 
-- **Gọn**: không framework, không dependency ngoài Bun và git.
-- **Chạy giống nhau** trên Windows, macOS, Linux; không cần Git Bash hay ripgrep.
-- **An toàn mặc định**: hỏi trước khi ghi file hoặc chạy lệnh; tool đọc/ghi/tìm file chỉ làm việc trong thư mục hiện tại.
-
-## Cài đặt
-
-Cần [Bun](https://bun.com) ≥ 1.4, [git](https://git-scm.com/downloads) và một endpoint có hỗ trợ tool calling.
-
-```sh
-bun install
-bun link            # một lần: tạo lệnh `mte`
-cd đường/dẫn/dự/án
-mte                 # hoặc: mte --config /đường/dẫn/file.env
-```
-
-Lần chạy đầu, mte hỏi 3 câu rồi tạo file `.env` của chính nó (cạnh thư mục `src/`, không phải `.env` của dự án). `mte --setup` để viết lại. Mẫu: [`.env.example`](.env.example).
+mte reads its own `.env`, the one next to `src/`. It never reads the `.env` of the project you work in. On the first run it asks three questions and writes that file. Run `mte --setup` to write it again, or `mte --config <file>` to use another file.
 
 ```env
 OPENAI_BASE_URL=http://localhost:20128/v1
 OPENAI_API_KEY=sk-...
 MODEL=your-model-name
+CONTEXT_WINDOW=128000
 ```
 
-Đừng chạy mte trong repo không tin cậy (xem "Rủi ro đã biết" trong [docs/architecture.md](docs/architecture.md)).
-
-## Lệnh
-
-| Lệnh | Tác dụng |
+| Variable | Meaning |
 |---|---|
-| `/model <tên>` | Đổi model cho phiên này; `/model` một mình in model hiện tại |
-| `/exit` | Thoát |
-| `Ctrl+C` | Dừng lượt đang chạy; lúc rảnh thì thoát |
-| gõ khi agent đang chạy | Chen ngang (steering); tiền tố `>>` để xếp hàng (follow-up) |
+| `OPENAI_BASE_URL` | Endpoint base URL, usually ending in `/v1` (mte adds `/chat/completions`) |
+| `OPENAI_API_KEY` | API key for that endpoint |
+| `MODEL` | Model name; the endpoint must support tool calling |
+| `CONTEXT_WINDOW` | Model context size in tokens (default 128000) |
+| `IDLE_TIMEOUT_MS` | Optional: max silence while a reply is streaming, in ms (default 120000; `0` turns the timer off) |
+| `CONNECT_TIMEOUT_MS` | Optional: max wait for the response headers, in ms (defaults to `IDLE_TIMEOUT_MS`) |
 
-Sắp có: `/clear`, `/compact`, `/resume`, `/undo`, memory `AGENTS.md`, nén context. Chi tiết thiết kế: [docs/architecture.md](docs/architecture.md).
+See [`.env.example`](.env.example) for a template.
