@@ -1,11 +1,10 @@
 {
-  "name": "agent-sdk",
+  "name": "mte",
   "version": "0.0.0",
-  "description": "Minimal terminal coding agent harness for OpenAI-compatible endpoints",
-  "license": "Apache-2.0",
+  "description": "Coding agent for Mechatronics and Robotics Engineers",
   "author": "Bach Vi",
   "module": "src/index.ts",
-  "bin": { "harness": "src/index.ts" },
+  "bin": { "mte": "src/index.ts" },
   "type": "module",
   "private": true,
   "scripts": {

@@ -46,7 +46,7 @@ function vt(cols: number, rows: number) {
   const down = (t: number, b: number, n = 1) => { for (let i = 0; i < n; i++) { g.splice(b, 1); g.splice(t, 0, blank()); } };
   const lf = () => { if (r === bot) up(top, bot); else if (r < rows - 1) r++; };
   // A ZWJ joins the next glyph into the cell before it (one 👨‍👩 cluster is one 2-column cell), the width model §7b uses
-  // (Bun.stringWidth per grapheme). Without this the emulator drew a family as 4 columns and wrapped a line the harness
+  // (Bun.stringWidth per grapheme). Without this the emulator drew a family as 4 columns and wrapped a line mte
   // correctly sent as one row.
   let last: { r: number; c: number } | undefined, joinNext = false;
   const put = (ch: string) => {
@@ -74,7 +74,7 @@ function vt(cols: number, rows: number) {
     if (priv) return;
     // SGR changes attributes only: like xterm and conhost, it keeps a pending wrap. ConPTY re-renders a full-width row as
     // text, an SGR, then the next row's text with no cursor move, relying on that wrap; cancelling it here drew the next
-    // row's first character over the last cell (the PR 10 Windows off-by-one was this emulator, not the harness).
+    // row's first character over the last cell (the PR 10 Windows off-by-one was this emulator, not mte).
     if (final === "m") return;
     wrap = false;
     switch (final) {
@@ -164,7 +164,7 @@ function fakeRouter(replies: Reply[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
 }
 
-// ---------- the harness inside a pseudo-terminal ----------
+// ---------- mte inside a pseudo-terminal ----------
 const procs: { kill(): void }[] = [];
 afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
 let dir: string, cfgDir: string;
@@ -533,7 +533,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test("Ctrl+C mid-turn stops the turn and the bar goes back to idle; the harness keeps running", async () => {
+  test("Ctrl+C mid-turn stops the turn and the bar goes back to idle; mte keeps running", async () => {
     const slow = Array.from({ length: 200 }, (_, i) => `chunk ${i} `);
     const r = fakeRouter([{ texts: slow, delay: 50 }, { texts: ["after the stop"] }]);
     try {
@@ -551,7 +551,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 40_000);
 
-  test("Ctrl+D while the model runs is ignored: the turn finishes and the harness stays up", async () => {
+  test("Ctrl+D while the model runs is ignored: the turn finishes and mte stays up", async () => {
     const r = fakeRouter([{ texts: Array.from({ length: 30 }, (_, i) => `part ${i} `), delay: 40 }]);
     try {
       const s = tty(r.url);
@@ -693,7 +693,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test("the harness turns bracketed paste on, so a real terminal wraps a paste in markers", async () => {
+  test("mte turns bracketed paste on, so a real terminal wraps a paste in markers", async () => {
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
@@ -816,7 +816,7 @@ describe("L3 errors (review fixes)", () => {
     expect(rest).toContain("c".repeat(1000));
   });
 
-  // ConPTY parses bracketed paste in its own input layer and holds an unterminated one itself: the harness never sees it
+  // ConPTY parses bracketed paste in its own input layer and holds an unterminated one itself: mte never sees it
   test.skipIf(process.platform === "win32")("[#13] in a real terminal, a paste whose end marker never comes stops holding the bar past 1 MiB: Ctrl+C works again", async () => {
     const r = fakeRouter([]);
     try {
@@ -847,7 +847,7 @@ describe("L3 errors (review fixes)", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test("[#6] a prompt typed the instant the harness starts (before the bar is up) still reaches the model", async () => {
+  test("[#6] a prompt typed the instant mte starts (before the bar is up) still reaches the model", async () => {
     const r = fakeRouter([{ texts: ["early ok"] }]);
     try {
       const s = tty(r.url);
@@ -950,7 +950,7 @@ describe("L4 real-world edges (review fixes)", () => {
       const envFile = join(cfgDir, ".env");
       writeFileSync(envFile, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
       const wrapper = join(cfgDir, "wrap.ts");
-      // a "shell" that prints a screenful, then hands the same terminal to the harness
+      // a "shell" that prints a screenful, then hands the same terminal to mte
       writeFileSync(wrapper, [
         `for (let i = 1; i <= 30; i++) console.log("old-line-" + i);`,
         `const p = Bun.spawn([process.execPath, "--no-env-file", ${JSON.stringify(join(import.meta.dir, "..", "src", "index.ts"))}, "--config", ${JSON.stringify(envFile)}], { stdio: ["inherit", "inherit", "inherit"] });`,
@@ -982,7 +982,7 @@ describe("L4 real-world edges (review fixes)", () => {
   test("[#2] a crash gives the terminal back BEFORE printing the stack: the stack stays readable, the bar is gone, exit 1", async () => {
     const r = fakeRouter([]);
     try {
-      // an uncaught exception from inside the running harness, injected with a preload (the harness has no bug to trigger)
+      // an uncaught exception from inside the running mte, injected with a preload (mte has no bug to trigger)
       const boom = join(cfgDir, "boom.ts");
       writeFileSync(boom, `setTimeout(() => { throw new Error("boom-crash-marker"); }, 1500);\n`);
       const s = tty(r.url, { bunArgs: ["--preload", boom] });
@@ -996,10 +996,10 @@ describe("L4 real-world edges (review fixes)", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test.skipIf(process.platform === "win32")("[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules, the harness's breaks are not visible
+  test.skipIf(process.platform === "win32")("[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules, mte's breaks are not visible
     const cols = 40;
     // "◆ " (2, §7c) + 34 x + a 2-person ZWJ family (2 columns) + "y" = 39 columns: one row. Counted per delta it would be
-    // 2 + 34 + 2 + 2 = 40, and the harness would break the line before "y".
+    // 2 + 34 + 2 + 2 = 40, and mte would break the line before "y".
     const r = fakeRouter([{ texts: ["x".repeat(34) + "👨‍", "👩", "y"] }]);
     try {
       const s = tty(r.url, { cols });
@@ -1107,7 +1107,7 @@ describe("L3 errors (Esc + control key)", () => {
 });
 
 describe("L4 real-world edges (Esc + control key)", () => {
-  test("a terminal that batches Esc and Ctrl+C into one write: the idle harness still exits 0", async () => {
+  test("a terminal that batches Esc and Ctrl+C into one write: idle mte still exits 0", async () => {
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
@@ -1346,7 +1346,7 @@ describe("L4 real-world edges (review round 2)", () => {
       await s.type("go" + ENTER);
       await s.waitFor(() => idle(s) && s.raw().includes("👩"), "the answer and idle");
       await Bun.sleep(100);
-      expect(s.raw()).not.toMatch(/👩(\x1b\[[0-9;]*H)?\r\ny/); // counted twice, the harness would break before "y"
+      expect(s.raw()).not.toMatch(/👩(\x1b\[[0-9;]*H)?\r\ny/); // counted twice, mte would break before "y"
       expect(s.lines().find((l) => l.includes("xxxx")) ?? "").toContain("y");
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);

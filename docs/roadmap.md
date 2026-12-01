@@ -16,7 +16,7 @@ Build theo thứ tự, mỗi bước chạy được và test tay được trư�
 ## Bước 2: System prompt và memory dài hạn
 
 - [ ] `system.md` + `prompt.ts` (`buildSystem`)
-- [ ] Nạp `~/.harness/AGENTS.md` và `<cwd>/AGENTS.md`
+- [ ] Nạp `~/.mte/AGENTS.md` và `<cwd>/AGENTS.md`
 
 ## Bước 3: Phiên làm việc
 
