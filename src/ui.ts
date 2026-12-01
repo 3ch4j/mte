@@ -1,7 +1,8 @@
 // Helpers for the REPL (input routing, formatting). See docs/architecture.md §7.
 // Everything here returns PLAIN text (no colour): styling is index.ts's job, so lengths and tests do not depend on a TTY.
-// All of it is pure except the write/edit approval (formatApproval): it asks the file system where the write would really land
-// (realTargetIn, which follows links), because that is what the user is agreeing to.
+// All of it is pure except where a write/edit path is shown (writeTarget, used by the heads, formatAsk and both approval
+// formatters): it asks the file system where the write would really land (realTargetIn, which follows links), because that is
+// what the user is agreeing to.
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
@@ -51,6 +52,8 @@ export function routeBlock(lines: string[], running: boolean): Input | null {
 }
 
 const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", edit: "path", search: "pattern" };
+// Tools that change a file: their path is shown as the real target, and their approval lists the change rows (changeRows).
+const PATH_TOOLS = new Set(["write", "edit"]);
 
 const argsOf = (call: ToolCall): any => {
   try {
@@ -97,8 +100,8 @@ export const startsWithNl = (s: string) => /^(?:\x1b\[[0-9;:?]*[@-~])*\n/.test(s
 // the model typed (`innocent/x` where `innocent` links to `.git/hooks` is a hook write); anything else shows its raw arguments.
 function argText(call: ToolCall, cwd: string): string {
   const v = argsOf(call)?.[KEY_ARG[call.function.name] ?? ""];
-  const target = call.function.name === "write" || call.function.name === "edit";
-  return target && typeof v === "string" ? writeTarget(v, cwd) : typeof v === "string" ? v : call.function.arguments;
+  if (typeof v !== "string") return call.function.arguments;
+  return PATH_TOOLS.has(call.function.name) ? writeTarget(v, cwd) : v;
 }
 function oneLine(label: string, text: string): string {
   for (let n = W + 2; ; n *= 4) {
@@ -114,7 +117,7 @@ export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
 // §7c block head: `$ command`, `read path`, `write real-target`, `edit real-target`, `search pattern`, else `name arguments`.
 export function formatToolHead(call: ToolCall, cwd = process.cwd()): string {
   const name = call.function.name;
-  const label = name === "shell" ? "$ " : name === "write" ? "write " : name === "read" ? "read " : name === "search" ? "search " : `${name} `;
+  const label = name === "shell" ? "$ " : `${name} `;
   return oneLine(label, argText(call, cwd));
 }
 
@@ -188,20 +191,25 @@ function firstLines(text: string, max: number) {
   return { head, total };
 }
 
-// The `-`/`+` rows of an edit approval: up to 3 source lines of one side, then how many were left out. An empty side says
-// what the tool will do instead (refuse the match, or delete it), so the user still sees both halves of the change.
-function editLines(text: string, sign: "-" | "+", empty: string): string[] {
-  if (!text) return [`${sign} ${empty}`];
-  const { head, total } = firstLines(text, 3);
+// The `-`/`+` rows of one side of a change: up to `max` source lines, then how many were left out. With `empty`, an empty side
+// says what the tool will do instead (edit: refuse the match, or delete it), so the user still sees both halves of the change.
+function changeLines(text: string, sign: "-" | "+", max: number, empty?: string): string[] {
+  if (!text && empty) return [`${sign} ${empty}`];
+  const { head, total } = firstLines(text, max);
   const rows = head.map((l) => `${sign} ${shortLine(l)}`);
-  if (total > 3) rows.push(`(${sign}${total - 3} more lines)`);
+  if (total > max) rows.push(`(${sign}${total - max} more lines)`);
   return rows;
 }
 
-const editRows = (a: { old_string?: unknown; new_string?: unknown } | undefined): string[] => [
-  ...editLines(typeof a?.old_string === "string" ? a.old_string : "", "-", "(empty: the tool will refuse)"),
-  ...editLines(typeof a?.new_string === "string" ? a.new_string : "", "+", "(deletes the matched text)"),
-];
+const strOr = (v: unknown) => (typeof v === "string" ? v : "");
+// The rows under a PATH_TOOLS approval head: write's first 5 `+` lines; edit's first 3 `-` lines and first 3 `+` lines.
+const changeRows = (name: string, a: any): string[] =>
+  name === "write"
+    ? changeLines(String(a.content ?? ""), "+", 5)
+    : [
+        ...changeLines(strOr(a.old_string), "-", 3, "(empty: the tool will refuse)"),
+        ...changeLines(strOr(a.new_string), "+", 3, "(deletes the matched text)"),
+      ];
 
 // Rows for a tool block (§7c): every source line wrapped to `width` display columns, with no indent (the block writer adds the
 // 2-column indent). A trailing newline ends the last row; it does not start an empty one.
@@ -247,36 +255,27 @@ export function formatAsk(call: ToolCall, alwaysable: boolean, cwd = process.cwd
   return `Allow ${call.function.name}: ${arg}?  [y]es [n]o${alwaysable ? " [a]lways" : ""}`;
 }
 
-// §7c approval block text: the argument appears ONCE. shell: `$ ` + the whole wrapped command (no short repeat); write:
-// `write <real target>` (wrapped by the block writer, never cut) then the `+` lines; edit: `edit <real target>` (also wrapped
-// whole) then up to 3 `-` lines and 3 `+` lines, a cut side ends in `(-N more lines)` / `(+N more lines)`, and an empty side
-// says what the tool will do instead (refuse the match, or delete it); other tools: the head alone, args cut 500.
-// `cwd` must be the agent's own working directory: the approval and the write tool resolve the path against the same one.
+// §7c approval block text: the argument appears ONCE. shell: `$ ` + the whole wrapped command (no short repeat); write/edit:
+// `<name> <real target>` (wrapped by the block writer, never cut) then changeRows; other tools: the head alone, args cut 500.
+// `cwd` must be the agent's own working directory: the approval and the tool resolve the path against the same one.
 export function formatApprovalBlock(call: ToolCall, cwd = process.cwd()): string {
+  const name = call.function.name;
   const a = argsOf(call);
-  if (call.function.name === "shell" && typeof a?.command === "string") return `$ ${wrap(a.command)}`;
-  if (call.function.name === "write" && typeof a?.path === "string") {
-    const { head, total } = firstLines(String(a.content ?? ""), 5);
-    return `write ${clean(writeTarget(a.path, cwd))}` + head.map((l) => `\n  + ${shortLine(l)}`).join("") + (total > 5 ? `\n  (+${total - 5} more lines)` : "");
+  if (name === "shell" && typeof a?.command === "string") return `$ ${wrap(a.command)}`;
+  if (PATH_TOOLS.has(name) && typeof a?.path === "string") {
+    return `${name} ${clean(writeTarget(a.path, cwd))}` + changeRows(name, a).map((l) => `\n  ${l}`).join("");
   }
-  if (call.function.name === "edit" && typeof a?.path === "string") {
-    return `edit ${clean(writeTarget(a.path, cwd))}` + editRows(a).map((l) => `\n  ${l}`).join("");
-  }
-  return short(clean(`${call.function.name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500);
+  return short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500);
 }
 
-// What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and first lines of a
-// write, or the real target and the -/+ rows of an edit. `cwd` must be the agent's own working directory: the approval and
-// the tool resolve the path against the same one.
+// What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and changeRows of a
+// write/edit. `cwd` must be the agent's own working directory: the approval and the tool resolve the path against the same one.
 export function formatApproval(call: ToolCall, cwd: string): string {
+  const name = call.function.name;
   const a = argsOf(call);
-  if (call.function.name === "shell" && typeof a?.command === "string") return wrap(a.command);
-  if (call.function.name === "write" && typeof a?.path === "string") {
-    const { head, total } = firstLines(String(a.content ?? ""), 5);
-    return wrap(writeTarget(a.path, cwd)) + head.map((l) => `\n    + ${shortLine(l)}`).join("") + (total > 5 ? `\n    (+${total - 5} more lines)` : "");
-  }
-  if (call.function.name === "edit" && typeof a?.path === "string") {
-    return wrap(writeTarget(a.path, cwd)) + editRows(a).map((l) => `\n    ${l}`).join("");
+  if (name === "shell" && typeof a?.command === "string") return wrap(a.command);
+  if (PATH_TOOLS.has(name) && typeof a?.path === "string") {
+    return wrap(writeTarget(a.path, cwd)) + changeRows(name, a).map((l) => `\n    ${l}`).join("");
   }
   return shorten(call.function.arguments, 500);
 }

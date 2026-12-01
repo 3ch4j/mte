@@ -21,28 +21,23 @@ export const edit: Tool = {
     const path = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
-    // JSON allows a lone surrogate ("\udE00"). As old_string it would match half of a real emoji's pair, and the write would
-    // save the other half as U+FFFD while still reporting "edited"; refuse both strings before any match is attempted.
+    // JSON allows a lone surrogate ("\udE00"): it would match half of a real emoji's pair and be saved as U+FFFD.
     if (!oldS.isWellFormed()) throw new Error(`argument "old_string" is not valid UTF-16 text`);
     if (!newS.isWellFormed()) throw new Error(`argument "new_string" is not valid UTF-16 text`);
-    // Argument errors come before any file-system work, so a bad call cannot even look at the file.
     if (oldS === "") throw new Error(`argument "old_string" must not be empty`);
     if (oldS === newS) throw new Error(`old_string and new_string are identical; nothing to change`);
     const abs = resolveIn(cwd, path); // throws when the path or where a link sends it leaves the working directory
+    const file = Bun.file(abs);
 
     // exists() is false for a directory too: stat tells "missing" from "not a regular file" (and never opens a FIFO).
-    let st;
-    try {
-      st = await Bun.file(abs).stat();
-    } catch (e) {
-      const code = e && typeof e === "object" && "code" in e ? e.code : undefined;
-      if (code === "ENOENT" || code === "ENOTDIR") throw new Error(`file not found: ${path}`);
+    const st = await file.stat().catch((e: any) => {
+      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") throw new Error(`file not found: ${path}`);
       throw e; // EACCES and the rest keep the system message
-    }
+    });
     if (!st.isFile()) throw new Error(`not a file: ${path}`);
 
-    // Bytes + a strict decoder: .text() drops the BOM and turns a bad byte into U+FFFD, which the write would then save.
-    const bytes = await Bun.file(abs).bytes();
+    // Strict decode: .text() drops the BOM and turns a bad byte into U+FFFD, which the write would then save.
+    const bytes = await file.bytes();
     let text: string;
     try {
       text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
