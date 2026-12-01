@@ -34,8 +34,8 @@ const put = (rel: string, body: string | Uint8Array) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("L1 contract basics", () => {
-  test("registers exactly read, write, shell, search with OpenAI-ready schemas", () => {
-    expect(tools.map((t) => t.name).sort()).toEqual(["read", "search", "shell", "write"]);
+  test("registers exactly read, edit, write, shell, search with OpenAI-ready schemas", () => {
+    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "read", "search", "shell", "write"]);
     for (const t of tools) {
       expect(t.description.length).toBeGreaterThan(10);
       expect((t.parameters as any).type).toBe("object");
@@ -44,12 +44,15 @@ describe("L1 contract basics", () => {
     }
     expect((tool("read").parameters as any).required).toEqual(["path"]);
     expect([...(tool("write").parameters as any).required].sort()).toEqual(["content", "path"]);
+    expect([...(tool("edit").parameters as any).required].sort()).toEqual(["new_string", "old_string", "path"]);
     expect((tool("shell").parameters as any).required).toEqual(["command"]);
     expect((tool("search").parameters as any).required).toEqual(["pattern"]);
   });
 
-  test("write and shell are dangerous; read and search are not", () => {
+  test("write, edit and shell are dangerous; read and search are not", () => {
     expect(tool("write").dangerous).toBe(true);
+    expect(tool("edit").dangerous).toBe(true);
+    expect(tool("edit").alwaysable).toBe(false);
     expect(tool("shell").dangerous).toBe(true);
     expect(tool("read").dangerous).toBeFalsy();
     expect(tool("search").dangerous).toBeFalsy();
