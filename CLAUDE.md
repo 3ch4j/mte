@@ -55,3 +55,10 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 - **Screenshots**: images of the test and CI runs.
 - **Metrics**: pass/fail and duration per level, plus the mutation score.
 - **Detailed measurement table**: one row per mutant, with which test caught it.
+
+## Hooks (`.claude/settings.json`)
+
+- **PreToolUse** (`.claude/hooks/guard.sh`) blocks: running `/simplify` or `/code-review`; `git commit`/`git push` on `main` or pushing to `main`; `gh pr merge` unless every CI check on the PR head is green; and, when the session runs with `MTE_ROLE=implementer`, editing files under `test/`. A check the owner waived for one PR is passed as `MTE_WAIVE_CI="<check name>" gh pr merge <n> --squash`.
+- **PostToolUse** (`.claude/hooks/typecheck.sh`) runs `bun run typecheck` after every `.ts` edit and feeds errors back.
+- **SessionStart** (`.claude/hooks/session-start.sh`) injects the branch, next roadmap items and open PRs at startup, `/clear`, resume and after compaction.
+- Start each session with its role: `MTE_ROLE=implementer claude` / `MTE_ROLE=coordinator claude`.
