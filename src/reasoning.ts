@@ -157,7 +157,7 @@ export function withDeepSeekPlaceholders<M extends Replayable>(messages: M[]): M
   return messages.map((m) => (needsPlaceholder(m) ? { ...m, reasoning_content: " " } : m));
 }
 
-// Whether THIS request really carries the placeholder the harness inserted, which is what the 400 hint may name. Tools alone
+// Whether THIS request really carries the placeholder mte inserted, which is what the 400 hint may name. Tools alone
 // insert nothing, and neither does a tool-call turn that already has its own `reasoning_content`.
 export function insertsPlaceholder<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): boolean {
   return format === "deepseek" && hasTools && level !== "none" && messages.some(needsPlaceholder);

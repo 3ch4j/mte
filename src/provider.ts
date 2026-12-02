@@ -34,7 +34,7 @@ export type Provider = (
 ) => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
 
 // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
-// schema answer 400 too). So the hint names only what the harness itself ADDED to this request, as a POSSIBLE cause, and
+// schema answer 400 too). So the hint names only what mte itself ADDED to this request, as a POSSIBLE cause, and
 // offers the command that really removes each thing it names: `/thinking default` drops the level field, but only
 // `/thinking none` stops the DeepSeek placeholder — at `default` it is still sent when the request has tools, so the
 // level-only hint must not promise that `default` sends no field under `deepseek` with tools.
@@ -138,7 +138,7 @@ export function createProvider(cfg: {
         throw e;
       }).finally(() => clearTimeout(t));
       // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
-      // tool schema answer 400 too). The hint names only what the harness itself ADDED to this request, as a POSSIBLE
+      // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE
       // cause; it stays silent when nothing was added (level unset/`default` and no placeholder).
       const hint = res.status === 400 ? reasoningHint(format, level, placeholder, hasTools) : "";
       throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);

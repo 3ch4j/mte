@@ -168,13 +168,17 @@ describe("L1 contract basics (reasoning)", () => {
     expect(routeInput("/thinking high now", false)).toEqual({ kind: "prompt", text: "/thinking high now" });
   });
 
-  test("formatThinking pins the two-line confirmation; default is spelled out as no field sent", () => {
+  test("formatThinking pins the two-line confirmation; default is spelled out per format", () => {
     expect(formatThinking("openai", "high")).toBe(
       "thinking: openai · high\nlevels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)",
     );
     expect(formatThinking("deepseek", "default")).toBe(
-      "thinking: deepseek · default (no field sent)\nlevels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)",
+      "thinking: deepseek · default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)\nlevels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)",
     );
+    expect(formatThinking("openai", "default")).toBe(
+      "thinking: openai · default (no field sent)\nlevels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)",
+    );
+    expect(formatThinking("openrouter", "default").split("\n")[0]).toBe("thinking: openrouter · default (no field sent)");
   });
 
   test("isEffort accepts every allowlisted level plus default, and EFFORTS lists them all", () => {

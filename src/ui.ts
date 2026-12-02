@@ -53,10 +53,15 @@ export function routeBlock(lines: string[], running: boolean): Input | null {
   return lines.length === 1 || m?.kind !== "command" ? m : { kind: running ? "steer" : "prompt", text: text.trim() };
 }
 
-// The /thinking confirmation: what the next request will send, and the levels this harness knows. Two plain lines, so the
+// The /thinking confirmation: what the next request will send, and the levels mte knows. Two plain lines, so the
 // caller's one print call and its tests see the same text (the level allowlist is ui's only dependency on reasoning.ts).
+// Under `deepseek`, `default` drops only the level field: outboundMessages still inserts the reasoning_content placeholder
+// on tool-call turns (every level but `none`), so the label must not claim nothing is sent (same wording as the 400 hint).
 export function formatThinking(format: string, effort: string): string {
-  const level = effort === "default" ? "default (no field sent)" : effort;
+  const unset = format === "deepseek"
+    ? "default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)"
+    : "default (no field sent)";
+  const level = effort === "default" ? unset : effort;
   return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
 }
 
