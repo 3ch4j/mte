@@ -1,5 +1,5 @@
 #!/usr/bin/env -S bun --no-env-file
-// Entry point: harness config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
+// Entry point: mte config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { accessSync, chmodSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -81,7 +81,7 @@ export async function checkGit(cwd: string) {
   return { ok: false, message: `⚠ Could not check git: ${clean(why)}` };
 }
 
-// The wizard (first run, or --setup): ask for the three settings and write the harness env file. Prompts name the variables on purpose.
+// The wizard (first run, or --setup): ask for the three settings and write the mte env file. Prompts name the variables on purpose.
 const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL"];
 const WIZARD_LINE = new RegExp(`^\\s*(export\\s+)?(${WIZARD_KEYS.join("|")})\\s*=`); // a line that sets one of the wizard's keys
 // The wizard replaces only its own three keys: every other key of the old file must read back unchanged.
@@ -133,7 +133,7 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     const text = render(url, key, model);
     if (text) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
-      // (A rename replaces a symlinked config with a regular file: accepted, the config is the harness's own.)
+      // (A rename replaces a symlinked config with a regular file: accepted, the config is mte's own.)
       const tmp = `${envFile}.tmp`;
       rmSync(tmp, { force: true }); // so the file below is created fresh: the mode applies only on create, and a stale .tmp (or a link) must not be reused
       try {
@@ -161,7 +161,7 @@ function parseFlags() {
   }
 }
 
-// Config belongs to the harness: the file comes from `--config <file>` or the harness dir, never from the cwd or the process
+// Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
 async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: string) => Promise<string>) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
@@ -381,7 +381,7 @@ async function main() {
   process.on("uncaughtException", crash);
   process.on("unhandledRejection", crash);
 
-  // A TTY gets the pinned bar: readline is done, and every byte the harness prints now goes through the bar's writer.
+  // A TTY gets the pinned bar: readline is done, and every byte mte prints now goes through the bar's writer.
   if (isTui()) {
     if (rl) { // a wizard ran: readline is done, and the bar owns stdin from here
       rl.close();
@@ -419,7 +419,7 @@ async function main() {
     try {
       const r = await p;
       // With both streams on the terminal it echoed the line (and wrote its Enter): line mode's column would otherwise still be
-      // the prompt's, and the next paragraph or block would add a second blank row. stdout piped (harness | tee) has no echo in
+      // the prompt's, and the next paragraph or block would add a second blank row. stdout piped (mte | tee) has no echo in
       // the printed stream, so the prompt's column still stands.
       if (!r.done && process.stdin.isTTY && process.stdout.isTTY) plainCol = 0;
       // a line read while an approval question is pending is its answer (the bar tags its own submissions instead)

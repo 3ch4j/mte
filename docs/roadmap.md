@@ -7,7 +7,8 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `provider.ts`: streaming `/v1/chat/completions`, accumulating tool_calls from fragments
 - [x] `agent.ts`: loop, tool execution, steering, follow-up, abort
 - [x] `tools/`: `read`, `write`, `shell`, `search`
-- [x] `index.ts` + `ui.ts`: minimal REPL, git check at startup, `[y/n/a]` confirmation
+- [x] `tools/edit.ts`: replace exactly one place (exact, unique match)
+- [x] `index.ts` + `ui.ts`: minimal REPL, git check at startup, `[y/n]` confirmation (`[a]lways` for tools that can be remembered)
 - [x] Test: scripted fake provider (loop, steering, follow-up, abort); fake SSE server (tool_calls split into fragments)
 - [x] `term.ts`: prompt bar pinned to the bottom (scroll region, line editing, history, paste, status line); line mode kept as-is when not a TTY (PR 7)
 - [x] Readable formatting: compact header, `◆` for the model's answer, tool block with the same margin (PR 10)
@@ -15,7 +16,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 ## Step 2: System prompt and long-term memory
 
 - [ ] `system.md` + `prompt.ts` (`buildSystem`)
-- [ ] Load `~/.harness/AGENTS.md` and `<cwd>/AGENTS.md`
+- [ ] Load `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`
 
 ## Step 2b: Reasoning level (`/thinking`)
 

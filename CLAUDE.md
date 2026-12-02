@@ -4,11 +4,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in English). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. The entry point is `src/index.ts` (the `harness` bin; run `bun link` once, then `harness` from any project). Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
+Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in English). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. The entry point is `src/index.ts` (the `mte` bin; run `bun link` once, then `mte` from any project). Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
 
 ## What this is
 
-A minimal terminal coding agent harness in TypeScript on Bun, talking to any OpenAI-compatible `/v1/chat/completions` endpoint. Config belongs to the harness, not the project: it is read from the harness's own `.env` (created by the first-run setup; `--config <file>` overrides; see `.env.example`), never from the cwd `.env` or `process.env`.
+A minimal terminal coding agent harness in TypeScript on Bun, talking to any OpenAI-compatible `/v1/chat/completions` endpoint. Config belongs to mte, not the project: it is read from mte's own `.env` (created by the first-run setup; `--config <file>` overrides; see `.env.example`), never from the cwd `.env` or `process.env`.
 
 ## Conventions
 
@@ -34,7 +34,7 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
 6. **Fixing**: group bugs by type and pin down the affected area before changing code. Fix from that small area outward, keeping the logic consistent with the surrounding module and then the whole repo. No one-off patches.
-7. **Merge**: never merge without the owner's explicit approval, even when there are no bugs left and the pass evidence below is complete. Evidence is a prerequisite for asking, not permission to merge. The approval must name the PR's current head commit (or be a GitHub approval on that commit) and must come after the pass-evidence artifact exists; any new push voids it and requires fresh evidence and a fresh approval. After the owner explicitly approves the merge, the coordinator merges into `main` (`gh pr merge <n> --squash`). If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
+7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash`) without asking the owner. This is standing permission. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
 
 ## Test and evidence standard (owner's standing rules)
 

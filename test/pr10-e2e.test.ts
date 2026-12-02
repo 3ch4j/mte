@@ -221,7 +221,7 @@ describe("L1 contract basics", () => {
     await ready(s);
     const L = s.lines();
     expect(L.find((l) => l.trim() !== "")).toBe("hello guys !");
-    expect(s.text()).not.toMatch(/harness ·|\/model · \/exit|localhost:/);
+    expect(s.text()).not.toMatch(/(harness|mte) ·|\/model · \/exit|localhost:/);
     const n = L.length;
     expect(L[n - 4]).toMatch(/^─+$/);
     expect(L[n - 4]!.length).toBe(80);
@@ -533,7 +533,7 @@ describe("L4 real-world edges", () => {
   test("not a git repo: the English warning", async () => {
     const r = router([]);
     const bare = realpathSync(mkdtempSync(join(tmpdir(), "pr10-nogit-")));
-    extraDirs.push(bare); // removed in afterEach, AFTER the harness is killed (Windows keeps a running process's cwd busy)
+    extraDirs.push(bare); // removed in afterEach, AFTER mte is killed (Windows keeps a running process's cwd busy)
     const s = tty(r.url, { cwd: bare });
     await ready(s);
     await s.waitFor(() => s.text().replace(/\n/g, "").includes("⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it."), "the git warning");
