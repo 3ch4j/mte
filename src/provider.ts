@@ -1,8 +1,21 @@
-// Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1.
+// Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
-export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string } };
+// `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
+export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
 
-export type AssistantMessage = { role: "assistant"; content: string | null; tool_calls?: ToolCall[] };
+const emptyCall = (): ToolCall => ({ id: "", type: "function", function: { name: "", arguments: "" } });
+
+// The reasoning fields are opaque vendor data. The agent pushes the provider's message into history as it is, so whatever
+// arrives here is echoed on the next request; keeping the shape exact is what keeps a tool loop alive.
+export type AssistantMessage = {
+  role: "assistant";
+  content: string | null;
+  tool_calls?: ToolCall[];
+  reasoning_content?: string; // DeepSeek, vLLM
+  reasoning?: string; // OpenRouter, vLLM
+  reasoning_details?: Detail[]; // OpenRouter
+};
 
 export type Message =
   | { role: "system" | "user"; content: string }
@@ -19,6 +32,27 @@ export type Provider = (
   tools: ToolSchema[],
   signal: AbortSignal,
 ) => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
+
+// Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
+// schema answer 400 too). So the hint names only what mte itself ADDED to this request, as a POSSIBLE cause, and
+// offers the command that really removes each thing it names: `/thinking default` drops the level field, but only
+// `/thinking none` stops the DeepSeek placeholder — at `default` it is still sent when the request has tools, so the
+// level-only hint must not promise that `default` sends no field under `deepseek` with tools.
+function reasoningHint(format: Format, level: Effort | undefined, placeholder: boolean, hasTools: boolean): string {
+  const levelSent = !!level && level !== "default";
+  if (!levelSent && !placeholder) return "";
+  const levels = `levels: ${EFFORTS.join("|")}; a route may accept fewer`;
+  if (levelSent && placeholder) {
+    return ` (the reasoning level and the inserted reasoning_content placeholder may be the cause: sent format ${format}, level ${level}, plus the placeholder on tool-call turns; ${levels}. Try /thinking none to stop the placeholder; /thinking default drops only the level field, and the placeholder stays)`;
+  }
+  if (placeholder) {
+    return ` (the reasoning_content placeholder may be the cause: sent format ${format} with the placeholder on tool-call turns; ${levels}. Try /thinking none to stop the placeholder)`;
+  }
+  const drop = format === "deepseek" && hasTools
+    ? "/thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns"
+    : "/thinking default to send no field";
+  return ` (the reasoning level may be the cause: sent format ${format}, level ${level}; ${levels}. Try ${drop})`;
+}
 
 const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
@@ -54,20 +88,36 @@ async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer |
   if (buf) yield buf;
 }
 
-export function createProvider(cfg: { baseUrl: string; apiKey: string; model: string; idleTimeoutMs?: number; connectTimeoutMs?: number }): Provider {
+export function createProvider(cfg: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  idleTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  reasoningFormat?: Format; // shape of the body; env-only, so a session cannot switch it by accident
+  reasoningEffort?: Effort; // live: /thinking writes this on cfg and the NEXT request reads it (never cached here)
+}): Provider {
   const idleMs = cfg.idleTimeoutMs ?? 120_000; // max silence mid-stream
   const connectMs = cfg.connectTimeoutMs ?? idleMs; // max wait for the response headers (slow prefill)
   const drainMs = idleMs > 0 ? Math.min(DRAIN_MS, idleMs) : DRAIN_MS;
   return async function* (messages, tools, signal) {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
+    // format. Anything bodyFor returns stays out of the body when the level is unset.
+    const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
+    const level = cfg.reasoningEffort;
+    const hasTools = tools.length > 0;
     const body = {
       model: cfg.model,
-      messages,
+      messages: outboundMessages(messages, format, level, hasTools),
       ...(tools.length && { tools }), // some routers reject `tools: []`
       stream: true,
       stream_options: { include_usage: true },
+      ...bodyFor(format, level),
     };
+    // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
+    const placeholder = insertsPlaceholder(messages, format, level, hasTools);
     // Stalled network: abort our own fetch. A user abort still comes through `signal`.
     const idle = new AbortController();
     const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
@@ -87,12 +137,19 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
         if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
         throw e;
       }).finally(() => clearTimeout(t));
-      throw new Error(`HTTP ${res.status}: ${clip(text)}`);
+      // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
+      // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE
+      // cause; it stays silent when nothing was added (level unset/`default` and no placeholder).
+      const hint = res.status === 400 ? reasoningHint(format, level, placeholder, hasTools) : "";
+      throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);
     }
     if (!res.body) throw new Error("Stream closed with no data");
 
     let content = "";
-    const calls: ToolCall[] = []; // indexed by delta index; may be sparse
+    let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
+    let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
+    let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
+    const calls: ToolCall[] = []; // one call per slot: by delta index when the router sends one (may be sparse), else appended
     let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
     let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
     let sawData = false;
@@ -131,12 +188,26 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
         content += delta.content;
         yield { type: "text", delta: delta.content };
       }
+      // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
+      if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content;
+      if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
+      if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
       for (const t of delta.tool_calls ?? []) {
-        // shortcut: missing `index` is treated as 0, so a router that omits it for parallel calls would merge them; upgrade if one shows up
-        const call = (calls[t.index ?? 0] ??= { id: "", type: "function", function: { name: "", arguments: "" } });
+        // An integer `index` picks the slot (the normal case). Without one (Gemini's compatible route sends none, some
+        // routers send null) the chunk extends the latest call, except that a non-empty id starts a new call when the
+        // latest has a different id, or has no id but already has a name and the chunk carries one too.
+        const indexed = Number.isInteger(t.index);
+        let call = indexed ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
+        if (!call || (!indexed && t.id && (call.id ? t.id !== call.id : call.function.name && t.function?.name))) {
+          call = emptyCall();
+          calls.push(call);
+        }
         if (t.id) call.id = t.id;
         if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
         if (t.function?.arguments) call.function.arguments += t.function.arguments;
+        // recursive at every depth: a value already set is never replaced, a missing one is taken from a later fragment;
+        // arrays are leaves, and neither input is mutated
+        if (isObj(t.extra_content)) call.extra_content = isObj(call.extra_content) ? mergeExtraContent(call.extra_content, t.extra_content) : { ...t.extra_content };
       }
     }
 
@@ -152,12 +223,18 @@ export function createProvider(cfg: { baseUrl: string; apiKey: string; model: st
     // an empty tool_call_id makes the next request get rejected; only empty ids are replaced, with unique ones
     // (dashes dropped: OpenAI/Azure reject ids over 40 chars)
     for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID().replaceAll("-", "")}`;
+    // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
+    // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
+    // is renumbered and kept even when empty.
     yield {
       type: "done",
       message: {
         role: "assistant",
         content: content || (tool_calls.length ? null : ""),
         ...(tool_calls.length && { tool_calls }),
+        ...(reasoningContent && { reasoning_content: reasoningContent }),
+        ...(reasoning && { reasoning }),
+        ...(details && { reasoning_details: renumberDetails(details) }),
       },
       finishReason,
     };

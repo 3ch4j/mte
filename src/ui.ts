@@ -7,6 +7,7 @@ import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
+import { EFFORTS } from "./reasoning.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
@@ -14,7 +15,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -26,15 +27,16 @@ export function parseApproval(s: string): Approval | null {
   return null;
 }
 
-// A command is the WHOLE line and nothing else: "/exit", "/model" or "/model <one token>" (a model name like `org/m:tag`). Anything
+// A command is the WHOLE line and nothing else: "/exit", "/model", "/thinking", "/model <one token>" (a model name like `org/m:tag`) or "/thinking <one token>". Anything
 // else that starts with a slash ("/tmp is full", "/model is returning 404, why?", "/exit now please") is text for the model:
 // a sentence must never rename the model or quit the session.
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
   if (t === "/exit") return { kind: "command", name: "exit", args: "" };
-  const model = t.match(/^\/model(?:\s+(\S+))?$/);
-  if (model) return { kind: "command", name: "model", args: model[1] ?? "" };
+  // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
+  const cmd = t.match(/^\/(model|thinking)(?:\s+(\S+))?$/);
+  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking", args: cmd[2] ?? "" };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();
@@ -49,6 +51,18 @@ export function routeBlock(lines: string[], running: boolean): Input | null {
   const text = lines.join("\n");
   const m = routeInput(text, running);
   return lines.length === 1 || m?.kind !== "command" ? m : { kind: running ? "steer" : "prompt", text: text.trim() };
+}
+
+// The /thinking confirmation: what the next request will send, and the levels mte knows. Two plain lines, so the
+// caller's one print call and its tests see the same text (the level allowlist is ui's only dependency on reasoning.ts).
+// Under `deepseek`, `default` drops only the level field: outboundMessages still inserts the reasoning_content placeholder
+// on tool-call turns (every level but `none`), so the label must not claim nothing is sent (same wording as the 400 hint).
+export function formatThinking(format: string, effort: string): string {
+  const unset = format === "deepseek"
+    ? "default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)"
+    : "default (no field sent)";
+  const level = effort === "default" ? unset : effort;
+  return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
 }
 
 const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", edit: "path", search: "pattern" };

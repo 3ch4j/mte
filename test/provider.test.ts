@@ -286,6 +286,205 @@ describe("L4 real-world edges", () => {
     for (const id of [...turn1, ...turn2]) expect(id.length).toBeLessThanOrEqual(40);
   });
 
+  // Routers that omit `index` (Gemini's OpenAI-compatible route is one) still send parallel calls: a new non-empty id marks a new call.
+  test("splits parallel tool calls by id when the router sends no index", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ id: "b", type: "function", function: { name: "search", arguments: '{"pattern":"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls.map((c: any) => [c.id, c.function.name])).toEqual([["a", "read"], ["b", "search"]]);
+    for (const c of done.tool_calls) expect(() => JSON.parse(c.function.arguments)).not.toThrow();
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+    expect(JSON.parse(done.tool_calls[1].function.arguments)).toEqual({ pattern: "y" });
+  });
+
+  test("without an index, a chunk with no id keeps extending the latest call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("without an index, the same id repeated on every chunk stays one call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  // A1: some routers send `index: null` instead of omitting it. Null must behave exactly like a missing index.
+  test("index: null on a single call keeps the call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: null, id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(done.tool_calls[0].function.name).toBe("read");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("index: null continuation without an id extends the same call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: null, id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ index: null, function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("index: null parallel calls split by a new id, like a missing index", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: null, id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ index: null, id: "b", type: "function", function: { name: "search", arguments: '{"pattern":"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls.map((c: any) => [c.id, c.function.name])).toEqual([["a", "read"], ["b", "search"]]);
+    expect(JSON.parse(done.tool_calls[1].function.arguments)).toEqual({ pattern: "y" });
+  });
+
+  test("index: null after an indexed call extends the latest call, not a hidden slot", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ index: null, function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("index: null after two indexed calls extends the latest call, not slot 0", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ index: 1, id: "b", type: "function", function: { name: "search", arguments: '{"pattern":' } }] }),
+      chunk({ tool_calls: [{ index: null, function: { arguments: '"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(2);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+    expect(JSON.parse(done.tool_calls[1].function.arguments)).toEqual({ pattern: "y" });
+  });
+
+  // A2 (owner-agreed rule): without an index, a chunk with a non-empty id starts a new call when the latest call has a
+  // different id, or has no id but already has a name and the chunk also carries a name.
+  test("without an index, an id-less named call followed by an id + name is two calls", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ id: "b", type: "function", function: { name: "search", arguments: '{"pattern":"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(2);
+    expect(done.tool_calls.map((c: any) => c.function.name)).toEqual(["read", "search"]);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+    expect(JSON.parse(done.tool_calls[1].function.arguments)).toEqual({ pattern: "y" });
+    expect(done.tool_calls[1].id).toBe("b");
+    // the id-less call still gets a non-empty, distinct id
+    expect(done.tool_calls[0].id).toBeTruthy();
+    expect(done.tool_calls[0].id).not.toBe("b");
+  });
+
+  test("without an index, a chunk after the split extends the new call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ id: "b", type: "function", function: { name: "search", arguments: '{"pattern":' } }] }),
+      chunk({ tool_calls: [{ function: { arguments: '"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(2);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+    expect(JSON.parse(done.tool_calls[1].function.arguments)).toEqual({ pattern: "y" });
+  });
+
+  test("without an index, a router repeating the name with no id stays one call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("without an index, a name and id arriving after a nameless id-less start stay one call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(done.tool_calls[0].function.name).toBe("read");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("without an index, an empty-string id with a name does not split an id-less call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ id: "", type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("without an index, an id-only chunk after a named id-less call extends it", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ id: "a", type: "function", function: { arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(done.tool_calls[0].function.name).toBe("read");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
+  test("a non-integer index (a string) counts as missing, so a new id splits the call", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: "0", id: "a", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }] }),
+      chunk({ tool_calls: [{ index: "0", id: "b", type: "function", function: { name: "read", arguments: '{"path":"y"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(2);
+    expect(done.tool_calls.map((c: any) => JSON.parse(c.function.arguments).path)).toEqual(["x", "y"]);
+  });
+
+  test("an indexed slot keeps one call when the id arrives after the name", async () => {
+    const url = serveRaw([
+      chunk({ tool_calls: [{ index: 0, type: "function", function: { name: "read", arguments: '{"path":' } }] }),
+      chunk({ tool_calls: [{ index: 0, id: "a", type: "function", function: { name: "read", arguments: '"x"}' } }] }),
+      DONE,
+    ]);
+    const { done } = await run(url);
+    expect(done.tool_calls).toHaveLength(1);
+    expect(done.tool_calls[0].id).toBe("a");
+    expect(JSON.parse(done.tool_calls[0].function.arguments)).toEqual({ path: "x" });
+  });
+
   test("abort stops a stream that is still open", async () => {
     const url = serveRaw([chunk({ content: "first" })], { close: false });
     const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model" });

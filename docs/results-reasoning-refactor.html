@@ -1,0 +1,458 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reasoning refactor review: fixes and test evidence</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1d1d1f; --muted: #5b6472; --border: #d1d5db; --surface: #f6f8fa;
+    --accent: #2563eb; --success: #15803d; --warning: #b45309; --error: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #e5e7eb; --muted: #9ca3af; --border: #374151; --surface: #111827;
+      --accent: #60a5fa; --success: #4ade80; --warning: #fbbf24; --error: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0 auto; padding: 2rem 1.25rem 4rem; max-width: 980px;
+    color: var(--fg); background: transparent;
+    font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  h1 { font-size: 1.9rem; line-height: 1.2; margin: 0 0 .35rem; }
+  h2 { font-size: 1.25rem; margin: 2.2rem 0 .6rem; border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
+  h3 { font-size: 1.02rem; margin: 1.4rem 0 .4rem; }
+  p { margin: .5rem 0; }
+  .meta { color: var(--muted); font-size: .92rem; }
+  .meta code { color: inherit; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { font-size: .9em; }
+  pre {
+    margin: .5rem 0; padding: .8rem 1rem; overflow-x: auto;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+    font-size: .84rem; line-height: 1.45;
+  }
+  table { width: 100%; border-collapse: collapse; margin: .6rem 0 1rem; font-size: .94rem; }
+  th, td { text-align: left; padding: .42rem .55rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-weight: 600; color: var(--muted); font-size: .82rem; text-transform: uppercase; letter-spacing: .03em; }
+  tr:last-child td { border-bottom: 0; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: .7rem; margin: 1.1rem 0; }
+  .card { border: 1px solid var(--border); border-radius: 10px; padding: .75rem .85rem; background: var(--surface); }
+  .card .k { color: var(--muted); font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; }
+  .card .v { font-size: 1.18rem; font-weight: 650; margin-top: .15rem; }
+  .ok { color: var(--success); }
+  .warn { color: var(--warning); }
+  .bad { color: var(--error); }
+  .badge { display: inline-block; padding: .1rem .45rem; border: 1px solid currentColor; border-radius: 999px; font-size: .78rem; font-weight: 600; white-space: nowrap; }
+  details { margin: .55rem 0; border: 1px solid var(--border); border-radius: 8px; padding: .35rem .7rem; }
+  summary { cursor: pointer; font-weight: 600; }
+  details pre { border: 0; padding: .5rem 0; margin: .2rem 0 0; background: transparent; }
+  ul, ol { margin: .4rem 0 .6rem; padding-left: 1.4rem; }
+  li { margin: .2rem 0; }
+  .small { font-size: .88rem; color: var(--muted); }
+  hr { border: 0; border-top: 1px solid var(--border); margin: 2rem 0; }
+</style>
+</head>
+<body>
+
+<h1>Reasoning refactor review: fixes and test evidence</h1>
+<p class="meta">
+  Date: 2026-11-25 &middot; Branch: <code>feat/reasoning-effort</code> &middot;
+  Base head: <code>05de247</code> &middot; Measured code/test head: <code>fea2ba6354</code> (local, not
+  pushed) &middot; Environment: Bun 1.4.5, Linux 7.2.15-1-omarchy x86_64, 16 vCPU
+</p>
+<p class="meta">
+  This refresh covers PR #13 review round 3: issue #18 (the replay sanitize ran only for
+  <code>REASONING_FORMAT=openrouter</code>) and the <code>deepseek</code> + <code>tools</code> level-only
+  400 hint. Superseded rounds: <code>c6f5d8f</code> (the refactor review measured before); then the
+  r1/r2 fixes and tests (<code>18782f0</code>, <code>a0b0980</code>, <code>9f08bc6</code>,
+  <code>88b9a43</code>); the docs-only commits <code>7960fea</code>, <code>b908b02</code>,
+  <code>8b00d3b</code>, <code>cdac5e0</code>, <code>52bd5db</code>, <code>1142977</code>;
+  <code>eae6b16d9b</code>, the round 3 fixes; <code>1568f87</code>, the coordinator's black-box tests;
+  and <code>fea2ba6354</code>, the owner-approved narrowing of the stale hint assertion. This report
+  measures <code>fea2ba6354</code>.
+</p>
+
+<div class="cards">
+  <div class="card"><div class="k">Full suite</div><div class="v ok">751 pass &middot; 1 skip &middot; 0 fail</div><div class="small">3/3 green runs, 136.0&ndash;136.1 s; the known-flaky #22 timing test passed</div></div>
+  <div class="card"><div class="k">Typecheck</div><div class="v ok">Clean</div><div class="small">22 files, 41.90 ms</div></div>
+  <div class="card"><div class="k">Mutation (round 3)</div><div class="v ok">12 / 12</div><div class="small">Coordinator check at <code>fea2ba6354</code>; earlier rule mutants 23/23 at <code>c6f5d8f</code></div></div>
+  <div class="card"><div class="k">CI</div><div class="v warn">Blocked</div><div class="small">PR #13 is open; GitHub Actions blocked by account billing since 2026-11-23</div></div>
+</div>
+
+<h2>1. Problem statement</h2>
+<p>
+  The review found a behaviour-neutral refactor that was not covered by the pass evidence, one real
+  routing bug, two design risks, two maintainability nits and a slow suite. This report records what
+  was fixed, what was deliberately left to the owner/coordinator, and the evidence for the final head.
+</p>
+<p>
+  Round 3 (this refresh) has two fixes. Issue #18 was a regression against <code>main</code>: the
+  <code>reasoning_details</code> replay sanitize only ran when the format was <code>openrouter</code>, so a
+  user pointing <code>OPENAI_BASE_URL</code> at OpenRouter without setting a format echoed the raw streamed
+  array (unsigned Claude/Gemini text, duplicates) and could get a 400 on the next tool turn. Second, with
+  <code>REASONING_FORMAT=deepseek</code> and <code>tools</code>, the level-only HTTP 400 hint offered
+  <code>/thinking default</code> as "send no field" although <code>default</code> still inserts the
+  <code>reasoning_content: " "</code> placeholder.
+</p>
+<table>
+  <thead><tr><th>Level</th><th>What it checks</th><th>Why it matters</th></tr></thead>
+  <tbody>
+    <tr><td>L1 contract basics</td><td>The happy-path merge, replay filter and body shape; the two-line <code>/thinking</code> confirmation.</td><td>Proves the promised behaviour before framing details.</td></tr>
+    <tr><td>L2 format and framing</td><td>Fragment framing: split chunks, ids, signatures, formats, empty strings.</td><td>Routers deliver arrays in pieces; the rebuilt sequence must equal the non-streaming one.</td></tr>
+    <tr><td>L3 errors and recovery</td><td>Invalid or untrusted router input, the HTTP 400 reasoning hint, no hint for other statuses or an unset/default level.</td><td>Bad input is ignored, not echoed into a 500; a rejected level is identifiable.</td></tr>
+    <tr><td>L4 real-world edges</td><td>Router quirks: index-less parallel calls, mixed indexed/index-less continuations, <code>extra_content</code> depth, <code>__proto__</code>, extra SSE shapes.</td><td>What real routers and JSON parsers actually send.</td></tr>
+  </tbody>
+</table>
+
+<h2>2. Findings and status</h2>
+<table>
+  <thead><tr><th>#</th><th>Finding</th><th>Status</th><th>What changed / why</th></tr></thead>
+  <tbody>
+    <tr>
+      <td>#18</td>
+      <td>The replay sanitize ran only for <code>REASONING_FORMAT=openrouter</code>; <code>openai</code>/<code>deepseek</code> echoed raw <code>reasoning_details</code> (a regression vs <code>main</code>).</td>
+      <td><span class="badge ok">Fixed</span></td>
+      <td><code>outboundMessages</code> now runs <code>sanitizeReasoningForReplay</code> in every format; the format picks only the request-body shape and the DeepSeek placeholder. The §7.5 rules are unchanged (same signature filter, dedupe key, <code>[]</code> handling; <code>reasoning_content</code> is never dropped) and DeepSeek still inserts the placeholder after the sanitize. Docs: plan §7.5/§11 1.A, architecture §1, README, <code>.env.example</code>, source comments. Fix commit <code>eae6b16d9b</code>; tests <code>1568f87</code> (coordinator L1&ndash;L4) and <code>fea2ba6354</code> (owner-approved narrowing of the old assertion).</td>
+    </tr>
+    <tr>
+      <td>R3-2</td>
+      <td>With <code>REASONING_FORMAT=deepseek</code> and <code>tools</code>, the level-only 400 hint said <code>Try /thinking default to send no field</code> although <code>default</code> still sends the <code>reasoning_content: " "</code> placeholder.</td>
+      <td><span class="badge ok">Fixed</span></td>
+      <td><code>reasoningHint</code> now receives <code>hasTools</code>; for <code>deepseek</code> + <code>tools</code> the level-only hint ends <code>Try /thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns</code>. Every other case keeps its exact text (<code>openai</code>/<code>openrouter</code>, <code>deepseek</code> without tools, placeholder-only, both, no hint). Docs: plan §6, architecture §1. Fix commit <code>eae6b16d9b</code>; tests <code>1568f87</code> and <code>fea2ba6354</code>.</td>
+    </tr>
+    <tr>
+      <td>A1</td>
+      <td>Refactor outside the pass evidence.</td>
+      <td><span class="badge ok">Fixed locally</span></td>
+      <td>Refactor committed as <code>641242d</code>, fixes as <code>4fc4a94</code>, guards as <code>5b6a5b5</code> and <code>b01ae1b</code> (pushed); the r1/r2 fixes, their tests and this round's commits are local and not pushed (remote head <code>319a494</code>). Fresh evidence for the measured head <code>fea2ba6354</code> is this report. The CI run and the owner approval remain owner steps.</td>
+    </tr>
+    <tr>
+      <td>B1</td>
+      <td>Parallel tool calls without <code>index</code> were merged (<code>src/provider.ts</code>).</td>
+      <td><span class="badge ok">Fixed</span></td>
+      <td>An <code>index</code> that is not an integer (absent or <code>null</code>) counts as missing. Without one, a non-empty <code>id</code> opens a new slot when it differs from the latest call's id, or when the latest call has no id but already has a name and the chunk carries one too; every other chunk extends the latest call. Indexed chunks still use their slot. The coordinator L4 tests pass; two implementer L4 guards pin the first-chunk-without-id and mixed indexed/index-less cases.</td>
+    </tr>
+    <tr>
+      <td>C1</td>
+      <td>One level allowlist for every format; a rejected level was hard to identify.</td>
+      <td><span class="badge ok">Addressed (diagnostics)</span></td>
+      <td><code>/thinking</code> now prints a second line with the harness allowlist and "the route may accept fewer"; an HTTP 400 while an explicit level was sent appends <code>reasoning: &lt;format&gt; · &lt;level&gt;</code> plus the allowlist after the error body. No per-format enforcement was invented: plan §6 says no model allowlist, no guessing. Seven mutants caught.</td>
+    </tr>
+    <tr>
+      <td>C2</td>
+      <td>DeepSeek <code>reasoning_content: " "</code> placeholder at <code>default</code>/unset.</td>
+      <td><span class="badge warn">Open by design</span></td>
+      <td>No code change. Plan §7.4 owns this rule and the review requires coordinator agreement before changing it. The requested live verification against DeepSeek direct/OpenRouter needs routes and credentials that are not available here; the risk stays recorded in this report rather than being silently "fixed".</td>
+    </tr>
+    <tr>
+      <td>D1</td>
+      <td>Rationale comments deleted by the refactor.</td>
+      <td><span class="badge ok">Fixed</span></td>
+      <td>Restored all three: the cleaned-echo comment in <code>src/index.ts</code>, the <code>bodyFor</code>/level note in <code>src/provider.ts</code>, and the future <code>EXTRA_BODY</code> note in <code>src/reasoning.ts</code> (still planned, plan §6/§11).</td>
+    </tr>
+    <tr>
+      <td>D2</td>
+      <td>Full suite is slow (about 136 s; evidence runs it three times).</td>
+      <td><span class="badge ok">Measured, no change</span></td>
+      <td>The CI job timeout is 10 min and each level is a separate step. The slowest measured step is L4 at 89.56 s; the whole suite is 136.01&ndash;136.11 s over 10 files. Sampling was not needed and no coordinator test was touched.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>3. Verification</h2>
+
+<h3>Full suite, three runs</h3>
+<p>Command: <code>bun test</code> in the repository root, run sequentially on head <code>fea2ba6354</code>.</p>
+<table>
+  <thead><tr><th>Run</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Files</th><th class="num">Duration</th><th class="num">Exit</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td class="num">751</td><td class="num">1</td><td class="num">0</td><td class="num">192,604</td><td class="num">10</td><td class="num">136.11 s</td><td class="num">0</td></tr>
+    <tr><td>2</td><td class="num">751</td><td class="num">1</td><td class="num">0</td><td class="num">192,604</td><td class="num">10</td><td class="num">136.07 s</td><td class="num">0</td></tr>
+    <tr><td>3</td><td class="num">751</td><td class="num">1</td><td class="num">0</td><td class="num">192,604</td><td class="num">10</td><td class="num">136.01 s</td><td class="num">0</td></tr>
+  </tbody>
+</table>
+<p class="small">
+  The skip is the pre-existing platform guard in <code>test/tools.test.ts</code>
+  (<code>test.skipIf(process.platform === "linux")</code> on "search path is matched case-insensitively
+  where the filesystem is"): the test is skipped on Linux, whose filesystem is case-sensitive. It is
+  not a new skip.
+  All three runs pass, including the 1 MB single-cluster timing test that is issue #22. That test is
+  timing-sensitive and failed on the earlier measured head (<code>test/term.test.ts:2588</code>,
+  23.9 ms against a 20 ms bound); it passed in all three runs here. It is unrelated to this PR and
+  was not touched.
+  The suite has 752 tests now (751 pass + 1 skip) versus 693 at <code>eae6b16d9b</code>: the 59 new
+  tests are the coordinator's round 3 tests in <code>test/reasoning.coordinator.test.ts</code>.
+</p>
+
+<h3>By level</h3>
+<p>Commands: <code>bun test -t "^L1 "</code> &hellip; <code>bun test -t "^L4 "</code>.</p>
+<table>
+  <thead><tr><th>Level</th><th class="num">Pass</th><th class="num">Skip</th><th class="num">Fail</th><th class="num">expect()</th><th class="num">Duration</th></tr></thead>
+  <tbody>
+    <tr><td>L1 contract basics</td><td class="num">115</td><td class="num">0</td><td class="num">0</td><td class="num">521</td><td class="num">6.11 s</td></tr>
+    <tr><td>L2 format and framing</td><td class="num">186</td><td class="num">0</td><td class="num">0</td><td class="num">4,994</td><td class="num">13.61 s</td></tr>
+    <tr><td>L3 errors and recovery</td><td class="num">165</td><td class="num">0</td><td class="num">0</td><td class="num">131,817</td><td class="num">27.20 s</td></tr>
+    <tr><td>L4 real-world edges</td><td class="num">285</td><td class="num">1</td><td class="num">0</td><td class="num">55,272</td><td class="num">89.56 s</td></tr>
+    <tr><th>Total</th><th class="num">751</th><th class="num">1</th><th class="num">0</th><th class="num">192,604</th><th class="num">156.48 s (sum)</th></tr>
+  </tbody>
+</table>
+<p class="small">
+  Every test belongs to a level: the CI guard
+  <code>bun test -t '^(?!L[1-4] )'</code> reports
+  <code>error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 752 tests)</code>
+  and no <code>Ran N tests</code> summary. The per-level counts add up to the full-suite total.
+</p>
+
+<h3>Targeted provider + reasoning suite</h3>
+<pre>bun test test/provider.test.ts test/reasoning.test.ts test/reasoning.coordinator.test.ts
+
+ 233 pass
+ 0 fail
+ 533 expect() calls
+Ran 233 tests across 3 files. [7.11s]</pre>
+
+<h3>Typecheck</h3>
+<pre>$ bun run typecheck
+$ bun check
+✓ No type errors in 22 files [41.90ms]</pre>
+
+<h2>4. Mutation check</h2>
+
+<h3>Round 3 fixes (M1&ndash;M12)</h3>
+<p>
+  Coordinator check at <code>fea2ba6354</code>: each mutant was applied to <code>src/</code> by hand, the
+  targeted tests (<code>bun test test/reasoning.coordinator.test.ts test/reasoning.test.ts</code>)
+  were run, and <code>src/</code> was restored before the next mutant.
+  Every mutant was caught. &ldquo;Tests that caught it&rdquo; is the number of failing tests.
+</p>
+<table>
+  <thead><tr><th>ID</th><th>Mutant</th><th class="num">Tests that caught it</th></tr></thead>
+  <tbody>
+    <tr><td>M1</td><td>sanitize only for <code>openrouter</code></td><td class="num">24</td></tr>
+    <tr><td>M2</td><td>sanitize skipped for <code>openai</code></td><td class="num">14</td></tr>
+    <tr><td>M3</td><td>unset format is not <code>openai</code> (approximate)</td><td class="num">1</td></tr>
+    <tr><td>M4</td><td>placeholder applied to the unsanitized messages</td><td class="num">3</td></tr>
+    <tr><td>M5</td><td><code>reasoning_details: []</code> added when the field is missing</td><td class="num">6</td></tr>
+    <tr><td>M6</td><td><code>reasoning</code> dropped for a router-sent <code>[]</code></td><td class="num">5</td></tr>
+    <tr><td>M7</td><td>sanitize mutates history in place</td><td class="num">9</td></tr>
+    <tr><td>M8</td><td>new hint for <code>deepseek</code> without tools</td><td class="num">1</td></tr>
+    <tr><td>M9</td><td>new hint for <code>openai</code>/<code>openrouter</code> with tools</td><td class="num">2</td></tr>
+    <tr><td>M10</td><td>hint back to &ldquo;send no field&rdquo;</td><td class="num">3</td></tr>
+    <tr><td>M11</td><td>level <code>none</code> blamed on the placeholder</td><td class="num">2 (+ <code>test/reasoning.test.ts:771</code>)</td></tr>
+    <tr><td>M12</td><td>a 500 gets the hint</td><td class="num">1</td></tr>
+  </tbody>
+</table>
+<p><strong>Round 3 mutation score: 12 / 12 mutants caught (100%).</strong></p>
+
+<h3>Earlier rule mutants</h3>
+<p>
+  Measured at <code>c6f5d8f</code> on a scratch copy (<code>/tmp/mut-refactor</code>) with the final tests.
+  Every mutant is a single behaviour change; <code>bun test test/provider.test.ts test/reasoning.test.ts</code>
+  was run after each one and restored at the end. Every non-equivalent mutant is caught. The S rows target the
+  index-less split rule and come from a second run on a scratch copy (coordinator) with the new tests:
+  the first pass killed 7 of 10, three tests were added (<code>c6f5d8f</code>) and the rerun killed all 10.
+  The round 3 changes touch the sanitize condition, not the sanitize function, and the hint branch;
+  their mutants are covered by the coordinator check above.
+</p>
+<table>
+  <thead><tr><th>#</th><th>Mutant</th><th>Result</th><th>Caught by</th></tr></thead>
+  <tbody>
+    <tr><td>B1-M1</td><td>Restore <code>calls[t.index ?? 0]</code> (old merge)</td><td class="ok">Caught</td><td>"splits parallel tool calls by id when the router sends no index"; mixed continuation</td></tr>
+    <tr><td>B1-M2</td><td>Split whenever an id appears (drop the <code>call.id</code> guard)</td><td class="ok">Caught</td><td>"a first chunk with no id then an id stays one call"</td></tr>
+    <tr><td>B1-M3</td><td>Never split on a new id</td><td class="ok">Caught</td><td>"splits parallel tool calls by id when the router sends no index"</td></tr>
+    <tr><td>B1-M4</td><td>Split every index-less chunk</td><td class="ok">Caught</td><td>The no-id continuation, same-id, first-id and mixed-continuation tests (4 fail)</td></tr>
+    <tr><td>B1-M5</td><td>Use slot 0 as the latest index-less call</td><td class="ok">Caught</td><td>"a continuation after indexed parallel calls extends the latest call"</td></tr>
+    <tr><td>B1-M6</td><td>Ignore <code>index</code>, always use the latest slot</td><td class="ok">Caught</td><td>"keeps parallel tool calls separate by index" plus three ID tests (4 fail)</td></tr>
+    <tr><td>C1-M7</td><td>Drop the HTTP 400 hint</td><td class="ok">Caught</td><td>"a 400 with a level sent appends the format, the level and the full allowlist"</td></tr>
+    <tr><td>C1-M8</td><td>Hint on every HTTP status</td><td class="ok">Caught</td><td>"a 500 never gets the reasoning hint"</td></tr>
+    <tr><td>C1-M9</td><td>Hint for <code>default</code> too</td><td class="ok">Caught</td><td>"a 400 with the level explicitly default adds no reasoning hint"</td></tr>
+    <tr><td>C1-M10</td><td>Hint omits the format and level</td><td class="ok">Caught</td><td>"a 400 with a level sent appends the format, the level and the full allowlist"</td></tr>
+    <tr><td>C1-M11</td><td>Confirmation drops the levels line</td><td class="ok">Caught</td><td>"formatThinking pins the two-line confirmation"</td></tr>
+    <tr><td>C1-M12</td><td>Confirmation drops the <code>default (no field sent)</code> spelling</td><td class="ok">Caught</td><td>"formatThinking pins the two-line confirmation"</td></tr>
+    <tr><td>C1-M13</td><td>Hint keeps the format and level but drops the allowlist</td><td class="ok">Caught</td><td>"a 400 with a level sent appends the format, the level and the full allowlist"</td></tr>
+    <tr><td>S1</td><td><code>Number.isInteger(t.index)</code> &rarr; <code>t.index !== undefined</code> (null treated as an index)</td><td class="ok">Caught</td><td>"index: null on a single call keeps the call" (+4 more <code>index: null</code> tests)</td></tr>
+    <tr><td>S2</td><td><code>Number.isInteger(t.index)</code> &rarr; <code>t.index != null</code></td><td class="ok">Caught</td><td>"a non-integer index (a string) counts as missing, so a new id splits the call"</td></tr>
+    <tr><td>S3</td><td>drop the name split (old rule)</td><td class="ok">Caught</td><td>"without an index, an id-less named call followed by an id + name is two calls"</td></tr>
+    <tr><td>S4</td><td>drop the chunk-name conjunct</td><td class="ok">Caught</td><td>"without an index, an id-only chunk after a named id-less call extends it"</td></tr>
+    <tr><td>S5</td><td>drop the latest-call-name conjunct</td><td class="ok">Caught</td><td>"without an index, a name and id arriving after a nameless id-less start stay one call"</td></tr>
+    <tr><td>S6</td><td>drop the non-empty-id guard</td><td class="ok">Caught</td><td>"without an index, a chunk with no id keeps extending the latest call" (+6 more)</td></tr>
+    <tr><td>S7</td><td>a different id does not split</td><td class="ok">Caught</td><td>"splits parallel tool calls by id when the router sends no index"</td></tr>
+    <tr><td>S8</td><td>index-less extends <code>calls[0]</code> instead of <code>calls.at(-1)</code></td><td class="ok">Caught</td><td>"index: null after two indexed calls extends the latest call, not slot 0"</td></tr>
+    <tr><td>S9</td><td>split also on indexed chunks</td><td class="ok">Caught</td><td>"an indexed slot keeps one call when the id arrives after the name"</td></tr>
+    <tr><td>S10</td><td>any id splits an id-less call</td><td class="ok">Caught</td><td>"without an index, a name and id arriving after a nameless id-less start stay one call"</td></tr>
+  </tbody>
+</table>
+<p><strong>Mutation score: 23 / 23 non-equivalent mutants caught (100%).</strong></p>
+
+<h2>5. Logs</h2>
+
+<details>
+  <summary>Full suite, run 1 (runs 2 and 3 are identical except the duration)</summary>
+  <pre>bun test v1.4.5 (a7733435c)
+
+ 751 pass
+ 1 skip
+ 0 fail
+ 192604 expect() calls
+Ran 752 tests across 10 files. [136.11s]</pre>
+</details>
+
+<details>
+  <summary>Full suite, run 2 and run 3</summary>
+  <pre>run 2:
+ 751 pass
+ 1 skip
+ 0 fail
+ 192604 expect() calls
+Ran 752 tests across 10 files. [136.07s]
+
+run 3:
+ 751 pass
+ 1 skip
+ 0 fail
+ 192604 expect() calls
+Ran 752 tests across 10 files. [136.01s]</pre>
+</details>
+
+<details>
+  <summary>Per-level suites</summary>
+  <pre>L1:
+ 115 pass
+ 637 filtered out
+ 0 fail
+ 521 expect() calls
+Ran 115 tests across 10 files. [6.11s]
+
+L2:
+ 186 pass
+ 566 filtered out
+ 0 fail
+ 4994 expect() calls
+Ran 186 tests across 10 files. [13.61s]
+
+L3:
+ 165 pass
+ 587 filtered out
+ 0 fail
+ 131817 expect() calls
+Ran 165 tests across 10 files. [27.20s]
+
+L4:
+ 285 pass
+ 1 skip
+ 55272 expect() calls
+Ran 286 tests across 10 files. [89.56s]</pre>
+</details>
+
+<details>
+  <summary>Level-membership guard (CI step)</summary>
+  <pre>bun test v1.4.5 (a7733435c)
+
+error: regex "^(?!L[1-4] )" matched 0 tests. Searched 10 files (skipping 752 tests) [20.00ms]</pre>
+</details>
+
+<details>
+  <summary>Actual <code>/thinking</code> output (line-mode harness, deepseek · high)</summary>
+  <pre>hello guys !
+
+› thinking: deepseek · high
+levels: default|none|minimal|low|medium|high|xhigh|max (the route may accept fewer)
+›</pre>
+</details>
+
+<details>
+  <summary>Mutation run, B1 and C1 mutants (13, all caught)</summary>
+  <pre>B1-M1 old index ?? 0: CAUGHT (2 fail)
+B1-M2 split whenever an id appears: CAUGHT (1 fail)
+B1-M3 never split on a new id: CAUGHT (1 fail)
+B1-M4 split every index-less chunk: CAUGHT (4 fail)
+B1-M5 index-less always uses slot 0: CAUGHT (1 fail)
+B1-M6 ignore index, always latest: CAUGHT (4 fail)
+C1-M7 no HTTP 400 hint: CAUGHT (1 fail)
+C1-M8 hint on every status: CAUGHT (1 fail)
+C1-M9 hint for default too: CAUGHT (1 fail)
+C1-M10 hint omits format and level: CAUGHT (1 fail)
+C1-M11 confirmation drops the levels line: CAUGHT (1 fail)
+C1-M12 confirmation drops the default spelling: CAUGHT (1 fail)
+C1-M13 hint drops the allowlist: CAUGHT (1 fail)</pre>
+</details>
+
+<details>
+  <summary>Mutation run, split-rule mutants S1&ndash;S10 (10, all caught on the rerun)</summary>
+  <pre>S1 Number.isInteger -> t.index !== undefined: CAUGHT
+S2 Number.isInteger -> t.index != null: CAUGHT
+S3 drop the name split (old rule): CAUGHT
+S4 drop the chunk-name conjunct: CAUGHT
+S5 drop the latest-call-name conjunct: CAUGHT
+S6 drop the non-empty-id guard: CAUGHT
+S7 a different id does not split: CAUGHT
+S8 index-less extends calls[0] instead of calls.at(-1): CAUGHT
+S9 split also on indexed chunks: CAUGHT
+S10 any id splits an id-less call: CAUGHT
+
+First pass: 7/10 killed. Three tests were then added to test/provider.test.ts
+(c6f5d8f) and the rerun killed 10/10. Per-mutant fail counts were not printed.</pre>
+</details>
+
+<h2>6. Limits and owner steps</h2>
+<ul>
+  <li>
+    <strong>No CI run exists for this head.</strong> PR #13 is open, but all three checks fail at
+    startup: GitHub Actions is blocked by account billing since 2026-11-23, so no job has run (job logs
+    are not retrievable from this environment). The workflow also triggers only on
+    <code>pull_request</code> or a push to <code>main</code>. Re-running or approving directly remains
+    the owner's call.
+  </li>
+  <li>
+    <strong>No screenshots were produced.</strong> This terminal session cannot capture the test
+    runner as an image; the raw logs, the per-level tables and the actual <code>/thinking</code>
+    transcript above are the substitute. The HTML itself is self-contained.
+  </li>
+  <li>
+    <strong>One B1 limit remains.</strong> Parallel tool calls whose chunks carry neither <code>index</code>
+    nor <code>id</code> and no new <code>name</code> still merge into the latest call: with every grouping
+    signal absent nothing tells a second call from a continuation, so the glued arguments are invalid JSON
+    and the model sees one result for two calls. A non-numeric <code>index</code> (e.g. <code>null</code>) now
+    counts as missing, and an id-bearing chunk with a name opens a new call after a named id-less call
+    (owner-agreed A2 rule). Owner-accepted consequence (2026-11-24): a chunk that carries a name but no
+    id, followed by a chunk with an id and the same name, becomes two calls. No test can distinguish a
+    fully signal-less stream.
+  </li>
+  <li>
+    <strong>C2 is unchanged.</strong> The DeepSeek placeholder rule is still plan §7.4's decision
+    (inject at every level except <code>none</code>, including <code>default</code>/unset, when
+    <code>tools</code> are present). Live-route verification was not possible here; if a target
+    route rejects the field when thinking is off, the fix needs the coordinator's agreement and a
+    test.
+  </li>
+  <li>
+    <strong>Known flaky, unrelated: issue #22.</strong> <code>test/term.test.ts:2588</code>
+    ("[B] a 1 MB draft that is a single cluster: an arrow or a delete is under 20 ms") exceeded its
+    20 ms bound on the earlier measured head (23.9 ms) and is tracked as issue #22; it also fails on
+    <code>main</code> and is not part of PR #13. It passed in all three measured runs here, so the
+    suite is green in this report, but the timing bound remains flaky.
+  </li>
+  <li>
+    <strong>No merge and no approval.</strong> The measured code/test head is
+    <code>fea2ba6354</code> (local, not pushed; the remote branch head is <code>319a494</code>). Any
+    approval must name the final branch head and come after this artifact exists; this refresh is
+    committed after the measured head as a docs-only commit. Per CLAUDE.md, any new push voids an earlier
+    approval.
+  </li>
+</ul>
+
+<hr>
+<p class="small">
+  Reproduce: <code>bun run typecheck</code>; <code>bun test</code> (three times);
+  <code>bun test -t "^L1 "</code> through <code>^L4 </code>;
+  <code>bun test test/provider.test.ts test/reasoning.test.ts test/reasoning.coordinator.test.ts</code>.
+  Mutation details are in section 4.
+</p>
+
+</body>
+</html>

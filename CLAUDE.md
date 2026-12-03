@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in Vietnamese). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. The entry point is `src/index.ts` (the `mte` bin; run `bun link` once, then `mte` from any project). Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
+Being built in roadmap order. Design docs: `docs/architecture.md`, `docs/roadmap.md` (both in English). The roadmap checkboxes are the source of truth for which modules exist; tick a box in the PR that builds it. The entry point is `src/index.ts` (the `mte` bin; run `bun link` once, then `mte` from any project). Build in roadmap order: each step must run and be hand-testable before the next. Read the matching section of `docs/architecture.md` before building a module.
 
 ## What this is
 
@@ -14,7 +14,7 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 
 - Bun APIs (`Bun.file`, `Bun.write`, `Bun.spawn`, `$`) over `fs`/`child_process`.
 - No dependencies beyond Bun and git; no provider SDKs; no classes or extra abstraction. One file, one job.
-- Provider speaks only `/v1/chat/completions` with `stream: true`, and only the subset every router understands: roles `system`/`user`/`assistant`/`tool`, `tools` as `{ type: "function", function }`, `max_tokens` (not `max_completion_tokens`), no `response_format` or `parallel_tool_calls`.
+- Provider speaks only `/v1/chat/completions` with `stream: true`, and only the subset every router understands: roles `system`/`user`/`assistant`/`tool`, `tools` as `{ type: "function", function }`, `max_tokens` (not `max_completion_tokens`), no `response_format` or `parallel_tool_calls`. Reasoning fields (`reasoning`, `reasoning_content`, `reasoning_details`, `tool_calls[].extra_content`) are a deliberate exception: opaque vendor data, echoed back when a router sends them, with `reasoning_details` passed through the replay sanitize in `reasoning.ts` first (plan §7.5). The opt-in reasoning request keys (`reasoning_effort`, `thinking`, `reasoning: { effort }`) are the other exception: sent only when a level other than `default` is set (architecture §1).
 - The loop (`agent.ts`) never prints; all output goes through `onEvent` (`AgentEvent`). UI and loop meet only via `onEvent` / `approve`.
 - Every `tool_call` gets exactly one tool result, including skipped, aborted, invalid-JSON and thrown-error cases. Missing results make the API reject the next request.
 - Tests (`bun test`) use a fake provider and a fake SSE server; never call a real router.

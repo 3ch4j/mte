@@ -21,5 +21,7 @@ CONTEXT_WINDOW=128000
 | `CONTEXT_WINDOW` | Model context size in tokens (default 128000) |
 | `IDLE_TIMEOUT_MS` | Optional: max silence while a reply is streaming, in ms (default 120000; `0` turns the timer off) |
 | `CONNECT_TIMEOUT_MS` | Optional: max wait for the response headers, in ms (defaults to `IDLE_TIMEOUT_MS`) |
+| `REASONING_FORMAT` | Optional: request shape for reasoning models: `openai` (default, sends `reasoning_effort`), `deepseek` (adds the `thinking` toggle), `openrouter` (sends the `reasoning` object). Set only in this file |
+| `REASONING_EFFORT` | Optional: starting reasoning level, `default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max` (empty or `default` sends no field). Change it in a session with `/thinking` |
 
 See [`.env.example`](.env.example) for a template.

@@ -7,9 +7,10 @@ import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
+import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { blockRows, clean, formatApprovalBlock, formatAsk, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
+import { blockRows, clean, formatApprovalBlock, formatAsk, formatThinking, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
@@ -46,6 +47,12 @@ export function loadConfig(env: Env) {
     if (!/^\d+$/.test(v) || +v < min) throw new Error(`${name} must be an integer >= ${min} (got "${v}")`);
     return +v;
   };
+  // REASONING_FORMAT picks the SHAPE of the body (env-only: a session cannot switch it by accident).
+  const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
+  if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
+  // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
+  const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
+  if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
@@ -53,6 +60,8 @@ export function loadConfig(env: Env) {
     contextWindow: int("CONTEXT_WINDOW", 1) ?? 128_000,
     idleTimeoutMs: int("IDLE_TIMEOUT_MS", 0), // 0 = no timer
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
+    reasoningFormat,
+    reasoningEffort,
   };
 }
 
@@ -477,6 +486,18 @@ async function main() {
           print(`model: ${clean(cfg.model)}\n`);
           term?.setModel(cfg.model);
           break;
+        case "thinking": {
+          // Session-only, like /model: the file is never rewritten and the old level survives a bad argument.
+          const level = m.args.toLowerCase();
+          if (isEffort(level)) cfg.reasoningEffort = level;
+          else if (level) {
+            // The rejected value came from the user's own line: it is cleaned like every other echoed input.
+            print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
+            break;
+          }
+          print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
+          break;
+        }
         default: {
           const _: never = m.name; // a new command in routeInput needs its own branch here, or this fails to compile
         }

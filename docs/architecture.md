@@ -1,59 +1,66 @@
-# Kiến trúc
+# Architecture
 
-## Cấu trúc thư mục
+## Directory structure
 
 ```
 src/
-├── index.ts        # CLI: cấu hình, wizard --setup, REPL, kiểm tra git, /model /exit (sau này: /resume /compact /clear /undo)
+├── index.ts        # CLI: config, --setup wizard, REPL, git check, /model /thinking /exit (later: /resume /compact /clear /undo)
 ├── agent.ts        # agent loop, tool execution, steering, follow-up, abort
 ├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions
-├── context.ts      # đếm token, prune, compact
-├── session.ts      # ghi/đọc lịch sử phiên JSONL
-├── prompt.ts       # buildSystem(): ghép system.md + phần động
-├── system.md       # system prompt cố định
-├── ui.ts           # hàm cho UI (định tuyến input, định dạng, clean()); không in, không màu; thuần, trừ formatApproval (đọc hệ thống file)
-├── term.ts         # chế độ TTY: thanh prompt ghim đáy (đọc phím, sửa dòng, vẽ thanh); hàm thuần + một bộ điều khiển màn hình
+├── context.ts      # token counting, prune, compact
+├── session.ts      # write/read session history as JSONL
+├── prompt.ts       # buildSystem(): join system.md + the dynamic part
+├── system.md       # fixed system prompt
+├── ui.ts           # functions for the UI (input routing, formatting, clean()); no printing, no colour; pure except formatApproval (reads the file system)
+├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar); pure functions + one screen controller
 └── tools/
-    ├── index.ts    # registry (một mảng)
-    ├── guard.ts    # kiểu Tool, resolveIn(), realTargetIn(), isInside(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): module lá, không import tool nào
+    ├── index.ts    # registry (one array)
+    ├── guard.ts    # Tool type, resolveIn(), realTargetIn(), isInside(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): leaf module, imports no tool
     ├── read.ts
-    ├── edit.ts     # thay đúng một chỗ (khớp chính xác, duy nhất)
+    ├── edit.ts     # replace exactly one place (exact, unique match)
     ├── write.ts
-    ├── shell.ts    # Bun Shell qua `bun exec`
+    ├── shell.ts    # Bun Shell via `bun exec`
     └── search.ts   # git grep
 ```
 
-Nguyên tắc: mỗi file làm một việc, không class/abstraction thừa, không dependency ngoài Bun và git.
+Principle: one file does one job, no needless classes/abstractions, no dependencies beyond Bun and git.
 
 ---
 
 ## 1. Provider (`provider.ts`)
 
-Chỉ hỗ trợ **OpenAI `POST {OPENAI_BASE_URL}/chat/completions`** với `stream: true`.
+Supports only **OpenAI `POST {OPENAI_BASE_URL}/chat/completions`** with `stream: true`.
 
-> Không dùng `/v1/completions` (API cũ, không có `messages` và tool calling).
+> Do not use `/v1/completions` (old API, no `messages` and no tool calling).
 
 ```ts
 type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
   => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
 ```
 
-**Hỗ trợ**
+**Supported**
 
 - Header `Authorization: Bearer <OPENAI_API_KEY>`
 - Body: `model`, `messages`, `tools`, `stream: true`, `stream_options: { include_usage: true }`
-- Đọc SSE: các dòng `data:`, kết thúc ở `[DONE]`
-- `delta.content` → phát sự kiện `text` ngay
-- `delta.tool_calls` đến theo mảnh, gom theo `index`: `arguments` **nối thêm**, `name` **gán đè** (một số router gửi lặp tên)
-- Chunk có `{ error }` → ném lỗi
-- `AbortSignal` để Ctrl+C dừng được
-- `finishReason` của sự kiện `done` là `finish_reason` cuối cùng khác rỗng (`null` nếu router chỉ gửi `[DONE]`)
-- `idleTimeoutMs` (mặc định 120s): không có byte nào trong chừng đó thời gian giữa luồng thì ném lỗi `idle`. `connectTimeoutMs` (mặc định bằng `idleTimeoutMs`) giới hạn thời gian chờ header (prefill chậm). Giá trị `<= 0` hoặc không hữu hạn nghĩa là không đặt timer; giá trị quá `2^31-1` ms bị kẹp lại (không thì `setTimeout` bắn ngay). Body lỗi HTTP không bao giờ kết thúc cũng bị giới hạn bởi `idleTimeoutMs`
-- Sau `finish_reason`, chỉ đọc thêm một đoạn ngắn (`min(2s, idleTimeoutMs)`) để lấy chunk `usage` / `[DONE]`: một số router không gửi `[DONE]` và không đóng kết nối, nên coi như kết thúc bình thường thay vì chờ hết `idleTimeoutMs`. Dòng cuối bị cắt giữa chừng khi treo: dùng được nếu parse được, nếu không thì bỏ
+- Read SSE: `data:` lines, ending at `[DONE]`
+- `delta.content` → emit a `text` event immediately
+- `delta.tool_calls` arrive in pieces, grouped by `index`: `arguments` are **appended**, `name` is **overwritten** (some routers send the name repeatedly). An `index` that is not an integer (omitted, or `null` as some routers send) counts as missing. Without an `index`, a non-empty `id` starts a new call when it differs from the latest call's id, or when the latest call has no id but already has a name and the chunk carries one too; every other chunk extends the latest call
+- An HTTP 400 appends a hint after the clipped error body when the request carried reasoning data mte itself added: a level other than `default`, at least one inserted DeepSeek placeholder, or both (any 400 can also be context overflow or a bad tool schema, so the hint names what was sent as a possible cause instead of guessing). Level: ` (the reasoning level may be the cause: sent format <format>, level <level>; levels: default|none|minimal|low|medium|high|xhigh|max; a route may accept fewer. Try /thinking default to send no field)`; with `deepseek` and `tools` it ends `Try /thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns` instead, because `default` still inserts the placeholder. Placeholder only: ` (the reasoning_content placeholder may be the cause: sent format <format> with the placeholder on tool-call turns; … Try /thinking none to stop the placeholder)`. Both: the hint names both and offers `/thinking none` for the placeholder while saying `/thinking default` drops only the level field, because `default` still sends the placeholder. No hint when nothing was added or for non-400 statuses
+- A chunk with `{ error }` → throw
+- `AbortSignal` so Ctrl+C can stop it
+- The `done` event's `finishReason` is the last non-empty `finish_reason` (`null` if the router only sends `[DONE]`)
+- `idleTimeoutMs` (default 120s): no byte for that long in the middle of the stream throws an `idle` error. `connectTimeoutMs` (defaults to `idleTimeoutMs`) bounds the wait for headers (slow prefill). A value `<= 0` or non-finite means no timer is set; a value above `2^31-1` ms is clamped (otherwise `setTimeout` fires immediately). An HTTP error body that never ends is also bounded by `idleTimeoutMs`
+- After `finish_reason`, read only a short stretch more (`min(2s, idleTimeoutMs)`) to get the `usage` / `[DONE]` chunk: some routers send no `[DONE]` and never close the connection, so treat that as a normal end instead of waiting out `idleTimeoutMs`. A last line cut off mid-way when it hangs: usable if it parses, otherwise dropped
 
-**Không hỗ trợ (để sau)**: Responses API, API riêng Anthropic/Gemini, chế độ không stream, retry/backoff, hiển thị `reasoning_content`, input ảnh.
+**Not supported (for later)**: Responses API, Anthropic/Gemini-specific APIs, non-streaming mode, retry/backoff, displaying `reasoning_content`, image input.
 
-**Chỉ dùng phần chung** mà mọi router đều hiểu: 4 role `system`/`user`/`assistant`/`tool`, `tools` dạng `{ type: "function", function }`, `max_tokens` (không dùng `max_completion_tokens`), không dùng `response_format` hay `parallel_tool_calls`.
+**Reasoning/thinking** (plan: `docs/plan-reasoning.md`). Two layers, one place:
+
+- **Body**: `createProvider` reads `cfg.reasoningFormat` and `cfg.reasoningEffort` on **every request** (not cached at creation, otherwise `/model` and `/thinking` would have no effect). Format `openai` → `reasoning_effort`; `deepseek` → `thinking: { type: enabled|disabled }` + `reasoning_effort` (level `none` sends only the toggle); `openrouter` → `reasoning: { effort }`. Level `default`/unset sends **no** field. The fragment is merged AFTER the default keys, so it wins its own key when set. With `REASONING_FORMAT=deepseek` and a request that has `tools`, an assistant message with `tool_calls` still carries `reasoning_content: " "` at every level except `none`.
+- **Transport**: `delta.reasoning_content`/`delta.reasoning` are **appended** to `done.message`, `delta.reasoning_details` are merged by **type transition** and then re-indexed 0..n-1 (`reasoning.ts`), `delta.tool_calls[].extra_content` (Gemini 3+ thought signature) is kept as-is without parsing. Reasoning is **never** emitted as `AgentEvent.text`: `content` comes only from `delta.content`. The agent pushes the whole `reply` object into history (`agent.ts`), so these fields are automatically sent again on the next request.
+- **Outbound rules** (`src/reasoning.ts`, pure): the replay is sanitized in **every** format (`openai`, `deepseek`, `openrouter`), not only `openrouter` (drop Claude/Gemini `reasoning.text` that lacks a `signature`, nullish `format` defaults to `anthropic-claude-v1`; dedupe across the whole history by canonical key; keep `reasoning_details: []` when the stream sent the field; drop the `reasoning` string only when the ORIGINAL `reasoning_details` array is non-empty and every detail was filtered out; `reasoning_content` is never dropped; drop the field if it is not an array). DeepSeek inserts `reasoning_content: " "` for an assistant message **with `tool_calls`** that lacks the field, at every level except `none` (including `default`/unset) when the request has `tools` — without mutating history.
+
+**Use only the common part** that every router understands: the 4 roles `system`/`user`/`assistant`/`tool`, `tools` as `{ type: "function", function }`, `max_tokens` (not `max_completion_tokens`), no `response_format` or `parallel_tool_calls`. A deliberate exception to this rule: `reasoning`, `reasoning_content`, `reasoning_details` and `tool_calls[].extra_content` are opaque vendor data; when a router sends them they are echoed back, and `reasoning_details` first goes through the replay sanitize in every format (see the Outbound rules bullet above). The opt-in reasoning request keys are the other exception: `reasoning_effort`, `thinking` and `reasoning: { effort }` are sent by `bodyFor()` only when a level other than `default` is set, and only in the format's documented shape (see the Body bullet above).
 
 ---
 
@@ -61,45 +68,45 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 
 ```
 prompt(text)
- └ lặp (tối đa 50 lượt):
-     prune/compact context nếu cần
-     stream model → đẩy message assistant vào lịch sử
-     có tool_calls → thực thi tool          → lặp tiếp
-     có steering   → chèn tin nhắn user     → lặp tiếp
-     có follow-up  → lấy 1 tin              → lặp tiếp
-     không còn gì  → kết thúc
+ └ loop (at most 50 turns):
+     prune/compact context if needed
+     stream model → push the assistant message into history
+     has tool_calls → run tool              → loop again
+     has steering   → insert a user message → loop again
+     has follow-up  → take 1 message        → loop again
+     nothing left   → end
 ```
 
-**API công khai**
+**Public API**
 
-| Hàm | Tác dụng |
+| Function | Effect |
 |---|---|
-| `prompt(text)` | Bắt đầu một lượt chạy |
-| `steer(text)` | Chen ngang khi đang chạy |
-| `followUp(text)` | Xếp hàng, chạy sau khi xong |
-| `abort()` | Dừng lượt hiện tại (Ctrl+C) |
-| `onEvent(e)` | Sự kiện cho UI |
+| `prompt(text)` | Start a run |
+| `steer(text)` | Cut in while running |
+| `followUp(text)` | Queue, run after the current one finishes |
+| `abort()` | Stop the current run (Ctrl+C) |
+| `onEvent(e)` | Events for the UI |
 
 ```ts
-createAgent({ provider, tools, cwd, system?, maxTurns? /* mặc định 50 */, approve, onEvent })
+createAgent({ provider, tools, cwd, system?, maxTurns? /* default 50 */, approve, onEvent })
   // => { messages, prompt, steer, followUp, abort }
 ```
 
-- `messages` là lịch sử đang chạy, không chứa system message; `system` (nếu có) đứng đầu mọi request.
-- `prompt()` resolve sau sự kiện `end` duy nhất của lượt chạy và **không bao giờ reject vì lỗi của lượt chạy** (lỗi đi qua sự kiện `error`). Gọi khi đang có lượt chạy thì reject ("busy"), không chạy chen hai lượt.
-- `steer()` và `followUp()` khi đang rảnh: không làm gì.
-- **Rollback**: khi một lượt chạy kết thúc (xong, lỗi hay abort), mọi text của người dùng mà model chưa trả lời đều bị rút lại: prompt bị huỷ (Ctrl+C), steering hoặc follow-up mà lần gọi model của nó lỗi. Nhờ đó không lượt chạy nào kết thúc bằng một user turn, retry sau lỗi không bị gửi hai lần, và các reply cùng vòng tool đã có vẫn được giữ. Các sự kiện `user` đã được phát rồi nên UI vẫn hiện thứ vừa bị rút lại và người dùng gõ lại được. Khi một steering bị rút lại, các tool result của vòng đó đã ghi `skipped: user sent a new message` được viết lại thành `skipped: the run was cancelled` (không để result nào trích dẫn một tin nhắn không còn); steering đã được trả lời thì giữ nguyên. Khớp với "không lưu gì dở dang".
-- **Quy tắc ghép user turn** (một chỗ duy nhất: `addUser`, dùng cho `prompt`, steering và follow-up): nếu message cuối của lịch sử là một user turn chưa được trả lời (reply rỗng giữa lượt chạy, hoặc nhiều steering đang chờ), text mới được **nối** vào đó bằng `"\n\n"` (thay object cuối bằng object mới, không sửa tại chỗ) thay vì thêm user turn thứ hai liền kề, vì chat template chặt (Mistral/Gemma trên vLLM, llama.cpp) từ chối hai user turn liên tiếp. Sự kiện `user` vẫn được phát cho từng text.
-- `onEvent` ném lỗi (lỗi UI) không bao giờ làm hỏng loop: mọi sự kiện đi qua một `emit` nuốt exception, nên `prompt()` không reject kể cả khi `onEvent` ném ở `end` hay `error`.
-- Khi `abort()`, tool chạy dở được chờ tối đa ~1s để tự dọn dẹp (ví dụ kill cây tiến trình) trước khi lượt chạy kết thúc, để lượt sau không chồng lên phần dọn dẹp; tool kẹt hẳn thì bị bỏ lại chạy ngầm.
-- Text chỉ gồm khoảng trắng coi như rỗng: reply không có tool_call thì lỗi `empty` và không lưu; có tool_call thì lưu với `content: null`.
-- `approve(call, tool, signal)` nhận signal của lượt chạy để UI huỷ prompt duyệt (`[y/n]`, hoặc `[y/n/a]` với tool nhớ được) khi Ctrl+C; nếu UI không bao giờ trả lời (hoặc tool bỏ qua signal), `abort()` vẫn kết thúc lượt chạy (tool bị bỏ lại chạy ngầm, kết quả `aborted`).
-- Mọi `tool_call` của message assistant cuối luôn có đủ result: nếu giữa chừng có gì ném lỗi (UI `onEvent` lỗi, tool trả không phải string...), phần còn thiếu được điền bằng result lỗi để phiên không bị hỏng. Kết quả tool không phải string được ép thành string.
-- `finish_reason` là `length` hoặc `content_filter`: phát sự kiện `error`, nhưng reply vẫn được xử lý (tool_call bị cắt vẫn nhận đúng một result).
-- Reply rỗng (không text, không tool_call): phát sự kiện `error`, không bao giờ lưu message rỗng; steering/follow-up đang chờ vẫn được xử lý.
-- Provider lỗi hoặc đủ `maxTurns`: sự kiện `error` rồi `end`; không lưu gì dở dang, lượt sau vẫn chạy được. Hàng đợi steering/follow-up bị bỏ khi lượt chạy kết thúc.
+- `messages` is the live history and does not contain the system message; `system` (if present) leads every request.
+- `prompt()` resolves after the run's single `end` event and **never rejects because of a run error** (errors go through the `error` event). Calling it while a run is in progress rejects ("busy"); two runs never overlap.
+- `steer()` and `followUp()` while idle: do nothing.
+- **Rollback**: when a run ends (finished, error or abort), every user text the model has not answered is withdrawn: the prompt (cancelled with Ctrl+C), the steering or follow-up whose model call failed. That way no run ends with a user turn, a retry after an error sends nothing twice, and replies and tool rounds already produced are kept. `user` events were already emitted, so the UI still shows what was just withdrawn and the user can type it again. When a steering is withdrawn, that round's tool results already written as `skipped: user sent a new message` are rewritten to `skipped: the run was cancelled` (no result cites a message that no longer exists); a steering that was answered stays as it is. Consistent with "never save anything half-done".
+- **User turn merge rule** (one place only: `addUser`, used by `prompt`, steering and follow-up): if the last message in history is an unanswered user turn (empty reply mid-run, or several steering messages waiting), the new text is **appended** to it with `"\n\n"` (replace the last object with a new one, no in-place mutation) instead of adding a second adjacent user turn, because strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two consecutive user turns. The `user` event is still emitted for each text.
+- An `onEvent` that throws (a UI bug) never breaks the loop: every event goes through an `emit` that swallows exceptions, so `prompt()` does not reject even when `onEvent` throws at `end` or `error`.
+- On `abort()`, a tool in progress gets at most ~1s to clean up after itself (for example kill its process tree) before the run ends, so the next run does not overlap the cleanup; a fully stuck tool is left running in the background.
+- Text that is only whitespace counts as empty: a reply with no tool_call is an `empty` error and is not saved; with a tool_call it is saved with `content: null`.
+- `approve(call, tool, signal)` receives the run's signal so the UI can cancel the approval prompt (`[y/n]`, or `[y/n/a]` for a tool that can be remembered) on Ctrl+C; if the UI never answers (or the tool ignores the signal), `abort()` still ends the run (the tool is left running in the background, result `aborted`).
+- Every `tool_call` of the last assistant message always has a result: if anything throws along the way (a UI `onEvent` error, a tool returning a non-string...), the missing part is filled with an error result so the session is not corrupted. Non-string tool results are coerced to string.
+- `finish_reason` is `length` or `content_filter`: emit an `error` event, but the reply is still processed (a truncated tool_call still gets exactly one result).
+- Empty reply (no text, no tool_call): emit an `error` event, never save an empty message; pending steering/follow-up is still handled.
+- Provider error or `maxTurns` reached: `error` event then `end`; nothing half-done is saved, and the next run still works. The steering/follow-up queue is dropped when the run ends.
 
-**Sự kiện** (UI chỉ lắng nghe những sự kiện này, loop không gọi `console.log`):
+**Events** (the UI listens only to these events; the loop never calls `console.log`):
 
 ```ts
 type AgentEvent =
@@ -111,20 +118,20 @@ type AgentEvent =
   | { type: "end" };
 ```
 
-### Steering và follow-up
+### Steering and follow-up
 
 | | Steering | Follow-up |
 |---|---|---|
-| Ý nghĩa | "Dừng, làm khác đi" | "Xong việc này rồi làm tiếp việc kia" |
-| Chèn khi nào | Ngay sau tool đang chạy | Khi agent sắp dừng |
-| Tool còn lại trong lượt | Bỏ qua, trả `skipped: user sent a new message` | Chạy hết |
-| Nhiều tin đang chờ | Chèn tất cả một lần (gộp thành một user turn, xem quy tắc ghép user turn bên trên) | Lần lượt từng tin |
+| Meaning | "Stop, do it differently" | "Once this job is done, do the other one" |
+| When inserted | Right after the tool that is running | When the agent is about to stop |
+| Remaining tools in the turn | Skipped, returns `skipped: user sent a new message` | Run to completion |
+| Several messages waiting | Insert all at once (merged into one user turn, see the user turn merge rule above) | One message at a time |
 
-Trong UI: gõ khi agent đang chạy mặc định là **steering**; follow-up dùng tiền tố `>>` hoặc Alt+Enter.
+In the UI: typing while the agent is running is **steering** by default; follow-up uses the `>>` prefix or Alt+Enter.
 
 ### Abort
 
-Mỗi lượt chạy có một `AbortController`, truyền xuống `fetch` và `spawnTool()` của shell nên tiến trình con bị kill thật. Tool chưa chạy nhận kết quả `aborted`.
+Each run has an `AbortController`, passed down to `fetch` and to the shell's `spawnTool()`, so the child process is really killed. A tool that has not run yet gets the result `aborted`.
 
 ---
 
@@ -135,344 +142,347 @@ type Tool = {
   name: string;
   description: string;
   parameters: object;          // JSON Schema
-  dangerous?: boolean;         // cần approve() trước khi chạy
+  dangerous?: boolean;         // needs approve() before running
   run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
 };
 ```
 
-**Quy tắc**
+**Rules**
 
-- `arguments` rỗng hoặc chỉ có khoảng trắng được coi là `{}` trước khi parse. Các trường hợp khác: `JSON.parse` trong try/catch; JSON lỗi → trả lỗi về model làm tool result để model tự sửa (tool không chạy). `arguments` phải parse ra một **object** JSON, mảng/`null`/số là lỗi.
-- Các tool trong một lượt chạy **lần lượt, từng cái một, theo thứ tự call**.
-- `tool_end.error` là `true` với mọi thứ không chạy bình thường (bị từ chối, bỏ qua, abort, arguments sai, tool không tồn tại, tool ném lỗi) và `false` chỉ khi có result bình thường. `tool_start` chỉ phát khi tool thật sự bắt đầu chạy.
-- Tool `dangerous` (`write`, `edit`, `shell`) gọi `approve()` → UI hiện `[y]es / [n]o / [a]lways`, trừ tool có `alwaysable: false` (`write`, `edit`): chỉ `[y]es / [n]o`.
-- Mọi tiến trình con đi qua `spawnTool()` (guard.ts); không nơi nào gọi `Bun.spawn` trực tiếp. Nó luôn đặt `env` từ `childEnv()` (bản sao env hiện tại; chỗ gọi thêm được biến của mình như `LC_ALL=C`), vì `Bun.spawn` mặc định dùng bản chụp env lúc khởi động, không thấy việc mte đã xoá API key khỏi `process.env`, nên một chỗ spawn tự viết là key lọt vào tiến trình con (xem §8 "Không rò key").
-- Tool ném lỗi → thành tool result, vòng lặp không crash.
-- Output của tool được cắt còn tối đa `MAX_RESULT` = 30000 ký tự (hằng số dùng chung của `clip()` và `read`, guard.ts). `clip()` giữ **đầu (~2/3) và đuôi (~1/3)**, marker `clipped` nằm giữa: phần cuối chứa exit code, lỗi, chỗ bị treo. Kết quả **tối đa `max`, tính cả marker**. Hai chỗ cắt ưu tiên ranh giới dòng (không để một mảnh dòng sau marker trông như dòng thật, ví dụ một hit của `search` mất đường dẫn); không có newline dùng được thì cắt theo ký tự, vẫn giữ nguyên phần cuối. Không bao giờ cắt giữa một cặp surrogate: mọi chỗ cắt qua `cutAt()` (và tail kiểm tra nửa sau của cặp), nên không để lại nửa emoji cho router.
-- Riêng `shell` và `search` giữ tối đa ~1.000.000 ký tự trước khi `clip()` xử lý, và `search` đọc output theo từng chunk (stream), dừng git khi chạm hạn mức. `read` cắt theo `MAX_RESULT` và ranh giới dòng, tính cả dòng trailer "Use offset=": `read` phải tự cắt trước vì `clip()` sẽ bỏ phần giữa của khoảng đã đọc, nên lời nhắc ở cuối cần nằm gọn trong hạn mức để không bị cắt.
-- **Mỗi `tool_call` luôn có đúng một tool result**, kể cả khi bị bỏ qua hay abort. Thiếu là API từ chối request tiếp theo.
-- `read` đọc cả file vào bộ nhớ (`Bun.file().text()`) trước khi cắt: hạn mức chấp nhận được, vì file cực lớn là hiếm.
+- Empty `arguments`, or ones that are only whitespace, are treated as `{}` before parsing. Other cases: `JSON.parse` inside try/catch; invalid JSON → return the error to the model as the tool result so the model can fix it itself (the tool does not run). `arguments` must parse to a JSON **object**; an array/`null`/number is an error.
+- The tools in one run run **one at a time, in call order**.
+- `tool_end.error` is `true` for anything that did not run normally (denied, skipped, aborted, bad arguments, unknown tool, tool threw) and `false` only for a normal result. `tool_start` is emitted only when the tool really starts.
+- `dangerous` tools (`write`, `edit`, `shell`) call `approve()` → the UI shows `[y]es / [n]o / [a]lways`, except tools with `alwaysable: false` (`write`, `edit`): only `[y]es / [n]o`.
+- Every child process goes through `spawnTool()` (guard.ts); nothing calls `Bun.spawn` directly. It always sets `env` from `childEnv()` (a copy of the current env; the caller may add its own variables such as `LC_ALL=C`), because `Bun.spawn` by default uses the env snapshot taken at startup and does not see that mte removed the API key from `process.env`, so a hand-written spawn site would leak the key into the child process (see §8 "No key leak").
+- A tool that throws → becomes a tool result; the loop does not crash.
+- Tool output is clipped to at most `MAX_RESULT` = 30000 characters (a constant shared by `clip()` and `read`, guard.ts). `clip()` keeps **head (~2/3) and tail (~1/3)**, with the `clipped` marker in between: the tail holds the exit code, errors, and where it hung. The result is **at most `max`, marker included**. Both cut points prefer a line boundary (so a partial line after the marker does not look like a real line, for example a `search` hit losing its path); when no usable newline exists it cuts by character, still preserving the tail. It never cuts inside a surrogate pair: every cut goes through `cutAt()` (and the tail checks for the second half of a pair), so no half an emoji is left for the router.
+- `shell` and `search` separately keep at most ~1,000,000 characters before `clip()` handles it, and `search` reads output chunk by chunk (stream), stopping git when it hits the limit. `read` clips by `MAX_RESULT` and line boundaries, including the "Use offset=" trailer line: `read` must clip itself first because `clip()` would drop the middle of the range it read, so the hint at the end must fit inside the limit to avoid being cut.
+- **Every `tool_call` always has exactly one tool result**, even when skipped or aborted. A missing one makes the API reject the next request.
+- `read` reads the whole file into memory (`Bun.file().text()`) before clipping: an acceptable limit, since enormous files are rare.
 
 ### 5 tools
 
-| Tool | Cách làm | Ghi chú |
+| Tool | How | Notes |
 |---|---|---|
-| `read` | `Bun.file(path).text()` + cắt theo dòng | Chặn đường dẫn ngoài `cwd`; `offset` (dòng đầu, 1-based, mặc định 1) và `limit` (số dòng, mặc định 2000), cả hai phải là số nguyên dương (`minimum: 1` trong schema để model biết trước); `null` được coi như không truyền (model hay gửi `null` cho tham số tuỳ chọn); khi hỏi cả file mà nó vừa (≤ 2000 dòng và ≤ 30000 ký tự) thì trả nguyên văn, không thêm gì; tương tự, range từ offset bất kỳ mà là trọn phần còn lại của file, vừa `limit` dòng và vừa 30000 ký tự thì cũng trả nguyên văn, không trailer; nếu không thì trả đúng các dòng đã chọn (giữ CRLF), cắt ở ranh giới dòng sao cho **cả body lẫn trailer ≤ 30000 ký tự** (chừa ~120 ký tự cho trailer), rồi thêm dòng `[showing lines A-B of N. Use offset=B+1 to read more.]` khi còn dòng sau B; dòng đầu tiên dài hơn hạn mức thì trả phần đầu kèm ghi chú "truncated", và nếu còn dòng sau thì ghi chú nói luôn `Use offset=<dòng kế> to read on.` (không phải lỗi); dòng chỉ vừa vượt ngưỡng body nhưng vẫn nằm gọn trong 30000 khi chia sẻ chỗ với ghi chú/trailer thì được trả nguyên văn, không dán nhãn "truncated" giả; `offset` vượt quá cuối file là lỗi, thông báo nêu số dòng của file; file rỗng trả `""` khi offset là 1 (hoặc không có), còn offset ≥ 2 là lỗi "file has 0 lines" |
-| `edit` | thay `old_string` bằng `new_string` bằng `slice` tại chỗ khớp duy nhất | `dangerous`; `alwaysable: false` (như `write`: một link có thể làm hai lần sửa cùng path rơi vào hai file khác nhau); chặn ngoài `cwd` qua `resolveIn`; thứ tự kiểm tra: tham số → UTF-16 hợp lệ (không có surrogate đứng lẻ) → `old_string` rỗng → hai chuỗi giống nhau → đường dẫn → `stat` → đọc/giải mã → khớp; `stat` thay cho `exists()` để phân biệt `file not found` với `not a file` (thư mục/FIFO, không mở FIFO); đọc bằng `bytes()` + `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`, không dùng `.text()` (giữ BOM, byte hỏng → `not a UTF-8 text file`); khớp chính xác, đúng một lần, tính cả chồng lấn (`aa` trong `aaa`) → `signal.throwIfAborted()` (stat/đọc có thể chạy quá lúc abort; lần sửa đã huỷ không bao giờ ghi); mọi nhánh lỗi `throw` trước `Bun.write`, file y nguyên từng byte; `new_string` rỗng là xoá; kết quả `edited <path>` |
-| `write` | `Bun.write(path, content)` | `dangerous`; chặn ngoài `cwd`; lời nhắc approval hiện đích thật (`realTargetIn`, theo cả link) + 5 dòng đầu (chưa có diff đầy đủ); `alwaysable: false`: mỗi lần ghi đều hỏi, không có `[a]lways` |
-| `shell` | `spawnTool([process.execPath, "exec", "--", command], ...)` | `dangerous`; spawn qua `spawnTool()` (không rò API key, xem §8); Bun Shell (cú pháp bash, chạy trên Windows không cần Git Bash); có `timeout`, kill qua `signal`; kill cả cây tiến trình (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); lệnh bắt đầu bằng `-` vẫn là lệnh (`bun exec -- <command>`); gom output tối đa ~1.000.000 ký tự, vượt thì huỷ reader, dừng lệnh (kill như timeout) và báo `output limit reached` kèm phần đầu output; nếu lệnh đã tự exit đúng lúc chạm hạn mức thì kết quả vẫn báo đã chạm hạn mức (không im lặng cắt); cắt bằng `cutAt()` nên không để lại nửa emoji |
-| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Spawn qua `spawnTool()` (như `shell`); chạy cả ngoài repo, vẫn tôn trọng `.gitignore`; `-z` để tên file không bị quote; git đi xuyên link/junction, nên chỉ giữ kết quả có realpath trùng đường dẫn thường (không đi qua link: loại cả đường ra ngoài `cwd` lẫn bản trùng); pathspec lấy từ realpath nên đúng chữ hoa/thường; stdout đọc theo từng chunk (như `shell.collect()`), giữ phần record dở giữa hai chunk, lọc và format từng hit ngay khi đến — không buffer cả output (một pattern rộng có thể ra hàng trăm MB); đủ ~1.000.000 ký tự thì huỷ reader, kill git (khi thoát sớm bất kỳ: chạm hạn mức, lỗi đọc, abort) và trả phần đã giữ; chỉ record đã trọn mới thành hit, không bao giờ thêm row dở dang ở cuối (khi chạm cap thì kill git ngay, không chờ pipe đóng), kèm ghi chú `truncated` nói output bị cắt tại hạn mức, nên thu hẹp path hoặc pattern (vì dừng sớm nên không biết tổng số hit); một record khổng lồ (một dòng bundle 40 MB) thì giữ prefix của record — bắt đầu bằng đường dẫn — làm hit rồi dừng, không buffer cả record; stderr được drain song song; abort (kể cả signal đã abort trước khi chạy) → "search aborted"; exit code > 1 là lỗi, trừ khi chính ta kill git vì chạm hạn mức |
+| `read` | `Bun.file(path).text()` + clip by line | Blocks paths outside `cwd`; `offset` (first line, 1-based, default 1) and `limit` (number of lines, default 2000), both must be positive integers (`minimum: 1` in the schema so the model knows up front); `null` is treated as not passed (models often send `null` for optional parameters); when asked for the whole file and it fits (≤ 2000 lines and ≤ 30000 characters) it returns the text verbatim, adding nothing; likewise, a range from any offset that is the whole rest of the file, fits `limit` lines and fits 30000 characters is also returned verbatim, without a trailer; otherwise it returns exactly the selected lines (keeping CRLF), clipped at a line boundary so that **both body and trailer are ≤ 30000 characters** (reserving ~120 characters for the trailer), then adds the line `[showing lines A-B of N. Use offset=B+1 to read more.]` when there are lines after B; if the first line is longer than the limit, it returns the head with a "truncated" note, and if there are lines after it the note also says `Use offset=<next line> to read on.` (not an error); a line that only just crosses the body threshold but still fits within 30000 when sharing space with the note/trailer is returned verbatim, instead of getting a fake "truncated" label; an `offset` past the end of the file is an error, with a message stating the file's line count; an empty file returns `""` when offset is 1 (or absent), while offset ≥ 2 is an error "file has 0 lines" |
+| `write` | `Bun.write(path, content)` | `dangerous`; blocks paths outside `cwd`; the approval prompt shows the real target (`realTargetIn`, following links too) + the first 5 lines (no full diff yet); `alwaysable: false`: every write asks, there is no `[a]lways` |
+| `edit` | replace `old_string` with `new_string` by `slice` at the single match | `dangerous`; `alwaysable: false` (like `write`: a link can make two edits to the same path land in two different files); blocks paths outside `cwd` via `resolveIn`; check order: arguments → valid UTF-16 (no lone surrogate) → empty `old_string` → both strings equal → path → `stat` → read/decode → match; `stat` instead of `exists()` to tell `file not found` from `not a file` (directory/FIFO, never opens a FIFO); reads with `bytes()` + `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`, not `.text()` (keeps the BOM, bad bytes → `not a UTF-8 text file`); exact match, exactly once, overlaps counted (`aa` in `aaa`) → `signal.throwIfAborted()` (stat/read can run past an abort; a cancelled edit never writes); every error branch `throw`s before `Bun.write`, the file stays byte-for-byte unchanged; empty `new_string` deletes; result `edited <path>` |
+| `shell` | `spawnTool([process.execPath, "exec", "--", command], ...)` | `dangerous`; spawns through `spawnTool()` (no API key leak, see §8); Bun Shell (bash syntax, runs on Windows without Git Bash); has `timeout`, killed via `signal`; kills the whole process tree (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); a command starting with `-` is still a command (`bun exec -- <command>`); collects at most ~1,000,000 characters of output, beyond which it cancels the reader, stops the command (kill as on timeout) and reports `output limit reached` with the head of the output; if the command exited by itself right at the limit, the result still reports that the limit was reached (no silent clipping); clips with `cutAt()` so it never leaves half an emoji |
+| `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Spawns through `spawnTool()` (like `shell`); works outside a repo too, still respecting `.gitignore`; `-z` so file names are not quoted; git walks through links/junctions, so only results whose realpath equals the ordinary path are kept (no linking: it drops both paths out of `cwd` and duplicates); the pathspec comes from the realpath so letter case is correct; stdout is read chunk by chunk (like `shell.collect()`), keeping the partial record between two chunks, filtering and formatting each hit as it arrives — it does not buffer the whole output (a broad pattern can produce hundreds of MB); once it reaches ~1,000,000 characters it cancels the reader, kills git (on any early exit: limit hit, read error, abort) and returns what it kept; only a complete record becomes a hit, never a dangling row at the end (when the cap is hit it kills git at once, without waiting for the pipe to close), plus a `truncated` note saying the output was cut at the limit, so narrow the path or the pattern (because of the early stop the total hit count is unknown); an enormous record (a 40 MB bundle line) keeps the record's prefix — starting with the path — as a hit and stops, without buffering the whole record; stderr is drained in parallel; abort (including a signal already aborted before starting) → "search aborted"; exit code > 1 is an error, unless we ourselves killed git because the limit was hit |
 
-`resolveIn(cwd, p)`: `path.resolve`, kiểm tra từng segment qua `path.relative` (không phải `..`, không tuyệt đối), rồi kiểm tra lại realpath của tổ tiên gần nhất còn tồn tại (đích của `write` có thể chưa có) nằm trong realpath của `cwd`. Symlink/junction trỏ ra ngoài và symlink treo bị từ chối. Phần "đích thật" (realpath của tổ tiên gần nhất còn tồn tại + các segment chưa có) nằm trong một hàm duy nhất `realTargetIn(cwd, p)` (guard.ts): `resolveIn` gọi nó để kiểm tra, và lời nhắc approval của `write` hiện chính đường dẫn đó, nên thứ người dùng đọc là thứ đã được kiểm tra. Giới hạn đã biết: lời nhắc hiện đích tại thời điểm hỏi, còn `write` kiểm tra lại và ghi lúc chạy (hệ điều hành resolve lại đường dẫn lúc ghi), nên một link trong cwd bị đổi hướng giữa hai thời điểm đó không bị bắt; tool mới cần đọc/ghi file phải đi qua `resolveIn`.
+`resolveIn(cwd, p)`: `path.resolve`, check each segment via `path.relative` (not `..`, not absolute), then check again that the realpath of the nearest existing ancestor (a `write` target may not exist yet) lies inside the realpath of `cwd`. Symlinks/junctions pointing outside and dangling symlinks are rejected. The "real target" part (realpath of the nearest existing ancestor + the segments that do not exist yet) lives in a single function `realTargetIn(cwd, p)` (guard.ts): `resolveIn` calls it to check, and the `write` approval prompt shows exactly that path, so what the user reads is what was checked. Known limitation: the prompt shows the target at the moment of asking, while `write` re-checks and writes at run time (the OS resolves the path again when writing), so a link inside cwd that is redirected between those two moments is not caught; a new tool that needs to read/write files must go through `resolveIn`.
 
-Tham số bắt buộc phải là string (`str()`); sai kiểu thì tool ném lỗi nêu tên tham số, không bao giờ ghi đè file bằng giá trị ép kiểu.
+Parameters that must be strings go through `str()`; on a wrong type the tool throws an error naming the parameter, and never overwrites a file with a coerced value.
 
 ---
 
 ## 4. System prompt (`system.md` + `prompt.ts`)
 
-Phần **cố định trước**, phần **động sau**, để router chuyển tiếp sang Anthropic/OpenAI cache được phần đầu.
+The **fixed part comes first**, the **dynamic part last**, so a router forwarding to Anthropic/OpenAI can cache the beginning.
 
 ```
-[system.md: cố định]
-  vai trò, quy tắc tool, an toàn, phong cách
-[phần động: tính một lần khi mở phiên]
-  cwd, hệ điều hành, ngày, có phải git repo không
-  nội dung ~/.mte/AGENTS.md và <cwd>/AGENTS.md
+[system.md: fixed]
+  role, tool rules, safety, style
+[dynamic part: computed once when the session opens]
+  cwd, operating system, date, whether it is a git repo
+  the contents of ~/.mte/AGENTS.md and <cwd>/AGENTS.md
 ```
 
-`buildSystem(cwd)` đọc `system.md` bằng `import system from "./system.md" with { type: "text" }`.
+`buildSystem(cwd)` reads `system.md` with `import system from "./system.md" with { type: "text" }`.
 
-Không đưa thứ thay đổi theo từng lượt (giờ phút, `git status`) vào system prompt: mất cache.
+Do not put anything that changes per turn (time of day, `git status`) into the system prompt: it loses the cache.
 
 ---
 
 ## 5. Memory
 
-**a) Dài hạn: `AGENTS.md`** (quy ước chung của Codex, opencode...)
+**a) Long-term: `AGENTS.md`** (the common convention of Codex, opencode...)
 
-- `~/.mte/AGENTS.md`: sở thích chung của người dùng
-- `<cwd>/AGENTS.md`: quy ước của dự án
-- Nạp vào phần động của system prompt.
-- Không có tool memory riêng: model dùng `write` để sửa `AGENTS.md`; người dùng tự mở ra đọc/sửa được.
+- `~/.mte/AGENTS.md`: the user's general preferences
+- `<cwd>/AGENTS.md`: the project's conventions
+- Loaded into the dynamic part of the system prompt.
+- There is no separate memory tool: the model uses `write` to edit `AGENTS.md`; the user can open it and read or edit it.
 
-**b) Lịch sử phiên: JSONL** (`session.ts`)
+**b) Session history: JSONL** (`session.ts`)
 
-- Mỗi message được ghi nối vào `~/.mte/sessions/<id>.jsonl` ngay khi phát sinh (crash không mất).
-- `/resume` liệt kê phiên gần đây, đọc file, nạp lại `agent.messages`.
+- Each message is appended to `~/.mte/sessions/<id>.jsonl` as soon as it is produced (a crash loses nothing).
+- `/resume` lists recent sessions, reads the file, and reloads `agent.messages`.
 
 ---
 
 ## 6. Context (`context.ts`)
 
-Ba tầng, rẻ trước, đắt sau. Chạy trong loop **trước mỗi lần gọi model**.
+Three layers, cheap first, expensive last. They run in the loop **before every model call**.
 
-| Tầng | Khi nào | Làm gì | Gọi LLM? |
+| Layer | When | What it does | Calls the LLM? |
 |---|---|---|---|
-| 1. Cắt output | Mỗi lần tool chạy | Giới hạn 30KB | Không |
-| 2. Prune | Vượt ~60% context | Thay tool result cũ bằng `[đã rút gọn: read src/x.ts]` | Không |
-| 3. Compact | Vượt ~80% hoặc `/compact` | LLM tóm tắt lượt cũ; giữ system + tóm tắt + vài lượt gần nhất | Có |
+| 1. Clip output | Every tool run | Limit to 30KB | No |
+| 2. Prune | Past ~60% of context | Replace old tool results with `[pruned: read src/x.ts]` | No |
+| 3. Compact | Past ~80% or `/compact` | LLM summarises older turns; keeps system + summary + a few recent turns | Yes |
 
-- **Đếm token**: ưu tiên `usage` từ API; router không trả thì ước lượng `ký tự / 4`.
-- **Kích thước context**: `CONTEXT_WINDOW` trong `.env` của mte (mặc định 128000; xem §8); mte không tự biết model sau router.
-- **Ranh giới cắt** chỉ ngay trước một message `user`, không bao giờ tách message assistant có `tool_calls` khỏi các tool result của nó.
-- **Bản tóm tắt giữ**: mục tiêu người dùng, file đã sửa, quyết định đã chốt, việc còn dở.
+- **Token counting**: prefer `usage` from the API; if the router does not return it, estimate as `characters / 4`.
+- **Context size**: `CONTEXT_WINDOW` in mte's `.env` (default 128000; see §8); mte cannot know the model behind the router.
+- **Cut boundary** only right before a `user` message, and never separates an assistant message with `tool_calls` from its tool results.
+- **Invariant for context pruning (§6)**: while the request still has `tools`, reasoning fields must not be dropped from an assistant message: DeepSeek returns 400, OpenRouter loses the `signature`.
+- **What the summary keeps**: the user's goal, files changed, decisions made, work still in progress.
 
 ---
 
 ## 7. Terminal UI (`ui.ts`)
 
-`readline` + `styleText` của `node:util` (cả hai nằm ở `index.ts`; `ui.ts` chỉ chứa hàm trả chuỗi thường, thuần trừ `formatApproval` vì nó hỏi hệ thống file lời nhắc `write` thật sự ghi vào đâu), không dependency. Loop và UI tách nhau qua `onEvent` / `approve`.
+`readline` + `styleText` from `node:util` (both live in `index.ts`; `ui.ts` contains only functions that return plain strings, pure except `formatApproval` because it asks the file system where the `write` prompt would really write), no dependencies. The loop and the UI are separated by `onEvent` / `approve`.
 
-*(Mock-up dưới đây là bản PR 6–9; giao diện hiện hành theo §7c.)*
+*(The mock-up below is the PR 6–9 version; the current interface follows §7c.)*
 
 ```
 mte · model claude-sonnet · localhost:20128
-cwd C:\project · /model · /exit · ctrl+c dừng lượt
+cwd C:\project · /model · /exit · ctrl+c stops the turn
 
-› tìm chỗ khai báo hàm chat rồi thêm timeout
+› find the chat function declaration, then add a timeout
 
-Để tôi tìm trước.
+Let me look first.
 ● search "function chat"
   └ src/provider.ts:12
 ● write src/provider.ts
     - const res = await fetch(url, { method: "POST", body })
     + const res = await fetch(url, { method: "POST", body, signal: AbortSignal.timeout(60_000) })
-┌ shell muốn chạy: bun test
-└ cho phép? [y]es / [n]o / [a]lways
+┌ shell wants to run: bun test
+└ allow? [y]es / [n]o / [a]lways
 ● shell bun test
-  └ 3 pass · 0 fail (+12 dòng ẩn)
+  └ 3 pass · 0 fail (+12 hidden lines)
 
-Đã thêm timeout 60s vào chat(), test vẫn pass.
+Added a 60s timeout to chat(), tests still pass.
 
-› nhập tin nhắn…
-ctrl+c dừng lượt · /clear · /model · /exit            12.4k tokens · 3 lượt
+› type a message…
+ctrl+c stops the turn · /clear · /model · /exit            12.4k tokens · 3 turns
 ```
 
-Spinner động và thanh cố định dưới đáy được tự viết bằng chuỗi ANSI trong `term.ts` (xem §7b), không dùng Ink/OpenTUI: repo không có dependency ngoài Bun và git. *(Owner chốt ở PR 7.)*
+The animated spinner and the fixed bottom bar are hand-written with ANSI strings in `term.ts` (see §7b), not Ink/OpenTUI: the repo has no dependencies beyond Bun and git. *(The owner decided this in PR 7.)*
 
-**Đã làm (PR 6)**: banner, cảnh báo git, `[y/n/a]`, `/model`, `/exit`, steering/follow-up. Chưa làm: `/help`, `/clear`, `/resume`, `/undo`, thanh token, Alt+Enter, diff đầy đủ của `write` (hiện đường dẫn + 5 dòng đầu). Mock-up trên là đích; bản hiện tại khác ở chỗ: không có diff `-`/`+` của `write` (chỉ đường dẫn và các dòng `+`), không có thanh token và `/clear`, và `… (+N dòng ẩn)` nằm một dòng riêng; dòng `tool_start` không thêm dấu nháy quanh đối số (`● search function chat`); với `write`, hộp `┌ write muốn chạy: <đích thật>` kèm các dòng `+` hiện TRƯỚC khi duyệt, rồi sau khi duyệt mới có `● write <đường dẫn như model gửi>` và dòng kết quả; không có dòng gợi ý `nhập tin nhắn…`.
+**Done (PR 6)**: banner, git warning, `[y/n/a]`, `/model`, `/exit`, steering/follow-up. Not done: `/help`, `/clear`, `/resume`, `/undo`, the token bar, Alt+Enter, the full `write` diff (it shows the path + first 5 lines). The mock-up above is the target; the current version differs in that: there is no `-`/`+` diff for `write` (only the path and the `+` lines), there is no token bar and no `/clear`, and `… (+N hidden lines)` sits on its own line; the `tool_start` line does not add quotes around the arguments (`● search function chat`); for `write`, the box `┌ write wants to run: <real target>` with the `+` lines appears BEFORE approval, and only after approval comes `● write <path as the model sent>` and the result line; there is no `type a message…` hint line.
 
 ---
 
-## 7b. Thanh prompt ghim đáy (`term.ts`, PR 7)
+## 7b. Bottom-pinned prompt bar (`term.ts`, PR 7)
 
-**Khi nào bật.** Khi `stdin.isTTY && stdout.isTTY` và `NO_TUI` không phải `1`. Mọi trường hợp khác (pipe, CI, toàn bộ test hiện có) dùng chế độ dòng ở §7/§8, không đổi một byte nào. `NO_TUI=1` là lối thoát khi một terminal vẽ sai. Terminal báo 0 cột hoặc 0 hàng (PTY chưa đặt kích thước: `docker exec -t`, `script`, một số CI) cũng dùng chế độ dòng: `isTui()` đòi `columns > 0` và `rows ≥ 4` (dưới 4 hàng thì thanh và vùng cuộn không cùng vừa, nên dùng chế độ dòng). Readline chỉ được tạo khi thật sự cần đọc một dòng (wizard, hoặc chế độ dòng) và được đóng khi thanh lên. Ở chế độ TUI với config có sẵn thì nó **không** tồn tại: readline nuốt mất nửa dòng đang gõ khi bị đóng, nên chữ gõ trong lúc config còn đang đọc phải để nguyên cho thanh đọc (console giữ lại, và byte đó tới thanh sau khi vào raw mode). Wizard có chạy thì các dòng đã xếp hàng được đưa tiếp vào thanh như submission (`Term.send`).
+**When it is on.** When `stdin.isTTY && stdout.isTTY` and `NO_TUI` is not `1`. Every other case (pipe, CI, the whole existing test suite) uses the line mode in §7/§8, without changing a single byte. `NO_TUI=1` is the escape hatch when a terminal draws the bar wrongly. A terminal that reports 0 columns or 0 rows (a PTY with no size set: `docker exec -t`, `script`, some CI) also uses line mode: `isTui()` requires `columns > 0` and `rows ≥ 4` (below 4 rows the bar and the scroll region cannot both fit, so line mode it is). Readline is created only when a line really needs reading (the wizard, or line mode) and is closed when the bar comes up. In TUI mode with an existing config it does **not** exist: readline swallows half a typed line when it is closed, so characters typed while the config is still being read must be left for the bar to read (the console keeps them, and those bytes reach the bar after entering raw mode). If the wizard does run, the queued lines are handed to the bar as submissions (`Term.send`).
 
-**Bố cục.** Màn hình `rows × cols` chia hai phần. Phía trên là vùng cuộn: hàng `1` tới `rows - h`, đặt bằng DECSTBM `ESC[1;{rows-h}r`. Phía dưới là thanh cao `h` hàng, gồm: viền trên, 1 tới 5 hàng nhập (giãn theo nội dung), viền dưới, dòng trạng thái. Kiểu viền, vị trí `running`, dòng trạng thái và thang kích thước theo §7c.
+**Layout.** The `rows × cols` screen splits into two parts. On top is the scroll region: rows `1` to `rows - h`, set with DECSTBM `ESC[1;{rows-h}r`. Below is the bar, `h` rows high, made of: top border, 1 to 5 input rows (growing with content), bottom border, status line. Border style, `running` position, status line and size scale follow §7c.
 
 ```
-◆ … output cuộn ở đây (banner, câu trả lời, khối tool, box duyệt) …
+◆ … output scrolls here (banner, answers, tool blocks, approval box) …
 
 ───────────────────────────────── ⠋ running
-› dừng lại, làm cách khác▌
+› stop, do it differently▌
 ────────────────────────────────────────────
 C:\mte-try                    deepseek-flash
 ```
 
-- **Một đường ghi duy nhất cho output.** Mọi thứ mte in ra (text stream, dòng tool, box duyệt, `↳`, lỗi, banner) đi qua một hàm. Hàm này lưu con trỏ, nhảy về cuối vùng cuộn, ghi, rồi trả con trỏ về đúng chỗ trong thanh. Không có đường nào khác ghi thẳng ra `stdout`, nên thanh không bao giờ bị output đè lên. Output của một lệnh (`/model`, dòng lỗi, box duyệt) đi qua `writeLine`: nó tự xuống dòng khi dòng trên còn dang dở, nên câu trả lời kết thúc giữa dòng rồi tới `/model` không dính thành `modelmodel: …`. Grapheme cuối của một delta mà delta sau còn nối vào được thì được giữ lại chờ delta sau: nó kết thúc bằng ZWJ hoặc VS16, là một chữ cờ (regional indicator) đứng lẻ, hoặc là một emoji hiện dạng emoji (`\p{Emoji_Presentation}`, như 😀 👨) mà một ZWJ ở đầu delta sau có thể ghép tiếp. Ký tự chữ như ©, ™, ✔, ▶ không bị giữ. `writeLine` coi phần đang giữ là dòng còn dang dở (xuống dòng trước khi in). Như vậy `col` đếm grapheme đã ghép đúng một lần, kể cả khi chỗ cắt nằm trước ZWJ (`👨` | `\u200d👩`) hay giữa hai nửa lá cờ. Delta sau không nối vào thì phần giữ được ghi ra trước nó; cuối lượt thì phần giữ được xả ra.
-- **Đổi cỡ** (`stdout` phát `resize`; gom loạt và vùng xoá theo §7c): tính lại `h` và vùng cuộn, vẽ lại thanh ở hàng đáy mới. Cửa sổ thấp thì thanh co lại theo luật của `renderBar` bên dưới, vùng cuộn luôn còn ít nhất 2 hàng (xterm, VTE và tmux bỏ qua một DECSTBM chỉ có 1 hàng).
-- **Lần vẽ đầu và lúc thanh đổi chiều cao.** Lần vẽ đầu đẩy màn hình cũ lên đúng `h` dòng trước khi vẽ thanh, nên những gì shell đã in vẫn còn trên màn hình (không dùng alt screen: output phải nằm lại trong scrollback). Thanh cao thêm thì dòng output cuối cùng được cuộn lên để nằm sát thanh; thanh thấp đi thì vùng cuộn được cuộn xuống (`ESC[nT`) cho output về sát thanh, không để lại khoảng trống. Thanh đổi chiều cao không làm mất cột của dòng output đang dở: dòng đó dời theo, và delta sau ghi tiếp ngay sau chữ cuối của nó, không đè lên đầu dòng. Chỉ đổi cỡ cửa sổ mới làm output bắt đầu dòng mới.
-- **Trả terminal về như cũ.** Mọi đường thoát (`/exit`, Ctrl+C lúc rảnh, Ctrl+D, EOF, SIGTERM, SIGHUP, `crash`) đều: xoá các dòng của thanh (nên không còn "thanh chết" trên màn hình), đặt lại vùng cuộn `ESC[r`, tắt bracketed paste `ESC[?2004l`, hiện con trỏ, tắt raw mode, đưa con trỏ xuống dưới cùng. Mã thoát giữ đúng như §8. `crash` gọi `close()` TRƯỚC khi in stack, nếu không stack bị in đè lên thanh và đọc không được. Sau stack, những gì lượt đang chạy còn báo (lỗi, `crash: the running turn was aborted`) vẫn được in ra, xuống dưới stack; chỉ không có dấu nhắc `› ` thừa của chế độ dòng.
+- **A single write path for output.** Everything mte prints (streamed text, tool lines, approval box, `↳`, errors, banner) goes through one function. That function saves the cursor, jumps to the end of the scroll region, writes, then puts the cursor back where it belongs in the bar. No other path writes straight to `stdout`, so output never draws over the bar. Command output (`/model`, error lines, the approval box) goes through `writeLine`: it emits a newline first when the line above is unfinished, so an answer that ends mid-line followed by `/model` does not glue together as `modelmodel: …`. The last grapheme of a delta that the next delta can still join is held back for that delta: it ends with ZWJ or VS16, is a lone flag character (regional indicator), or is an emoji presented as emoji (`\p{Emoji_Presentation}`, like 😀 👨) that a ZWJ at the start of the next delta could join. Letter-like characters such as ©, ™, ✔, ▶ are not held. `writeLine` treats the held part as an unfinished line (a newline before printing). Thus `col` counts a joined grapheme exactly once, even when the split is before a ZWJ (`👨` | `\u200d👩`) or between the two halves of a flag. If the next delta does not join, the held part is written before it; at the end of the turn the held part is flushed.
+- **Resize** (`stdout` emits `resize`; batching and the clear region follow §7c): recompute `h` and the scroll region, redraw the bar at the new bottom row. In a short window the bar shrinks by the rule of `renderBar` below, and the scroll region always keeps at least 2 rows (xterm, VTE and tmux ignore a 1-row DECSTBM).
+- **First draw and when the bar changes height.** The first draw pushes the old screen up by exactly `h` lines before drawing the bar, so whatever the shell printed stays on screen (no alt screen: output must stay in the scrollback). When the bar grows, the last output line scrolls up to sit against the bar; when the bar shrinks, the scroll region scrolls down (`ESC[nT`) so output sits against the bar, leaving no gap. A bar height change does not lose the column of an unfinished output line: that line moves with it, and the next delta continues right after its last character instead of overwriting the start of the line. Only a window resize makes output start a new line.
+- **Restore the terminal.** Every exit path (`/exit`, Ctrl+C while idle, Ctrl+D, EOF, SIGTERM, SIGHUP, `crash`) does: erase the bar's rows (so no "dead bar" is left on screen), reset the scroll region `ESC[r`, turn off bracketed paste `ESC[?2004l`, show the cursor, turn off raw mode, move the cursor to the very bottom. The exit code is as in §8. `crash` calls `close()` BEFORE printing the stack; otherwise the stack is printed over the bar and is unreadable. After the stack, whatever the running turn still reports (errors, `crash: the running turn was aborted`) is still printed, below the stack; only the redundant `› ` prompt of line mode is gone.
 
-**Đọc phím** (`parseKeys(text) → { events, rest }`, thuần). Đầu vào là chuỗi đã giải mã: phía gọi dùng `TextDecoder` với `stream: true`, nên UTF-8 bị cắt giữa hai chunk không tới được đây. Một chuỗi escape chưa trọn ở cuối chunk được trả trong `rest`, và phía gọi nối nó vào đầu chunk sau. Các event:
+**Reading keys** (`parseKeys(text) → { events, rest }`, pure). Input is an already decoded string: the caller uses `TextDecoder` with `stream: true`, so UTF-8 cut between two chunks never reaches here. An incomplete escape sequence at the end of a chunk is returned in `rest`, and the caller prepends it to the next chunk. The events:
 
-| Phím | Byte vào | Event |
+| Key | Input bytes | Event |
 |---|---|---|
-| chữ in được (kể cả tiếng Việt, emoji) | — | `{ kind: "text", text }` (gộp một dãy liên tiếp) |
-| Enter | `\r` (hoặc `\n`) | `enter` |
-| Backspace | `\x7f` hoặc `\b` | `backspace` |
+| printable character (including Vietnamese, emoji) | — | `{ kind: "text", text }` (a run of consecutive characters merged) |
+| Enter | `\r` (or `\n`) | `enter` |
+| Backspace | `\x7f` or `\b` | `backspace` |
 | Delete | `ESC[3~` | `delete` |
-| ← → ↑ ↓ | `ESC[D/C/A/B` hoặc `ESCOD/C/A/B` | `left`, `right`, `up`, `down` |
+| ← → ↑ ↓ | `ESC[D/C/A/B` or `ESCOD/C/A/B` | `left`, `right`, `up`, `down` |
 | Home / End | `ESC[H`, `ESC[1~`, `ESC[7~`, `ESCOH`, `\x01` / `ESC[F`, `ESC[4~`, `ESC[8~`, `ESCOF`, `\x05` | `home`, `end` |
-| Tab | `\t` | nằm trong `text` (giống Tab trong paste, không bị bỏ) |
+| Tab | `\t` | part of `text` (like Tab in a paste, not dropped) |
 | Ctrl+C / Ctrl+D | `\x03` / `\x04` | `ctrlC`, `ctrlD` |
-| Paste | giữa `ESC[200~` và `ESC[201~` | `{ kind: "paste", text }`: một event, CRLF và CR đổi thành LF, ký tự điều khiển bên trong là văn bản, không phải phím |
+| Paste | between `ESC[200~` and `ESC[201~` | `{ kind: "paste", text }`: one event, CRLF and CR become LF, control characters inside are text, not keys |
 
-Chuỗi escape không nhận ra thì bỏ qua và không sinh chữ rác. `ESC O` đọc byte tham số (`0x20`-`0x3f`) rồi một byte kết thúc y như CSI, nên `ESC O 2 P` (Shift+F1 trên Konsole, xterm cũ) hay `ESC O 1;5A` là một chuỗi lạ: bỏ nguyên chuỗi, không thành chữ `2P`. `ESC x` lạ bỏ đúng một cụm grapheme (`Intl.Segmenter`), không phải một code point: `ESC` + emoji có skin tone, một lá cờ, một gia đình ZWJ hay một chữ với dấu tổ hợp không để lại nửa cụm thành chữ gõ; một cụm bị terminal cắt qua hai chunk là giới hạn đã biết (nửa sau tới riêng thì thành chữ). `ESC [ [` + một byte kết thúc là F1-F5 của Linux console: một chuỗi lạ, bỏ nguyên chuỗi, không lấy `[` thứ hai làm byte kết thúc rồi gõ chữ cái phía sau thành chữ. Một paste chưa có `ESC[201~` thì toàn bộ phần đó nằm trong `rest`; quá 1 MiB mà vẫn chưa có `ESC[201~` thì phần đã nhận được trả thành một event `paste` (với hàm thuần `parseKeys`, đó là toàn bộ phần còn lại của chuỗi), để terminal hỏng không làm thanh đứng im và giữ bộ nhớ vô hạn. Sau đó `createTerm` vẫn coi các byte tới tiếp là thuộc paste vượt trần: chúng bị bỏ và không bao giờ thành phím (một CR trong đó không phải Enter, một dòng `/exit` không phải lệnh), cho tới khi gặp `ESC[201~` hoặc input im lặng 100 ms. Lúc đó mới đọc phím trở lại, nên Ctrl+C bấm sau đó vẫn có tác dụng. Lần đầu bỏ byte, mte in một dòng vào vùng cuộn: `paste quá 1 MiB: phần sau bị bỏ`. Paste đang mở mà im lặng 2 giây (`PASTE_STALE`) cũng là paste hỏng, nhưng theo luật khác: phần đã nhận được vào bản nháp như văn bản, và mọi byte tới sau đó cũng vào bản nháp như văn bản — CR/LF là xuống dòng, CRLF và CR chuẩn hoá như thân paste — nên chúng không bao giờ thành phím: không gửi, không chạy lệnh, không trả lời câu hỏi duyệt. Trạng thái "paste chưa đóng" đó kết thúc khi gặp `ESC[201~` (bị bỏ, không gõ) hoặc khi người dùng bấm một phím mà paste không thể chứa — Ctrl+C, Ctrl+D, Esc một mình, hoặc một phím mũi tên / Home / End / Delete (một chuỗi escape trọn thành phím) — phím đó chạy như bình thường; chữ in được và Enter không kết thúc nó (Enter là xuống dòng). Trong lúc đó dòng trạng thái ghi `paste chưa đóng: Enter là xuống dòng · Esc để thoát`; không có dòng báo "đã bỏ" vì không có gì bị bỏ. Tối đa 5 byte cuối còn có thể là đầu của `ESC[201~` thì được giữ lại chờ dấu kết thúc ở lần chuyển sang trạng thái đó (`markerTail`). `ESC ESC` thì ESC thứ nhất là phím Esc đơn, ESC thứ hai mở đầu một chuỗi mới. Tương tự, ESC theo sau bởi một byte điều khiển (dưới `0x20` hoặc `0x7f`: Ctrl+C, Enter, Backspace, Ctrl+D, Tab…) thì ESC là phím Esc đơn và byte đó vẫn là phím của chính nó: terminal hay gom nhiều phím vào một chunk, và Ctrl+C bấm ngay sau Esc không được mất. Riêng `ESC CR` (và `ESC LF`) là Alt+Enter: một lần xuống dòng trong ô nhập (`{ kind: "text", text: "\n" }`), không bao giờ gửi (owner chốt ở PR 8, để lỡ tay không gửi một prompt viết dở). Một chuỗi escape chưa trọn ở cuối `rest` (ESC đơn, hoặc `ESC [`, `ESC O` chưa có byte kết thúc; không tính paste đang mở) chờ thêm 50 ms: nếu không có gì tới thì nó bị bỏ, để phím gõ ngay sau đó không bị nuốt mất làm byte kết thúc. `createTerm` làm việc này (hàm `parseKeys` thuần thì không có đồng hồ), và khi một paste đang mở nó chỉ quét phần mới của paste chứ không quét lại từ đầu. Kết quả không phụ thuộc chỗ terminal cắt chunk: cùng một dãy byte, cắt ở đâu cũng cho cùng chuỗi phím và cùng nội dung gửi đi. Phần dở dang của chunk trước (một chuỗi escape chưa trọn) không bao giờ bị dán vào thân một paste; chữ gõ trước `ESC[200~` trong cùng chunk không bao giờ mất, kể cả khi paste đó vượt trần. (fix(term): a stale paste's tail is pasted text, never keys (review r4 R1))
+An unrecognised escape sequence is skipped and produces no garbage text. `ESC O` reads parameter bytes (`0x20`-`0x3f`) and then a final byte just like CSI, so `ESC O 2 P` (Shift+F1 on Konsole, old xterm) or `ESC O 1;5A` is an unknown sequence: the whole sequence is dropped, it does not become the text `2P`. An unknown `ESC x` drops exactly one grapheme cluster (`Intl.Segmenter`), not one code point: `ESC` + a skin-tone emoji, a flag, a ZWJ family or a letter with a combining mark does not leave half a cluster as typed text; a cluster split across two chunks by the terminal is a known limitation (if the second half arrives on its own it becomes text). `ESC [ [` + one final byte is F1-F5 on the Linux console: an unknown sequence, the whole sequence is dropped, it does not take the second `[` as the final byte and then type the following letter as text. A paste without `ESC[201~` yet has all of that part in `rest`; past 1 MiB with still no `ESC[201~`, the part received so far is returned as one `paste` event (with the pure `parseKeys`, that is the entire remainder of the string), so a broken terminal cannot leave the bar frozen and hold unbounded memory. After that `createTerm` still treats the bytes that follow as belonging to the over-cap paste: they are dropped and never become keys (a CR in there is not Enter, an `/exit` line is not a command), until `ESC[201~` arrives or input goes silent for 100 ms. Only then are keys read again, so a Ctrl+C pressed afterwards still works. The first time bytes are dropped, mte prints one line into the scroll region: `paste over 1 MiB: the rest was dropped`. An open paste that goes silent for 2 seconds (`PASTE_STALE`) is also a broken paste, but under a different rule: the part received goes into the draft as text, and every byte that arrives afterwards also goes into the draft as text — CR/LF is a newline, CRLF and CR normalised as in a paste body — so they never become keys: no sending, no command, no answer to an approval question. That "paste not closed" state ends when `ESC[201~` arrives (dropped, not typed) or when the user presses a key a paste cannot contain — Ctrl+C, Ctrl+D, Esc on its own, or an arrow / Home / End / Delete key (a complete escape sequence that forms a key) — that key works as usual; printable characters and Enter do not end it (Enter is a newline). Meanwhile the status line says `paste not closed: Enter adds a line · Esc to leave`; there is no "dropped" notice line because nothing was dropped. At most the last 5 bytes that could still be the start of `ESC[201~` are kept waiting for the terminator when switching into that state (`markerTail`). `ESC ESC`: the first ESC is a lone Esc key, the second ESC starts a new sequence. Likewise, `ESC` followed by a control byte (below `0x20` or `0x7f`: Ctrl+C, Enter, Backspace, Ctrl+D, Tab…) makes ESC a lone Esc key and that byte still its own key: terminals often pack several keys into one chunk, and a Ctrl+C pressed right after Esc must not be lost. `ESC CR` (and `ESC LF`) is an exception: it is Alt+Enter — one newline in the input box (`{ kind: "text", text: "\n" }`), never sent (the owner decided this in PR 8, so a slip does not send a half-written prompt). An incomplete escape sequence at the end of `rest` (a lone ESC, or `ESC [`, `ESC O` without a final byte; an open paste does not count) waits another 50 ms: if nothing arrives it is dropped, so a key typed right after it is not swallowed as its final byte. `createTerm` does this (the pure `parseKeys` has no clock), and while a paste is open it scans only the new part of the paste, not from the start again. The result does not depend on where the terminal cuts chunks: the same byte sequence cut anywhere gives the same key sequence and the same content sent. A dangling part of the previous chunk (an incomplete escape sequence) is never pasted into a paste body; text typed before `ESC[200~` in the same chunk is never lost, even when that paste exceeds the cap. (fix(term): a stale paste's tail is pasted text, never keys (review r4 R1))
 
-**Sửa dòng** (`edit(state, event) → { state, submit? }`, thuần). `state` gồm `text`, `cursor`, `history` và vị trí trong lịch sử. Con trỏ và việc xoá đi theo **cụm grapheme** (`Intl.Segmenter`): một emoji ghép hay một chữ có dấu tổ hợp là một bước. `enter` trả `submit` bằng toàn bộ `text` rồi làm rỗng ô nhập. Văn bản có ít nhất một ký tự khác khoảng trắng và khác mục cuối được thêm vào lịch sử. ↑ và ↓ duyệt lịch sử trong phiên; ↓ qua mục mới nhất thì trả lại bản nháp đang gõ dở. Sửa một mục gọi lại từ lịch sử không làm đổi lịch sử. `paste` chèn nguyên khối tại con trỏ. Chèn chữ có thể làm hai grapheme nhập thành một (chữ gốc gặp dấu tổ hợp, một nửa của emoji ZWJ), và xoá một grapheme nằm giữa hai grapheme khác cũng có thể làm chúng nhập lại (hai nửa lá cờ hai bên một chữ), nên sau mỗi lần chèn hoặc xoá con trỏ nhảy tới ranh giới grapheme gần nhất về phía trước: con trỏ nằm giữa một grapheme thì không còn bước nào để đi, mọi phím mũi tên và xoá đều thành vô hiệu. Mỗi phím chỉ phân đoạn grapheme quanh con trỏ, không phải cả bản nháp, và cửa sổ đó bắt đầu ở một ranh giới grapheme thật (không bắt đầu giữa một dãy cờ hay một cụm dài hơn cửa sổ), nên kết quả trùng với khi phân đoạn cả chuỗi: với bản nháp 1 MB, một lần `edit` bằng phím mũi tên hay xoá tốn dưới 20 ms.
+**Line editing** (`edit(state, event) → { state, submit? }`, pure). `state` holds `text`, `cursor`, `history` and the position in history. The cursor and deletion follow **grapheme clusters** (`Intl.Segmenter`): a joined emoji or a letter with a combining mark is one step. `enter` returns `submit` with the whole `text` and then empties the input box. Text with at least one non-whitespace character and different from the last entry is added to history. ↑ and ↓ walk the session history; ↓ past the newest entry returns the draft being typed. Editing an entry recalled from history does not change history. `paste` inserts the whole block at the cursor. Inserting text can merge two graphemes into one (a base letter meets a combining mark, one half of a ZWJ emoji), and deleting a grapheme between two others can also merge them (the two halves of a flag either side of a character), so after every insert or delete the cursor jumps to the nearest grapheme boundary forward: a cursor inside a grapheme has nowhere to step, and every arrow and delete key becomes a no-op. Each key segments graphemes only around the cursor, not the whole draft, and that window starts at a real grapheme boundary (not in the middle of a flag run or a cluster longer than the window), so the result matches segmenting the whole string: with a 1 MB draft, one `edit` with an arrow or delete key takes under 20 ms.
 
-**Vẽ thanh** (`renderBar(state, { cols, rows, busy, frame, model, cwd, ask? }, memo?) → { lines, cursor: { row, col }, memo }`, thuần: `memo` là layout của lần vẽ trước, do `createTerm` giữ và truyền vào, không có state ở module, và bị bỏ khi thanh đóng). Mọi dòng có độ rộng `Bun.stringWidth(line) ≤ cols` (độ rộng hiển thị, không phải `.length`). Số hàng nhập bằng số hàng văn bản cần sau khi xuống dòng theo `cols`, tối đa 5. Quá 5 thì chỉ hiện 5 hàng chứa con trỏ, và chỉ phần quanh các hàng đó được dựng: `renderBar` với bản nháp 1 MB chữ Latin hay tiếng Việt dựng sẵn tốn dưới 50 ms; với 1 MB toàn emoji, CJK, tab hay dấu tổ hợp thì dưới 250 ms (owner chốt ở PR 8: loại bản nháp này hiếm, và đạt 50 ms phải cache theo hàng). Xuống dòng luôn là xuống dòng, ở mọi loại chữ. Mọi văn bản trong thanh đi qua `clean()`. Dòng trạng thái *(bản PR 7–9; bản hiện hành ở §7c)*: lúc chạy là `{spinner} đang chạy`, lúc rảnh là `rảnh`, khi một paste đã quá 2 giây chưa có dấu kết thúc là `paste chưa đóng: Enter là xuống dòng · Esc để thoát`, sau đó là `· model · cwd`; cwd bị cắt từ bên trái bằng `…` để vừa `cols`, và `\t`/`\n` trong model hay cwd đổi thành dấu cách trước khi đo độ rộng (một dòng, không phá bố cục). Con trỏ được đặt SAU khi biết grapheme có xuống dòng hay không, nên con trỏ đứng đúng chỗ ngắt dòng nằm ở hàng dưới chứ không phải cột cuối hàng trên. Khi `ask` có giá trị (đang chờ duyệt tool), hàng nhập đầu tiên mở đầu bằng câu hỏi duyệt thay cho `› `. Spinner chỉ đổi khung lúc đang chạy, tối đa 10 lần mỗi giây; lúc rảnh không có timer nào chạy. Mỗi khung spinner chỉ ghi lại **dòng trạng thái** (đặt con trỏ vào hàng đó, `ESC[2K`, dòng trạng thái, rồi trả con trỏ về thanh), không vẽ lại cả thanh (bản nháp lớn sẽ nháy, và qua SSH mỗi hàng là một lần repaint). `draw()` đầy đủ chỉ chạy khi ô nhập, con trỏ, `ask`, kích thước hoặc `busy` đổi; các hàng nhập đã render được cache theo đúng các thứ đó.
+**Drawing the bar** (`renderBar(state, { cols, rows, busy, frame, model, cwd, ask? }, memo?) → { lines, cursor: { row, col }, memo }`, pure: `memo` is the previous draw's layout, kept and passed in by `createTerm`; there is no module state, and it is dropped when the bar closes). Every line has width `Bun.stringWidth(line) ≤ cols` (display width, not `.length`). The number of input rows is the number of text rows needed after wrapping by `cols`, at most 5. Past 5, only the 5 rows containing the cursor are shown, and only the part around those rows is built: `renderBar` with a 1 MB draft of Latin or Vietnamese text builds in under 50 ms; with 1 MB of all emoji, CJK, tabs or combining marks, under 250 ms (the owner decided this in PR 8: this kind of draft is rare, and reaching 50 ms would require per-row caching). A newline is always a newline, in every script. All text in the bar goes through `clean()`. Status line *(PR 7–9 version; the current version is in §7c)*: while running it is `{spinner} running`, while idle it is `idle`, when a paste has gone 2 seconds without a terminator `paste not closed: Enter adds a line · Esc to leave`, then `· model · cwd`; cwd is clipped from the left with `…` to fit `cols`, and `\t`/`\n` in model or cwd become spaces before width measurement (one line, no broken layout). The cursor is placed AFTER knowing whether the grapheme wraps, so the cursor sits at the right spot when the break is on the next row instead of the last column of the row above. When `ask` has a value (waiting for tool approval), the first input row starts with the approval question instead of `› `. The spinner changes frame only while running, at most 10 times per second; while idle no timer runs. Each spinner frame rewrites only the **status line** (place the cursor on that row, `ESC[2K`, the status line, then return the cursor to the bar), not the whole bar (a large draft would flicker, and over SSH every row is a repaint). The full `draw()` runs only when the input box, cursor, `ask`, size or `busy` changes; the rendered input rows are cached by exactly those.
 
-**Ngữ nghĩa giữ nguyên §8.** Một `paste` chỉ chèn khối vào thanh, không gửi ngay: người dùng xem lại hoặc sửa rồi mới bấm Enter. Enter gửi toàn bộ nội dung thanh qua `routeBlock(text.split("\n"), busy)`: một dòng thì xử lý như `routeInput`, nhiều dòng thì không bao giờ là lệnh. Trong chế độ TTY, cơ chế này thay cho việc gom dòng bằng `setImmediate`. Terminal không hỗ trợ bracketed paste gửi một paste thành chữ xen Enter, nên một Enter mà ngay sau nó còn phím khác tới (trong cùng chunk, hoặc trong vòng 15 ms) là xuống dòng trong ô nhập, không phải gửi; CRLF là một lần xuống dòng. Chỉ Enter mà sau đó 15 ms không còn gì tới mới gửi, và hạn đó tính từ lúc chunk chứa Enter đã xử lý xong (sau lần vẽ thanh của chính chunk đó, nên thời gian vẽ một bản nháp lớn không bị tính là không có gì tới), không dời đi khi một chunk hoá ra chẳng có gì. "Còn gì tới" tính một paste đang mở (cùng chunk hay không); một chuỗi escape đang mở thì phải chờ nó trọn: trọn thành một phím thì đó là gì tới (xuống dòng, trước phím đó), trọn thành không phím nào thì không tính, và Enter vẫn gửi ngay khi biết điều đó. Lần xuống dòng đó luôn nằm đúng thứ tự, trước những gì tới sau nó. Một LF chỉ là nửa sau của CRLF (bị bỏ) thì không tính là có gì tới, và chỉ được bỏ khi nó tới trong 15 ms đó: một Ctrl+J bấm sau đó vẫn là Enter. Một Enter đang chờ được áp ngay (gửi bản nháp lúc Enter được gõ) khi stdin kết thúc, và khi một câu hỏi duyệt bật lên, nên Enter của một steer không bao giờ thành câu trả lời rỗng cho câu hỏi duyệt. Lúc rảnh, câu đã gửi được in lại vào vùng cuộn dạng `› <câu>` (đã qua `clean()`), vì raw mode không tự hiện lại chữ đã gõ. Lúc đang chạy, câu gửi đi là steer và vẫn in dòng `↳` như cũ. Duyệt tool: box nội dung in ở vùng cuộn, câu hỏi nằm trong thanh, câu trả lời gõ trong thanh với đúng các luật ở §8 (Enter rỗng là "no", `a` ở `write` thì hỏi lại, câu trả lời không rõ thì hỏi lại). Khi câu hỏi bật, bản nháp đang gõ dở được cất đi và hàng nhập bắt đầu trống (một bản nháp `y` không bao giờ tự duyệt tool); khi trả lời xong, bản nháp được trả lại. Câu trả lời duyệt không vào lịch sử, nên ↑ không gọi lại `y`. Khi stdin kết thúc, những submission đã xếp hàng vẫn được xử lý hết rồi `read()` mới trả `undefined`. Ctrl+C: đang chạy thì dừng lượt, rảnh thì thoát mã 0. Ctrl+D: chỉ có tác dụng khi ô nhập rỗng; lúc rảnh thì thoát mã 0, **lúc đang chạy thì bỏ qua** (dừng lượt là việc của Ctrl+C). *(Khác chế độ dòng, nơi EOF giữa lượt là thoát mã 1: owner chốt ở PR 7 để lỡ tay không giết mất lượt dài.)*
+**Semantics unchanged from §8.** A `paste` only inserts a block into the bar, it does not send immediately: the user reviews or edits it and then presses Enter. Enter sends the whole bar content through `routeBlock(text.split("\n"), busy)`: one line is handled like `routeInput`, several lines are never a command. In TTY mode this mechanism replaces line gathering with `setImmediate`. A terminal without bracketed paste support sends a paste as characters with Enter mixed in, so an Enter followed immediately by another key (in the same chunk, or within 15 ms) is a newline in the input box, not a send; CRLF is one newline. Only an Enter after which nothing arrives for 15 ms sends, and that deadline counts from when the chunk containing the Enter was fully processed (after that chunk's own bar draw, so the time to draw a large draft does not count as nothing arriving), and it does not move when a chunk turns out to contain nothing. "Something arriving" counts an open paste (same chunk or not); an open escape sequence must be waited for: if it completes into a key, that is something arriving (a newline, before that key), if it completes into no key it does not count, and Enter sends as soon as that is known. That newline always stays in the right order, before whatever comes after it. An LF that is only the second half of a CRLF (dropped) does not count as something arriving, and is dropped only if it arrives within those 15 ms: a Ctrl+J pressed later is still Enter. A pending Enter is applied immediately (sending the draft as it was when Enter was typed) when stdin ends, and when an approval question comes up, so an Enter meant as a steer never becomes an empty answer to the approval question. While idle, the sent sentence is printed back into the scroll region as `› <sentence>` (through `clean()`), because raw mode does not echo typed characters. While running, the sentence sent is a steer and still prints the `↳` line as before. Tool approval: the content box is printed in the scroll region, the question lives in the bar, and the answer is typed in the bar under exactly the rules in §8 (empty Enter is "no", `a` on `write` asks again, an unclear answer asks again). When the question comes up, the draft being typed is put aside and the input row starts empty (a `y` draft never approves a tool by itself); when the answer is done, the draft comes back. Approval answers do not go into history, so ↑ does not recall `y`. When stdin ends, queued submissions are still processed to completion before `read()` returns `undefined`. Ctrl+C: while running, stop the turn; while idle, exit with code 0. Ctrl+D: only works when the input box is empty; while idle it exits with code 0, **while running it is ignored** (stopping a run is Ctrl+C's job). *(Unlike line mode, where EOF mid-turn exits with code 1: the owner decided this in PR 7 so a slip does not kill a long turn.)*
 
-**Chữ ký chính xác** (test bám theo đúng các kiểu này):
+**Exact signatures** (tests follow exactly these types):
 
 ```ts
 type Key = { kind: "text" | "paste"; text: string }
   | { kind: "enter" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "ctrlC" | "ctrlD" };
-type Editor = { text: string; cursor: number /* vị trí UTF-16 trong text, luôn ở ranh giới grapheme */; history: string[] /* cũ trước, mới sau */ };
-type BarMemo = { text: string; cols: number; prefix: string; pad: string;  // layout của lần vẽ trước: đúng bản nháp, đúng cols/prefix/pad này
-  g: { rows: string[] /* chữ từng hàng */; starts: number[] /* offset văn bản mỗi hàng bắt đầu */; total: number /* số hàng */; cur: { row: number; col: number } } };  // `Layout` nội bộ của term.ts, không export
+type Editor = { text: string; cursor: number /* UTF-16 position in text, always on a grapheme boundary */; history: string[] /* oldest first, newest last */ };
+type BarMemo = { text: string; cols: number; prefix: string; pad: string;  // the previous draw's layout: this exact draft, this exact cols/prefix/pad
+  g: { rows: string[] /* text of each row */; starts: number[] /* text offset each row starts at */; total: number /* row count */; cur: { row: number; col: number } } };  // internal `Layout` of term.ts, not exported
 export function initEditor(): Editor;                                   // text "", cursor 0, history []
 export function parseKeys(text: string): { events: Key[]; rest: string };
-export function edit(s: Editor, k: Key): { state: Editor; submit?: string };   // không đổi s (trả state mới)
+export function edit(s: Editor, k: Key): { state: Editor; submit?: string };   // does not mutate s (returns a new state)
 export function renderBar(s: Editor, o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string }, memo?: BarMemo)
-  : { lines: string[]; cursor: { row: number; col: number }; memo: BarMemo };   // row: chỉ số trong lines; col: cột hiển thị, đều từ 0; memo: truyền lại ở lần vẽ sau
+  : { lines: string[]; cursor: { row: number; col: number }; memo: BarMemo };   // row: index into lines; col: display column, both from 0; memo: pass back on the next draw
 ```
 
-`lines` theo thứ tự từ trên xuống: `lines[0]` là viền trên, sau đó là các hàng nhập, rồi viền dưới, cuối cùng là dòng trạng thái. Viền trên là chuỗi `─`, viền dưới là chuỗi `─` (§7c). Hàng nhập đầu tiên mở đầu bằng `› ` (hoặc bằng `ask` khi đang chờ duyệt); các hàng nối tiếp thụt 2 cột. `lines` có thể chứa mã màu SGR; độ rộng được đo bằng `Bun.stringWidth`, hàm này bỏ qua mã màu. `rows` là chiều cao màn hình: `lines.length` không bao giờ vượt `rows - 2`, để vùng cuộn luôn còn ít nhất 2 hàng. Số hàng nhập bị giới hạn bởi chỗ còn lại, và luôn có ít nhất 1. Khi `rows < 6` thì bỏ cả hai viền: thanh chỉ còn các hàng nhập và dòng trạng thái; số hàng nhập tối đa theo thang ở §7c. Màn hình thấp hơn 4 hàng không được hỗ trợ.
+`lines` from top to bottom: `lines[0]` is the top border, then the input rows, then the bottom border, and finally the status line. The top border is a `─` string, the bottom border is a `─` string (§7c). The first input row starts with `› ` (or with `ask` while waiting for approval); continuation rows indent 2 columns. `lines` may contain SGR colour codes; width is measured with `Bun.stringWidth`, which ignores colour codes. `rows` is the screen height: `lines.length` never exceeds `rows - 2`, so the scroll region always keeps at least 2 rows. The number of input rows is limited by the remaining room, and there is always at least 1. When `rows < 6` both borders are dropped: the bar is just the input rows and the status line; the maximum number of input rows follows the scale in §7c. A screen shorter than 4 rows is not supported.
 
-**Test.** Phần thuần có test đơn vị. E2E chạy trong PTY thật (`Bun.spawn({ terminal: { cols, rows, data } })`, có cả trên Windows qua ConPTY) với router giả: thanh nằm ở các hàng đáy; stream dài không đè lên thanh; chữ gõ trong lúc stream chỉ xuất hiện trong thanh và tới model dưới dạng steer; paste nhiều dòng là một prompt; duyệt `y`/`n` gõ trong thanh; đổi cỡ PTY thì thanh vẽ lại ở đáy mới; khi thoát, output cuối có `ESC[r` và mã thoát đúng; `NO_TUI=1` trong PTY thì chạy chế độ dòng.
+**Tests.** The pure part has unit tests. E2E runs in a real PTY (`Bun.spawn({ terminal: { cols, rows, data } })`, also on Windows via ConPTY) with a fake router: the bar sits on the bottom rows; a long stream does not draw over the bar; text typed during the stream appears only in the bar and reaches the model as a steer; a multi-line paste is one prompt; approval `y`/`n` typed in the bar; a PTY resize redraws the bar at the new bottom; on exit, the final output has `ESC[r` and the right exit code; `NO_TUI=1` in a PTY runs line mode.
 
 ---
 
-## 7c. Giao diện gọn (PR 10)
+## 7c. Compact interface (PR 10)
 
-Owner chốt ngày 2026-11-19/20. Mục này **thắng** mọi câu ở §7, §7b, §8 nói khác về bố cục, chuỗi hiển thị, approval và kết quả tool. Logic không nêu ở đây (đọc phím, sửa dòng, paste, routing, approval fail-closed, `clean()`, exit code) giữ nguyên.
+The owner decided on 2026-11-19/20. This section **wins** over anything in §7, §7b, §8 that says otherwise about layout, displayed strings, approval and tool results. Logic not stated here (reading keys, line editing, paste, routing, fail-closed approval, `clean()`, exit code) stays as it is.
 
-### Màn hình đích
+### Target screen
 
 ```
 hello guys !
 
 ◆ Checking the tree first.
 
-  $ git status                                           ← khối tool: nền xám tới mép phải, chữ màu mặc định
+  $ git status                                           ← tool block: grey background to the right edge, default text colour
   └ On branch main
     nothing to commit, working tree clean
 
-  read src/term.ts                                       ← khối thứ hai, cách khối trước một hàng trống
+  read src/term.ts                                       ← second block, one blank row after the previous block
   └ 997 lines
 
 ───────────────────────────────────────────────────────── ⠋ running
 › also run the tests▌
 ────────────────────────────────────────────────────────────────────
-~/mte                                                        deepseek-flash
+~/mte                                                  deepseek-flash
 ```
 
-Lúc đang hỏi duyệt, hàng nhập là `Allow shell: bun test?  [y]es [n]o [a]lways▌`; lệnh đầy đủ nằm trong khối xám phía trên, hiện đúng một lần.
+While asking for approval, the input row is `Allow shell: bun test?  [y]es [n]o [a]lways▌`; the full command sits in the grey block above, shown exactly once.
 
 ### Header
 
-Dòng đầu tiên mte in ra (cả TUI lẫn chế độ dòng) là đúng `hello guys !`, rồi một dòng trống. Không còn dòng `mte · model …`, host của base URL, dòng `cwd … · /model · /exit …`. Cảnh báo git (nếu có) in ngay sau, như cũ.
+The first line mte prints (both TUI and line mode) is exactly `hello guys !`, then one blank line. There is no more `mte · model …` line, no base URL host, no `cwd … · /model · /exit …` line. The git warning (if any) is printed right after, as before.
 
-### Thanh (`renderBar`)
+### Bar (`renderBar`)
 
-Chữ ký mở rộng một trường tuỳ chọn: `renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home? }, memo?)`, kết quả như cũ. `lines` từ trên xuống: [viền trên], hàng nhập (≥ 1), [viền dưới], dòng trạng thái. `lines` có thể chứa SGR; mọi phép đo dưới đây là trên chữ đã bỏ SGR, độ rộng bằng `Bun.stringWidth`.
+The signature grows one optional field: `renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home? }, memo?)`, with the same result as before. `lines` from top to bottom: [top border], input rows (≥ 1), [bottom border], status line. `lines` may contain SGR; every measurement below is on text with SGR removed, width by `Bun.stringWidth`.
 
-- **Viền.** Cả hai viền là `─` (U+2500, nét mảnh giữa ô), như bản PR 7–9; mỗi viền rộng đúng `cols` cột, vẽ mờ (dim). Owner đã thử `▁`/`▔` (sát quá) và `⎼`/`⎻` (2026-11-20) rồi chốt giữ khoảng cách rộng ban đầu.
-- **`running`.** Lúc `busy`, viền trên kết thúc bằng `" " + FRAMES[frame % 10] + " running"` sát mép phải (`─` lấp phần còn lại, tổng vẫn đúng `cols`); spinner là `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. Khi `cols < 12` (chữ không vừa mà vẫn còn ít nhất 2 cột `─`), chỉ còn `" " + spinner` sát mép phải, không có chữ `running`. Lúc rảnh viền trên chỉ có `─`, không có chữ nào (`rảnh`/`idle` bị bỏ). Bật/tắt `busy` không đổi số hàng của thanh. Mỗi khung spinner chỉ ghi lại hàng chứa `running` (viền trên, hoặc dòng trạng thái khi không có viền).
-- **Thang kích thước** (theo `rows`, là chiều cao cả màn hình):
-  - Có viền khi và chỉ khi `rows ≥ 6`.
-  - Số hàng nhập tối đa `maxIn = clamp(⌊rows / 4⌋, 1, 5)` (24 hàng → 5, 10 → 2, 6–7 → 1, 4–5 → 1). Vùng cuộn luôn còn ít nhất `rows − (maxIn + 3)` ≥ 2 hàng.
-  - Không có viền (`rows` 4–5): thanh là 1 hàng nhập + dòng trạng thái, và `running` chuyển về dòng trạng thái (xem dưới).
-- **Dòng trạng thái.** Trái là cwd, phải là model, cả hai mờ, độ rộng ≤ `cols`, không bao giờ xuống dòng. Khi có cả hai, model nằm sát mép phải (dòng rộng đúng `cols`) và cách cwd ít nhất 1 cột.
-  - cwd hiển thị: nếu `home` có giá trị và cwd bằng `home` hoặc bắt đầu bằng `home` + dấu phân cách (`/` hoặc `\`) thì phần đó thành `~` (`/home/a` → `~`, `/home/a/x` → `~/x`, nhưng `/home/ab` giữ nguyên). Không đủ chỗ thì cắt từ bên trái bằng `…` (giữ đuôi, chỗ có tên thư mục).
-  - Model rộng hơn chỗ của nó thì bị cắt từ bên trái bằng `…` (giữ đuôi, như cwd); phần phải không bao giờ làm dòng vượt `cols`.
-  - `cols < 40`: bỏ cwd, chỉ còn phần phải. `cols < 20`: bỏ luôn model.
-  - Không có viền và `busy`: phần phải là `⠋ running · model` (hoặc chỉ `⠋ running` khi `cols < 20`).
-  - Thông báo paste chưa đóng (`paste not closed: Enter adds a line · Esc to leave`) thay cho cwd ở bên trái.
-  - `\t`/`\n` trong model hay cwd thành dấu cách; mọi chữ đi qua `clean()`.
-- **Hàng nhập.** Như §7b (bọc theo `cols`, hàng nối thụt 2 cột, cửa sổ ≤ `maxIn` hàng luôn chứa con trỏ). Thêm:
-  - **Hàng chờ xuống dòng**: một hàng nhập trống chỉ để đặt con trỏ sau một hàng vừa đầy chỉ được hiện khi con trỏ đang ở đó; nó không bao giờ đẩy chữ hay câu hỏi ra khỏi cửa sổ khi con trỏ không ở đó.
-  - **Con trỏ trước `\n` ở hàng đầy**: hai vị trí con trỏ khác nhau không bao giờ vẽ vào cùng một ô (cols 6, `"abcd\nef"`: con trỏ 4 và 5 ở hai ô khác nhau).
-- **Câu hỏi duyệt (`ask`).** Hàng nhập đầu tiên mở bằng câu hỏi, bị cắt còn tối đa `cols − 4` cột để chữ trả lời có chỗ trên cùng hàng. Với câu trả lời tới 3 ký tự (`yes`), câu hỏi luôn nằm trong cửa sổ ở mọi cỡ `cols ≥ 10`, `rows ≥ 4`.
-- **Một memo.** Layout của lần vẽ trước chỉ nằm ở một chỗ; đóng thanh (`restore`) bỏ nó.
+- **Borders.** Both borders are `─` (U+2500, thin mid-cell line), as in the PR 7–9 version; each border is exactly `cols` columns wide, drawn dim. The owner tried `▁`/`▔` (too tight) and `⎼`/`⎻` (2026-11-20) and then settled on keeping the original wide spacing.
+- **`running`.** While `busy`, the top border ends with `" " + FRAMES[frame % 10] + " running"` against the right edge (`─` fills the rest, the total is still exactly `cols`); the spinner is `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. When `cols < 12` (the text does not fit but at least 2 `─` columns remain), only `" " + spinner` sits against the right edge, without the word `running`. While idle the top border is only `─`, with no text (the old idle labels are gone). Toggling `busy` does not change the bar's row count. Each spinner frame rewrites only the row containing `running` (the top border, or the status line when there is no border).
+- **Size scale** (`rows` is the whole screen height):
+  - Borders exist if and only if `rows ≥ 6`.
+  - Maximum input rows `maxIn = clamp(⌊rows / 4⌋, 1, 5)` (24 rows → 5, 10 → 2, 6–7 → 1, 4–5 → 1). The scroll region always keeps at least `rows − (maxIn + 3)` ≥ 2 rows.
+  - No borders (`rows` 4–5): the bar is 1 input row + the status line, and `running` moves to the status line (see below).
+- **Status line.** cwd on the left, model on the right, both dim, width ≤ `cols`, never wrapped. When both are present, the model sits against the right edge (the line is exactly `cols` wide) and is at least 1 column away from cwd.
+  - displayed cwd: if `home` has a value and cwd equals `home` or starts with `home` + a separator (`/` or `\`), that part becomes `~` (`/home/a` → `~`, `/home/a/x` → `~/x`, but `/home/ab` stays as it is). If there is not enough room it is clipped from the left with `…` (keeping the tail, where the directory name is).
+  - A model wider than its space is clipped from the left with `…` (keeping the tail, like cwd); the right part never makes the line exceed `cols`.
+  - `cols < 40`: drop cwd, keep only the right part. `cols < 20`: drop the model too.
+  - No border and `busy`: the right part is `⠋ running · model` (or just `⠋ running` when `cols < 20`).
+  - The unclosed-paste notice (`paste not closed: Enter adds a line · Esc to leave`) replaces cwd on the left.
+  - `\t`/`\n` in model or cwd become spaces; all text goes through `clean()`.
+- **Input rows.** As in §7b (wrap by `cols`, continuation rows indent 2 columns, a window of ≤ `maxIn` rows always containing the cursor). Plus:
+  - **Pending-wrap row**: an empty input row that exists only to place the cursor after a just-filled row is shown only when the cursor is there; it never pushes text or the question out of the window when the cursor is not there.
+  - **Cursor before `\n` on a full row**: two different cursor positions never draw into the same cell (cols 6, `"abcd\nef"`: cursors 4 and 5 are in two different cells).
+- **Approval question (`ask`).** The first input row starts with the question, clipped to at most `cols − 4` columns so the answer has room on the same row. With an answer up to 3 characters (`yes`), the question is always inside the window at every size `cols ≥ 10`, `rows ≥ 4`.
+- **One memo.** The previous draw's layout lives in one place only; closing the bar (`restore`) drops it.
 
-### Đổi cỡ
+### Resize
 
-- Các sự kiện `resize` dồn dập (IDE bắn liên tục khi kéo panel) được gom: thanh chỉ vẽ lại sau khi không có `resize` mới trong 50 ms, và vẽ đúng một lần cho cả loạt.
-- Vẽ lại sau đổi cỡ: đặt lại DECSTBM theo kích thước mới; xoá từ hàng `top = max(1, rows_mới − min(rows_mới, h_cũ × k) + 1)` tới đáy (`ESC[top;1H` + `ESC[J`), với `h_cũ` là số hàng thanh cũ và `k = ⌈cols_cũ / cols_mới⌉` khi hẹp lại (terminal reflow làm mỗi hàng đầy thành `k` hàng), `k = 1` khi rộng ra. Khi hàng đầu của thanh cũ vẫn còn trên màn hình mới và nằm cao hơn `top` (cửa sổ cao thêm: thanh cũ nằm lại ở hàng cũ, phía trên đáy mới), vùng xoá bắt đầu từ hàng đó thay cho `top`; khi thu nhỏ thì luật này trùng với công thức. Rồi vẽ thanh mới. Sau mọi chuỗi đổi cỡ, màn hình chỉ có một thanh, ở đáy, bản nháp và câu hỏi duyệt còn nguyên.
-- Output đã ở vùng cuộn không vẽ lại. Khối tool dùng `ESC[K` (dưới) nên reflow không đẻ thêm hàng xám.
+- Bursty `resize` events (an IDE firing continuously while a panel is dragged) are batched: the bar is redrawn only after no new `resize` for 50 ms, and drawn exactly once for the whole burst.
+- Redraw after resize: set DECSTBM again for the new size; clear from row `top = max(1, rows_new − min(rows_new, h_old × k) + 1)` to the bottom (`ESC[top;1H` + `ESC[J`), where `h_old` is the old bar height and `k = ⌈cols_old / cols_new⌉` when narrowing (terminal reflow turns each full row into `k` rows), `k = 1` when widening. When the old bar's first row is still on the new screen and sits above `top` (the window grew taller: the old bar stayed at its old row, above the new bottom), the clear region starts at that row instead of `top`; when shrinking, this rule coincides with the formula. Then draw the new bar. After any sequence of resizes, the screen has only one bar, at the bottom, with the draft and the approval question intact.
+- Output already in the scroll region is not redrawn. The tool block uses `ESC[K` (down), so reflow does not create extra grey rows.
 
-### Câu trả lời của model
+### Model answers
 
-Mỗi đoạn text của model (đầu lượt, hoặc đoạn đầu tiên sau một khối tool) mở bằng `◆ ` ở đầu một dòng mới, với một hàng trống phía trên. Delta rỗng không mở đoạn. Text vẫn stream như cũ, `clean()` như cũ.
+Each text segment from the model (turn start, or the first segment after a tool block) opens with `◆ ` at the start of a new line, with one blank row above. An empty delta does not open a segment. Text still streams as before, `clean()` as before.
 
-### Khối tool
+### Tool blocks
 
-Mọi dòng của một tool (đầu khối, chi tiết duyệt, kết quả) nằm trong một khối:
+Every line of a tool (block head, approval details, result) is part of one block:
 
-- Mỗi hàng của khối: đặt nền `ESC[48;5;236m`, `ESC[K` (xoá cả hàng bằng màu nền đó, nên nền phủ tới mép phải mà không có dấu cách đệm), rồi mới ghi `"  " + chữ`, rồi `ESC[0m` trước khi xuống dòng. Xoá TRƯỚC chữ, vì một hàng rộng đúng `cols` để con trỏ ở ô chờ xuống dòng và `ESC[K` sau chữ sẽ xoá mất ký tự cuối (pi tìm ra ở bước 6). Chữ màu mặc định, không cyan/dim/red. Chữ dài được bọc ở `cols − 2` lúc ghi, mỗi hàng bọc cũng có nền và thụt 2.
-- **Đầu khối** (`formatToolHead(call, cwd)` trong ui.ts, một dòng, cắt ở 160 cột như `formatToolStart` cũ): `shell` → `$ <lệnh>`; `read` → `read <path>`; `write` → `write <đích thật>`; `edit` → `edit <đích thật>`; `search` → `search <pattern>`; tool khác → `<tên> <đối số>`. Gộp khoảng trắng, `clean()`.
-- **Kết quả**: như `formatToolEnd` cũ (3 dòng đầu, `… (+N hidden lines)`, dòng cuối; `✗` cho lỗi thay cho `└`), các hàng trong cùng khối với đầu khối, không có hàng trống ở giữa.
-- **Khoảng cách**: một hàng trống (không nền) trước mỗi khối và sau mỗi khối; ba tool liên tiếp là ba khối tách nhau.
-- **Mỗi đầu khối hiện đúng một lần**: UI nhớ các `call.id` đã hiện đầu. `tool_start` của một call đã hiện đầu (qua approval) không in gì; `tool_end` của call chưa hiện đầu (bị skip vì steer, bị abort, JSON hỏng, bị từ chối trước khi hỏi) in đầu khối trước rồi tới kết quả.
-- `Term.block(text: string): void` ghi `text` (nhiều dòng) thành các hàng khối ở vùng cuộn, bắt đầu ở đầu dòng (như `writeLine`). Chế độ dòng và `NO_COLOR` khác TTY ở chỗ không có SGR/`ESC[K`: cùng chữ, cùng thụt 2 cột, cùng hàng trống.
+- Each row of the block: set the background `ESC[48;5;236m`, `ESC[K` (erase the whole row with that background colour, so the background covers to the right edge without padding spaces), then write `"  " + text`, then `ESC[0m` before the newline. Erase BEFORE the text, because a row exactly `cols` wide leaves the cursor in the pending-wrap cell and an `ESC[K` after the text would erase the last character (pi found this in step 6). Default text colour, no cyan/dim/red. Long text wraps at `cols − 2` when writing, each wrapped row also has the background and indents 2.
+- **Block head** (`formatToolHead(call, cwd)` in ui.ts, one line, clipped at 160 columns like the old `formatToolStart`): `shell` → `$ <command>`; `read` → `read <path>`; `write` → `write <real target>`; `edit` → `edit <real target>`; `search` → `search <pattern>`; other tools → `<name> <arguments>`. Collapse whitespace, `clean()`.
+- **Result**: as the old `formatToolEnd` (first 3 lines, `… (+N hidden lines)`, last line; `✗` for errors instead of `└`), rows in the same block as the head, with no blank row in between.
+- **Spacing**: one blank row (no background) before each block and after each block; three tools in a row are three separate blocks.
+- **Each block head appears exactly once**: the UI remembers the `call.id`s whose head was shown. `tool_start` for a call whose head was already shown (through approval) prints nothing; `tool_end` for a call whose head was not shown (skipped because of a steer, aborted, bad JSON, denied before asking) prints the block head first and then the result.
+- `Term.block(text: string): void` writes `text` (several lines) as block rows in the scroll region, starting at the beginning of a line (like `writeLine`). Line mode and `NO_COLOR` differ from a TTY in having no SGR/`ESC[K`: same text, same 2-column indent, same blank rows.
 
 ### Approval
 
-- **Trong vùng cuộn**: một khối tool, và đối số chỉ hiện **một lần**. `shell`: đầu khối là `$ ` + cả lệnh, bọc theo độ rộng tối đa 20 dòng + `… (+N hidden lines: command too long, deny if unsure)` (không có thêm dòng `$ …` cắt ngắn rồi lặp lại lệnh); `write`: đầu khối `write <đích thật>` (bọc, không cắt), rồi 5 dòng `+` + `(+N more lines)`; `edit`: đầu khối `edit <đích thật>` (bọc, không cắt), rồi tối đa 3 dòng `-` + `(-N more lines)`, rồi tối đa 3 dòng `+` + `(+N more lines)`, với `old_string` rỗng thay bằng `- (empty: the tool will refuse)` và `new_string` rỗng thay bằng `+ (deletes the matched text)`; tool khác: đầu khối `<tên> <đối số>`, đối số cắt 500. Với tool nhớ được thì thêm một hàng cuối `[a]lways = every <tool> call, for the rest of the session`. Không còn `┌`/`└ cho phép?`.
-- **Câu hỏi** (`formatAsk(call, alwaysable, cwd)` trong ui.ts): `Allow <tool>: <arg>?  [y]es [n]o [a]lways`, bỏ ` [a]lways` khi `alwaysable === false`. `<arg>` là đối số chính (giống đầu khối nhưng không có `$`/tên tool), gộp khoảng trắng, `clean()`, cắt còn 40 cột bằng `…`; `write` và `edit` dùng đích thật.
-- TUI: câu hỏi nằm ở hàng nhập (`term.ask`). Chế độ dòng: câu hỏi in trên một dòng riêng ngay sau khối, theo sau là một dấu cách, câu trả lời gõ tiếp trên dòng đó.
-- Khối duyệt và câu hỏi không bao giờ đè lên thanh hay bị thanh che: khối nằm trọn trong vùng cuộn, câu hỏi chỉ ở hàng nhập.
-- Trả lời không rõ thì hỏi lại đúng câu đó, ở đúng chỗ đó; mọi luật fail-closed ở §8 giữ nguyên.
+- **In the scroll region**: one tool block, and the argument is shown **once**. `shell`: the block head is `$ ` + the whole command, wrapped at a maximum of 20 lines + `… (+N hidden lines: command too long, deny if unsure)` (no extra `$ …` shortened line repeating the command); `write`: block head `write <real target>` (wrapped, not clipped), then 5 `+` lines + `(+N more lines)`; `edit`: block head `edit <real target>` (wrapped, not clipped), then at most 3 `-` lines + `(-N more lines)`, then at most 3 `+` lines + `(+N more lines)`, with an empty `old_string` shown as `- (empty: the tool will refuse)` and an empty `new_string` as `+ (deletes the matched text)`; other tools: block head `<name> <argument>`, argument clipped at 500. For a tool that can be remembered, add a final row `[a]lways = every <tool> call, for the rest of the session`. No more `┌`/`└ allow?`.
+- **Question** (`formatAsk(call, alwaysable, cwd)` in ui.ts): `Allow <tool>: <arg>?  [y]es [n]o [a]lways`, dropping ` [a]lways` when `alwaysable === false`. `<arg>` is the main argument (like the block head but without `$`/the tool name), whitespace collapsed, `clean()`, clipped to 40 columns with `…`; `write` and `edit` use the real target.
+- TUI: the question lives in the input row (`term.ask`). Line mode: the question is printed on its own line right after the block, followed by a space, and the answer is typed on that line.
+- The approval block and the question never draw over the bar or get hidden by it: the block fits entirely in the scroll region, the question only in the input row.
+- An unclear answer asks the same question again, in the same place; all fail-closed rules in §8 are unchanged.
 
-### Chuỗi tiếng Anh
+### English strings
 
-Mọi chuỗi chương trình in ra là tiếng Anh (tài liệu thiết kế vẫn tiếng Việt). Bảng chuỗi chính xác:
+Every string the program prints is English (the design docs are in English too). Table of exact strings:
 
-| Chỗ | Chuỗi |
+| Where | String |
 |---|---|
-| đang chạy | `⠋ running` |
-| paste quá cỡ | `paste over 1 MiB: the rest was dropped` |
-| paste chưa đóng | `paste not closed: Enter adds a line · Esc to leave` |
-| dòng ẩn của kết quả | `… (+N hidden lines)` |
-| lệnh quá dài | `… (+N hidden lines: command too long, deny if unsure)` |
-| write còn dòng | `(+N more lines)` |
-| write ngoài cwd | `(outside the working directory or invalid: the tool will refuse)` |
+| running | `⠋ running` |
+| paste over the cap | `paste over 1 MiB: the rest was dropped` |
+| paste not closed | `paste not closed: Enter adds a line · Esc to leave` |
+| result's hidden lines | `… (+N hidden lines)` |
+| command too long | `… (+N hidden lines: command too long, deny if unsure)` |
+| write has more lines | `(+N more lines)` |
+| write outside cwd | `(outside the working directory or invalid: the tool will refuse)` |
 | always | `[a]lways = every <tool> call, for the rest of the session` |
-| git: trong `.git` | `inside the .git directory, not a working tree` |
-| git: không phải repo | ``⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it.`` |
-| git: mã thoát | `git exited with code N` |
-| git: lỗi khác | `⚠ Could not check git: <why>` |
-| wizard: mở đầu | `Config will be written to <file>` |
+| git: inside `.git` | `inside the .git directory, not a working tree` |
+| git: not a repo | ``⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it.`` |
+| git: exit code | `git exited with code N` |
+| git: other error | `⚠ Could not check git: <why>` |
+| wizard: opening | `Config will be written to <file>` |
 | wizard: base URL | `OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ` |
 | wizard: key | `OPENAI_API_KEY (leave empty for a local router): ` |
 | wizard: model | `MODEL (model name on the router): ` |
-| wizard: giá trị sai | `invalid value, try again` |
-| wizard: không lưu được | `this value cannot be saved correctly in a .env file, change it and try again` |
-| wizard: cặp giá trị | `  these values cannot be written together to the .env file (their quotes interfere), start again` |
-| wizard: file cũ | `the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again` |
-| `--setup` ghi đè | `overwrite <file>? [y/N] ` |
-| `--config` không có | `config file not found; use --setup to create it` |
+| wizard: invalid value | `invalid value, try again` |
+| wizard: cannot save | `this value cannot be saved correctly in a .env file, change it and try again` |
+| wizard: value pair | `  these values cannot be written together to the .env file (their quotes interfere), start again` |
+| wizard: old file | `the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again` |
+| `--setup` overwrite | `overwrite <file>? [y/N] ` |
+| `--config` missing | `config file not found; use --setup to create it` |
 
-Các chuỗi vốn đã là tiếng Anh (`model: …`, `Error: …`, `stdin closed: the running turn was aborted`, `↳ steer: …`) giữ nguyên.
+Strings that were already English (`model: …`, `Error: …`, `stdin closed: the running turn was aborted`, `↳ steer: …`) stay as they are.
 
 ---
 
-## 8. Entry point (`index.ts`): cấu hình, wizard, REPL
+## 8. Entry point (`index.ts`): config, wizard, REPL
 
-- **Cấu hình thuộc về mte, không thuộc cwd.** Nguồn duy nhất là một file, đọc bằng `parseEnv` của `node:util`: đường dẫn lấy từ argv `--config <file>` hoặc `--config=<file>` (`util.parseArgs` strict: cờ lạ hay thiếu giá trị thì in một dòng nêu tên cờ rồi exit khác 0, không bao giờ rơi về cấu hình mặc định hay wizard), mặc định `<repo mte>/.env`. Không đọc biến cấu hình nào từ `process.env` (kể cả đường dẫn file): Bun tự nạp `.env` của cwd vào `process.env`, nên một dự án mà đặt được đường dẫn cấu hình là chuyển hướng được model và key của mte. Để `.env` của dự án (`HTTP(S)_PROXY`, `NODE_TLS_*`...) cũng không lọt vào `fetch` của chính mte, shebang là `#!/usr/bin/env -S bun --no-env-file` và script `start` là `bun --no-env-file src/index.ts` (đã kiểm chứng: shim `bun link` trên Windows giữ nguyên cờ của shebang).
-- **Biến**: `OPENAI_BASE_URL` (bắt buộc, phải là URL `http:` hoặc `https:`), `MODEL` (bắt buộc); `OPENAI_API_KEY` (mặc định rỗng, router local không cần); `CONTEXT_WINDOW` (mặc định 128000; hiện chỉ được kiểm tra hợp lệ, chưa dùng cho đến context.ts); `IDLE_TIMEOUT_MS`, `CONNECT_TIMEOUT_MS` (tuỳ chọn, số nguyên >= 0, 0 = không đặt timer). Lỗi cấu hình: một dòng `Error: ... (đường dẫn file)` nêu tên biến, ra stderr, exit 1, không stack.
-- **`--config` tường minh**: nếu người dùng truyền `--config` mà đường dẫn không có thì in một lỗi nêu đường dẫn kèm gợi ý `dùng --setup để tạo` rồi exit 1, không hỏi 3 câu và không tạo file (gõ nhầm đường dẫn không được lặng lẽ mở wizard). Đường dẫn là thư mục (không phải file) thì lỗi `config path is not a file`, kể cả khi có `--setup`. Không có cờ nào và đường dẫn mặc định chưa có file thì wizard tự chạy. Chỉ lỗi ENOENT mới nghĩa là file chưa có; lỗi khác (EACCES, ENOTDIR, ELOOP...) thoát ngay với đúng lỗi đó, không mở wizard.
-- **`--setup`** (`parseArgs`: `setup` kiểu boolean): luôn chạy wizard và ghi vào `--config <file>` hoặc đường dẫn mặc định. Trước khi hỏi bất cứ gì (`ensureWritable`), đích phải ghi được: tổ tiên GẦN NHẤT đang tồn tại phải là thư mục ghi được (thư mục còn thiếu thì lần ghi tự tạo, nên `--config <thư mục mới>/.env` vẫn chạy), file đích nếu đã có thì không được read-only; không thì in `config file is not writable: <đường dẫn>` ra stderr, exit 1, chưa hỏi key (Windows không đọc được quyền của thư mục theo cách này, nhưng file read-only vẫn bắt được). File đã có thì hỏi `ghi đè <đường dẫn>? [y/N]` trước; chỉ `y`/`yes` mới ghi, trả lời khác thì exit 0 và không đụng file. Wizard chỉ thay đúng 3 khoá `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (kể cả dạng `export X=`); mọi dòng khác (`CONTEXT_WINDOW`, timeout, comment, dòng trống, giá trị nhiều dòng trong nháy) được giữ nguyên từng byte, không chuẩn hoá CRLF. Việc ghi nguyên tử (cách ghi duy nhất, cả lần chạy đầu): `<file>.tmp` cũ bị xoá trước để file tạm luôn được tạo mới, rồi `Bun.write` ghi nội dung với `mode: 0o600` VÀ trên POSIX `chmodSync(tmp, 0o600)` ngay trước khi đổi tên (Bun.write không bảo đảm áp mode lúc tạo — CI đã thấy file ra 0644; Windows không có mode nên file giữ ACL của thư mục), nội dung mới được viết vào đó rồi đổi tên đè lên file cũ, nên lỗi giữa chừng không làm mất cấu hình; nếu ghi hay đổi tên lỗi thì `.tmp` bị xoá (không để API key lại trong file tạm; `.env.tmp` cũng nằm trong `.gitignore`). Đổi tên thay file nên một `--config` là symlink sẽ thành file thường (đích của link giữ bản cũ) và một file nằm trong thư mục không ghi được sẽ lỗi (chấp nhận được). Nếu một giá trị nhiều dòng trong file cũ chứa tên một trong ba khoá thì dừng trước khi hỏi, không ghi gì.
+- **Config belongs to mte, not to cwd.** The single source is one file, read with `parseEnv` from `node:util`: the path comes from argv `--config <file>` or `--config=<file>` (`util.parseArgs` strict: an unknown flag or a missing value prints one line naming the flag and then exits non-zero, never falling back to the default config or the wizard), defaulting to `<mte repo>/.env`. No config variable is read from `process.env` (not even the file path): Bun loads the cwd's `.env` into `process.env` by itself, so a project that can set the config path can redirect mte's model and key. So that the project's `.env` (`HTTP(S)_PROXY`, `NODE_TLS_*`...) also does not leak into mte's own `fetch`, the shebang is `#!/usr/bin/env -S bun --no-env-file` and the `start` script is `bun --no-env-file src/index.ts` (verified: the `bun link` shim on Windows keeps the shebang's flag).
+- **Variables**: `OPENAI_BASE_URL` (required, must be an `http:` or `https:` URL), `MODEL` (required); `OPENAI_API_KEY` (default empty, a local router needs none); `CONTEXT_WINDOW` (default 128000; currently only validated, not used until context.ts); `IDLE_TIMEOUT_MS`, `CONNECT_TIMEOUT_MS` (optional, integer >= 0, 0 = no timer); `REASONING_FORMAT` (optional, one of `openai`/`deepseek`/`openrouter`, default `openai`: the body shape, env-only so a session cannot change it); `REASONING_EFFORT` (optional, the starting level: `default`/`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`; empty or `default` = send no field; `/thinking` overrides it within the session). Both are trimmed + lowercased; an unknown value is a startup error naming the variable and the value; `REASONING_FORMAT` without `REASONING_EFFORT` is valid (nothing sent until `/thinking`). Config errors: one line `Error: ... (file path)` naming the variable, on stderr, exit 1, no stack.
+- **Explicit `--config`**: if the user passes `--config` and the path does not exist, print an error naming the path with the hint `use --setup to create it` and exit 1, without asking the 3 questions and without creating a file (a mistyped path must not silently open the wizard). If the path is a directory (not a file), the error is `config path is not a file`, even with `--setup`. With no flag and no file at the default path, the wizard runs by itself. Only an ENOENT error means the file does not exist yet; other errors (EACCES, ENOTDIR, ELOOP...) exit at once with that exact error, without opening the wizard.
+- **`--setup`** (`parseArgs`: `setup` is a boolean): always runs the wizard and writes to `--config <file>` or the default path. Before asking anything (`ensureWritable`), the target must be writable: the NEAREST existing ancestor must be a writable directory (a missing directory is created by the write itself, so `--config <new directory>/.env` still works), and the target file, if it exists, must not be read-only; otherwise print `config file is not writable: <path>` to stderr, exit 1, without asking for the key (Windows cannot read directory permissions this way, but a read-only file is still caught). If the file exists, first ask `overwrite <path>? [y/N]`; only `y`/`yes` writes, any other answer exits 0 without touching the file. The wizard replaces exactly 3 keys `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL` (including the `export X=` form); every other line (`CONTEXT_WINDOW`, timeouts, comments, blank lines, multi-line quoted values) is kept byte for byte, without CRLF normalisation. The write is atomic (the only way to write, including the first run): an old `<file>.tmp` is deleted first so the temp file is always created fresh, then `Bun.write` writes the content with `mode: 0o600` AND on POSIX `chmodSync(tmp, 0o600)` right before the rename (Bun.write does not guarantee applying the mode at creation — CI saw a 0644 file; Windows has no mode, so the file keeps the directory's ACL), the new content is written there and renamed over the old file, so an error halfway does not lose the config; if the write or rename fails, the `.tmp` is deleted (never leave the API key behind in a temp file; `.env.tmp` is also in `.gitignore`). Renaming replaces the file, so a `--config` that is a symlink becomes a regular file (the link target keeps the old version) and a file in an unwritable directory errors out (acceptable). If a multi-line value in the old file contains the name of one of the three keys, it stops before asking and writes nothing.
 
-  Kết quả theo ba đầu vào (`--config` có truyền?, `--setup`?, file có sẵn?):
+  Result for the three inputs (`--config` passed?, `--setup`?, file exists?):
 
-  | `--config` | `--setup` | file có sẵn | kết quả |
+  | `--config` | `--setup` | file exists | result |
   |---|---|---|---|
-  | không | không | không | wizard chạy |
-  | không | không | có | đọc file |
-  | không | có | không | wizard chạy |
-  | không | có | có | hỏi `ghi đè <đường dẫn>? [y/N]`, rồi wizard |
-  | có | không | không | lỗi, exit 1 (gợi ý `dùng --setup để tạo`) |
-  | có | không | có | đọc file |
-  | có | có | không | wizard tạo file |
-  | có | có | có | hỏi `ghi đè <đường dẫn>? [y/N]`, rồi wizard |
-  | bất kỳ | bất kỳ | là thư mục | lỗi `config path is not a file`, exit 1 |
+  | no | no | no | wizard runs |
+  | no | no | yes | read the file |
+  | no | yes | no | wizard runs |
+  | no | yes | yes | asks `overwrite <path>? [y/N]`, then the wizard |
+  | yes | no | no | error, exit 1 (hint `use --setup to create it`) |
+  | yes | no | yes | read the file |
+  | yes | yes | no | wizard creates the file |
+  | yes | yes | yes | asks `overwrite <path>? [y/N]`, then the wizard |
+  | any | any | is a directory | error `config path is not a file`, exit 1 |
 
-- **Lần chạy đầu** (chưa có file, đường dẫn mặc định): hỏi `OPENAI_BASE_URL`, `OPENAI_API_KEY` (được để trống), `MODEL`, ghi file rồi vào phiên luôn (ghi như `--setup`, xem bullet trên: qua `<file>.tmp` ở mode 0600 rồi đổi tên). Lần sau không hỏi gì. URL sai hoặc MODEL rỗng thì hỏi lại; một giá trị không thể lưu đúng vào file `.env` cũng chỉ hỏi lại riêng giá trị đó. Cả file được ghi bằng tổ hợp kiểu nháy đầu tiên (không nháy, `"`, `'`, `` ` ``) mà `parseEnv(cả file)` đọc ngược ra đúng cả ba giá trị (kiểm tra cả file, vì một dòng có thể đổi cách đọc dòng kế, ví dụ nháy không đóng); không tổ hợp nào đúng (ví dụ giá trị có đủ cả ba loại nháy) thì hỏi lại từ đầu.
-- **`/model <tên>`** đổi model cho phần còn lại của phiên, giữ lịch sử, không ghi file. `createProvider(cfg)` đọc `cfg.model` ở mỗi request, nên `/model` chỉ gán `cfg.model` (agent và lịch sử giữ nguyên); một provider mới mà cache `model` lúc tạo sẽ làm hỏng `/model`. `/model` không đối số in model hiện tại. Một lệnh là cả dòng và không gì khác (`routeInput`): đúng `/exit`, đúng `/model`, hoặc `/model` kèm đúng một token không có khoảng trắng (`/model org/model:tag`). Mọi dòng khác bắt đầu bằng `/` (như `/tmp đầy rồi`, `/model đang trả về 404, tại sao?`, `/exit ngay nhé`, hay `/help` khi chưa có) là prompt (hoặc steer lúc đang chạy) bình thường gửi cho model: một câu văn không được đổi tên model hay thoát phiên. Hai lệnh này chạy cả lúc đang có lượt (chúng được xét trước bước steer): `/exit` giữa lượt dừng lượt rồi thoát với mã 0; `/model` có hiệu lực từ request kế tiếp. Dòng trống lúc rảnh chỉ vẽ lại `› `. **Dán nhiều dòng**: các dòng đến trong cùng một lượt (cùng chunk, trước khi event loop rảnh — gom bằng `setImmediate`) được nối bằng `
-` thành MỘT lượt gom (`routeBlock`), rồi mới phân loại: lúc rảnh là một prompt, lúc đang chạy là một steer. Một lượt gom nhiều dòng không bao giờ là lệnh, kể cả khi dòng đầu là `/exit` hay `/model`: cả khối là text gửi model. Lượt đọc đang chờ được giữ lại khi hết lượt gom (không có dòng nào bị mất).
-- **Approval** (khối duyệt, câu hỏi gọn và chuỗi theo §7c): khi đang chờ câu trả lời duyệt, dòng stdin kế tiếp là câu trả lời (không bao giờ là steer); trả lời không rõ thì hỏi lại; signal abort trả "no"; câu trả lời rỗng (chỉ Enter) cũng là "no": Enter không bao giờ chạy tool. Lời nhắc: `shell` hiện cả lệnh (xuống dòng theo độ rộng, không cắt) tối đa 20 dòng hiển thị, quá thì thêm `… (+N dòng ẩn: lệnh quá dài, hãy từ chối nếu không chắc)` với N là số dòng NGUỒN (ngăn bởi newline) chưa hiện hết, dòng chỉ hiện một phần cũng tính là ẩn; công việc bị chặn theo phần hiện ra (chỉ một tiền tố đủ lấp 20 dòng được `clean()`, phần còn lại chỉ được quét đếm newline; `write` chỉ lấy 5 dòng đầu và đếm tổng bằng cách quét newline); `write` hiện đích thật tương đối với cwd thật (symlink/junction được theo, xem "Kết quả tool" bên dưới) và các dòng `+`. `a` (always) áp cho cả TÊN tool trong phần còn lại của phiên, và lời nhắc nói rõ phạm vi: `[a]lways: mọi lần gọi <tool> từ giờ, cả phiên`. Riêng `write` và `edit` (`alwaysable: false`) không bao giờ hiện `[a]lways` và không bao giờ được nhớ: gõ `a` ở đó không phải câu trả lời, UI hỏi lại đúng prompt đó và không gửi gì cho agent (agent cũng phòng thủ, fail-closed: chỉ `yes`/`always` mới chạy tool, `always` cho tool không nhớ được là một `yes`, mọi giá trị khác — kể cả `undefined` do UI lỗi — là từ chối), nên lần ghi sau vẫn hỏi — vì một link có thể làm hai lần ghi cùng một đường dẫn ra hai đích khác nhau. Một dòng cuối bằng `
-` không phải thêm một dòng: đúng 20 dòng mà kết thúc bằng newline thì không có dòng ẩn nào (trước đây báo `+1 dòng ẩn`); `write` đếm như vậy từ đầu. Tool `dangerous` mới phải thêm nhánh trong `formatApproval` (ui.ts), không thì rơi vào nhánh cắt 500 ký tự và mất phần đuôi.
-- **Không rò key**: sau khi đọc cấu hình, mọi mục `process.env` có giá trị bằng `OPENAI_API_KEY` bị xoá, nhưng chỉ khi key dài từ 8 ký tự (key giữ chỗ như `true`, `ollama` mà xoá theo giá trị thì xoá nhầm biến không liên quan, ví dụ `CI=true`). `Bun.spawn` mặc định dùng bản chụp env lúc khởi động (xoá `process.env` không tới được tiến trình con), nên mọi tiến trình con đều spawn qua `spawnTool()` (guard.ts), thứ luôn truyền `env: childEnv()`, một bản sao của env hiện tại.
-- **Không để lệnh mồ côi**: stdin EOF, SIGTERM, SIGHUP, `uncaughtException` và `unhandledRejection` (cùng một handler `crash`) gọi `abort()`, đợi lượt chạy (agent chờ ~1s cho tool dọn dẹp) rồi mới thoát. EOF, SIGTERM hoặc SIGHUP lúc đang chạy một lượt là thất bại: in `stdin closed: the running turn was aborted` (hoặc `SIGTERM: ...`, `SIGHUP: ...`) và exit 1; lúc rảnh exit 0. Một lý do thoát nhẹ hơn đến sau không hạ mã thoát đã khác 0. `crash` in cả stack (chỉ lỗi cấu hình mới không có stack). Ctrl+C: đang chạy thì dừng lượt, rảnh thì thoát (trừ lúc đang hỏi cấu hình: handler chỉ được đăng ký sau bước đó, nên Ctrl+C ở đó dừng tiến trình theo mặc định của hệ điều hành, không phải mã 0/1 liệt kê dưới đây). Mã thoát: 0 cho `/exit`, Ctrl+C lúc rảnh, EOF/SIGTERM/SIGHUP lúc rảnh và từ chối ghi đè `--setup`; 1 cho lỗi khởi động, EOF/SIGTERM/SIGHUP giữa lượt và crash.
-- **Ký tự điều khiển**: mọi thứ do model hay tool tạo ra mà UI in (dòng `tool_start`, kết quả tool, lời nhắc approval, text stream, dòng lỗi, `die()`, thông báo git, dòng `↳`, banner) đi qua `clean()` của ui.ts: luật theo thuộc tính Unicode, không phải danh sách: mọi ký tự điều khiển (Cc), định dạng (Cf), ngăn cách dòng/đoạn (Zl/Zp) và `Default_Ignorable_Code_Point` (gồm bidi, zero-width, soft hyphen, hangul filler U+3164/115F/1160/FFA0, variation selector, CGJ U+034F, khối tag) thành dạng nhìn thấy được (`\x1b`, `\u{202e}`), CR thành `␍`, thêm U+2800 (ô braille trống: vẽ ra như không có gì nhưng không phải default-ignorable). Giữ nguyên: tab, xuống dòng, ZWJ (U+200D), ZWNJ (U+200C) và VS16 (U+FE0F, chỉ chọn kiểu hiển thị emoji như `❤️`): đều không đổi thứ tự hay giấu chữ; và unicode thường (việt, 🚀). Các variation selector khác (U+FE00-FE0E, U+E0100-E01EF) vẫn bị thoát. Không thì `rm -rf ~ #<ESC>[2K<CR>bun test` có thể vẽ đè lên dòng lệnh mà người dùng sắp duyệt.
-- **Kết quả tool** (vẽ thành khối theo §7c; chuỗi tiếng Anh theo bảng ở §7c): dòng `tool_start` (`formatToolStart`) chỉ xử lý phần đầu của đối số khi nó rất dài (và với `write` thì hiện đích thật, xem cuối bullet; `cwd` là tham số thứ hai, mặc định `process.cwd()` — chính là cwd của agent, vì mte không bao giờ đổi cwd) (mở rộng phần đầu nếu gộp khoảng trắng làm nó ngắn lại), kết quả vẫn bằng xử lý cả chuỗi. Kết quả tool hiện 3 dòng đầu và dòng cuối (đuôi chứa exit code/lỗi, xem `clip()`), giữa là `(+N dòng ẩn)`; chỉ ẩn khi ẩn được từ 2 dòng trở lên (một dòng ẩn chiếm chỗ bằng chính dòng đánh dấu), nên từ 5 dòng trở xuống thì hiện hết. Chỉ các dòng được hiện mới đi qua `clean()` (kết quả có thể dài 30 KB). Lời nhắc approval của `write` hiện ĐÍCH THẬT tương đối với cwd (`realTargetIn`, theo cả symlink/junction: `innocent/pre-commit` với `innocent -> .git/hooks` hiện là `.git/hooks/pre-commit`; không phải chuỗi model gửi, vì một tiền tố dài rồi `/../../.git/hooks/x` sẽ bị cắt mất phần quan trọng), xuống dòng chứ không cắt như lệnh `shell`; ngoài cwd (tool sẽ từ chối) thì hiện đường dẫn gốc kèm ghi chú; rồi 5 dòng đầu và `(+N dòng)` nếu còn nữa; mọi dòng ở đó được `clean()` rồi mới cắt về độ rộng tối đa (thoát ký tự làm văn bản dài ra, nên độ rộng phải chặn SAU khi thoát). Banner (model, cwd) và dòng `/model` cũng qua `clean()`. Steer và follow-up được nhận thì UI in lại một dòng `↳`; sau mỗi lệnh `/...` lúc rảnh in lại `› `.
-- **CRLF trong text stream**: `\r\n` được chuẩn hoá thành `\n` trước `clean()`, và phần đuôi cuối delta mà cặp của nó có thể đến ở delta sau được giữ lại: một CR (CRLF bị cắt đôi giữa hai delta vẫn đúng) hoặc một high surrogate lẻ (emoji bị cắt đôi vẫn nguyên); đuôi không bao giờ có cặp được `clean()` rồi in trước đầu ra kế tiếp (CR lẻ thành `␍`). Kết quả tool tách dòng bằng `\r?\n`; lệnh `shell` có CRLF vẫn hiện `␍`. Phần xem trước nội dung của `write` bỏ một CR ở cuối mỗi dòng, nên nội dung CRLF hiện như LF ở các dòng `+`.
-- **Thoát có hạn**: sau `abort()` mte chờ lượt chạy tối đa ~2s rồi thoát, để một lượt kẹt không treo việc thoát.
-- **Kiểm tra git** (`checkGit`): ok chỉ khi `git rev-parse --is-inside-work-tree` thoát 0 và in `true` (trong thư mục `.git/` nó in `false`). "Không phải repo" nhắc `git init`; lỗi khác (`safe.directory`, thiếu git...) thì hiện dòng lỗi của chính git, không nhắc `git init`. Chạy song song với việc đọc cấu hình và với `LC_ALL=C` (đoạn `not a git repository` được khớp bằng tiếng Anh); chờ tối đa 2s trước dòng nhắc đầu tiên, quá hạn thì bỏ qua, không cảnh báo (tiến trình git không bị kill).
-- `main` chỉ chạy khi `import.meta.main`, nên test import được `loadConfig` / `checkGit`.
+- **First run** (no file, default path): asks `OPENAI_BASE_URL`, `OPENAI_API_KEY` (may be left empty), `MODEL`, writes the file and enters the session right away (written like `--setup`, see the bullet above: through `<file>.tmp` at mode 0600, then renamed). Later runs ask nothing. A bad URL or an empty MODEL asks again; a value that cannot be saved correctly into the `.env` file also only makes that value be asked again. The whole file is written using the first quote style (no quotes, `"`, `'`, `` ` ``) under which `parseEnv(whole file)` reads back exactly all three values (it checks the whole file, because one line can change how the next line is read, for example an unclosed quote); if no style works (for example a value containing all three quote types), it asks again from the start.
+- **`/model <name>`** changes the model for the rest of the session, keeps history, and does not write the file. `createProvider(cfg)` reads `cfg.model` on every request, so `/model` only assigns `cfg.model` (agent and history stay as they are); a new provider that caches `model` at creation would break `/model`. `/model` with no argument prints the current model. A command is the whole line and nothing else (`routeInput`): exactly `/exit` (it takes no argument), exactly `/model` or `/thinking`, or one of those two plus exactly one whitespace-free token (`/model org/model:tag`, `/thinking high`). Every other line starting with `/` (such as `/tmp is full`, `/model is returning 404, why?`, `/exit right now`, or `/help` when it does not exist yet) is a normal prompt (or a steer while running) sent to the model: a sentence never changes the model name or exits the session. These three commands also work while a run is in progress (they are checked before the steer step): `/exit` mid-run stops the run and then exits with code 0; `/model` takes effect from the next request. An empty line while idle just redraws `› `. **Pasting several lines**: lines arriving in the same turn (same chunk, before the event loop goes idle — gathered with `setImmediate`) are joined with `
+` into ONE batch (`routeBlock`), and only then classified: a prompt while idle, a steer while running. A multi-line batch is never a command, even when the first line is `/exit` or `/model`: the whole block is text sent to the model. The pending read is kept when the batch ends (no line is lost).
+- **`/thinking [level]`** is the third session-only command, with the same strict rule as `/model`: the whole line, and **no** token or exactly **one** whitespace-free token (`routeInput`), so `/thinking about it` or `/thinking high now` is a prompt sent to the model. With no argument it prints `thinking: <format> · <level>` (or `· default (no field sent)`; under `REASONING_FORMAT=deepseek`, `· default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)`, see the last sentence of this bullet) followed by `levels: <allowlist> (the route may accept fewer)`; the allowlist is `default|none|minimal|low|medium|high|xhigh|max`. `default` removes the field for later requests; an allowlisted level assigns `cfg.reasoningEffort`, effective from the next request (the provider reads cfg per request, the same mechanism as `/model`); an unknown value prints `thinking: unknown level "<x>" (use default|none|minimal|low|medium|high|xhigh|max)` and **keeps the old level**. The command does not change history (old reasoning is still echoed), does not change `REASONING_FORMAT`, does not write the file; `/model` does not clear the level. The level is sent to every model, with no model allowlist: if the gateway does not accept it, it returns 400 and the error shows as usual, with the hint above naming the level and/or the inserted placeholder. It works while a run is in progress too. With `REASONING_FORMAT=deepseek` and a request that has `tools`, the tool-call turn still carries the placeholder `reasoning_content: " "` at every level except `none`, including `default`/unset.
+- **Approval** (approval block, compact question and strings per §7c): while waiting for the approval answer, the next stdin line is the answer (never a steer); an unclear answer asks again; an abort signal returns "no"; an empty answer (only Enter) is also "no": Enter never runs a tool. Prompt: `shell` shows the whole command (wrapped by width, not clipped) up to 20 displayed lines, beyond which it adds `… (+N hidden lines: command too long, deny if unsure)` with N being the number of SOURCE lines (separated by newline) not fully shown, and a line shown only in part also counts as hidden; the work is bounded by the shown part (only a prefix enough to fill 20 lines goes through `clean()`, the rest is only scanned to count newlines; `write` takes only the first 5 lines and counts the total by scanning newlines); `write` shows the real target relative to the real cwd (symlinks/junctions are followed, see "Tool results" below) and the `+` lines; `edit` shows the same real target, then the `-` lines (`old_string`) and the `+` lines (`new_string`), at most 3 of each, as in §7c. `a` (always) applies to the whole TOOL NAME for the rest of the session, and the prompt states the scope: `[a]lways: every <tool> call from now on, for the rest of the session`. For `write` and `edit` (`alwaysable: false`) `[a]lways` is never shown and never remembered: typing `a` there is not an answer, the UI asks the same prompt again and sends nothing to the agent (the agent is also defensive, fail-closed: only `yes`/`always` runs a tool, `always` for a tool that cannot be remembered counts as a `yes`, every other value — including `undefined` from a broken UI — is a refusal), so the next write still asks — because a link can make two writes to the same path land in two different targets. A final line ending with `
+` is not an extra line: exactly 20 lines ending with a newline have no hidden lines (it used to report `+1 hidden line`); `write` has counted this way from the start. A new `dangerous` tool must add a branch in `formatApproval` (ui.ts), otherwise it falls into the 500-character clip branch and loses its tail.
+- **No key leak**: after reading the config, every `process.env` entry whose value equals `OPENAI_API_KEY` is deleted, but only when the key is at least 8 characters long (for a placeholder key such as `true`, `ollama`, deleting by value would delete an unrelated variable, for example `CI=true`). `Bun.spawn` by default uses the env snapshot taken at startup (deleting from `process.env` never reaches a child process), so every child process is spawned through `spawnTool()` (guard.ts), which always passes `env: childEnv()`, a copy of the current env.
+- **No orphan commands**: stdin EOF, SIGTERM, SIGHUP, `uncaughtException` and `unhandledRejection` (the same `crash` handler) call `abort()`, wait for the run (the agent waits ~1s for tools to clean up), and only then exit. EOF, SIGTERM or SIGHUP while a run is in progress is a failure: print `stdin closed: the running turn was aborted` (or `SIGTERM: ...`, `SIGHUP: ...`) and exit 1; while idle exit 0. A milder exit reason arriving later does not lower an exit code that is already non-zero. `crash` prints the whole stack (only config errors have no stack). Ctrl+C: while running, stop the run; while idle, exit (except while asking for config: the handler is registered only after that step, so Ctrl+C there stops the process with the OS default, not the 0/1 codes listed below). Exit codes: 0 for `/exit`, Ctrl+C while idle, EOF/SIGTERM/SIGHUP while idle, and declining the `--setup` overwrite; 1 for startup errors, EOF/SIGTERM/SIGHUP mid-run, and a crash.
+- **Control characters**: everything the model or a tool produces that the UI prints (`tool_start` lines, tool results, the approval prompt, streamed text, error lines, `die()`, git warnings, `↳` lines, the banner) goes through `clean()` from ui.ts: the rule is by Unicode property, not a list: every control (Cc), format (Cf), line/paragraph separator (Zl/Zp) and `Default_Ignorable_Code_Point` character (including bidi, zero-width, soft hyphen, hangul filler U+3164/115F/1160/FFA0, variation selectors, CGJ U+034F, the tag block) becomes a visible form (`\x1b`, `\u{202e}`), CR becomes `␍`, with U+2800 appended (an empty braille cell: draws as nothing but is not default-ignorable). Kept as is: tab, newline, ZWJ (U+200D), ZWNJ (U+200C) and VS16 (U+FE0F, only selects the emoji presentation such as `❤️`): none of them changes order or hides text; and ordinary unicode (Vietnamese, 🚀). Other variation selectors (U+FE00-FE0E, U+E0100-E01EF) are still escaped. Otherwise `rm -rf ~ #<ESC>[2K<CR>bun test` could draw over the command line the user is about to approve.
+- **Tool results** (drawn as blocks per §7c; English strings per the table in §7c): the `tool_start` line (`formatToolStart`) only handles the head of the arguments when they are very long (and for `write` and `edit` it shows the real target, see the end of the bullet; `cwd` is the second parameter, defaulting to `process.cwd()` — the agent's cwd, because mte never changes cwd) (it shows more of the head when collapsing whitespace shortens the text), while the result is still produced by processing the whole string. The tool result shows the first 3 lines and the last line (the tail holds the exit code/error, see `clip()`), with `(+N hidden lines)` in between; it only collapses when at least 2 lines would be hidden (one hidden line takes the same space as the marker line itself), so from 5 lines down everything is shown. Only the lines that are shown go through `clean()` (a result can be 30 KB long). The `write` and `edit` approval prompts show the REAL TARGET relative to cwd (`realTargetIn`, following symlinks/junctions too: `innocent/pre-commit` with `innocent -> .git/hooks` shows as `.git/hooks/pre-commit`; not the string the model sent, because a long prefix followed by `/../../.git/hooks/x` would have the important part cut off), wrapped rather than clipped like the `shell` command; outside cwd (the tool will refuse) it shows the original path with a note; then, for `write`, the first 5 lines and `(+N lines)` if there are more; for `edit`, at most 3 `-` lines (`old_string`) + `(-N more lines)` and at most 3 `+` lines (`new_string`) + `(+N more lines)`, with the empty-string rows of §7c; every line there goes through `clean()` before being clipped to the maximum width (escaping characters makes text longer, so the width must be bounded AFTER escaping). The banner (model, cwd) and the `/model` line also go through `clean()`. A steer or follow-up that is accepted makes the UI print a `↳` line again; after every `/...` command while idle it prints `› ` again.
+- **CRLF in streamed text**: `\r\n` is normalised to `\n` before `clean()`, and the final tail of a delta whose pair may arrive in the next delta is held back: a CR (CRLF split across two deltas is still correct) or a lone high surrogate (an emoji split in two stays whole); a tail that never gets a pair goes through `clean()` and is printed before the next output (a lone CR becomes `␍`). Tool output splits lines on `\r?\n`; a `shell` command with CRLF still shows `␍`. The `write` content preview drops a trailing CR on each line, so CRLF content shows like LF in the `+` lines.
+- **Bounded exit**: after `abort()` mte waits at most ~2s for the run and then exits, so a stuck run does not hang the exit.
+- **Git check** (`checkGit`): ok only when `git rev-parse --is-inside-work-tree` exits 0 and prints `true` (inside a `.git/` directory it prints `false`). "Not a repo" suggests `git init`; other errors (`safe.directory`, missing git...) show git's own error line, without suggesting `git init`. It runs in parallel with reading the config and with `LC_ALL=C` (the `not a git repository` message is matched in English); wait at most 2s before the first prompt line, and if the deadline passes, skip it without a warning (the git process is not killed).
+- `main` only runs when `import.meta.main`, so tests can import `loadConfig` / `checkGit`.
 
 ---
 
-## Rủi ro đã biết
+## Known risks
 
-- Router fallback sang model không hỗ trợ tool calling, hoặc trả `tool_calls` sai định dạng.
-- Router không trả `usage` khi stream → đếm token chỉ là ước lượng, compact có thể chạy muộn.
-- Kill cây tiến trình của `shell` đã kiểm chứng trên Windows (`taskkill /T`) và Linux (process group). Descendant thoát khỏi cây (`start /b`, `server &`, `setsid`) vẫn chạy tiếp và có thể giữ pipe: sau khi lệnh thoát hoặc bị dừng (timeout/abort), `run()` chỉ đợi thêm ~1s rồi trả output đã có (thành công nếu lệnh tự thoát, lỗi `timed out` nếu bị timeout). Cách nâng cấp: job object / cgroup.
-- `bunfig.toml` trong cwd: mte chạy dưới `bun` ngay trong thư mục dự án, nên `preload` trong `bunfig.toml` của dự án chạy trước `main()`, y như với mọi lệnh `bun` chạy trong repo đó (cờ `--no-env-file` chỉ chặn `.env`). Không có giá trị `--config=` nào dùng được trên cả ba hệ điều hành để chặn nó: `/dev/null` chỉ chạy trên POSIX (Windows báo `EINVAL`, mte không khởi động), `NUL` chỉ chạy trên Windows; đã kiểm chứng cả khi chạy trực tiếp lẫn qua shim `bun link`. Đừng chạy mte trong repo không tin cậy. Cách nâng cấp khi đóng gói cho người khác: launcher theo hệ điều hành (`sh` với `/dev/null`, `.cmd` với `NUL`).
+- Router falls back to a model that does not support tool calling, or returns `tool_calls` in the wrong format.
+- Router does not return `usage` while streaming → token counting is only an estimate, so compaction may run late.
+- Killing `shell`'s process tree is verified on Windows (`taskkill /T`) and Linux (process group). A descendant that escapes the tree (`start /b`, `server &`, `setsid`) keeps running and may hold the pipe: after the command exits or is stopped (timeout/abort), `run()` only waits ~1s more and then returns the output it has (a success if the command exited by itself, a `timed out` error if it was timed out). Upgrade path: job object / cgroup.
+- `bunfig.toml` in cwd: mte runs under `bun` right inside the project directory, so `preload` in the project's `bunfig.toml` runs before `main()`, just like every `bun` command run in that repo (the `--no-env-file` flag only blocks `.env`). No `--config=` value works on all three operating systems to block it: `/dev/null` works only on POSIX (Windows reports `EINVAL`, mte does not start), `NUL` works only on Windows; verified both when run directly and through the `bun link` shim. Do not run mte in an untrusted repo. Upgrade path when packaging for others: a per-OS launcher (`sh` with `/dev/null`, `.cmd` with `NUL`).
+- **Signature-only `reasoning.text` closes the open unsigned text block even on a different `id`.** A standalone signed-hidden block (`text: ""`, signature only) that directly follows an unsigned text block therefore folds into it and loses its own `id` and `format`; accepted because real Claude streams close a block with its signature before the next block starts (plan §7.3).
