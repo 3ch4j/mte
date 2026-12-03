@@ -15,6 +15,14 @@ const MAX_SNIPPET = 300;
 const ACCEPT = "text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.1";
 const REDIRECTS = [301, 302, 303, 307, 308];
 const HTML: Record<string, true> = { "text/html": true, "application/xhtml+xml": true };
+// Text that servers label application/* (besides JSON and XML, which match by suffix below).
+const TEXT_APP: Record<string, true> = {
+  "application/json": true, "application/xml": true, "application/javascript": true, "application/ecmascript": true,
+  "application/x-javascript": true, "application/typescript": true, "application/yaml": true, "application/x-yaml": true,
+  "application/toml": true, "application/x-sh": true,
+};
+const isText = (mime: string) =>
+  HTML[mime] === true || TEXT_APP[mime] === true || mime.startsWith("text/") || mime.endsWith("+json") || mime.endsWith("+xml");
 
 type WebOptions = {
   allowPrivate?: boolean; // test-only: no SSRF check (a local test server)
@@ -137,8 +145,19 @@ const decodeEntities = (s: string): string =>
       )
     : s;
 
-const SKIP = ["script", "style", "noscript", "template", "svg", "iframe"];
-const BLOCK = ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote", "section", "article", "header", "footer", "nav", "ul", "ol", "table", "dt", "dd"];
+const SKIP = ["script", "style", "noscript", "template", "iframe"]; // svg is skipped too, with its own rules below
+const BLOCK = [
+  "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote", "section", "article", "header", "footer", "nav",
+  "ul", "ol", "table", "dt", "dd", "dl", "hr", "caption", "summary", "figcaption", "figure", "details", "main", "aside",
+  "address", "fieldset", "legend", "option",
+];
+const CELL = ["td", "th"]; // a space between cells, so "<td>name</td><td>string</td>" does not read "namestring"
+// HTML start tags that end foreign content (HTML spec, "in foreign content"): an <svg> a page never closes ends there.
+const BREAKOUT = [
+  "b", "big", "blockquote", "body", "br", "center", "code", "dd", "div", "dl", "dt", "em", "embed", "h1", "h2", "h3", "h4",
+  "h5", "h6", "head", "hr", "i", "img", "li", "listing", "menu", "meta", "nobr", "ol", "p", "pre", "ruby", "s", "small",
+  "span", "strike", "strong", "sub", "sup", "table", "tt", "u", "ul", "var",
+];
 
 // Outside <pre>: ASCII whitespace (space, tab, newline, CR, form feed) collapses to one space; a no-break space is
 // content, so it becomes a plain space that never collapses. Block breaks are separate pieces, so they become line
@@ -148,6 +167,9 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
   const pieces: { pre: boolean; br: boolean; text: string }[] = [];
   let title = "";
   let skip = 0; // inside script/style/noscript/template/svg/iframe
+  let svg = 0; // the part of `skip` that is open <svg> elements
+  let svgGen = 0; // bumped when a breakout tag ends every open svg, so their late end tags change nothing
+  let titles = 0; // non-SVG <title> elements seen: only the first is the page title
   let head = false; // inside <head> (title is captured separately, everything else there is ignored)
   let inTitle = 0;
   let pre = 0;
@@ -165,14 +187,23 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
   const closeHead = () => { if (head && !inTitle) head = false; };
   let rw = new HTMLRewriter();
   for (const tag of SKIP) rw = rw.on(tag, { element(el) { if (onEnd(el, () => { skip--; })) skip++; } });
+  rw = rw.on("svg", {
+    element(el) {
+      const gen = svgGen;
+      if (onEnd(el, () => { if (gen === svgGen) { skip--; svg--; } })) { skip++; svg++; }
+    },
+  });
+  // Registered before the block handlers, so the breakout tag itself is already outside the svg.
+  for (const tag of BREAKOUT) rw = rw.on(tag, { element() { if (svg) { skip -= svg; svg = 0; svgGen++; } } });
   rw = rw.on("head", { element(el) { if (onEnd(el, () => { head = false; })) head = true; } });
   rw = rw.on("body", { element() { head = false; inTitle = 0; } });
   rw = rw.on("title", {
     element(el) {
       if (skip) return; // an SVG <title> is not the page title
+      titles++;
       if (onEnd(el, () => { inTitle--; })) inTitle++;
     },
-    text(t) { if (!skip) title += t.text; },
+    text(t) { if (!skip && inTitle && titles === 1) title += t.text; },
   });
   for (const tag of BLOCK) {
     rw = rw.on(tag, {
@@ -183,6 +214,9 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
         onEnd(el, () => { if (!skip && !head) emit("\n", false, true); });
       },
     });
+  }
+  for (const tag of CELL) {
+    rw = rw.on(tag, { element() { if (skip) return; closeHead(); emit(" ", false); } });
   }
   rw = rw.on("pre", {
     element(el) {
@@ -550,7 +584,7 @@ export function createWeb(opts: WebOptions = {}): Tool {
         const contentType = res.headers.get("content-type");
         const rawMime = contentType?.split(";")[0]?.trim().toLowerCase() || "text/plain";
         const mime = rawMime.length > MAX_MIME ? rawMime.slice(0, MAX_MIME) : rawMime;
-        if (HTML[mime] !== true && !(mime.startsWith("text/") || mime === "application/json" || mime.endsWith("+json") || mime === "application/xml" || mime.endsWith("+xml"))) {
+        if (!isText(mime)) {
           res.body?.cancel().catch(() => {});
           throw new Error(`unsupported content type: ${mime}`);
         }
@@ -560,8 +594,12 @@ export function createWeb(opts: WebOptions = {}): Tool {
         });
         const charsetMatch = contentType && /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(contentType);
         const charset = (charsetMatch?.[1] ?? charsetMatch?.[2] ?? charsetMatch?.[3])?.trim() || null;
-        let text = "";
-        try { text = new TextDecoder((charset ?? "utf-8") as ConstructorParameters<typeof TextDecoder>[0]).decode(body.bytes); } catch { text = new TextDecoder("utf-8").decode(body.bytes); }
+        // A body cut at 2 MiB may end inside a multi-byte character: stream mode holds the incomplete tail back instead of
+        // turning it into U+FFFD, in any charset. (A cut HTML body that ends inside a tag needs nothing here: HTMLRewriter
+        // drops an unfinished tag at the end of input, quoted ">" included.)
+        let decoder: TextDecoder;
+        try { decoder = new TextDecoder((charset ?? "utf-8") as ConstructorParameters<typeof TextDecoder>[0]); } catch { decoder = new TextDecoder("utf-8"); }
+        const text = decoder.decode(body.bytes, { stream: body.cut });
         const page = HTML[mime] === true ? await race(htmlToText(text)) : { text, title: "" };
         let header = `HTTP ${res.status} · ${finalUrl} · ${mime}`;
         if (redirects) header += ` · redirects: ${redirects}`;

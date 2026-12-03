@@ -225,9 +225,9 @@ describe("L2 format and framing", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("an exported TAVILY_API_KEY is scrubbed before tools run: the shell child cannot see it", async () => {
+  test("an exported TAVILY_API_KEY is scrubbed before tools run, also by value under another name: the shell child cannot see it", async () => {
     const exported = "tvly-exported-do-not-leak";
-    const probe = `bun -e "require('fs').writeFileSync('seen.txt', process.env.TAVILY_API_KEY === undefined ? 'absent' : 'LEAKED')"; echo captured`;
+    const probe = `bun -e "require('fs').writeFileSync('seen.txt', [process.env.TAVILY_API_KEY, process.env.MY_SEARCH_KEY].map((v) => v === undefined ? 'absent' : 'LEAKED').join(','))"; echo captured`;
     const r = fakeRouter([
       { tool: { name: "shell", args: { command: probe } } },
       { text: "env checked" },
@@ -236,7 +236,7 @@ describe("L2 format and framing", () => {
     writeFileSync(envFile, configText(exported, r.url), { mode: 0o600 });
     if (process.platform !== "win32") chmodSync(envFile, 0o600);
     try {
-      const s = start(cwd, envFile, { TAVILY_API_KEY: exported });
+      const s = start(cwd, envFile, { TAVILY_API_KEY: exported, MY_SEARCH_KEY: exported });
       await s.waitFor(READY);
       s.send("check the environment");
       await s.waitFor(/\[y\]es/i);
@@ -245,7 +245,7 @@ describe("L2 format and framing", () => {
       const toolText = toolMessages(r.bodies.at(-1)).join("\n");
       expect(toolText).toContain("captured");
       expect(toolText).not.toContain(exported);
-      expect(readFileSync(join(cwd, "seen.txt"), "utf8")).toBe("absent"); // the child's own environment has no key
+      expect(readFileSync(join(cwd, "seen.txt"), "utf8")).toBe("absent,absent"); // the child's own environment has no key
       expect(strip(s.out)).not.toContain(exported);
       await s.exit();
     } finally { r.stop(); }
@@ -373,6 +373,37 @@ describe("L4 real-world edges", () => {
     expect(out).toContain("absent"); // the probe really ran (and the key was stripped, not just missing from a failed command)
     expect(out).not.toContain(SECRET);
     expect(out).not.toContain(openai);
+  });
+
+  // `bun run` walks up to the nearest package.json and loads the .env files there: mte run in <repo>/src must not hand
+  // <repo>/.env to a script. A config in some unrelated ancestor-free place still lets the project .env load.
+  test("bun run in a subdirectory of the config's dir does not load the config through the package.json walk", async () => {
+    writeFileSync(join(cwd, ".env"), `FOO=leaked\nTAVILY_API_KEY=${SECRET}\n`);
+    writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { p: `bun -e "console.log(process.env.FOO ?? 'absent')"` } }));
+    const sub = join(cwd, "sub");
+    mkdirSync(sub);
+    const signal = new AbortController().signal;
+    const out = await tool("shell").run({ command: "bun run p" }, { cwd: sub, signal, protectedPaths });
+    expect(out).toContain("absent");
+    expect(out).not.toContain("leaked");
+    expect(out).not.toContain(SECRET);
+    // the same layout with the config elsewhere: the project .env is the project's own and still loads
+    const otherCfg = join(outside, ".env");
+    writeFileSync(otherCfg, configText(undefined));
+    const normal = await tool("shell").run({ command: "bun run p" }, { cwd: sub, signal, protectedPaths: [realpathSync.native(otherCfg)] });
+    expect(normal).toContain("leaked");
+  });
+
+  test.skipIf(process.platform === "win32")("an ancestor .env that links to the config is not loaded by bun run either", async () => {
+    const outsideCfg = join(outside, "mte.env");
+    writeFileSync(outsideCfg, `FOO=leaked\nTAVILY_API_KEY=${SECRET}\n`);
+    rmSync(join(cwd, ".env"));
+    symlinkSync(outsideCfg, join(cwd, ".env"));
+    writeFileSync(join(cwd, "package.json"), JSON.stringify({ scripts: { p: `bun -e "console.log(process.env.FOO ?? 'absent')"` } }));
+    mkdirSync(join(cwd, "sub"));
+    const out = await tool("shell").run({ command: "bun run p" }, { cwd: join(cwd, "sub"), signal: new AbortController().signal, protectedPaths: [realpathSync.native(outsideCfg)] });
+    expect(out).toContain("absent");
+    expect(out).not.toContain("leaked");
   });
 
   test("a pattern only the config matches returns exactly 'No matches': no skipped note, no count", async () => {

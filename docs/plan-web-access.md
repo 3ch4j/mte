@@ -77,6 +77,7 @@ HTTP <status> · <final-url> · <mime>[ · redirects: N][ · body cut at 2 MiB][
 ```
 
 - `<mime>` lowercase, bỏ charset; thiếu content-type → `text/plain`.
+- MIME được đọc: `text/html`, `application/xhtml+xml`, mọi `text/*`, `application/json`, `*+json`, `application/xml`, `*+xml`, và source/config hay bị gắn `application/*`: `javascript`, `ecmascript`, `x-javascript`, `typescript`, `yaml`, `x-yaml`, `toml`, `x-sh`. MIME khác → `unsupported content type: <mime>`.
 - HTTP 4xx/5xx vẫn trả status + body, không throw.
 - Body rỗng → `(empty body)`; HTML không có text → `(no readable text: the page may need JavaScript)`.
 - Kết quả tối đa 30k ký tự, **chỉ giữ phần đầu** (không dùng `clip()` vì nó giữ cả đuôi).
@@ -150,7 +151,7 @@ Search "<query>" · <N> results
 - **Không approval:** tool tự chạy. Redirect không hỏi; mọi hop vẫn bị kiểm tra SSRF. Header kết quả hiện final URL + số redirect để người dùng thấy nó đã đi đâu. Vì không có lớp hỏi, exfiltration qua URL/query là rủi ro đã được owner chấp nhận; chỉ còn SSRF guard + system prompt "không đưa secret vào URL/query".
 - Request: GET, `credentials: "omit"`, không Authorization, `Accept` cho text/HTML/JSON, `User-Agent: mte-web/1`.
 - Timeout tổng 30s **bao gồm DNS**. `dns.lookup` không nhận `AbortSignal`, nên phải race lookup với deadline; resolver treo không được vượt 30s. Nếu deadline thắng trong lúc lookup → `fetch timed out after <ms> ms`.
-- Body cap 2 MiB, đọc stream và huỷ reader khi vượt; không tin `Content-Length`.
+- Body cap 2 MiB, đọc stream và huỷ reader khi vượt; không tin `Content-Length`. Body bị cắt được decode ở stream mode, nên ký tự nhiều byte bị cắt dở bị bỏ (không thành U+FFFD), với mọi charset. Thẻ HTML bị cắt dở ở cuối (`<a hre`) không thành text: `HTMLRewriter` tự bỏ.
 - Abort: nếu `ctx.signal` abort trong DNS/fetch/đọc body/search, tool throw; agent biến signal đã abort thành result `aborted`. Tool không được biến abort thành thông báo timeout.
 - **Residual risk đã biết:** Bun fetch resolve lại DNS sau bước kiểm tra, nên DNS rebinding vẫn có thể xảy ra. Muốn đóng hẳn phải tự nói HTTP/TLS qua `Bun.connect`; không làm ở V1. Ghi rõ trong docs.
 - Không có env cho phép private host. Test dùng factory option, production không dùng được.
@@ -182,7 +183,10 @@ Search "<query>" · <N> results
 
 - Dùng `HTMLRewriter` của Bun; không thêm parser dependency.
 - Bỏ hẳn text trong `script`, `style`, `noscript`, `template`, `svg`, `iframe`, và `head` (title lấy riêng).
-- `br` và các block (`p`, `div`, `li`, `h1`–`h6`, `tr`, `pre`, `blockquote`, `section`, `article`, `header`, `footer`, `nav`, `ul`, `ol`, `table`, `dt`, `dd`) thêm newline.
+- Title: chỉ `<title>` đầu tiên không nằm trong svg; `<title>` sau đó không vào title và cũng không thành text.
+- `<svg>` không có thẻ đóng kết thúc ở thẻ HTML breakout đầu tiên (HTML spec "in foreign content": `b`, `big`, `blockquote`, `body`, `br`, `center`, `code`, `dd`, `div`, `dl`, `dt`, `em`, `embed`, `h1`–`h6`, `head`, `hr`, `i`, `img`, `li`, `listing`, `menu`, `meta`, `nobr`, `ol`, `p`, `pre`, `ruby`, `s`, `small`, `span`, `strike`, `strong`, `sub`, `sup`, `table`, `tt`, `u`, `ul`, `var`), không ẩn phần còn lại của trang. Breakout chỉ đóng svg; `noscript`/`template`... bao ngoài vẫn bị bỏ.
+- `br` và các block (`p`, `div`, `li`, `h1`–`h6`, `tr`, `pre`, `blockquote`, `section`, `article`, `header`, `footer`, `nav`, `ul`, `ol`, `table`, `dt`, `dd`, `dl`, `hr`, `caption`, `summary`, `figcaption`, `figure`, `details`, `main`, `aside`, `address`, `fieldset`, `legend`, `option`) thêm newline.
+- Ô bảng `td`/`th` thêm một space ngăn cách (`<td>name</td><td>string</td>` → `name string`).
 - Giữ nguyên `<pre>`: indentation, space, newline. Không collapse bên trong; CRLF/CR → LF; bỏ một newline ngay sau thẻ mở `<pre>` (HTML spec).
 - Decode entity named + numeric; `HTMLRewriter` để nguyên entity trong text handler. Numeric 128–159 map qua bảng Windows-1252 (`&#150;` → `–`). Entity cũ không `;` (`&amp`, `&lt`, `&gt`, `&quot`, `&nbsp`, `&copy`, `&reg`) được decode khi sau nó không phải chữ/số/`=`.
 - Ngoài `pre`: chỉ gộp whitespace ASCII (space, tab, CR, LF, FF), 3+ newline → 2, trim. `&nbsp;` là nội dung: thành space thường, không bị gộp.
@@ -209,6 +213,7 @@ Search "<query>" · <N> results
   - `--setup` khi đã có key: `TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): `
 - **Đã chốt:** first run **gợi ý tạo key** và cho bỏ trống. Nếu trống, in `web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.` rồi vẫn hoàn tất setup; `url` mode dùng được ngay.
 - `--setup` trên file đã có key: Enter **giữ key cũ**; gõ key mới thì thay; không tự xoá key vì một lần Enter. Muốn xoá hẳn thì sửa `.env` bằng tay.
+- Stdin hết (EOF) ở câu hỏi Tavily (câu tuỳ chọn) = Enter: giữ key cũ hoặc để trống, setup vẫn ghi file (`printf 'url\n\nmodel\n' | mte --config new.env --setup`). EOF ở ba câu bắt buộc vẫn là lỗi `stdin closed during setup`.
 - `TAVILY_API_KEY` vào `WIZARD_KEYS`; `render()` và các test setup trong `test/repl.test.ts` cập nhật theo 4 biến.
 - Không validate key bằng network lúc setup/khởi động (tốn credit/latency). Key thiếu → warning lúc khởi động (nếu cho phép trống); key sai → lỗi 401 rõ khi gọi `query`.
 - Startup warning chỉ một dòng, không lặp mỗi request; ở TTY đi qua writer hiện có để không phá prompt bar.
@@ -222,9 +227,9 @@ Search "<query>" · <N> results
 - Wizard ghi file mode `0600`; file tạm cũng `0600` và bị xoá nếu ghi/rename lỗi. Trên POSIX, startup kiểm tra mode: nếu group/other đọc được (`mode & 0o044`; bit ghi/chạy thôi không tính) → warning `config file is readable by other users; chmod 600 <file>`; không tự sửa file cũ (trừ `--setup` ghi lại).
 - Key chỉ đi theo chuỗi `loadConfig → ctx.env → Authorization header` tới `https://api.tavily.com`. Không vào `process.env`, không vào message gửi model, không vào tool output/URL/log/error body.
 - **V1 chỉ đọc key từ file config** (`--config <file>` hoặc `.env` mte). Không hỗ trợ key qua `process.env`: nếu user export `TAVILY_API_KEY`, `index.ts` xoá nó trước khi tools chạy — env injection **không dùng được** theo thiết kế, để tránh project `.env`/shell env đẩy key vào mte.
-- Nếu user export `TAVILY_API_KEY` trong shell, `index.ts` phải `delete process.env.TAVILY_API_KEY` sau khi load config và **trước khi** tạo agent/tools. `loadConfig` không đọc `process.env`, nên key export không được dùng làm config; nhưng phải xoá để shell child không thấy. Sau bước xoá đó, `childEnv()` không có key; test `shell printenv`/`env` không thấy `TAVILY_API_KEY`.
+- Nếu user export `TAVILY_API_KEY` trong shell, `index.ts` phải `delete process.env.TAVILY_API_KEY` sau khi load config và **trước khi** tạo agent/tools; cũng xoá mọi biến env có giá trị bằng key của config (cùng cách và cùng ngưỡng 8 ký tự như `OPENAI_API_KEY`), vì key có thể nằm dưới tên khác. `loadConfig` không đọc `process.env`, nên key export không được dùng làm config; nhưng phải xoá để shell child không thấy. Sau bước xoá đó, `childEnv()` không có key; test `shell printenv`/`env` không thấy `TAVILY_API_KEY`.
 - Endpoint cố định; search redirect bị từ chối; key không bao giờ đi sang host khác.
-- Nếu config nằm trong `cwd` (chạy mte trong chính repo mte), `read`/`search`/`write` phải từ chối file config. `shell` vẫn có thể đọc nếu user approve, nhưng approval hiện command; đây là giới hạn đã biết. Với `shell`, config trong `cwd` → `bun exec`/Bun con dùng `--no-env-file` + `BUN_OPTIONS` để không auto-load config/project `.env`; config ngoài `cwd` → project `.env` nạp bình thường. **Không đặt `TAVILY_API_KEY` trong project `.env`**: mte bỏ qua, nhưng shell child có thể thấy khi config ngoài `cwd`.
+- Nếu config nằm trong `cwd` (chạy mte trong chính repo mte), `read`/`search`/`write` phải từ chối file config. `shell` vẫn có thể đọc nếu user approve, nhưng approval hiện command; đây là giới hạn đã biết. Với `shell`, config trong `cwd`, hoặc một `.env`/`.env.*` trong `cwd` hay **thư mục cha bất kỳ** của nó là config (hay link tới config) → `bun exec`/Bun con dùng `--no-env-file` + `BUN_OPTIONS` để không auto-load config/project `.env` (`bun run` đi lên package.json gần nhất và nạp `.env` ở đó, nên chạy mte trong `<mte>/src` vẫn phải chặn `<mte>/.env`); config ở chỗ khác → project `.env` nạp bình thường. **Không đặt `TAVILY_API_KEY` trong project `.env`**: mte bỏ qua, nhưng shell child có thể thấy khi config ngoài `cwd`.
 - Không telemetry, không log key; message 401 không chứa key.
 - Optional tương lai: OS keychain qua `Bun.secrets` (Bun 1.4.5 có API) để không lưu plaintext. V1 chưa làm vì async/headless/platform; xem §13.
 

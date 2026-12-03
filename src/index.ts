@@ -101,7 +101,10 @@ function ensureWritable(envFile: string) {
   if (!st?.isDirectory() || denied(dir) || denied(envFile)) throw new Error(`config file is not writable: ${envFile}`);
 }
 
-async function setup(envFile: string, ask: (q: string) => Promise<string>) {
+// `eof`: the answer when stdin ends at this prompt; without one, EOF is an error (a required answer is missing).
+type Ask = (q: string, eof?: string) => Promise<string>;
+
+async function setup(envFile: string, ask: Ask) {
   out(`Config will be written to ${envFile}\n`);
   // An existing file keeps its other lines verbatim (blank lines, CRLF, a multi-line quoted value); only the wizard's own lines go.
   const old = await Bun.file(envFile).text().catch((e) => { if (e?.code === "ENOENT") return ""; throw e; });
@@ -117,9 +120,9 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
   const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
   const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
   const check = (ok: boolean, v: string) => (!ok ? "invalid value, try again" : fits(v) ? undefined : "this value cannot be saved correctly in a .env file, change it and try again");
-  const field = async (q: string, validate: (v: string) => string | undefined) => {
+  const field = async (q: string, validate: (v: string) => string | undefined, eof?: string) => {
     for (;;) {
-      const v = await ask(q);
+      const v = await ask(q, eof);
       const err = validate(v);
       if (err === undefined) return v;
       out(`  ${err}\n`);
@@ -137,7 +140,8 @@ async function setup(envFile: string, ask: (q: string) => Promise<string>) {
     const url = await field("OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
     const key = await field("OPENAI_API_KEY (leave empty for a local router): ", (v) => check(true, v));
     const model = await field("MODEL (model name on the router): ", (v) => check(Boolean(v), v));
-    const tavily = (await field(tavilyPrompt, (v) => check(true, v || oldTavily))) || oldTavily;
+    // Optional, so a piped setup may end before it: EOF here is Enter (keep the old key, or leave it blank).
+    const tavily = (await field(tavilyPrompt, (v) => check(true, v || oldTavily), "")) || oldTavily;
     const text = render(url, key, model, tavily);
     if (text) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
@@ -171,7 +175,7 @@ function parseFlags() {
 
 // Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
-async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: string) => Promise<string>) {
+async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: Ask) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
   try {
     // only ENOENT means "no file yet"; EACCES, ENOTDIR, ELOOP... are the real error and go to die() as they are
@@ -199,10 +203,14 @@ async function main() {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   const reader = () => (lines ??= (rl = createInterface({ input: process.stdin }))[Symbol.asyncIterator]());
-  const ask = async (q: string) => {
+  const ask: Ask = async (q, eof) => {
     out(q);
     const r = await reader().next();
-    if (r.done) throw new Error("stdin closed during setup");
+    if (r.done) {
+      if (eof === undefined) throw new Error("stdin closed during setup");
+      out("\n"); // the prompt got no line of its own
+      return eof;
+    }
     return r.value.trim();
   };
 
@@ -217,9 +225,12 @@ async function main() {
   // POSIX: setup writes 0600; an old or hand-made file that group or other can read is only warned about, never silently chmod-ed.
   if (process.platform !== "win32" && (statSync(envFile).mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
 
-  // The key must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts).
+  // The keys must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts), and a key
+  // can sit there under any name (a project .env, an export under another name).
   // shortcut: short placeholder keys (true, ollama) aren't scrubbed, since matching by value would wipe unrelated variables; upgrade if a real short key appears
-  if (cfg.apiKey.length >= 8) for (const [k, v] of Object.entries(process.env)) if (v === cfg.apiKey) delete process.env[k];
+  for (const key of [cfg.apiKey, cfg.tavilyApiKey]) {
+    if (key.length >= 8) for (const [k, v] of Object.entries(process.env)) if (v === key) delete process.env[k];
+  }
 
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;

@@ -1,5 +1,5 @@
 import { readdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { cutAt, isInside, isProtectedReal, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
@@ -54,20 +54,26 @@ export const shell: Tool = {
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     const posix = process.platform !== "win32";
     // If the mte config lives inside cwd, Bun would auto-load it (and any cwd `.env`) into the child, exposing the
-    // key. Disable env-file loading in that case only: a config outside cwd leaves the project's own `.env` behavior alone.
+    // key. Disable env-file loading in that case only: a config elsewhere leaves the project's own `.env` behavior alone.
     const root = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
-    // A cwd env file can still be a link to a config kept outside (dotfile managers, `--config` through a link): Bun
-    // loads the linked file just the same, so a Bun env-file name that resolves to a protected real path counts too.
-    const linkedEnvFile = () => {
+    // `bun run <script>` also loads the `.env` files next to the nearest package.json above cwd, so an env file in cwd
+    // or any ancestor counts. It can be the config itself or a link to a config kept outside (dotfile managers,
+    // `--config` through a link): Bun loads the linked file just the same, so a Bun env-file name that resolves to a
+    // protected real path counts too.
+    const envFileAbove = () => {
       if (!protectedPaths?.length) return false;
-      let names: string[];
-      try { names = readdirSync(root); } catch { return false; } // absent or unreadable cwd: nothing to load
-      return names.some((n) => {
-        if (n !== ".env" && !n.startsWith(".env.")) return false;
-        try { return isProtectedReal(realpathSync.native(join(root, n)), protectedPaths); } catch { return false; } // a dangling link loads nothing
-      });
+      for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
+        let names: string[];
+        try { names = readdirSync(dir); } catch { continue; } // absent or unreadable dir: nothing to load from it
+        const hit = names.some((n) => {
+          if (n !== ".env" && !n.startsWith(".env.")) return false;
+          try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; } // a dangling link loads nothing
+        });
+        if (hit) return true;
+      }
+      return false;
     };
-    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p)) || linkedEnvFile();
+    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p)) || envFileAbove();
     const noEnv = configInside ? { BUN_OPTIONS: ["--no-env-file", process.env.BUN_OPTIONS].filter(Boolean).join(" ") } : undefined;
     // `--` so a command starting with "-" is a command, not a bun flag.
     const proc = spawnTool([process.execPath, ...(configInside ? ["--no-env-file"] : []), "exec", "--", command], { cwd, env: noEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });

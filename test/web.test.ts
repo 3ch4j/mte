@@ -1207,6 +1207,75 @@ describe("L4 real-world edges", () => {
     expect(bodyOf(await runWeb(t, { url: `${origin}/html-script-sc` }))).toBe("x\n\ny");
   });
 
+  test("table cells are separated, and hr/option/caption/dl and other block tags break lines", async () => {
+    const t = createWeb({ allowPrivate: true });
+    const page = async (path: string, html: string) => {
+      routes.set(path, () => htmlResponse(html));
+      return bodyOf(await runWeb(t, { url: `${origin}${path}` }));
+    };
+    expect(await page("/cells", "<table><tr><td>name</td><td>string</td></tr></table>")).toBe("name string");
+    expect(await page("/rows", "<table><caption>Fields</caption><tr><th>Name</th><th>Type</th></tr><tr><td>id</td><td>int</td></tr></table>"))
+      .toBe("Fields\n\nName Type\n\nid int");
+    expect(await page("/hr", "a<hr>b")).toBe("a\nb");
+    expect(await page("/options", "<select><option>One<option>Two</select>")).toBe("One\nTwo");
+    expect(await page("/dl", "x<dl><dt>k</dt><dd>v</dd></dl>y")).toBe("x\n\nk\n\nv\n\ny");
+    for (const tag of ["summary", "figcaption", "main", "aside"]) {
+      expect(await page(`/blk-${tag}`, `a<${tag}>b</${tag}>c`)).toBe("a\nb\nc");
+    }
+  });
+
+  test("only the first non-SVG <title> is the page title; a later one is neither title nor text", async () => {
+    routes.set("/two-titles", () => htmlResponse("<title>A</title><body>B<title>C</title>D"));
+    const out = await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/two-titles` });
+    expect(headerOf(out)).toBe(`HTTP 200 · ${origin}/two-titles · text/html · title: A`);
+    expect(bodyOf(out)).toBe("BD");
+  });
+
+  test("an unclosed <svg> ends at the first HTML breakout tag instead of hiding the rest of the page", async () => {
+    const t = createWeb({ allowPrivate: true });
+    routes.set("/svg-open", () => htmlResponse("<p>before</p><svg><path d='x'><p>after</p><div>more</div>"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-open` }))).toBe("before\n\nafter\n\nmore");
+    // svg text before the breakout stays hidden, and a late </svg> after it does not re-open or double-close anything
+    routes.set("/svg-late", () => htmlResponse("<svg><text>svgSecret</text><p>shown</p></svg><p>tail</p>"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-late` }))).toBe("shown\n\ntail");
+    // an enclosing skipped element (noscript) stays skipped: a breakout ends only the svg
+    routes.set("/svg-in-script", () => htmlResponse("<p>x</p><noscript><svg><p>nsSecret</p></noscript><p>y</p>"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-in-script` }))).not.toContain("nsSecret");
+  });
+
+  test("source and config types served as application/* are read as text", async () => {
+    const mimes = [
+      "application/javascript", "application/ecmascript", "application/x-javascript", "application/typescript",
+      "application/yaml", "application/x-yaml", "application/toml", "application/x-sh",
+    ];
+    const t = createWeb({ allowPrivate: true });
+    for (const mime of mimes) {
+      routes.set("/src", () => textResponse("let x = 1 < 2;", 200, `${mime}; charset=utf-8`));
+      const out = await runWeb(t, { url: `${origin}/src` });
+      expect(headerOf(out)).toBe(`HTTP 200 · ${origin}/src · ${mime}`);
+      expect(bodyOf(out)).toBe("let x = 1 < 2;");
+    }
+  });
+
+  test("a body cut at 2 MiB never ends in U+FFFD from a split character, nor in a half tag in HTML", async () => {
+    const cap = 2 * 1024 * 1024;
+    // "€" is 3 bytes; after one "a" the cap falls one byte into a "€"
+    const { fetchImpl } = fakeFetch(() => textResponse("a" + "€".repeat(cap)));
+    const t = createWeb({ allowPrivate: true, fetchImpl });
+    const total = (cap - 1 - 1) / 3 + 1; // "a" + whole euros
+    const last = await runWeb(t, { url: "http://127.0.0.1/euro", offset: total - 5 });
+    expect(headerOf(last)).toContain("body cut at 2 MiB");
+    expect(bodyOf(last)).toBe("€€€€€");
+    // the HTML cap falls inside <a href=...>: the fragment is not text
+    const html = "<p>" + "x".repeat(cap - 3 - 8) + '<a href="https://example.com/long">link</a></p>';
+    const h = fakeFetch(() => htmlResponse(html));
+    const th = createWeb({ allowPrivate: true, fetchImpl: h.fetchImpl });
+    const first = await runWeb(th, { url: "http://127.0.0.1/cut-tag" });
+    const n = trailerOf(bodyOf(first))!.total;
+    const end = await runWeb(th, { url: "http://127.0.0.1/cut-tag", offset: n - 3 });
+    expect(bodyOf(end)).toBe("xxx");
+  });
+
   test("a 2 MiB page of 60k small blocks converts in linear time", async () => {
     const items = Array.from({ length: 60_000 }, (_, i) => `<div>item ${i} some text here</div>`);
     const page = items.join("");

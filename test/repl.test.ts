@@ -206,6 +206,40 @@ describe("L3 errors", () => {
     await s.exit();
   }, 20_000);
 
+  // `printf 'url\n\nmodel\n' | mte --config new.env --setup`: the optional 4th answer is missing, which is Enter, not an error.
+  test("--setup: stdin ending at the optional Tavily prompt counts as Enter (new file: blank; old file: key kept)", async () => {
+    const piped = async (lines: string[], f: string) => {
+      const s = repl(null, dir, {}, () => ["--config", f, "--setup"]);
+      for (const l of lines) s.send(l);
+      s.proc.stdin.end();
+      expect(await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")])).not.toBe("hung");
+      expect(s.out).not.toContain("stdin closed during setup");
+      return s;
+    };
+    const f = join(cfgDir, "piped.env");
+    rmSync(f, { force: true });
+    const s = await piped(["http://localhost:1/v1", "", "m"], f);
+    expect(s.out).toContain(TAVILY_FIRST);
+    expect(await Bun.file(f).text()).toMatch(/^MODEL=m\n(.|\n)*^TAVILY_API_KEY=$/m);
+    writeFileSync(f, envText({ ...cfg("http://localhost:1/v1"), TAVILY_API_KEY: "tvly-old-key-kept" }));
+    const again = await piped(["y", "http://localhost:2/v1", "", "m2"], f);
+    expect(again.out).toContain(TAVILY_KEEP);
+    const text = await Bun.file(f).text();
+    expect(text).toMatch(/^OPENAI_BASE_URL=http:\/\/localhost:2\/v1$/m);
+    expect(text).toMatch(/^TAVILY_API_KEY=tvly-old-key-kept$/m);
+  }, 25_000);
+
+  test("--setup: stdin ending before a required answer still fails and writes nothing", async () => {
+    const f = join(cfgDir, "short.env");
+    rmSync(f, { force: true });
+    const s = repl(null, dir, {}, () => ["--config", f, "--setup"]);
+    s.send("http://localhost:1/v1");
+    s.proc.stdin.end();
+    expect(await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")])).not.toBe(0);
+    expect(s.out).toContain("stdin closed during setup");
+    expect(await Bun.file(f).exists()).toBe(false);
+  }, 15_000);
+
   test("--setup refuses before the wizard questions when an old multi-line value holds a wizard key name; the file is not touched", async () => {
     const before = 'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="x\nMODEL=y"\n';
     writeFileSync(join(cfgDir, ".env"), before);
