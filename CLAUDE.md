@@ -21,6 +21,10 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 
 ## Feature workflow (owner's standing rules)
 
+**Plan and spec first (features).** No feature implementation starts until a written plan is agreed. A plan review, a chat discussion, or an idea in a message is **not** an approved spec. The plan belongs in `docs/plan-<feature>.md` and must state: the goal, what is out of scope, the exact contract (inputs, outputs, error messages), config/security/edge cases, the files and slices, the test plan, and the open decisions. The coordinator writes it and the owner signs off; only then does the implementer start coding. The implementer may push back on the plan before starting, but must not "helpfully" begin while the plan is still being discussed.
+
+**Owner sign-off (architecture, roadmap, conventions).** Any change to `docs/architecture.md`, `docs/roadmap.md`, or the conventions in this file needs the owner's explicit sign-off before implementation. Feature plans and ordinary code do not.
+
 **Roles.** The owner and two Claude sessions work together:
 - **Owner**: runs `/simplify` and `/code-review` personally. Claude sessions never run them.
 - **Coordinator**: plans each PR, hands the plan to the implementer, writes the unit tests, triages the owner's review findings (valid vs. conflicting with a design decision, grouped by type), and gives feedback as a senior dev. It listens to the implementer's pushback and solves problems together with them, rather than only issuing orders.
@@ -34,7 +38,7 @@ A minimal terminal coding agent harness in TypeScript on Bun, talking to any Ope
 4. **Review scope**: review only the new diff since the previous round, not the whole branch again.
 5. **No repeats**: never re-report a bug already reported in an earlier round.
 6. **Fixing**: group bugs by type and pin down the affected area before changing code. Fix from that small area outward, keeping the logic consistent with the surrounding module and then the whole repo. No one-off patches.
-7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash`) without asking the owner. This is standing permission. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge.
+7. **Merge**: once there are no bugs left and the pass evidence below is complete, the coordinator merges into `main` itself (`gh pr merge <n> --squash`) without asking the owner. This is standing permission for features. If CI is missing or red on the PR's head commit, any test fails, or any evidence item is missing, do not merge. A PR that changes `docs/architecture.md`, `docs/roadmap.md`, or the conventions in this file still needs the owner's sign-off under the rule above before it is merged.
 
 ## Test and evidence standard (owner's standing rules)
 
