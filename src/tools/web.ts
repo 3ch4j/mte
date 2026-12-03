@@ -1,0 +1,547 @@
+// Fetch a URL or search the web. One job: egress checks, redirects, caps, HTML-to-text conversion, and Tavily search.
+// See docs/plan-web-access.md §4-§7.
+import { lookup as dnsLookup } from "node:dns/promises";
+import { isIP } from "node:net";
+import { clip, cutAt, MAX_RESULT, type Tool } from "./guard.ts";
+
+const MAX_URL = 2048;
+const TIMEOUT_MS = 30_000;
+const MAX_BODY = 2 * 1024 * 1024; // 2 MiB
+const MAX_TITLE = 200;
+const MAX_MIME = 200;
+const SEARCH_URL = "https://api.tavily.com/search";
+const MAX_QUERY = 500;
+const MAX_SNIPPET = 300;
+const ACCEPT = "text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.1";
+const REDIRECTS = [301, 302, 303, 307, 308];
+const HTML: Record<string, true> = { "text/html": true, "application/xhtml+xml": true };
+
+type WebOptions = {
+  allowPrivate?: boolean; // test-only: no SSRF check (a local test server)
+  lookup?: (host: string) => Promise<string[]>; // test-only: a fake resolver
+  fetchImpl?: typeof fetch; // test-only: a fake transport
+  timeoutMs?: number; // test-only: shorten the 30s deadline
+  searchUrl?: string; // test-only: a local fake Tavily endpoint (production is fixed)
+};
+
+const isPublicIPv4 = (ip: string): boolean => {
+  const b = ip.split(".");
+  if (b.length !== 4) return false;
+  const n = b.map(Number);
+  if (n.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return false;
+  const [a, c, d] = n as [number, number, number, number];
+  return !(
+    a === 0 || // 0/8
+    a === 10 || // 10/8
+    a === 127 || // 127/8
+    (a === 100 && (c & 0xc0) === 64) || // 100.64/10
+    (a === 169 && c === 254) || // 169.254/16
+    (a === 172 && (c & 0xf0) === 16) || // 172.16/12
+    (a === 192 && c === 0 && d === 0) || // 192.0.0/24
+    (a === 192 && c === 0 && d === 2) || // 192.0.2/24 (TEST-NET-1)
+    (a === 192 && c === 88 && d === 99) || // 192.88.99/24 (6to4 relay)
+    (a === 192 && c === 168) || // 192.168/16
+    (a === 198 && (c & 0xfe) === 18) || // 198.18/15
+    (a === 198 && c === 51 && d === 100) || // 198.51.100/24 (TEST-NET-2)
+    (a === 203 && c === 0 && d === 113) || // 203.0.113/24 (TEST-NET-3)
+    (a & 0xf0) === 224 || // 224/4 multicast
+    (a & 0xf0) === 240 // 240/4 reserved
+  );
+};
+
+// 8 groups of 16 bits, or null. The URL parser has already normalized any literal, but the IPv4 tail of
+// ::ffff:0:0/96 and 64:ff9b::/96 still needs decoding before those addresses get judged.
+const ipv6Words = (ip: string): number[] | null => {
+  if (ip.includes("%")) return null; // a zone id is interface-local
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+  const parse = (s: string): number[] | null => {
+    if (!s) return [];
+    const out: number[] = [];
+    for (const part of s.split(":")) {
+      if (part.includes(".")) {
+        const b = part.split(".");
+        if (b.length !== 4) return null;
+        const v = b.map(Number);
+        if (v.some((x) => !Number.isInteger(x) || x < 0 || x > 255)) return null;
+        out.push(((v[0]! << 8) | v[1]!), ((v[2]! << 8) | v[3]!));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
+        out.push(parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+  const head = parse(halves[0]!);
+  const tail = halves.length === 2 ? parse(halves[1]!) : [];
+  if (!head || !tail) return null;
+  if (halves.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    return [...head, ...new Array<number>(missing).fill(0), ...tail];
+  }
+  return head.length === 8 ? head : null;
+};
+
+const embeddedIPv4 = (a: number, b: number) => `${a >> 8}.${a & 0xff}.${b >> 8}.${b & 0xff}`;
+
+const isPublicIPv6 = (ip: string): boolean => {
+  const w = ipv6Words(ip);
+  if (!w) return false;
+  const [a, b, c, d, e, f, g, h] = w as [number, number, number, number, number, number, number, number];
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff) return isPublicIPv4(embeddedIPv4(g, h)); // ::ffff:0:0/96
+  if (a === 0x64 && b === 0xff9b && c === 0 && d === 0 && e === 0 && f === 0) return isPublicIPv4(embeddedIPv4(g, h)); // 64:ff9b::/96
+  if (a === 0x2001 && (b === 0xdb8 || b === 0 || (b & 0xfff0) === 0x10 || (b & 0xfff0) === 0x20)) return false; // 2001:db8::/32, 2001::/32, ORCHID
+  if (a === 0x2002) return false; // 2002::/16 (6to4)
+  if (a === 0x3fff && (b & 0xf000) === 0) return false; // 3fff::/20
+  return (a & 0xe000) === 0x2000; // only global unicast 2000::/3 (::, ::1, fe80::/10, fc00::/7, ff00::/8 are outside)
+};
+
+const NAMED: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0",
+  copy: "\u00a9", reg: "\u00ae", trade: "\u2122", hellip: "\u2026", mdash: "\u2014", ndash: "\u2013",
+  lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201c", rdquo: "\u201d", bull: "\u2022", middot: "\u00b7",
+  times: "\u00d7", divide: "\u00f7", laquo: "\u00ab", raquo: "\u00bb", deg: "\u00b0", plusmn: "\u00b1",
+  para: "\u00b6", sect: "\u00a7", euro: "\u20ac", pound: "\u00a3", yen: "\u00a5", cent: "\u00a2",
+  frac12: "\u00bd", frac14: "\u00bc", frac34: "\u00be", sup2: "\u00b2", sup3: "\u00b3", micro: "\u00b5",
+  eacute: "\u00e9", egrave: "\u00e8", agrave: "\u00e0", ccedil: "\u00e7", uuml: "\u00fc", ouml: "\u00f6",
+  auml: "\u00e4", szlig: "\u00df", ntilde: "\u00f1", alpha: "\u03b1", beta: "\u03b2", gamma: "\u03b3",
+  delta: "\u03b4", pi: "\u03c0", omega: "\u03c9", sigma: "\u03c3", lambda: "\u03bb", mu: "\u03bc",
+  larr: "\u2190", rarr: "\u2192", uarr: "\u2191", darr: "\u2193", harr: "\u2194",
+  le: "\u2264", ge: "\u2265", ne: "\u2260", asymp: "\u2248", infin: "\u221e", sum: "\u2211", radic: "\u221a",
+  spades: "\u2660", clubs: "\u2663", hearts: "\u2665", diams: "\u2666",
+  ensp: "\u2002", emsp: "\u2003", thinsp: "\u2009", zwnj: "\u200c", zwj: "\u200d", lrm: "\u200e", rlm: "\u200f",
+};
+
+const decodeEntities = (s: string): string =>
+  s.includes("&")
+    ? s.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g, (m, dec: string, hex: string, name: string) => {
+        if (name) return Object.hasOwn(NAMED, name) ? NAMED[name]! : m;
+        const cp = dec ? Number(dec) : parseInt(hex, 16);
+        if (!Number.isInteger(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\ufffd";
+        return String.fromCodePoint(cp);
+      })
+    : s;
+
+const SKIP = ["script", "style", "noscript", "template", "svg", "iframe"];
+const BLOCK = ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote", "section", "article", "header", "footer", "nav", "ul", "ol", "table", "dt", "dd"];
+
+// Outside <pre>: all source whitespace (spaces, tabs, newlines) collapses to one space. Block breaks are
+// separate pieces, so they become line breaks without turning source formatting into lines.
+const htmlToText = async (html: string): Promise<{ text: string; title: string }> => {
+  const pieces: { pre: boolean; br: boolean; text: string }[] = [];
+  let title = "";
+  let skip = 0; // inside script/style/noscript/template/svg/iframe
+  let head = false; // inside <head> (title is captured separately, everything else there is ignored)
+  let inTitle = 0;
+  let pre = 0;
+  const emit = (text: string, isPre: boolean, br = false) => { if (text) pieces.push({ pre: isPre, br, text }); };
+  // A missing </head> is common: <body> closes it for us even when the parser does not emit an end tag, and body
+  // content in its place (a block tag, <pre>, <br> or real text) closes it too. Whitespace between head elements stays ignored.
+  const closeHead = () => { if (head && !inTitle) head = false; };
+  let rw = new HTMLRewriter();
+  for (const tag of SKIP) rw = rw.on(tag, { element(el) { skip++; el.onEndTag(() => { skip--; }); } });
+  rw = rw.on("head", { element(el) { head = true; el.onEndTag(() => { head = false; }); } });
+  rw = rw.on("body", { element() { head = false; inTitle = 0; } });
+  rw = rw.on("title", {
+    element(el) {
+      if (skip) return; // an SVG <title> is not the page title
+      inTitle++;
+      el.onEndTag(() => { inTitle--; });
+    },
+    text(t) { if (!skip) title += t.text; },
+  });
+  for (const tag of BLOCK) {
+    rw = rw.on(tag, {
+      element(el) {
+        if (skip) return;
+        closeHead();
+        emit("\n", false, true);
+        el.onEndTag(() => { if (!skip && !head) emit("\n", false, true); });
+      },
+    });
+  }
+  rw = rw.on("pre", {
+    element(el) {
+      if (skip) return;
+      closeHead();
+      pre++;
+      emit("\n", false, true);
+      el.onEndTag(() => { if (!skip && !head) emit("\n", false, true); pre--; });
+    },
+  });
+  rw = rw.on("br", { element() { if (skip) return; closeHead(); emit("\n", false, true); } });
+  // onDocument sees every text node, including a bare fragment outside any element (`*` misses those).
+  rw = rw.onDocument({
+    text(t) {
+      if (skip || inTitle) return;
+      if (head) {
+        if (!/\S/.test(t.text)) return; // whitespace between head elements belongs to head
+        head = false;
+      }
+      emit(t.text, pre > 0);
+    },
+  });
+  await rw.transform(new Response(html)).text();
+
+  let out = "";
+  let pending = "";
+  let prePending = "";
+  let seen = false;
+  let firstContentPre = false;
+  let lastContentPre = false;
+  let lastPreEnd = 0;
+  // Decode before collapsing, or an entity newline/space would survive the collapse rules outside pre. Adjacent
+  // pre text is concatenated first so an entity split across text nodes still decodes as one character.
+  const flushPre = () => {
+    if (!prePending) return;
+    if (!seen) { seen = true; firstContentPre = true; }
+    lastContentPre = true;
+    out += decodeEntities(prePending);
+    prePending = "";
+    lastPreEnd = out.length;
+  };
+  const flush = () => {
+    if (!pending) return;
+    let text = decodeEntities(pending).replace(/\s+/g, " ");
+    pending = "";
+    if (!out) text = text.replace(/^ +/, "");
+    else if ((out.endsWith(" ") || out.endsWith("\n")) && text.startsWith(" ")) text = text.slice(1);
+    if (!text) return;
+    if (!seen) { seen = true; firstContentPre = false; }
+    lastContentPre = false;
+    out += text;
+  };
+  const line = () => {
+    flushPre();
+    flush();
+    if (!out) return;
+    if (!lastContentPre) out = out.replace(/[ \t]+$/, "");
+    if (!out.endsWith("\n\n")) out += "\n";
+  };
+  for (const piece of pieces) {
+    if (piece.br) line();
+    else if (piece.pre) { flush(); prePending += piece.text; }
+    else { flushPre(); pending += piece.text; }
+  }
+  flushPre();
+  flush();
+  if (!firstContentPre) out = out.replace(/^\s+/, "");
+  if (lastContentPre) out = out.slice(0, lastPreEnd) + out.slice(lastPreEnd).replace(/\s+$/, "");
+  else out = out.replace(/\s+$/, "");
+  const flat = decodeEntities(title).replace(/\s+/g, " ").trim();
+  return { text: out, title: flat.length > MAX_TITLE ? flat.slice(0, cutAt(flat, MAX_TITLE)) : flat };
+};
+
+export function createWeb(opts: WebOptions = {}): Tool {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
+  const resolve = opts.lookup ?? (async (host: string) => (await dnsLookup(host, { all: true })).map((a) => a.address));
+  const searchUrl = opts.searchUrl ?? SEARCH_URL;
+
+  // One deadline for both modes: 30s covers DNS, response and body; the message names the mode that timed out.
+  const startDeadline = (signal: AbortSignal, what: "fetch" | "search") => {
+    const ctl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(new Error(`${what} timed out after ${timeoutMs} ms`)); }, timeoutMs);
+    const onAbort = () => ctl.abort(signal.reason);
+    if (signal.aborted) ctl.abort(signal.reason);
+    else signal.addEventListener("abort", onAbort, { once: true });
+    const stopWait = Promise.withResolvers<never>();
+    if (ctl.signal.aborted) stopWait.reject(ctl.signal.reason);
+    else ctl.signal.addEventListener("abort", () => stopWait.reject(ctl.signal.reason), { once: true });
+    stopWait.promise.catch(() => {}); // the race below consumes it; this keeps a late timeout from being unhandled
+    const race = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopWait.promise]);
+    const stop = (): never => {
+      if (signal.aborted) throw new Error("web aborted");
+      if (timedOut) throw new Error(`${what} timed out after ${timeoutMs} ms`);
+      throw new Error("web aborted");
+    };
+    const close = () => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); };
+    return { ctl, race, stop, close };
+  };
+
+  // Search snippets are plain text: strip markup, decode entities, collapse all whitespace.
+  const flatten = (s: string): string => decodeEntities(s.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+
+  // A result URL is untrusted: print the parser's serialization, never the raw API string (which may carry CR/LF).
+  const httpUrl = (s: string): string | null => {
+    try {
+      const u = new URL(s);
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const search = async (query: string, key: string, signal: AbortSignal): Promise<string> => {
+    const { ctl, race, stop, close } = startDeadline(signal, "search");
+    try {
+      let res: Response;
+      try {
+        res = await race(fetchImpl(searchUrl, {
+          method: "POST",
+          redirect: "manual",
+          headers: {
+            authorization: `Bearer ${key}`,
+            "content-type": "application/json",
+            accept: "application/json",
+            "user-agent": "mte-web/1",
+          },
+          body: JSON.stringify({
+            query,
+            max_results: 5,
+            search_depth: "basic",
+            include_answer: false,
+            include_raw_content: false,
+            include_images: false,
+          }),
+          signal: ctl.signal,
+        }));
+      } catch (e) {
+        if (signal.aborted || ctl.signal.aborted) stop();
+        throw e;
+      }
+      const cancel = () => { res.body?.cancel().catch(() => {}); };
+      if (res.status >= 300 && res.status < 400) { cancel(); throw new Error(`search failed: HTTP ${res.status} (redirect refused)`); }
+      if (res.status === 401) { cancel(); throw new Error("search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)"); }
+      if (res.status === 403) { cancel(); throw new Error("search failed: HTTP 403 (Tavily key or plan does not allow search)"); }
+      if (res.status === 429) { cancel(); throw new Error("search failed: HTTP 429 (rate limited)"); }
+      if (!res.ok) { cancel(); throw new Error(`search failed: HTTP ${res.status}`); }
+
+      let text: string;
+      try {
+        text = await race(res.text());
+      } catch (e) {
+        if (signal.aborted || ctl.signal.aborted) stop();
+        throw e;
+      }
+      let parsed: unknown;
+      try { parsed = JSON.parse(text); } catch { throw new Error("search returned invalid JSON"); }
+      if (typeof parsed !== "object" || parsed === null || !("results" in parsed) || !Array.isArray(parsed.results))
+        throw new Error("search returned invalid JSON");
+      const items: unknown[] = parsed.results;
+
+      const lines: string[] = [];
+      let count = 0;
+      for (const item of items) {
+        if (typeof item !== "object" || item === null) continue;
+        const url = httpUrl("url" in item && typeof item.url === "string" ? item.url : "");
+        if (!url) continue;
+        const title = "title" in item && typeof item.title === "string" ? flatten(item.title) : "";
+        const content = "content" in item && typeof item.content === "string" ? flatten(item.content) : "";
+        const snippet = content.length > MAX_SNIPPET ? content.slice(0, cutAt(content, MAX_SNIPPET)) : content;
+        count++;
+        lines.push(`${count}. ${title}`.trimEnd(), `   ${url}`);
+        if (snippet) lines.push(`   ${snippet}`);
+      }
+      const header = `Search ${JSON.stringify(query)} · ${count} results`;
+      return clip(count ? `${header}\n\n${lines.join("\n")}` : header, MAX_RESULT);
+    } catch (e) {
+      if (signal.aborted || ctl.signal.aborted) stop();
+      throw e;
+    } finally {
+      close();
+    }
+  };
+
+  return {
+    name: "web",
+    dangerous: false, // no approval: reading a public page is not a local change; SSRF checks still apply
+    description:
+      "Open a URL or search the web. Give exactly one of url (read a page as text) or query (find pages; returns titles, URLs and snippets). " +
+      "For library or API work: search when you do not know the URL, then open the official/versioned result with url; never write code from a snippet alone.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "http:// or https:// URL to open" },
+        query: { type: "string", description: "Search query (1-500 chars); requires TAVILY_API_KEY" },
+        offset: { type: "integer", minimum: 0, description: "Character offset into the page text (0-based, default 0)" },
+      },
+      required: [],
+    },
+    async run(args, { signal, env }) {
+      const hasUrl = args?.url !== undefined;
+      const hasQuery = args?.query !== undefined;
+      if (hasUrl === hasQuery) throw new Error('give exactly one of "url" or "query"');
+
+      if (hasQuery) {
+        const raw = args.query;
+        if (typeof raw !== "string") throw new Error('argument "query" must be a string');
+        if (args?.offset != null) throw new Error("offset only applies to url");
+        const query = raw.trim();
+        if (!query) throw new Error("query must not be empty");
+        if (query.length > MAX_QUERY) throw new Error(`query is too long (max ${MAX_QUERY} chars)`);
+        const key = typeof env?.TAVILY_API_KEY === "string" ? env.TAVILY_API_KEY.trim() : "";
+        if (!key) throw new Error("web search is not configured: set TAVILY_API_KEY in the mte .env");
+        if (signal.aborted) throw new Error("web aborted");
+        return search(query, key, signal);
+      }
+
+      const url = args.url;
+      if (typeof url !== "string") throw new Error('argument "url" must be a string');
+      const offsetArg = args?.offset;
+      if (offsetArg != null && (typeof offsetArg !== "number" || !Number.isInteger(offsetArg) || offsetArg < 0))
+        throw new Error("offset must be a non-negative integer");
+      const offset = offsetArg ?? 0;
+      if (url.length > MAX_URL) throw new Error(`url is too long (max ${MAX_URL} chars)`);
+
+      let current: URL;
+      try { current = new URL(url); } catch { throw new Error("url must be an http:// or https:// URL"); }
+      const check = (u: URL) => {
+        if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("url must be an http:// or https:// URL");
+        if (u.username || u.password) throw new Error("url has credentials");
+      };
+      check(current);
+
+      if (signal.aborted) throw new Error("web aborted");
+      const { ctl, race, stop, close } = startDeadline(signal, "fetch");
+
+      const assertPublic = async (u: URL): Promise<void> => {
+        if (opts.allowPrivate) return;
+        let host = u.hostname;
+        if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+        if (host.includes("%")) throw new Error(`blocked: ${host} is not a public address`);
+        const v = isIP(host);
+        if (v === 4) {
+          if (!isPublicIPv4(host)) throw new Error(`blocked: ${host} is not a public address`);
+          return;
+        }
+        if (v === 6) {
+          if (!isPublicIPv6(host)) throw new Error(`blocked: ${host} is not a public address`);
+          return;
+        }
+        let addresses: string[];
+        try {
+          addresses = await race(resolve(host));
+        } catch (e) {
+          if (signal.aborted || ctl.signal.aborted) stop();
+          throw new Error(`could not resolve host: ${host}`);
+        }
+        if (!addresses.length) throw new Error(`could not resolve host: ${host}`);
+        for (const address of addresses) {
+          const version = isIP(address);
+          const ok = version === 4 ? isPublicIPv4(address) : version === 6 ? isPublicIPv6(address) : false;
+          if (!ok) throw new Error(`blocked: ${host} resolves to a non-public address ${address}`);
+        }
+      };
+
+      const readBody = async (body: ReadableStream<Uint8Array> | null): Promise<{ bytes: Uint8Array; cut: boolean }> => {
+        if (!body) return { bytes: new Uint8Array(0), cut: false };
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        let cut = false;
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await race(reader.read());
+            if (done) break;
+            const room = MAX_BODY - size;
+            if (value.byteLength > room) {
+              if (room > 0) { chunks.push(value.subarray(0, room)); size = MAX_BODY; }
+              cut = true;
+              reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(value);
+            size += value.byteLength;
+          }
+        } catch (e) {
+          reader.cancel().catch(() => {});
+          throw e;
+        }
+        const bytes = new Uint8Array(size);
+        let at = 0;
+        for (const c of chunks) { bytes.set(c, at); at += c.byteLength; }
+        return { bytes, cut };
+      };
+
+      const open = async (start: URL): Promise<{ res: Response; finalUrl: string; redirects: number }> => {
+        let current = start;
+        let redirects = 0;
+        for (;;) {
+          await assertPublic(current);
+          const res = await race(fetchImpl(current.href, {
+            method: "GET",
+            redirect: "manual",
+            credentials: "omit",
+            headers: { accept: ACCEPT, "user-agent": "mte-web/1" },
+            signal: ctl.signal,
+          })).catch((e) => {
+            if (signal.aborted || ctl.signal.aborted) stop();
+            throw e;
+          });
+          if (!REDIRECTS.includes(res.status)) return { res, finalUrl: current.href, redirects };
+          const location = res.headers.get("location");
+          res.body?.cancel().catch(() => {});
+          if (!location) throw new Error("redirect without a Location header");
+          if (redirects >= 5) throw new Error("too many redirects (max 5)");
+          const next = (() => {
+            try { return new URL(location, current); }
+            catch { throw new Error("url must be an http:// or https:// URL"); }
+          })();
+          if (next.href.length > MAX_URL) throw new Error(`url is too long (max ${MAX_URL} chars)`);
+          check(next);
+          if (current.protocol === "https:" && next.protocol === "http:") throw new Error("redirect from https to http is not allowed");
+          redirects++;
+          current = next;
+        }
+      };
+
+      try {
+        const { res, finalUrl, redirects } = await open(current);
+        const contentType = res.headers.get("content-type");
+        const rawMime = contentType?.split(";")[0]?.trim().toLowerCase() || "text/plain";
+        const mime = rawMime.length > MAX_MIME ? rawMime.slice(0, MAX_MIME) : rawMime;
+        if (HTML[mime] !== true && !(mime.startsWith("text/") || mime === "application/json" || mime.endsWith("+json") || mime === "application/xml" || mime.endsWith("+xml"))) {
+          res.body?.cancel().catch(() => {});
+          throw new Error(`unsupported content type: ${mime}`);
+        }
+        const body = await readBody(res.body).catch((e) => { if (signal.aborted || ctl.signal.aborted) stop(); throw e; });
+        const charsetMatch = contentType && /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(contentType);
+        const charset = (charsetMatch?.[1] ?? charsetMatch?.[2] ?? charsetMatch?.[3])?.trim() || null;
+        let text = "";
+        try { text = new TextDecoder((charset ?? "utf-8") as ConstructorParameters<typeof TextDecoder>[0]).decode(body.bytes); } catch { text = new TextDecoder("utf-8").decode(body.bytes); }
+        const page = HTML[mime] === true ? await race(htmlToText(text)) : { text, title: "" };
+        let header = `HTTP ${res.status} · ${finalUrl} · ${mime}`;
+        if (redirects) header += ` · redirects: ${redirects}`;
+        if (body.cut) header += " · body cut at 2 MiB";
+        if (page.title) header += ` · title: ${page.title}`;
+        const prefix = `${header}\n\n`;
+
+        const total = page.text.length;
+        if (!total) {
+          if (offset > 0) throw new Error(`offset ${offset} is past the end: the page has 0 characters`);
+          return prefix + (body.bytes.length ? "(no readable text: the page may need JavaScript)" : "(empty body)");
+        }
+        if (offset > total) throw new Error(`offset ${offset} is past the end: the page has ${total} characters`);
+        if (offset === total) return prefix + "(end of page)";
+
+        const start = cutAt(page.text, offset);
+        const rest = page.text.slice(start);
+        const trailerFor = (end: number) =>
+          end < rest.length ? `\n[showing chars ${start}-${start + end} of ${total}. Use offset=${start + end} to read on.]` : "";
+        // The whole result, header and trailer included, must fit MAX_RESULT. Start with room for the longest
+        // trailer and shrink if the actual numbers are longer (or a surrogate cut backs off a unit).
+        let end = Math.min(rest.length, Math.max(0, MAX_RESULT - prefix.length - 160));
+        if (end < rest.length) {
+          end = cutAt(rest, end);
+          for (let i = 0; i < 4; i++) {
+            const over = prefix.length + end + trailerFor(end).length - MAX_RESULT;
+            if (over <= 0) break;
+            end = cutAt(rest, Math.max(0, end - over));
+          }
+        }
+        const trailer = trailerFor(end);
+        return prefix + rest.slice(0, end) + trailer;
+      } catch (e) {
+        if (signal.aborted || ctl.signal.aborted) stop();
+        throw e;
+      } finally {
+        close();
+      }
+    },
+  };
+}
+
+export const web = createWeb();

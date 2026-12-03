@@ -158,6 +158,7 @@ describe("L1 §7c block text", () => {
     expect(formatToolHead(call("read", { path: "src/a.ts" }), cwd)).toBe("read src/a.ts");
     expect(formatToolHead(call("write", { path: "out.txt", content: "x" }), cwd)).toBe("write out.txt");
     expect(formatToolHead(call("search", { pattern: "function chat" }), cwd)).toBe("search function chat");
+    expect(formatToolHead(call("web", { query: "bun docs" }), cwd)).toBe('web search "bun docs"');
     expect(formatToolHead(call("other", { x: 1 }), cwd)).toBe('other {"x":1}');
     expect(formatToolHead(call("shell", { command: "echo a\necho b" }), cwd)).toBe("$ echo a echo b");
     expect(formatToolHead(call("shell", { command: "x\x1b[2K" }), cwd)).not.toContain("\x1b");

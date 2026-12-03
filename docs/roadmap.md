@@ -6,7 +6,8 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 - [x] `provider.ts`: streaming `/v1/chat/completions`, accumulating tool_calls from fragments
 - [x] `agent.ts`: loop, tool execution, steering, follow-up, abort
-- [x] `tools/`: `read`, `write`, `shell`, `search`
+- [x] `tools/`: `read`, `write`, `shell`, `search`, `web`
+- [x] `tools/web.ts`: fetch a URL + Tavily search (SSRF guard, HTML → text, offset; key only in mte's own config file)
 - [x] `tools/edit.ts`: replace exactly one place (exact, unique match)
 - [x] `index.ts` + `ui.ts`: minimal REPL, git check at startup, `[y/n]` confirmation (`[a]lways` for tools that can be remembered)
 - [x] Test: scripted fake provider (loop, steering, follow-up, abort); fake SSE server (tool_calls split into fragments)
@@ -15,7 +16,8 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 ## Step 2: System prompt and long-term memory
 
-- [ ] `system.md` + `prompt.ts` (`buildSystem`)
+- [x] `system.md` + `prompt.ts`: `buildSystem()` sends the static system prompt first in every request
+- [ ] `buildSystem()` dynamic part: cwd, OS, date, whether it is a git repo
 - [ ] Load `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`
 
 ## Step 2b: Reasoning level (`/thinking`)

@@ -13,10 +13,10 @@ export const write: Tool = {
     },
     required: ["path", "content"],
   },
-  async run(args, { cwd }) {
+  async run(args, { cwd, protectedPaths }) {
     const path = str(args, "path");
     const content = str(args, "content");
-    const n = await Bun.write(resolveIn(cwd, path), content); // creates parent dirs
+    const n = await Bun.write(resolveIn(cwd, path, protectedPaths), content); // creates parent dirs; refuses the mte config first
     return `wrote ${n} bytes to ${path}`;
   },
 };

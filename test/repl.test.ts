@@ -198,8 +198,11 @@ describe("L3 errors", () => {
     s.send("sk-ok");
     await s.waitFor(/MODEL/);
     s.send("m");
+    await s.waitFor(/TAVILY_API_KEY/);
+    s.send(""); // no Tavily key: web search stays off, setup still succeeds
     await s.waitFor(READY);
     expect(await Bun.file(s.envFile).text()).toMatch(/^MODEL=m$/m);
+    expect(await Bun.file(s.envFile).text()).toMatch(/^TAVILY_API_KEY=$/m);
     await s.exit();
   }, 20_000);
 
@@ -273,6 +276,12 @@ function repl(mteEnv: Record<string, string> | null, cwd: string, procEnv: Recor
 }
 // mte is up once its header is printed (§7c: exactly `hello guys !`).
 const READY = /hello guys !/;
+// docs/plan-web-access.md §8.1: the exact fourth wizard prompt and the exact startup warning when no Tavily key is configured.
+const TAVILY_FIRST = `TAVILY_API_KEY (Tavily Search key — create one at https://app.tavily.com/home, paste it here; Enter to skip, web search will be off): `;
+const TAVILY_KEEP = `TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): `;
+const WEB_OFF = `web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.`;
+// Exact-string waits: the prompt/warning is asserted byte for byte, never as a loose fragment.
+const literal = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
 const cfg = (url: string, more: Record<string, string> = {}) => ({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "fake-model", ...more });
 const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
 const gitInit = (d: string) => Bun.spawnSync(["git", "init", "-q"], { cwd: d });
@@ -299,6 +308,21 @@ describe("L4 real-world edges", () => {
       s.send("hi there");
       await s.waitFor(/Hello from the fake model/);
       expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hi there" });
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 20_000);
+
+  test("the static system prompt is sent first and exactly once, byte for byte from src/system.md", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "static prompt check" }]);
+    try {
+      const s = repl(cfg(r.url), dir);
+      await s.waitFor(READY);
+      s.send("hi");
+      await s.waitFor(/static prompt check/);
+      const md = await Bun.file(join(import.meta.dir, "..", "src", "system.md")).text();
+      expect(r.bodies[0].messages[0]).toEqual({ role: "system", content: md });
+      expect(r.bodies[0].messages.filter((m: { role: string }) => m.role === "system")).toHaveLength(1);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
   }, 20_000);
@@ -331,7 +355,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("first run with no env file asks for base URL, key and model, writes the file, then works", async () => {
+  test("first run with no env file asks for base URL, key, model and Tavily key, writes the file, then works", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "set up and running" }]);
     try {
@@ -342,13 +366,17 @@ describe("L4 real-world edges", () => {
       s.send(""); // an empty key is allowed (local routers)
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
+      await s.waitFor(literal(TAVILY_FIRST)); // the fourth question comes right after MODEL, and names where to create the key
+      s.send(""); // no Tavily key: web search is off, the URL mode still works
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       s.send("hi");
       await s.waitFor(/set up and running/);
       expect(r.bodies[0].model).toBe("wizard-model");
+      await s.waitFor(literal(WEB_OFF)); // the one startup warning: fetch works, search is off
       const written = await Bun.file(s.envFile).text();
       expect(written).toContain(`OPENAI_BASE_URL=${r.url}`);
       expect(written).toMatch(/^MODEL=wizard-model$/m);
+      expect(written).toMatch(/^TAVILY_API_KEY=$/m);
       await s.exit();
       // second run: no questions, straight to the banner
       const s2 = repl(null, dir);
@@ -575,6 +603,8 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
+      await s.waitFor(/TAVILY_API_KEY/);
+      s.send(""); // no Tavily key in this test
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       await s.exit();
       // a fresh run reads the key back from the file exactly
@@ -690,6 +720,8 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/MODEL/);
       s.send(model);
+      await s.waitFor(/TAVILY_API_KEY/);
+      s.send(""); // no Tavily key in this test
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       s.send("hi");
       await s.waitFor(/round trip ok/);
@@ -881,6 +913,8 @@ describe("L4 real-world edges", () => {
       s2.send("");
       await s2.waitFor(/MODEL/);
       s2.send("rewritten-model");
+      await s2.waitFor(/TAVILY_API_KEY/);
+      s2.send(""); // no Tavily key: the rewrite keeps search off
       await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(await Bun.file(s2.envFile).text()).toMatch(/^MODEL=rewritten-model$/m);
       await s2.exit();
@@ -913,6 +947,8 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("wizard-model");
+      await s.waitFor(/TAVILY_API_KEY/);
+      s.send(""); // no Tavily key in this test
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
       await s.exit();
@@ -948,7 +984,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("--setup keeps the other keys of an existing file and replaces only the three wizard keys", async () => {
+  test("--setup keeps the other keys of an existing file and replaces only the four wizard keys", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "kept" }]);
     try {
@@ -961,11 +997,14 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("new-model");
+      await s.waitFor(/TAVILY_API_KEY/);
+      s.send(""); // no Tavily key in this test
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       const text = await Bun.file(s.envFile).text();
       expect(text).toContain("CONNECT_TIMEOUT_MS=600000");
       expect(text).toContain("CONTEXT_WINDOW=32000");
       expect(text).toMatch(/^MODEL=new-model$/m);
+      expect(text).toMatch(/^TAVILY_API_KEY=$/m);
       expect(text).not.toMatch(/^MODEL=fake-model$/m);
       await s.exit();
     } finally { r.stop(); }
@@ -1001,6 +1040,8 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("new-model");
+      await s.waitFor(/TAVILY_API_KEY/);
+      s.send(""); // no Tavily key in this test
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       const parsed = parseEnv(await Bun.file(s.envFile).text());
       expect(parsed.SECRET).toBe("line1\n\nline3");
@@ -1226,6 +1267,7 @@ describe("L3 errors (round 6)", () => {
     expect(code).not.toBe("hung"); // it did not sit waiting for wizard answers
     expect(code).not.toBe(0);
     expect(s.out).not.toMatch(/OPENAI_API_KEY/); // the key question was never asked
+    expect(s.out).not.toMatch(/TAVILY_API_KEY/); // nor the Tavily question
     expect(s.out).toContain("not-a-dir");
   }, 15_000);
 
@@ -1399,7 +1441,7 @@ describe("L3 errors (round 6, batch 2)", () => {
   test("a failed final rename leaves no <file>.tmp behind: the API key is not left in a temp file", async () => {
     const envFile = join(cfgDir, ".env");
     const proc = failingRename(envFile);
-    proc.stdin.write("http://localhost:1/v1\nsk-must-not-linger-123\nm\n"); proc.stdin.flush(); proc.stdin.end();
+    proc.stdin.write("http://localhost:1/v1\nsk-must-not-linger-123\nm\n\n"); proc.stdin.flush(); proc.stdin.end();
     const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     const err = await new Response(proc.stderr).text();
     expect(code).not.toBe("hung");
@@ -1414,7 +1456,7 @@ describe("L3 errors (round 6, batch 2)", () => {
     const before = "OPENAI_BASE_URL=http://old.example/v1\nOPENAI_API_KEY=sk-old-key-000\nMODEL=old\n";
     writeFileSync(envFile, before);
     const proc = failingRename(envFile);
-    proc.stdin.write("y\nhttp://localhost:1/v1\nsk-new-key-123\nm\n"); proc.stdin.flush(); proc.stdin.end();
+    proc.stdin.write("y\nhttp://localhost:1/v1\nsk-new-key-123\nm\n\n"); proc.stdin.flush(); proc.stdin.end();
     const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     expect(code).not.toBe("hung");
     expect(code).not.toBe(0);
@@ -1434,6 +1476,8 @@ describe("L3 errors (round 6, batch 2)", () => {
       s.send("");
       await s.waitFor(/MODEL/);
       s.send("fresh-model");
+      await s.waitFor(/TAVILY_API_KEY/);
+      s.send(""); // no Tavily key in this test
       await s.waitFor(READY); // the header: the wizard wrote the file and mte started
       expect(await Bun.file(join(cfgDir, ".env.tmp")).exists()).toBe(false);
       const written = await Bun.file(s.envFile).text();
@@ -1489,4 +1533,146 @@ describe("L4 real-world edges (round 6, batch 2)", () => {
       await s.exit();
     } finally { r.stop(); }
   }, 30_000);
+});
+
+// ---------- PR B (docs/plan-web-access.md §8.1): the Tavily search key in the wizard and the startup warning ----------
+// The fourth wizard answer comes right after MODEL; every setup sequence above was extended in the same position.
+describe("L1 contract basics (PR B: Tavily key)", () => {
+  test("loadConfig: TAVILY_API_KEY is optional and trimmed; a blank value means no search", () => {
+    expect(loadConfig(baseEnv).tavilyApiKey).toBe("");
+    expect(loadConfig({ ...baseEnv, TAVILY_API_KEY: "" }).tavilyApiKey).toBe("");
+    expect(loadConfig({ ...baseEnv, TAVILY_API_KEY: "   " }).tavilyApiKey).toBe("");
+    expect(loadConfig({ ...baseEnv, TAVILY_API_KEY: "  tvly-dev-abc  " }).tavilyApiKey).toBe("tvly-dev-abc");
+  });
+
+  test("first run: the Tavily question comes after MODEL, Enter leaves it empty, and the warning is printed once", async () => {
+    gitInit(dir);
+    const r = fakeRouter([]);
+    try {
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("m");
+      await s.waitFor(literal(TAVILY_FIRST));
+      s.send(""); // allowed on first run: web search stays off
+      await s.waitFor(READY);
+      expect(await Bun.file(s.envFile).text()).toMatch(/^TAVILY_API_KEY=$/m);
+      await s.waitFor(literal(WEB_OFF));
+      expect(count(s.out, /web search off:/)).toBe(1); // exactly one line: the wizard does not print its own copy
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("first run: a Tavily key is stored in the file and no missing-key warning is printed", async () => {
+    gitInit(dir);
+    const key = "tvly-dev-key-123";
+    const r = fakeRouter([{ text: "running" }]);
+    try {
+      const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("m");
+      await s.waitFor(literal(TAVILY_FIRST));
+      s.send(key);
+      await s.waitFor(READY);
+      s.send("hi");
+      await s.waitFor(/running/); // past startup: a warning would already be out by now
+      expect(parseEnv(await Bun.file(s.envFile).text()).TAVILY_API_KEY).toBe(key);
+      expect(s.out).not.toContain("web search off:");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("--setup with an old key uses the keep prompt, and Enter keeps it (a blank answer never deletes it)", async () => {
+    gitInit(dir);
+    const old = "tvly-old-key-123";
+    const r = fakeRouter([{ text: "still running" }]);
+    try {
+      const s = repl(cfg(r.url, { TAVILY_API_KEY: old }), dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/overwrite/);
+      s.send("y");
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("m");
+      await s.waitFor(literal(TAVILY_KEEP)); // the keep prompt, not the first-run "create one" prompt
+      expect(s.out).not.toContain(TAVILY_FIRST);
+      s.send("");
+      await s.waitFor(READY);
+      s.send("hi");
+      await s.waitFor(/still running/);
+      expect(parseEnv(await Bun.file(s.envFile).text()).TAVILY_API_KEY).toBe(old);
+      expect(s.out).not.toContain("web search off:");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+});
+
+describe("L2 format (PR B: Tavily key)", () => {
+  test("--setup: a new key replaces the old one, and a value that needs quoting still reads back exactly", async () => {
+    gitInit(dir);
+    const old = "tvly-old-key-123";
+    const fresh = `tv"a b#c`; // plain or "..." would not read back unchanged: the wizard must pick a quote style that does
+    const r = fakeRouter([{ text: "saved" }]);
+    try {
+      const s = repl(cfg(r.url, { TAVILY_API_KEY: old }), dir, {}, (f) => ["--config", f, "--setup"]);
+      await s.waitFor(/overwrite/);
+      s.send("y");
+      await s.waitFor(/OPENAI_BASE_URL/);
+      s.send(r.url);
+      await s.waitFor(/OPENAI_API_KEY/);
+      s.send("");
+      await s.waitFor(/MODEL/);
+      s.send("m");
+      await s.waitFor(literal(TAVILY_KEEP));
+      s.send(fresh);
+      await s.waitFor(READY);
+      s.send("hi");
+      await s.waitFor(/saved/);
+      const written = parseEnv(await Bun.file(s.envFile).text());
+      expect(written.TAVILY_API_KEY).toBe(fresh); // the whole-file round trip, not just the line
+      expect(written.TAVILY_API_KEY).not.toBe(old);
+      expect(s.out).not.toContain("web search off:");
+      await s.exit();
+    } finally { r.stop(); }
+  }, 30_000);
+
+  test("startup prints the missing-key warning once and never again per request", async () => {
+    gitInit(dir);
+    const r = fakeRouter([{ text: "answered" }, { text: "answered again" }]);
+    try {
+      const s = repl(cfg(r.url), dir); // the harness file has no TAVILY_API_KEY
+      await s.waitFor(literal(WEB_OFF));
+      expect(count(s.out, /web search off:/)).toBe(1);
+      await s.waitFor(READY);
+      s.send("hi");
+      await s.waitFor(/answered/);
+      s.send("again");
+      await s.waitFor(/answered again/);
+      expect(count(s.out, /web search off:/)).toBe(1); // one line at startup, not one per turn
+      await s.exit();
+    } finally { r.stop(); }
+  }, 20_000);
+});
+
+describe("L3 errors (PR B: Tavily key)", () => {
+  test("an exported TAVILY_API_KEY neither configures search nor hides the missing-key warning", async () => {
+    gitInit(dir);
+    const r = fakeRouter([]);
+    try {
+      const s = repl(cfg(r.url), dir, { TAVILY_API_KEY: "tvly-exported-123" }); // the harness file itself has no key
+      await s.waitFor(literal(WEB_OFF)); // config comes only from the harness file: process.env is not read
+      expect(count(s.out, /web search off:/)).toBe(1);
+      await s.waitFor(READY);
+      expect(await s.exit()).toBe(0);
+    } finally { r.stop(); }
+  }, 20_000);
 });

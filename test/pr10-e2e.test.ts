@@ -5,7 +5,7 @@
 // like VS Code's terminal, so a padded or stale bar row shows up as a visible defect.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 setDefaultTimeout(30_000);
-import { mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -181,7 +181,12 @@ const baseEnv = () => {
   for (const key of ["PATH", "HOME", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
   return os;
 };
-const writeCfg = (url: string) => { const f = join(cfgDir, ".env"); writeFileSync(f, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`); return f; };
+const writeCfg = (url: string) => {
+  const f = join(cfgDir, ".env");
+  writeFileSync(f, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\nTAVILY_API_KEY=tvly-test\n`, { mode: 0o600 });
+  if (process.platform !== "win32") chmodSync(f, 0o600);
+  return f;
+};
 
 function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string, string>; reflow?: boolean; cwd?: string } = {}) {
   const cols = o.cols ?? 80, rows = o.rows ?? 20;
@@ -561,6 +566,9 @@ describe("L4 real-world edges", () => {
     await wait("OPENAI_API_KEY (leave empty for a local router): ");
     proc.stdin.write("\n");
     await wait("MODEL (model name on the router): ");
+    proc.stdin.write("fake-model\n");
+    await wait("TAVILY_API_KEY (Tavily Search key");
+    proc.stdin.write("\n");
     proc.stdin.end();
     await proc.exited;
     expect(VN.test(out)).toBe(false);

@@ -17,7 +17,7 @@ export const edit: Tool = {
     },
     required: ["path", "old_string", "new_string"],
   },
-  async run(args, { cwd, signal }) {
+  async run(args, { cwd, signal, protectedPaths }) {
     const path = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
@@ -26,7 +26,7 @@ export const edit: Tool = {
     if (!newS.isWellFormed()) throw new Error(`argument "new_string" is not valid UTF-16 text`);
     if (oldS === "") throw new Error(`argument "old_string" must not be empty`);
     if (oldS === newS) throw new Error(`old_string and new_string are identical; nothing to change`);
-    const abs = resolveIn(cwd, path); // throws when the path or where a link sends it leaves the working directory
+    const abs = resolveIn(cwd, path, protectedPaths); // throws when the path (or where a link sends it) leaves the working directory or is the mte config
     const file = Bun.file(abs);
 
     // exists() is false for a directory too: stat tells "missing" from "not a regular file" (and never opens a FIFO).
