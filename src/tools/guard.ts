@@ -1,6 +1,7 @@
-// Leaf module (imports no tool): the Tool type, the path guard (resolveIn / realTargetIn), arg checks, output clip (clip / cutAt)
-// and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
+// Leaf module (imports no tool): the Tool type, the path guard (resolveIn / realTargetIn / replaceFile), arg checks, output clip
+// (clip / cutAt) and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
 import { lstatSync, realpathSync } from "node:fs";
+import { access, chmod, constants, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type ToolCtx = {
@@ -76,10 +77,13 @@ const realTarget = (abs: string): string => {
 
 // The safety check of every path tool, and the real target it judged. The write approval shows THIS path, so what the user
 // reads is what was checked: `innocent/x` where `innocent` is a link to `.git/hooks` is shown (and checked) as `.git/hooks/x`.
-export function realTargetIn(cwd: string, p: string): string {
+// Also refuses a protected path (the mte config, through a link or not), so every tool that reads or writes a file judges both
+// in this one call and then uses the path it returned.
+export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly string[]): string {
   const abs = resolve(cwd, p);
   const real = isInside(cwd, abs) ? realTarget(abs) : undefined; // the real path is only looked up for a lexically inside path
   if (!real || !isInside(realpathSync.native(cwd), real)) throw new Error(`path is outside the working directory: ${p}`);
+  if (isProtectedReal(real, protectedPaths)) throw new Error(`path is protected (mte config): ${p}`);
   return real;
 }
 
@@ -96,15 +100,48 @@ export const isProtectedReal = (real: string, protectedPaths?: readonly string[]
   return protectedPaths.some((q) => foldPath(realOr(q)) === p);
 };
 
-// The config file must be unreadable through every tool, even behind a symlink: judge the real target, not the typed path.
-export function assertNotProtected(cwd: string, p: string, protectedPaths?: readonly string[]): void {
-  const real = realTargetIn(cwd, p); // also enforces "inside the working directory", even with no protected paths
-  if (isProtectedReal(real, protectedPaths)) throw new Error(`path is protected (mte config): ${p}`);
+// The config file must be unreadable and unwritable through every tool, even behind a symlink: realTargetIn judges the real
+// target (and refuses one outside the working directory) and then checks it against the protected list.
+export function resolveIn(cwd: string, p: string, protectedPaths?: readonly string[]): string {
+  realTargetIn(cwd, p, protectedPaths);
+  return resolve(cwd, p);
 }
 
-export function resolveIn(cwd: string, p: string, protectedPaths?: readonly string[]): string {
-  assertNotProtected(cwd, p, protectedPaths);
-  return resolve(cwd, p);
+// The one way a tool writes a file: `real` is a realTargetIn result (links already followed and judged), never a lexical path.
+// The data goes to a temp file next to it, then a rename puts it in place, so a failed write (disk full, killed process) leaves
+// the old file whole instead of truncated. An existing file keeps its permission bits (setuid/setgid/sticky are dropped) and
+// must be writable (a read-only file is refused, as a plain write would be; rename alone would replace it). A directory is
+// refused up front, before any temp file is written. Every directory on the way to the target must still be the real path that
+// was judged: a link swapped in after the check makes realpath differ, and nothing is created there or written. The temp file is
+// created 0o600 and written under that mode, so a file the user made private is never briefly world-readable. Returns the number
+// of bytes written. Known limits: owner and hard links are not kept (rename makes a new inode), and a swap in the instant
+// between the last check and rename is not caught.
+export async function replaceFile(real: string, data: string): Promise<number> {
+  const dir = dirname(real);
+  const old = await stat(real).catch((e: any) => { if (e?.code === "ENOENT") return undefined; throw e; });
+  if (old?.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, write '${real}'`), { code: "EISDIR" }); // bun's own words: the tool would only get here for a directory
+  if (old) await access(real, constants.W_OK); // EACCES, like Bun.write on a read-only file
+  // The nearest existing ancestor must still be the real path that was judged, checked BEFORE mkdir: a link swapped in after the
+  // check would otherwise send mkdir outside cwd. realTarget follows links, so a swapped ancestor shows as a different path.
+  const unmoved = () => {
+    if (realTarget(dir) !== dir) throw new Error(`${real}: the directory changed during the write; nothing was written`);
+  };
+  unmoved();
+  if (!old) await mkdir(dir, { recursive: true }); // write creates missing parent directories
+  unmoved(); // `dir` itself (now made) again, before the temp file: a swap in between is refused
+  const tmp = join(dir, `.mte-${crypto.randomUUID().slice(0, 8)}.tmp`); // short and fixed: a 255-byte file name still gets a name ENAMETOOLONG does not hit
+  const mode = old ? old.mode & 0o777 : 0o666 & ~process.umask(); // an existing file keeps its bits (never setuid/setgid/sticky); a new one gets what a plain create gets
+  try {
+    await writeFile(tmp, "", { mode: 0o600, flag: "wx" }); // Bun.write would create it with the umask (e.g. 0o644) before the data
+    const n = await Bun.write(tmp, data); // written under 0o600: private content is never briefly world-readable
+    if (mode !== 0o600) await chmod(tmp, mode); // only after the data is in, as a plain create/overwrite would
+    unmoved();
+    await rename(tmp, real);
+    return n;
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
 }
 
 // One cap for every tool result: read cuts to it and clip() trims whatever is longer (a trailer must fit inside it).

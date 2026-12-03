@@ -26,10 +26,10 @@ Tool `edit(path, old_string, new_string)`: trong một file **đã tồn tại**
 | Nguyên tắc | Nghĩa cụ thể | Vì sao |
 |---|---|---|
 | Khớp chính xác hoặc báo lỗi | Không fuzzy, không regex, không `trim`, không chuẩn hoá `\r\n`, phân biệt hoa thường | Đoán sai chỗ sửa nguy hiểm hơn báo lỗi; lỗi rõ thì model tự sửa được ở lượt sau |
-| Lỗi thì file y nguyên | Kiểm tra hết rồi mới ghi; mọi nhánh lỗi `throw` trước `Bun.write` | Không bao giờ để file sửa dở |
+| Lỗi thì file y nguyên | Kiểm tra hết rồi mới ghi; mọi nhánh lỗi `throw` trước khi ghi; ghi qua `replaceFile` (file tạm + `rename`) nên lỗi lúc ghi cũng không để file dở | Không bao giờ để file sửa dở |
 | Giữ nguyên từng byte | Đọc bằng bytes + `TextDecoder` nghiêm ngặt (§6.3), không dùng `.text()` | `.text()` bỏ BOM và thay byte hỏng bằng `�` (đã thử trên Bun 1.4.5) |
 | Thay bằng cắt chuỗi | `slice` + nối, **không** `String.replace` | `replace` hiểu `$&`, `$1`, `$$` thành mẫu thay thế |
-| Tái dùng thứ đã có | `resolveIn`, `str()` từ `guard.ts`; approval dùng `writeTarget` như `write` | Một đường kiểm tra an toàn cho mọi tool ghi file |
+| Tái dùng thứ đã có | `realTargetIn(cwd, path, protectedPaths)`, `replaceFile()`, `str()` từ `guard.ts`; approval dùng `writeTarget` như `write` | Một đường kiểm tra an toàn cho mọi tool ghi file |
 | Không thêm gì mới | Không config, không dependency, không class, không trạng thái phiên, không helper dùng chung mới | Quy ước repo (CLAUDE.md) |
 
 ## 4. Đạt được gì (tiêu chí xong)
@@ -98,12 +98,12 @@ Thứ tự này là **hợp đồng**: test kiểm tra lỗi nào thắng khi m�
 | 3b | `!newS.isWellFormed()` | `argument "new_string" is not valid UTF-16 text` |
 | 4 | `oldS === ""` | `argument "old_string" must not be empty` |
 | 5 | `oldS === newS` | `old_string and new_string are identical; nothing to change` |
-| 6 | `const abs = resolveIn(cwd, path)` | `path is outside the working directory: <path>` (do `realTargetIn` ném) |
+| 6 | `const real = realTargetIn(cwd, path, protectedPaths)` | `path is outside the working directory: <path>` hoặc `path is protected (mte config): <path>` (do `realTargetIn` ném); đọc và ghi đúng `real` trả về |
 | 7 | `stat` đích (§6.4) | `file not found: <path>` hoặc `not a file: <path>` |
 | 8 | Đọc và giải mã (§6.3) | `not a UTF-8 text file: <path>` |
 | 9 | Đếm số lần khớp (§6.5) | `old_string not found in <path> (…)` hoặc `old_string matches more than once in <path>; …` |
 | 9b | `signal.throwIfAborted()` ngay trước khi ghi | (lỗi abort; `agent.ts` báo `aborted`) |
-| 10 | Ghi: `Bun.write(abs, text.slice(0, i) + newS + text.slice(i + oldS.length))` | (lỗi I/O để nguyên, xem §6.6) |
+| 10 | Ghi: `replaceFile(real, text.slice(0, i) + newS + text.slice(i + oldS.length))` (đích thật từ `realTargetIn`) | (lỗi I/O để nguyên, xem §6.6) |
 | 11 | `return \`edited ${path}\`` | |
 
 Bước 3a–3b: JSON cho phép surrogate đứng lẻ (`"\udE00"`). Làm `old_string`, nó khớp được nửa sau của một emoji trong file; khi ghi, nửa còn lại thành `U+FFFD` mà tool vẫn báo `edited`. Hai bước này đứng trước bước 4–5, nên `old_string === new_string === "\uD800"` ra lỗi UTF-16, không ra lỗi "identical".
@@ -150,7 +150,7 @@ if (!st.isFile()) throw new Error(`not a file: ${path}`);
 
 - `ENOTDIR`: `path` đi xuyên qua một file (`a.txt/b`), coi là không tồn tại.
 - `!isFile()` bắt thư mục, FIFO, socket, device. Không đọc FIFO vì sẽ treo.
-- Symlink **trong** `cwd` trỏ tới một file **trong** `cwd`: `stat` theo link, nên hợp lệ; `Bun.write` ghi vào file đích, link giữ nguyên. Link trỏ ra ngoài đã bị `resolveIn` chặn ở bước 6.
+- Symlink **trong** `cwd` trỏ tới một file **trong** `cwd`: `realTargetIn` theo link tới file đích; tool đọc và ghi file đích đó, link giữ nguyên. Link trỏ ra ngoài đã bị `resolveIn` chặn ở bước 6.
 
 ### 6.5 Đếm khớp, kể cả chồng lấn
 
@@ -164,9 +164,9 @@ Tìm lần thứ hai từ `i + 1`, **không** từ `i + oldS.length`: `aa` trong
 
 ### 6.6 Ghi và kết quả
 
-- `Bun.write(abs, newText)` ghi UTF-8. Không thêm, không bỏ newline cuối file; không đổi `\r\n`.
-- `Bun.write` có tự tạo thư mục cha, nhưng bước 7 đã bảo đảm file tồn tại, nên `edit` không bao giờ tạo file mới.
-- Lỗi I/O lúc ghi (đĩa đầy, read-only) thì `throw` lên nguyên trạng; `agent.ts` biến nó thành tool result lỗi.
+- `replaceFile(real, newText)` ghi UTF-8 vào file tạm `.mte-<ngẫu nhiên>.tmp` cùng thư mục (tạo bằng `0o600`, chmod về `old.mode & 0o777` sau khi ghi xong) rồi `rename` đè lên đích (giữ quyền, bỏ `setuid`/`setgid`/sticky; xem architecture §3). Không thêm, không bỏ newline cuối file; không đổi `\r\n`.
+- `replaceFile` có tự tạo thư mục cha, nhưng bước 7 đã bảo đảm file tồn tại, nên `edit` không bao giờ tạo file mới.
+- Lỗi I/O lúc ghi (đĩa đầy, read-only) thì `throw` lên nguyên trạng; `agent.ts` biến nó thành tool result lỗi. File cũ vẫn nguyên vẹn vì chỉ file tạm bị ghi dở (và bị xoá).
 - Kết quả: `edited <path>` với `<path>` là chuỗi model gửi. Không kèm nội dung file, số byte hay diff.
 
 ## 7. Bảng thông báo lỗi (nguyên văn, test khớp từng ký tự)
@@ -210,8 +210,8 @@ Làm theo đúng mẫu `write` đang có. Không đổi hành vi của tool khá
 - `N` = tổng số dòng nguồn − 3. Đếm dòng bằng `firstLines` sẵn có (newline cuối không tạo thêm dòng rỗng).
 - `old_string === ""` → thay khối `-` bằng một dòng `- (empty: the tool will refuse)`.
 - `new_string === ""` → thay khối `+` bằng một dòng `+ (deletes the matched text)`.
+- Sửa sau review (df57cfa): trước khi chọn 3 dòng mỗi bên, các dòng chung ở đầu và cuối bị bỏ ra và đếm thành `(N same lines above/below)`; tham số không phải string hiện `(not a string: the tool will refuse)`. Chi tiết ở architecture §7c.
 - Mỗi dòng đi qua `shortLine` (cắt dòng dài, `clean()` ký tự điều khiển) như dòng `+` của `write`.
-- `old_string`/`new_string` không phải string → coi như rỗng khi hiển thị (tool sẽ từ chối ở bước 2–3).
 - `path` không phải string (hoặc JSON hỏng) → rơi về nhánh mặc định (tham số thô cắt 500), như mọi tool.
 - Không có hàng `[a]lways` (`alwaysable: false`).
 
@@ -249,7 +249,7 @@ edit src/app.ts
 | `src/tools/index.ts` | `import { edit } from "./edit.ts"`; `tools = [read, edit, write, shell, search]` (thứ tự này) |
 | `src/system.md` | Trong danh sách tool, ngay sau dòng `read`: `` - `edit`: replace one exact, unique piece of text in an existing file. Prefer it over `write` for changes to existing files. `` Dòng `The user approves \`write\` and \`shell\` calls` → `` `write`, `edit` and `shell` ``. Không đổi dòng khác (PR #11 không đụng file này, đã kiểm tra) |
 | `README.md` | Chỗ liệt kê tool: 4 → 5, thêm `edit` |
-| `docs/architecture.md` §3 | Hàng `edit` trong bảng tool khớp §6–§7 (thêm ý đọc bytes + `TextDecoder` nghiêm ngặt, `not a file`, `not a UTF-8 text file`); câu "tool mới cần đọc/ghi file phải đi qua `resolveIn`" giữ nguyên |
+| `docs/architecture.md` §3 | Hàng `edit` trong bảng tool khớp §6–§7 (thêm ý đọc bytes + `TextDecoder` nghiêm ngặt, `not a file`, `not a UTF-8 text file`); `realTargetIn(cwd, p, protectedPaths)` là nơi kiểm tra cả `cwd` lẫn mte config, và câu "tool mới cần đọc/ghi file phải đi qua `resolveIn`" giữ nguyên |
 | `docs/architecture.md` §7c | Đầu khối và approval: thêm `edit` → `edit <đích thật>` + `-`/`+` như §8 |
 | `docs/roadmap.md` | Bước 1, ngay sau dòng `tools/`: `- [x] tools/edit.ts: thay đúng một chỗ (khớp chính xác, duy nhất)` |
 | `test/edit.test.ts` | **Không sửa.** Coordinator test |
@@ -287,7 +287,7 @@ Coordinator viết `test/edit.test.ts` chỉ từ §6–§8, không đọc `src/
 | 6 | Chuẩn hoá `\r\n` trước khi khớp | L2 CRLF |
 | 7 | Không phân biệt hoa thường / `trim()` | L3 hoa thường |
 | 8 | Ghi file trước khi kiểm tra khớp | L3 so bytes không đổi |
-| 9 | `resolve` thay cho `resolveIn` | L3 link ra ngoài |
+| 9 | `resolve` thay cho `realTargetIn` | L3 link ra ngoài |
 | 10 | Tạo file khi không tồn tại | L3 not found |
 | 11 | Đọc bằng `.text()` | L2 BOM, L3 UTF-8 |
 | 12 | `exists()` thay cho `stat` | L3 thư mục |
