@@ -438,6 +438,34 @@ describe("L2 format and framing", () => {
     const past = await fail(runWeb(t, { url: `${origin}/tiny`, offset: 4 }));
     expect(past.message).toBe("offset 4 is past the end: the page has 3 characters");
   });
+  test("pre: CRLF and CR become LF, and one newline right after <pre> is dropped (HTML spec)", async () => {
+    routes.set("/pre-crlf", () => htmlResponse("<pre>a\r\nb\rc</pre>"));
+    routes.set("/pre-lead", () => htmlResponse("<p>x</p><pre>\ncode\n</pre><p>y</p>"));
+    routes.set("/pre-lead2", () => htmlResponse("<pre>\r\n\nkept</pre>"));
+    const t = createWeb({ allowPrivate: true });
+    expect(bodyOf(await runWeb(t, { url: `${origin}/pre-crlf` }))).toBe("a\nb\nc");
+    expect(bodyOf(await runWeb(t, { url: `${origin}/pre-lead` }))).toBe("x\n\ncode\n\ny");
+    // only one source newline is dropped: the second one is content
+    expect(bodyOf(await runWeb(t, { url: `${origin}/pre-lead2` }))).toBe("\nkept");
+  });
+
+  test("&nbsp; is content: runs of it are not collapsed, while ASCII whitespace still is", async () => {
+    routes.set("/nbsp", () => htmlResponse("<p>a&nbsp;&nbsp;&nbsp;b \t\n c  d</p>"));
+    const body = bodyOf(await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/nbsp` }));
+    expect(body).toBe("a   b c  d");
+  });
+
+  test("numeric references 128-159 map through Windows-1252, like browsers", async () => {
+    routes.set("/cp1252", () => htmlResponse("<p>&#150; &#146; &#147;q&#148; &#128; &#x99; &#153; &#129;</p>"));
+    const body = bodyOf(await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/cp1252` }));
+    expect(body).toBe("– ’ “q” € ™ ™ \u0081");
+  });
+
+  test("legacy named entities decode without ';' unless a letter, digit or '=' follows", async () => {
+    routes.set("/legacy", () => htmlResponse("<p>&copy 2024 &amp more &lt;b&gt &quot;q&quot &reg.</p><p>a&nbspb &ampx ?a=1&lt=2 &amp</p>"));
+    const body = bodyOf(await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/legacy` }));
+    expect(body).toBe('© 2024 & more <b> "q" ®.\n\na&nbspb &ampx ?a=1&lt=2 &');
+  });
 });
 
 describe("L3 errors and recovery", () => {
@@ -454,8 +482,8 @@ describe("L3 errors and recovery", () => {
   test("url and query must be strings when supplied", async () => {
     const { fetchImpl, calls } = fakeFetch(() => textResponse("unused"));
     const t = createWeb({ allowPrivate: true, fetchImpl });
-    // explicit null is a supplied wrong type (PR A behavior), not "neither"
-    for (const args of [{ url: 42 }, { url: null }, { url: {} }]) {
+    // null is absent, not a wrong type: { url: null } alone is "neither" (covered below, review round 1 C1)
+    for (const args of [{ url: 42 }, { url: {} }]) {
       const e = await fail(runWeb(t, args));
       expect(e.message).toBe('argument "url" must be a string');
     }
@@ -881,6 +909,45 @@ describe("L3 errors and recovery", () => {
     expect(trailer!.shown).toBe("x".repeat(trailer!.end));
     expect(cancelled).toBe(true);
   });
+  test("null means absent for url and query: null alone is neither, null beside the other is ignored", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => textResponse("fetched"));
+    const t = createWeb({ lookup: async () => [PUBLIC_IP], fetchImpl });
+    for (const args of [{ url: null }, { url: null, query: null }, { query: null, offset: null }]) {
+      expect((await fail(runWeb(t, args))).message).toBe('give exactly one of "url" or "query"');
+    }
+    expect(calls).toHaveLength(0);
+    expect(bodyOf(await runWeb(t, { url: "https://public.example/", query: null, offset: null }))).toBe("fetched");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("the URL length limit applies to the serialized URL, the same as for redirect hops", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => textResponse("unused"));
+    const t = createWeb({ lookup: async () => [PUBLIC_IP], fetchImpl });
+    const wide = "https://x.test/" + "中".repeat(2000); // 2015 chars raw, ~18k once percent-encoded
+    expect(wide.length).toBeLessThanOrEqual(2048);
+    expect((await fail(runWeb(t, { url: wide }))).message).toBe("url is too long (max 2048 chars)");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a transport failure names the fetch and the host, and keeps the cause", async () => {
+    const { fetchImpl } = fakeFetch(() => { throw new TypeError("Unable to connect. Is the computer able to access the url?"); });
+    const t = createWeb({ lookup: async () => [PUBLIC_IP], fetchImpl });
+    const e = await fail(runWeb(t, { url: "https://public.example:8443/page" }));
+    expect(e.message).toBe("fetch failed: public.example:8443: Unable to connect. Is the computer able to access the url?");
+  });
+
+  test("a body that errors mid-read is a fetch failure naming the final host", async () => {
+    const broken = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode("partial"));
+        c.error(new Error("connection reset"));
+      },
+    });
+    const { fetchImpl } = fakeFetch(() => new Response(broken, { headers: { "content-type": "text/plain" } }));
+    const t = createWeb({ lookup: async () => [PUBLIC_IP], fetchImpl });
+    const e = await fail(runWeb(t, { url: "https://public.example/x" }));
+    expect(e.message).toBe("fetch failed: public.example: connection reset");
+  });
 });
 
 describe("L4 real-world edges", () => {
@@ -1129,6 +1196,28 @@ describe("L4 real-world edges", () => {
     expect(bodyOf(out)).toBe("scheme ok");
     expect(headerOf(out)).toContain("https://public.example/");
   });
+  test("self-closing svg/style/script in foreign content do not throw and do not hide what follows", async () => {
+    routes.set("/svg-sc", () => htmlResponse('<p>before</p><svg width="10"/><p>after</p>'));
+    routes.set("/svg-nested", () => htmlResponse("<p>a</p><svg><style/><script/><svg/><text>svgSecret</text></svg><p>b</p>"));
+    routes.set("/html-script-sc", () => htmlResponse("<p>x</p><script/>scriptSecret()</script><p>y</p>"));
+    const t = createWeb({ allowPrivate: true });
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-sc` }))).toBe("before\n\nafter");
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-nested` }))).toBe("a\n\nb");
+    // in HTML, <script/> is an ordinary start tag: its content is still script and stays hidden
+    expect(bodyOf(await runWeb(t, { url: `${origin}/html-script-sc` }))).toBe("x\n\ny");
+  });
+
+  test("a 2 MiB page of 60k small blocks converts in linear time", async () => {
+    const items = Array.from({ length: 60_000 }, (_, i) => `<div>item ${i} some text here</div>`);
+    const page = items.join("");
+    routes.set("/many-divs", () => htmlResponse(page));
+    const t = createWeb({ allowPrivate: true });
+    const started = performance.now();
+    const out = await runWeb(t, { url: `${origin}/many-divs` });
+    const ms = performance.now() - started;
+    expect(ms).toBeLessThan(2000); // ~0.1 s here; the quadratic version took over a minute
+    expect(bodyOf(out).startsWith("item 0 some text here\n\nitem 1 some text here\n\nitem 2")).toBe(true);
+  }, 20_000);
 });
 
 // ---------- PR B: Tavily query mode (no real network) ----------
@@ -1329,6 +1418,17 @@ describe("L2 search format and framing", () => {
     expect(out).toMatch(/\[clipped \d+ chars\]/);
     expect(out.startsWith('Search "wide" · 5 results')).toBe(true);
   });
+  test("code-like angle brackets in titles and snippets survive; only real tags are stripped", async () => {
+    routes.set("/search", () =>
+      searchResponse({
+        results: [
+          { title: "Map<K, V> and Promise<void>", url: "https://example.com/ts", content: "Use <b>Array<string></b> or a < b > c" },
+        ],
+      }),
+    );
+    const out = await runSearch(searchTool(), { query: "generics" });
+    expect(out).toBe('Search "generics" · 1 results\n\n1. Map<K, V> and Promise<void>\n   https://example.com/ts\n   Use Array<string> or a < b > c');
+  });
 });
 
 describe("L3 search errors and recovery", () => {
@@ -1348,7 +1448,7 @@ describe("L3 search errors and recovery", () => {
   test("offset only applies to url", async () => {
     const { fetchImpl, calls } = fakeFetch(() => searchResponse({ results: [] }));
     const t = createWeb({ fetchImpl });
-    for (const offset of [0, 5]) {
+    for (const offset of [5, 1]) { // 0 is the default and is accepted with a query (review round 1 C1)
       expect((await fail(runSearch(t, { query: "search", offset }))).message).toBe("offset only applies to url");
     }
     expect(calls).toHaveLength(0);
@@ -1449,6 +1549,25 @@ describe("L3 search errors and recovery", () => {
     controller.abort();
     const aborted = await fail(run);
     expect(aborted.message).not.toContain("timed out");
+  });
+  test("null url beside a query is absent, and offset 0 or null (the default) is accepted with a query", async () => {
+    const { fetchImpl, calls } = fakeFetch(() => searchResponse({ results: [] }));
+    const t = createWeb({ fetchImpl });
+    for (const args of [{ url: null, query: "x" }, { query: "x", offset: 0 }, { query: "x", offset: null }, { url: null, query: "x", offset: null }]) {
+      expect(await runSearch(t, args)).toBe('Search "x" · 0 results');
+    }
+    expect(calls).toHaveLength(4);
+  });
+
+  test("a transport failure is a search failure, and the key never appears in it", async () => {
+    const { fetchImpl } = fakeFetch(() => { throw new TypeError(`socket hang up (Authorization: Bearer ${SEARCH_KEY})`); });
+    const e = await fail(runSearch(createWeb({ fetchImpl }), { query: "down" }));
+    expect(e.message).toBe("search failed: socket hang up (Authorization: Bearer ***)");
+    expect(e.message).not.toContain(SEARCH_KEY);
+
+    const broken = new ReadableStream<Uint8Array>({ start(c) { c.error(new Error("connection reset")); } });
+    const { fetchImpl: bodyFetch } = fakeFetch(() => new Response(broken, { headers: { "content-type": "application/json" } }));
+    expect((await fail(runSearch(createWeb({ fetchImpl: bodyFetch }), { query: "reset" }))).message).toBe("search failed: connection reset");
   });
 });
 

@@ -214,8 +214,8 @@ async function main() {
   // The key comes only from the mte config file (plan §8.2): an exported TAVILY_API_KEY is never used as config and must not
   // reach a child command through childEnv(). loadConfig reads the file only, so this delete is the whole env path.
   delete process.env.TAVILY_API_KEY;
-  // POSIX: setup writes 0600; an old or hand-made file with group/other bits is only warned about, never silently chmod-ed.
-  if (process.platform !== "win32" && (statSync(envFile).mode & 0o077)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
+  // POSIX: setup writes 0600; an old or hand-made file that group or other can read is only warned about, never silently chmod-ed.
+  if (process.platform !== "win32" && (statSync(envFile).mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
 
   // The key must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts).
   // shortcut: short placeholder keys (true, ollama) aren't scrubbed, since matching by value would wipe unrelated variables; upgrade if a real short key appears

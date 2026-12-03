@@ -306,6 +306,22 @@ describe("L4 real-world edges", () => {
     }
   }, 30_000);
 
+  test.skipIf(process.platform === "win32")("write- or execute-only group/other bits do not warn: only readable modes do (plan §8.2)", async () => {
+    for (const mode of [0o620, 0o602, 0o610, 0o601]) {
+      const envFile = join(outside, `.env-${mode.toString(8)}`);
+      const r = fakeRouter([]);
+      writeFileSync(envFile, configText(undefined, r.url), { mode: 0o600 });
+      chmodSync(envFile, mode);
+      try {
+        const s = start(cwd, envFile);
+        await s.waitFor(READY);
+        expect(strip(s.out)).not.toContain("config file is readable");
+        expect(statSync(envFile).mode & 0o777).toBe(mode);
+        expect(await s.exit()).toBe(0);
+      } finally { r.stop(); }
+    }
+  }, 40_000);
+
   test("CLI: config inside cwd is refused to the model, and no tool result carries its key", async () => {
     const fileKey = "tvly-file-key-do-not-leak";
     const exported = "tvly-exported-key-do-not-leak";

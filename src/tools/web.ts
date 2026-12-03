@@ -113,21 +113,37 @@ const NAMED: Record<string, string> = {
   ensp: "\u2002", emsp: "\u2003", thinsp: "\u2009", zwnj: "\u200c", zwj: "\u200d", lrm: "\u200e", rlm: "\u200f",
 };
 
+// HTML maps numeric references 0x80-0x9F through Windows-1252 (the five holes stay as they are).
+const CP1252: Record<number, number> = {
+  0x80: 0x20ac, 0x82: 0x201a, 0x83: 0x0192, 0x84: 0x201e, 0x85: 0x2026, 0x86: 0x2020, 0x87: 0x2021, 0x88: 0x02c6,
+  0x89: 0x2030, 0x8a: 0x0160, 0x8b: 0x2039, 0x8c: 0x0152, 0x8e: 0x017d, 0x91: 0x2018, 0x92: 0x2019, 0x93: 0x201c,
+  0x94: 0x201d, 0x95: 0x2022, 0x96: 0x2013, 0x97: 0x2014, 0x98: 0x02dc, 0x99: 0x2122, 0x9a: 0x0161, 0x9b: 0x203a,
+  0x9c: 0x0153, 0x9e: 0x017e, 0x9f: 0x0178,
+};
+
+// Named references need ";", except the common legacy ones old pages still write bare ("&copy 2024", "&amp more"),
+// which decode when no letter, digit or "=" follows (so "&ampx" and "?a=1&lt=2" stay as written).
 const decodeEntities = (s: string): string =>
   s.includes("&")
-    ? s.replace(/&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|([a-zA-Z][a-zA-Z0-9]+));/g, (m, dec: string, hex: string, name: string) => {
-        if (name) return Object.hasOwn(NAMED, name) ? NAMED[name]! : m;
-        const cp = dec ? Number(dec) : parseInt(hex, 16);
-        if (!Number.isInteger(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\ufffd";
-        return String.fromCodePoint(cp);
-      })
+    ? s.replace(
+        /&(?:#(\d+);|#[xX]([0-9a-fA-F]+);|([a-zA-Z][a-zA-Z0-9]+);|(amp|lt|gt|quot|nbsp|copy|reg)(?![a-zA-Z0-9=]))/g,
+        (m, dec: string, hex: string, name: string, legacy: string) => {
+          if (legacy) return NAMED[legacy]!;
+          if (name) return Object.hasOwn(NAMED, name) ? NAMED[name]! : m;
+          const cp = dec ? Number(dec) : parseInt(hex, 16);
+          if (!Number.isInteger(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return "\ufffd";
+          return String.fromCodePoint(CP1252[cp] ?? cp);
+        },
+      )
     : s;
 
 const SKIP = ["script", "style", "noscript", "template", "svg", "iframe"];
 const BLOCK = ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote", "section", "article", "header", "footer", "nav", "ul", "ol", "table", "dt", "dd"];
 
-// Outside <pre>: all source whitespace (spaces, tabs, newlines) collapses to one space. Block breaks are
-// separate pieces, so they become line breaks without turning source formatting into lines.
+// Outside <pre>: ASCII whitespace (space, tab, newline, CR, form feed) collapses to one space; a no-break space is
+// content, so it becomes a plain space that never collapses. Block breaks are separate pieces, so they become line
+// breaks without turning source formatting into lines. Inside <pre>: CRLF/CR become LF, one newline right after the
+// start tag is dropped (HTML spec), everything else is kept.
 const htmlToText = async (html: string): Promise<{ text: string; title: string }> => {
   const pieces: { pre: boolean; br: boolean; text: string }[] = [];
   let title = "";
@@ -135,19 +151,26 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
   let head = false; // inside <head> (title is captured separately, everything else there is ignored)
   let inTitle = 0;
   let pre = 0;
+  let preStart = false; // the next pre text is the first one after a <pre> start tag
   const emit = (text: string, isPre: boolean, br = false) => { if (text) pieces.push({ pre: isPre, br, text }); };
+  // A self-closing foreign element (<svg/>, <style/> inside svg) has no end tag, and onEndTag throws for it: such an
+  // element encloses nothing, so it opens nothing either. (An HTML <script/> still has content: canHaveContent, not selfClosing.)
+  const onEnd = (el: HTMLRewriterTypes.Element, fn: () => void): boolean => {
+    if (!el.canHaveContent) return false;
+    el.onEndTag(fn);
+    return true;
+  };
   // A missing </head> is common: <body> closes it for us even when the parser does not emit an end tag, and body
   // content in its place (a block tag, <pre>, <br> or real text) closes it too. Whitespace between head elements stays ignored.
   const closeHead = () => { if (head && !inTitle) head = false; };
   let rw = new HTMLRewriter();
-  for (const tag of SKIP) rw = rw.on(tag, { element(el) { skip++; el.onEndTag(() => { skip--; }); } });
-  rw = rw.on("head", { element(el) { head = true; el.onEndTag(() => { head = false; }); } });
+  for (const tag of SKIP) rw = rw.on(tag, { element(el) { if (onEnd(el, () => { skip--; })) skip++; } });
+  rw = rw.on("head", { element(el) { if (onEnd(el, () => { head = false; })) head = true; } });
   rw = rw.on("body", { element() { head = false; inTitle = 0; } });
   rw = rw.on("title", {
     element(el) {
       if (skip) return; // an SVG <title> is not the page title
-      inTitle++;
-      el.onEndTag(() => { inTitle--; });
+      if (onEnd(el, () => { inTitle--; })) inTitle++;
     },
     text(t) { if (!skip) title += t.text; },
   });
@@ -157,7 +180,7 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
         if (skip) return;
         closeHead();
         emit("\n", false, true);
-        el.onEndTag(() => { if (!skip && !head) emit("\n", false, true); });
+        onEnd(el, () => { if (!skip && !head) emit("\n", false, true); });
       },
     });
   }
@@ -165,9 +188,8 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
     element(el) {
       if (skip) return;
       closeHead();
-      pre++;
       emit("\n", false, true);
-      el.onEndTag(() => { if (!skip && !head) emit("\n", false, true); pre--; });
+      if (onEnd(el, () => { if (!skip && !head) emit("\n", false, true); pre--; preStart = false; })) { pre++; preStart = true; }
     },
   });
   rw = rw.on("br", { element() { if (skip) return; closeHead(); emit("\n", false, true); } });
@@ -179,12 +201,33 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
         if (!/\S/.test(t.text)) return; // whitespace between head elements belongs to head
         head = false;
       }
-      emit(t.text, pre > 0);
+      let text = t.text;
+      if (pre && preStart && text) { preStart = false; text = text.replace(/^\r?\n|^\r/, ""); }
+      emit(text, pre > 0);
     },
   });
   await rw.transform(new Response(html)).text();
 
-  let out = "";
+  // The output is a list of chunks with its tail tracked in place: rescanning one growing string at every block break
+  // is quadratic (a 2 MiB page of small divs would block the event loop for a minute).
+  const parts: string[] = [];
+  let len = 0;
+  const add = (s: string) => { parts.push(s); len += s.length; };
+  const endsWith = (s: string): boolean => {
+    let tail = "";
+    for (let i = parts.length - 1; i >= 0 && tail.length < s.length; i--) tail = parts[i]!.slice(-(s.length - tail.length)) + tail;
+    return tail.endsWith(s);
+  };
+  const trimBlankTail = () => { // drops trailing spaces/tabs, touching only the blank tail
+    while (parts.length) {
+      const last = parts[parts.length - 1]!;
+      let i = last.length;
+      while (i > 0 && (last[i - 1] === " " || last[i - 1] === "\t")) i--;
+      len -= last.length - i;
+      if (i) { parts[parts.length - 1] = last.slice(0, i); return; }
+      parts.pop();
+    }
+  };
   let pending = "";
   let prePending = "";
   let seen = false;
@@ -197,27 +240,27 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
     if (!prePending) return;
     if (!seen) { seen = true; firstContentPre = true; }
     lastContentPre = true;
-    out += decodeEntities(prePending);
+    add(decodeEntities(prePending.replace(/\r\n?/g, "\n")).replace(/ /g, " "));
     prePending = "";
-    lastPreEnd = out.length;
+    lastPreEnd = len;
   };
   const flush = () => {
     if (!pending) return;
-    let text = decodeEntities(pending).replace(/\s+/g, " ");
+    let text = decodeEntities(pending).replace(/[ \t\n\r\f]+/g, " ").replace(/ /g, " ");
     pending = "";
-    if (!out) text = text.replace(/^ +/, "");
-    else if ((out.endsWith(" ") || out.endsWith("\n")) && text.startsWith(" ")) text = text.slice(1);
+    if (!len) text = text.replace(/^ +/, "");
+    else if ((endsWith(" ") || endsWith("\n")) && text.startsWith(" ")) text = text.slice(1);
     if (!text) return;
     if (!seen) { seen = true; firstContentPre = false; }
     lastContentPre = false;
-    out += text;
+    add(text);
   };
   const line = () => {
     flushPre();
     flush();
-    if (!out) return;
-    if (!lastContentPre) out = out.replace(/[ \t]+$/, "");
-    if (!out.endsWith("\n\n")) out += "\n";
+    if (!len) return;
+    if (!lastContentPre) trimBlankTail();
+    if (!endsWith("\n\n")) add("\n");
   };
   for (const piece of pieces) {
     if (piece.br) line();
@@ -226,8 +269,10 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
   }
   flushPre();
   flush();
+  let out = parts.join("");
   if (!firstContentPre) out = out.replace(/^\s+/, "");
-  if (lastContentPre) out = out.slice(0, lastPreEnd) + out.slice(lastPreEnd).replace(/\s+$/, "");
+  const shift = len - out.length; // what the leading trim removed, for the pre end offset
+  if (lastContentPre) out = out.slice(0, lastPreEnd - shift) + out.slice(lastPreEnd - shift).replace(/\s+$/, "");
   else out = out.replace(/\s+$/, "");
   const flat = decodeEntities(title).replace(/\s+/g, " ").trim();
   return { text: out, title: flat.length > MAX_TITLE ? flat.slice(0, cutAt(flat, MAX_TITLE)) : flat };
@@ -261,8 +306,17 @@ export function createWeb(opts: WebOptions = {}): Tool {
     return { ctl, race, stop, close };
   };
 
-  // Search snippets are plain text: strip markup, decode entities, collapse all whitespace.
-  const flatten = (s: string): string => decodeEntities(s.replace(/<[^>]*>/g, " ")).replace(/\s+/g, " ").trim();
+  // Search snippets are plain text: strip stray tags, decode entities, collapse all whitespace. Only real tag shapes go:
+  // a closing tag, or an opening tag not glued to a word, so code like Map<K, V> and Promise<void> survives.
+  const flatten = (s: string): string =>
+    decodeEntities(s.replace(/<\/[a-zA-Z][^<>]*>|(?<![\w$])<[a-zA-Z][^<>]*>/g, " ")).replace(/\s+/g, " ").trim();
+
+  // A network-level failure names its mode (and host for a fetch), so the model can tell them apart; the message of an
+  // error thrown by the transport is never trusted to be free of the key.
+  const failure = (prefix: string, e: unknown, key = ""): Error => {
+    const msg = e instanceof Error ? e.message : String(e);
+    return new Error(`${prefix}: ${key ? msg.split(key).join("***") : msg}`);
+  };
 
   // A result URL is untrusted: print the parser's serialization, never the raw API string (which may carry CR/LF).
   const httpUrl = (s: string): string | null => {
@@ -300,7 +354,7 @@ export function createWeb(opts: WebOptions = {}): Tool {
         }));
       } catch (e) {
         if (signal.aborted || ctl.signal.aborted) stop();
-        throw e;
+        throw failure("search failed", e, key);
       }
       const cancel = () => { res.body?.cancel().catch(() => {}); };
       if (res.status >= 300 && res.status < 400) { cancel(); throw new Error(`search failed: HTTP ${res.status} (redirect refused)`); }
@@ -314,7 +368,7 @@ export function createWeb(opts: WebOptions = {}): Tool {
         text = await race(res.text());
       } catch (e) {
         if (signal.aborted || ctl.signal.aborted) stop();
-        throw e;
+        throw failure("search failed", e, key);
       }
       let parsed: unknown;
       try { parsed = JSON.parse(text); } catch { throw new Error("search returned invalid JSON"); }
@@ -361,14 +415,15 @@ export function createWeb(opts: WebOptions = {}): Tool {
       required: [],
     },
     async run(args, { signal, env }) {
-      const hasUrl = args?.url !== undefined;
-      const hasQuery = args?.query !== undefined;
+      // Models send null for an omitted optional field: null is absent, the same as ui.ts formatToolHead reads it.
+      const hasUrl = args?.url != null;
+      const hasQuery = args?.query != null;
       if (hasUrl === hasQuery) throw new Error('give exactly one of "url" or "query"');
 
       if (hasQuery) {
         const raw = args.query;
         if (typeof raw !== "string") throw new Error('argument "query" must be a string');
-        if (args?.offset != null) throw new Error("offset only applies to url");
+        if (args?.offset != null && args.offset !== 0) throw new Error("offset only applies to url"); // 0 is the default, not a choice
         const query = raw.trim();
         if (!query) throw new Error("query must not be empty");
         if (query.length > MAX_QUERY) throw new Error(`query is too long (max ${MAX_QUERY} chars)`);
@@ -384,10 +439,12 @@ export function createWeb(opts: WebOptions = {}): Tool {
       if (offsetArg != null && (typeof offsetArg !== "number" || !Number.isInteger(offsetArg) || offsetArg < 0))
         throw new Error("offset must be a non-negative integer");
       const offset = offsetArg ?? 0;
-      if (url.length > MAX_URL) throw new Error(`url is too long (max ${MAX_URL} chars)`);
+      if (url.length > MAX_URL) throw new Error(`url is too long (max ${MAX_URL} chars)`); // cheap bound before parsing
 
       let current: URL;
       try { current = new URL(url); } catch { throw new Error("url must be an http:// or https:// URL"); }
+      // The limit is on what is sent: the parser's serialization (percent-encoding can triple a non-ASCII URL), as for redirects.
+      if (current.href.length > MAX_URL) throw new Error(`url is too long (max ${MAX_URL} chars)`);
       const check = (u: URL) => {
         if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("url must be an http:// or https:// URL");
         if (u.username || u.password) throw new Error("url has credentials");
@@ -469,7 +526,7 @@ export function createWeb(opts: WebOptions = {}): Tool {
             signal: ctl.signal,
           })).catch((e) => {
             if (signal.aborted || ctl.signal.aborted) stop();
-            throw e;
+            throw failure(`fetch failed: ${current.host}`, e);
           });
           if (!REDIRECTS.includes(res.status)) return { res, finalUrl: current.href, redirects };
           const location = res.headers.get("location");
@@ -497,7 +554,10 @@ export function createWeb(opts: WebOptions = {}): Tool {
           res.body?.cancel().catch(() => {});
           throw new Error(`unsupported content type: ${mime}`);
         }
-        const body = await readBody(res.body).catch((e) => { if (signal.aborted || ctl.signal.aborted) stop(); throw e; });
+        const body = await readBody(res.body).catch((e) => {
+          if (signal.aborted || ctl.signal.aborted) stop();
+          throw failure(`fetch failed: ${new URL(finalUrl).host}`, e);
+        });
         const charsetMatch = contentType && /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(contentType);
         const charset = (charsetMatch?.[1] ?? charsetMatch?.[2] ?? charsetMatch?.[3])?.trim() || null;
         let text = "";

@@ -1,7 +1,7 @@
 # Kế hoạch: tool `web` (fetch + search)
 
-> Trạng thái: **đã chốt 2026-11-22** cho V1 local-first; **đã implement** trên branch `feat/append-tool-web-access`, commit `e8f92c9` + review-fix `f8fbfad`. §13 là nguồn chân lý cho V1.
-> Branch: `feat/append-tool-web-access`.
+> Trạng thái: **đã chốt 2026-11-22** cho V1 local-first; **đã implement** trên branch `feat/web-tool` (PR #33), một commit squash trên `main` + các commit sửa review. §13 là nguồn chân lý cho V1.
+> Branch: `feat/web-tool`.
 > Ghi chú: bản thử **chưa commit** viết trước khi plan này được duyệt (Brave, 3 câu wizard, `dangerous: true`) đã bị thay thế/bỏ; ghi chú này chỉ còn giá trị lịch sử, không dùng làm căn cứ.
 
 ## 0. Nguyên tắc sản phẩm (V1)
@@ -59,8 +59,10 @@ Description (schema gửi model): "Open a URL or search the web. Give exactly on
 | `query` | string | Một trong hai. Trim, 1–500 ký tự. |
 | `offset` | integer ≥ 0 | Chỉ đi với `url`; mặc định 0; `null` = không truyền. |
 
-- Đúng một trong `url`/`query`; cả hai hoặc không có → lỗi `give exactly one of "url" or "query"`.
-- `offset` đi với `query` → lỗi `offset only applies to url`.
+- `null` ở `url`/`query`/`offset` = không truyền (model hay gửi `null` cho field optional), giống `formatToolHead`.
+- Đúng một trong `url`/`query`; cả hai hoặc không có (kể cả `{ url: null }`) → lỗi `give exactly one of "url" or "query"`.
+- `offset` khác 0 đi với `query` → lỗi `offset only applies to url`; `offset: 0` (mặc định) đi với `query` được chấp nhận.
+- Giới hạn 2048 ký tự đo trên URL đã chuẩn hoá (`new URL(url).href`, sau percent-encode), giống mỗi hop redirect.
 - Sai kiểu → lỗi nêu tên tham số.
 - Schema dùng `{ "type": "object", "properties": { … }, "required": [] }`. `required` rỗng có chủ đích: không dùng `oneOf`/`anyOf` vì không phải router nào cũng hiểu; tool tự kiểm tra đúng một tham số lúc chạy. Description của tool nói rõ "give exactly one of url or query".
 - `offset` khai báo `minimum: 0`; helper đọc số phải chấp nhận 0 (không dùng `int()` hiện tại vì nó đòi >= 1).
@@ -124,6 +126,8 @@ Search "<query>" · <N> results
 | Redirect thiếu Location | `redirect without a Location header` |
 | Content-type không hỗ trợ | `unsupported content type: <mime>` |
 | Timeout | `fetch timed out after <ms> ms` |
+| Lỗi mạng khi fetch (kết nối, body đứt) | `fetch failed: <host>: <message>` |
+| Lỗi mạng khi search | `search failed: <message>` (key không bao giờ xuất hiện) |
 | Offset sai | `offset must be a non-negative integer` |
 | Offset quá cuối | `offset <n> is past the end: the page has <m> characters` |
 | Offset với query | `offset only applies to url` |
@@ -179,9 +183,11 @@ Search "<query>" · <N> results
 - Dùng `HTMLRewriter` của Bun; không thêm parser dependency.
 - Bỏ hẳn text trong `script`, `style`, `noscript`, `template`, `svg`, `iframe`, và `head` (title lấy riêng).
 - `br` và các block (`p`, `div`, `li`, `h1`–`h6`, `tr`, `pre`, `blockquote`, `section`, `article`, `header`, `footer`, `nav`, `ul`, `ol`, `table`, `dt`, `dd`) thêm newline.
-- Giữ nguyên `<pre>`: indentation, space, newline. Không collapse bên trong.
-- Decode entity named + numeric; `HTMLRewriter` để nguyên entity trong text handler.
-- Ngoài `pre`: gộp space/tab, CRLF → LF, 3+ newline → 2, trim.
+- Giữ nguyên `<pre>`: indentation, space, newline. Không collapse bên trong; CRLF/CR → LF; bỏ một newline ngay sau thẻ mở `<pre>` (HTML spec).
+- Decode entity named + numeric; `HTMLRewriter` để nguyên entity trong text handler. Numeric 128–159 map qua bảng Windows-1252 (`&#150;` → `–`). Entity cũ không `;` (`&amp`, `&lt`, `&gt`, `&quot`, `&nbsp`, `&copy`, `&reg`) được decode khi sau nó không phải chữ/số/`=`.
+- Ngoài `pre`: chỉ gộp whitespace ASCII (space, tab, CR, LF, FF), 3+ newline → 2, trim. `&nbsp;` là nội dung: thành space thường, không bị gộp.
+- Phần tử self-closing trong foreign content (`<svg/>`, `<style/>` trong svg) không mở vùng bỏ qua; `<script/>` trong HTML vẫn là thẻ mở thường.
+- Chuyển đổi tuyến tính theo kích thước trang (không quét lại toàn bộ output ở mỗi block).
 - Charset chỉ lấy từ `Content-Type`; label lạ fallback UTF-8. V1 **không** sniff `<meta charset>` trong HTML; trang chỉ khai báo charset trong meta có thể bị decode sai — ghi là giới hạn đã biết, test dùng header charset.
 - Trang chỉ có JS shell → `(no readable text: the page may need JavaScript)`.
 
@@ -213,7 +219,7 @@ Search "<query>" · <N> results
 **Local — key chỉ nằm trên máy người dùng**
 
 - Key chỉ đọc từ file config của mte (`--config <file>` hoặc `.env` cạnh mte). **Không** đọc `process.env`, **không** đọc `.env` của project (Bun có thể nạp `.env` project vào process; mte cấm dùng nó cho config).
-- Wizard ghi file mode `0600`; file tạm cũng `0600` và bị xoá nếu ghi/rename lỗi. Trên POSIX, startup kiểm tra mode: nếu group/other đọc được → warning `config file is readable by other users; chmod 600 <file>`; không tự sửa file cũ (trừ `--setup` ghi lại).
+- Wizard ghi file mode `0600`; file tạm cũng `0600` và bị xoá nếu ghi/rename lỗi. Trên POSIX, startup kiểm tra mode: nếu group/other đọc được (`mode & 0o044`; bit ghi/chạy thôi không tính) → warning `config file is readable by other users; chmod 600 <file>`; không tự sửa file cũ (trừ `--setup` ghi lại).
 - Key chỉ đi theo chuỗi `loadConfig → ctx.env → Authorization header` tới `https://api.tavily.com`. Không vào `process.env`, không vào message gửi model, không vào tool output/URL/log/error body.
 - **V1 chỉ đọc key từ file config** (`--config <file>` hoặc `.env` mte). Không hỗ trợ key qua `process.env`: nếu user export `TAVILY_API_KEY`, `index.ts` xoá nó trước khi tools chạy — env injection **không dùng được** theo thiết kế, để tránh project `.env`/shell env đẩy key vào mte.
 - Nếu user export `TAVILY_API_KEY` trong shell, `index.ts` phải `delete process.env.TAVILY_API_KEY` sau khi load config và **trước khi** tạo agent/tools. `loadConfig` không đọc `process.env`, nên key export không được dùng làm config; nhưng phải xoá để shell child không thấy. Sau bước xoá đó, `childEnv()` không có key; test `shell printenv`/`env` không thấy `TAVILY_API_KEY`.
@@ -290,7 +296,7 @@ Thêm vào `system.md`:
 
 Slice triển khai: (0) key isolation (permissions, `protectedPaths`, tests); (1) tool + guard/HTML; (2) wiring config/agent; (3) UI; (4) docs. Test viết black-box từ §4–§8, không đọc implementation.
 
-Cách chia PR **đã chọn** (owner chốt; §13 mục 17; cũng là tiêu đề của [`docs/evidence-web-v1.md`](evidence-web-v1.md)): **ba PR dọc** — **PR S** key isolation (env scrub, `0600`/ACL, protected paths, tests) → **PR A** fetch/SSRF/HTML/offset → **PR B** Tavily `query` + wizard key + tests. Đây là cách đã triển khai trên branch.
+Cách chia ban đầu (owner chốt; §13 mục 17) là **ba PR dọc** — **PR S** key isolation (env scrub, `0600`/ACL, protected paths, tests) → **PR A** fetch/SSRF/HTML/offset → **PR B** Tavily `query` + wizard key + tests. Thực tế cả ba phần được gộp thành **một commit squash** trên `main`, branch `feat/web-tool`, PR #33.
 
 Hai phương án dưới đây **đã bị thay thế**, giữ lại chỉ để lịch sử:
 
@@ -346,7 +352,7 @@ Test seam ở §4: chỉ `createWeb` (test) và `web` (production); helper priva
 14. `search_depth: "basic"` (1 credit), `max_results: 5`.
 15. Key chỉ local trên máy: **V1 chỉ đọc từ file config** (`--config`/`.env` mte), không từ `process.env`/`.env` project; `index.ts` `delete process.env.TAVILY_API_KEY` trước khi tools chạy (kể cả khi user export — env injection không dùng được); mode `0600` + warning nếu quyền rộng; không vào message/log/error/URL/child env; endpoint Tavily cố định, redirect bị từ chối; `read`/`search`/`write` chặn config path khi nằm trong `cwd`. Shell: config trong `cwd` → `--no-env-file`/`BUN_OPTIONS`, config ngoài `cwd` → project `.env` bình thường; không đặt key trong project `.env`.
 16. Deploy V1: local-only là chính; hosted **single-user** mount config file `0600` + `--config /run/secrets/...`; không bake key vào image/CI/repo. Multi-user không dùng shared key/container — ngoài V1, hướng dẫn per-user container/key hoặc proxy.
-17. PR: **ba PR dọc** — PR S key isolation (env scrub, 0600, protected paths, tests) → PR A fetch/SSRF/HTML/offset → PR B Tavily query/wizard key/tests.
+17. PR: ba phần S (key isolation: env scrub, 0600, protected paths, tests) → A (fetch/SSRF/HTML/offset) → B (Tavily query/wizard key/tests), giao trong một PR (#33, branch `feat/web-tool`, một commit squash).
 
 **Sau V1 (không chặn implement)**
 
