@@ -394,6 +394,21 @@ describe("L4 real-world edges", () => {
     expect(normal).toContain("leaked");
   });
 
+  // Bun auto-loads .env.local and .env.<NODE_ENV> as well as .env: a link to the config under any of those names counts.
+  test.skipIf(process.platform === "win32")("a cwd .env.local or .env.development that links to the config is not loaded into the shell child", async () => {
+    const outsideCfg = join(outside, "mte.env");
+    writeFileSync(outsideCfg, `FOO=leaked\nTAVILY_API_KEY=${SECRET}\n`);
+    rmSync(join(cwd, ".env"));
+    const command = `NODE_ENV=development bun -e "console.log(process.env.FOO ?? 'absent')"`;
+    for (const name of [".env.local", ".env.development"]) {
+      symlinkSync(outsideCfg, join(cwd, name));
+      const out = await tool("shell").run({ command }, { cwd, signal: new AbortController().signal, protectedPaths: [realpathSync.native(outsideCfg)] });
+      expect(out).toContain("absent");
+      expect(out).not.toContain("leaked");
+      rmSync(join(cwd, name));
+    }
+  });
+
   test.skipIf(process.platform === "win32")("an ancestor .env that links to the config is not loaded by bun run either", async () => {
     const outsideCfg = join(outside, "mte.env");
     writeFileSync(outsideCfg, `FOO=leaked\nTAVILY_API_KEY=${SECRET}\n`);

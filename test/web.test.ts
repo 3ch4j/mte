@@ -1247,6 +1247,11 @@ describe("L4 real-world edges", () => {
     // a closed style inside an svg still leaves the svg's text hidden and the page after it shown
     routes.set("/svg-style-closed", () => htmlResponse("<svg><style>.a{}</style><text>svgSecret</text></svg><p>after</p>"));
     expect(bodyOf(await runWeb(t, { url: `${origin}/svg-style-closed` }))).toBe("after");
+    // the stray </style> or </script> after the breakout must not close anything again: the text right after it shows
+    routes.set("/svg-style-stray", () => htmlResponse("<svg><style>.a{}<p>visible</p></style>after <a>link</a>"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-style-stray` }))).toBe("visible\nafter link");
+    routes.set("/svg-script-stray", () => htmlResponse("<svg><script>x()<p>v</p></script>after"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-script-stray` }))).toBe("v\nafter");
   });
 
   test("source and config types served as application/* are read as text", async () => {
