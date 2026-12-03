@@ -1,14 +1,13 @@
 import { realpathSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { cutAt, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
+import { cutAt, foldPath, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 
 // Real path (so the pathspec carries the filesystem's own case); a missing path is left as given.
 const real = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
 
-// NFC too: macOS git reports precomposed names while realpath returns decomposed ones.
-const fold = (p: string) => (process.platform === "linux" ? p : p.normalize("NFC").toLowerCase());
+type Hit = "ok" | "link" | "protected"; // protected: the mte config, never shown (not even a count, which would probe its contents)
 
 export const search: Tool = {
   name: "search",
@@ -21,25 +20,29 @@ export const search: Tool = {
     },
     required: ["pattern"],
   },
-  async run(args, { cwd, signal }) {
+  async run(args, { cwd, signal, protectedPaths }) {
     const pattern = str(args, "pattern");
     if (signal.aborted) throw new Error("search aborted"); // same message as an abort mid-flight
     // --no-index rejects absolute pathspecs, so pass the path relative to cwd; literal, so `[id].txt` is not a glob.
     const root = realpathSync.native(cwd);
-    const where = args.path == null ? "." : relative(root, real(resolveIn(cwd, str(args, "path")))).replaceAll(sep, "/") || ".";
+    const where = args.path == null ? "." : relative(root, real(resolveIn(cwd, str(args, "path"), protectedPaths))).replaceAll(sep, "/") || "."; // refuses the config as the requested path
     // -z: NUL after the file name, so odd names are never quoted/escaped. --no-color: a user's color=always must not break parsing.
     const proc = spawnTool(["git", "grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E", "-e", pattern, "--", where === "." ? "." : `:(literal)${where}`], {
       cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
     });
     // git grep walks into links (Windows junctions, loops): keep only hits whose real path is their plain path, so no link was crossed.
-    // That drops escapes outside cwd and duplicate aliases alike. Case-insensitive where the filesystem is.
-    const ok = new Map<string, boolean>(); // a file repeats on every hit line
-    const direct = (f: string) => {
-      let v = ok.get(f);
+    // That drops escapes outside cwd and duplicate aliases alike. Case-insensitive where the filesystem is. The config is dropped
+    // even when reached directly: search must never return it, or its contents, as a hit.
+    const checked = new Map<string, Hit>(); // a file repeats on every hit line
+    const direct = (f: string): Hit => {
+      let v = checked.get(f);
       if (v === undefined) {
         const plain = resolve(root, f);
-        try { v = fold(realpathSync.native(plain)) === fold(plain); } catch { v = false; }
-        ok.set(f, v);
+        try {
+          const realPath = realpathSync.native(plain);
+          v = isProtectedReal(realPath, protectedPaths) ? "protected" : foldPath(realPath) === foldPath(plain) ? "ok" : "link";
+        } catch { v = "link"; }
+        checked.set(f, v);
       }
       return v;
     };
@@ -50,12 +53,14 @@ export const search: Tool = {
     const add = (rec: string) => {
       const i = rec.indexOf("\0"); // end of the file name
       if (i < 0) return;
-      if (!direct(rec.slice(0, i))) { skipped++; return; }
-      const hit = rec.replace(/\r$/, "").replaceAll("\0", ":");
-      if (size + hit.length + 1 > MAX_OUT) cut = true; // one broad pattern can match hundreds of MB; never buffer it all
+      const hit = direct(rec.slice(0, i));
+      if (hit === "protected") return; // no note: a count would let the model probe the config's contents
+      if (hit === "link") { skipped++; return; }
+      const line = rec.replace(/\r$/, "").replaceAll("\0", ":");
+      if (size + line.length + 1 > MAX_OUT) cut = true; // one broad pattern can match hundreds of MB; never buffer it all
       else {
-        hits.push(hit);
-        size += hit.length + 1;
+        hits.push(line);
+        size += line.length + 1;
       }
     };
     // Streamed like shell's collect(): records arrive split across chunks, so keep the tail until its newline.

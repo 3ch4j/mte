@@ -1,7 +1,10 @@
-import { cutAt, spawnTool, str, type Tool } from "./guard.ts";
+import { realpathSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { cutAt, isInside, isProtectedReal, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
+const ENV_GLOB = new Bun.Glob(".env*"); // one directory's candidates for the env files Bun auto-loads (links and dangling links included)
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
@@ -42,7 +45,7 @@ export const shell: Tool = {
     },
     required: ["command"],
   },
-  async run(args, { cwd, signal }) {
+  async run(args, { cwd, signal, protectedPaths }) {
     const command = str(args, "command");
     if (!command.trim()) throw new Error("command is empty");
     // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
@@ -50,9 +53,31 @@ export const shell: Tool = {
     signal.throwIfAborted(); // a pre-aborted signal must never start the command
     // shortcut: a descendant that escapes the tree (`start /b`, `server &`, setsid) keeps running and may hold the pipes; run() then waits GRACE_MS and returns what it has (a success if the command itself exited). Upgrade by tracking such children (job object / cgroup).
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
-    // `--` so a command starting with "-" is a command, not a bun flag.
     const posix = process.platform !== "win32";
-    const proc = spawnTool([process.execPath, "exec", "--", command], { cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
+    // If the mte config lives inside cwd, Bun would auto-load it (and any cwd `.env`) into the child, exposing the
+    // key. Disable env-file loading in that case only: a config elsewhere leaves the project's own `.env` behavior alone.
+    const root = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
+    // `bun run <script>` also loads the `.env` files next to the nearest package.json above cwd, so an env file in cwd
+    // or any ancestor counts. It can be the config itself or a link to a config kept outside (dotfile managers,
+    // `--config` through a link): Bun loads the linked file just the same, so a Bun env-file name that resolves to a
+    // protected real path counts too.
+    const envFileAbove = () => {
+      if (!protectedPaths?.length) return false;
+      for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
+        let names: string[];
+        try { names = [...ENV_GLOB.scanSync({ cwd: dir, dot: true, onlyFiles: false })]; } catch { continue; } // absent or unreadable dir: nothing to load from it
+        const hit = names.some((n) => {
+          if (n !== ".env" && !n.startsWith(".env.")) return false;
+          try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; } // a dangling link loads nothing
+        });
+        if (hit) return true;
+      }
+      return false;
+    };
+    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p)) || envFileAbove();
+    const noEnv = configInside ? { BUN_OPTIONS: ["--no-env-file", process.env.BUN_OPTIONS].filter(Boolean).join(" ") } : undefined;
+    // `--` so a command starting with "-" is a command, not a bun flag.
+    const proc = spawnTool([process.execPath, ...(configInside ? ["--no-env-file"] : []), "exec", "--", command], { cwd, env: noEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
     let killed: Promise<unknown> = Promise.resolve();
     const kill = () => {
       if (proc.exitCode !== null) return; // its PID may belong to someone else by now, and the tree is orphaned anyway

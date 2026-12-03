@@ -1,13 +1,14 @@
 #!/usr/bin/env -S bun --no-env-file
 // Entry point: mte config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
-import { accessSync, chmodSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv, styleText } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
+import { buildSystem } from "./prompt.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
 import { blockRows, clean, formatApprovalBlock, formatAsk, formatThinking, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
@@ -62,6 +63,7 @@ export function loadConfig(env: Env) {
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
     reasoningFormat,
     reasoningEffort,
+    tavilyApiKey: env.TAVILY_API_KEY?.trim() ?? "", // optional: without it only url mode works
   };
 }
 
@@ -81,10 +83,10 @@ export async function checkGit(cwd: string) {
   return { ok: false, message: `⚠ Could not check git: ${clean(why)}` };
 }
 
-// The wizard (first run, or --setup): ask for the three settings and write the mte env file. Prompts name the variables on purpose.
-const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL"];
+// The wizard (first run, or --setup): ask for the four settings and write the mte env file. Prompts name the variables on purpose.
+const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL", "TAVILY_API_KEY"];
 const WIZARD_LINE = new RegExp(`^\\s*(export\\s+)?(${WIZARD_KEYS.join("|")})\\s*=`); // a line that sets one of the wizard's keys
-// The wizard replaces only its own three keys: every other key of the old file must read back unchanged.
+// The wizard replaces only its own four keys: every other key of the old file must read back unchanged.
 const sameOthers = (before: Env, now: Env) => Object.keys(before).filter((k) => !WIZARD_KEYS.includes(k)).every((k) => before[k] === now[k]);
 // The wizard must not ask for the key before it knows it can keep it: the parent must be a writable directory, and an existing
 // file must not be read-only. (On Windows a directory's permission cannot be read this way; a read-only file is still caught.)
@@ -99,38 +101,48 @@ function ensureWritable(envFile: string) {
   if (!st?.isDirectory() || denied(dir) || denied(envFile)) throw new Error(`config file is not writable: ${envFile}`);
 }
 
-async function setup(envFile: string, ask: (q: string) => Promise<string>) {
+// `eof`: the answer when stdin ends at this prompt; without one, EOF is an error (a required answer is missing).
+type Ask = (q: string, eof?: string) => Promise<string>;
+
+async function setup(envFile: string, ask: Ask) {
   out(`Config will be written to ${envFile}\n`);
   // An existing file keeps its other lines verbatim (blank lines, CRLF, a multi-line quoted value); only the wizard's own lines go.
   const old = await Bun.file(envFile).text().catch((e) => { if (e?.code === "ENOENT") return ""; throw e; });
   const before = parseEnv(old);
+  const oldTavily = before.TAVILY_API_KEY?.trim() ?? "";
+  // --setup on a file that already has a search key: Enter keeps it (no auto-delete); first run may leave it blank.
+  const tavilyPrompt = oldTavily
+    ? "TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): "
+    : "TAVILY_API_KEY (Tavily Search key — create one at https://app.tavily.com/home, paste it here; Enter to skip, web search will be off): ";
   const kept = old.match(/[^\n]*\n|[^\n]+$/g)?.filter((l) => !WIZARD_LINE.test(l)).join("") ?? "";
   if (!sameOthers(before, parseEnv(kept))) throw new Error("the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again");
   // Each value is written in the first quote style (plain, ", ', `) that reads back as the same value.
   const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
   const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
   const check = (ok: boolean, v: string) => (!ok ? "invalid value, try again" : fits(v) ? undefined : "this value cannot be saved correctly in a .env file, change it and try again");
-  const field = async (q: string, validate: (v: string) => string | undefined) => {
+  const field = async (q: string, validate: (v: string) => string | undefined, eof?: string) => {
     for (;;) {
-      const v = await ask(q);
+      const v = await ask(q, eof);
       const err = validate(v);
       if (err === undefined) return v;
       out(`  ${err}\n`);
     }
   };
   // The WHOLE file must parse back to the answers and keep the other keys: one line can change how the next is read (an unclosed quote).
-  const render = (url: string, key: string, model: string) => {
-    for (const a of quotes(url)) for (const b of quotes(key)) for (const c of quotes(model)) {
-      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\n${kept}`;
+  const render = (url: string, key: string, model: string, tavily: string) => {
+    for (const a of quotes(url)) for (const b of quotes(key)) for (const c of quotes(model)) for (const d of quotes(tavily)) {
+      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\nTAVILY_API_KEY=${d}\n${kept}`;
       const p = parseEnv(text);
-      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.MODEL === model && sameOthers(before, p)) return text;
+      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.MODEL === model && p.TAVILY_API_KEY === tavily && sameOthers(before, p)) return text;
     }
   };
   for (;;) {
     const url = await field("OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
     const key = await field("OPENAI_API_KEY (leave empty for a local router): ", (v) => check(true, v));
     const model = await field("MODEL (model name on the router): ", (v) => check(Boolean(v), v));
-    const text = render(url, key, model);
+    // Optional, so a piped setup may end before it: EOF here is Enter (keep the old key, or leave it blank).
+    const tavily = (await field(tavilyPrompt, (v) => check(true, v || oldTavily), "")) || oldTavily;
+    const text = render(url, key, model, tavily);
     if (text) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
       // (A rename replaces a symlinked config with a regular file: accepted, the config is mte's own.)
@@ -163,7 +175,7 @@ function parseFlags() {
 
 // Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
-async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: string) => Promise<string>) {
+async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: Ask) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
   try {
     // only ENOENT means "no file yet"; EACCES, ENOTDIR, ELOOP... are the real error and go to die() as they are
@@ -176,7 +188,7 @@ async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: (q: stri
       ensureWritable(envFile);
       await setup(envFile, ask);
     }
-    return loadConfig(parseEnv(await Bun.file(envFile).text()));
+    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile };
   } catch (e) {
     return die(e, ` (${envFile})`);
   }
@@ -191,18 +203,42 @@ async function main() {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   const reader = () => (lines ??= (rl = createInterface({ input: process.stdin }))[Symbol.asyncIterator]());
-  const ask = async (q: string) => {
+  let ended = false; // stdin ended at an optional setup prompt: nothing more can be read once the config is written
+  const ask: Ask = async (q, eof) => {
     out(q);
     const r = await reader().next();
-    if (r.done) throw new Error("stdin closed during setup");
+    if (r.done) {
+      if (eof === undefined) throw new Error("stdin closed during setup");
+      out("\n"); // the prompt got no line of its own
+      ended = true;
+      return eof;
+    }
     return r.value.trim();
   };
 
-  const cfg = await resolveConfig(flags, ask);
+  const { cfg, envFile } = await resolveConfig(flags, ask);
+  // In a terminal, Ctrl+D ends stdin for good: a bar started on it gets no keys and cannot even be quit with Ctrl+C.
+  // The config is saved, so stop here; an ended pipe has nothing left to send either.
+  if (ended) {
+    out(`config saved to ${envFile}; input ended, run mte again to start\n`);
+    process.exit(0);
+  }
 
-  // The key must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts).
+  // Search needs a key, fetch does not: one startup line (the query mode is still in the schema) with the place to create one.
+  if (!cfg.tavilyApiKey) out("web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.\n");
+
+  // The key comes only from the mte config file (plan §8.2): an exported TAVILY_API_KEY is never used as config and must not
+  // reach a child command through childEnv(). loadConfig reads the file only, so this delete is the whole env path.
+  delete process.env.TAVILY_API_KEY;
+  // POSIX: setup writes 0600; an old or hand-made file that group or other can read is only warned about, never silently chmod-ed.
+  if (process.platform !== "win32" && ((await Bun.file(envFile).stat()).mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
+
+  // The keys must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts), and a key
+  // can sit there under any name (a project .env, an export under another name).
   // shortcut: short placeholder keys (true, ollama) aren't scrubbed, since matching by value would wipe unrelated variables; upgrade if a real short key appears
-  if (cfg.apiKey.length >= 8) for (const [k, v] of Object.entries(process.env)) if (v === cfg.apiKey) delete process.env[k];
+  for (const key of [cfg.apiKey, cfg.tavilyApiKey]) {
+    if (key.length >= 8) for (const [k, v] of Object.entries(process.env)) if (v === key) delete process.env[k];
+  }
 
   const provider = createProvider(cfg); // reads cfg.model on every request, so /model only changes cfg
   let busy = false;
@@ -336,7 +372,8 @@ async function main() {
     }
   }
 
-  const agent = createAgent({ provider, tools, cwd, approve, onEvent });
+  const system = await buildSystem().catch((e) => die(e, " (system prompt)"));
+  const agent = createAgent({ provider, tools, cwd, system, env: { TAVILY_API_KEY: cfg.tavilyApiKey }, protectedPaths: [realpathSync.native(envFile)], approve, onEvent });
 
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.
   let closing: Promise<void> | undefined;

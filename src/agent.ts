@@ -35,6 +35,8 @@ export function createAgent(o: {
   cwd: string;
   system?: string;
   maxTurns?: number;
+  env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
+  protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
 }) {
@@ -100,7 +102,7 @@ export function createAgent(o: {
     }
     emit({ type: "tool_start", call: c });
     try {
-      const pending = Promise.resolve(tool.run(args, { cwd: o.cwd, signal }));
+      const pending = Promise.resolve(tool.run(args, { cwd: o.cwd, signal, env: o.env, protectedPaths: o.protectedPaths }));
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
       if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
       // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.

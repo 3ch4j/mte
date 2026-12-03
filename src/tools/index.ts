@@ -4,7 +4,8 @@ import type { Tool } from "./guard.ts";
 import { read } from "./read.ts";
 import { search } from "./search.ts";
 import { shell } from "./shell.ts";
+import { web } from "./web.ts";
 import { write } from "./write.ts";
 
 export { clip, resolveIn, type Tool } from "./guard.ts";
-export const tools: Tool[] = [read, edit, write, shell, search];
+export const tools: Tool[] = [read, edit, write, shell, search, web];

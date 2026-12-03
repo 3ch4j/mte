@@ -23,6 +23,15 @@ const tool = (name: string) => {
   if (!t) throw new Error(`tool ${name} not registered`);
   return t;
 };
+const required = (name: string): string[] | undefined => {
+  const p: unknown = tool(name).parameters;
+  if (p === null || typeof p !== "object" || !("required" in p)) return undefined;
+  const r = p.required;
+  if (!Array.isArray(r)) return undefined;
+  const out: string[] = [];
+  for (const x of r) { if (typeof x !== "string") return undefined; out.push(x); }
+  return out;
+};
 const run = (name: string, args: any, signal = new AbortController().signal) => tool(name).run(args, { cwd, signal });
 const fail = (p: Promise<unknown>) => p.then(() => { throw new Error("expected rejection"); }, (e: Error) => e);
 const put = (rel: string, body: string | Uint8Array) => {
@@ -34,28 +43,30 @@ const put = (rel: string, body: string | Uint8Array) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("L1 contract basics", () => {
-  test("registers exactly read, edit, write, shell, search with OpenAI-ready schemas", () => {
-    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "read", "search", "shell", "write"]);
+  test("registers exactly read, edit, write, shell, search, web with OpenAI-ready schemas", () => {
+    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "read", "search", "shell", "web", "write"]);
     for (const t of tools) {
       expect(t.description.length).toBeGreaterThan(10);
       expect((t.parameters as any).type).toBe("object");
       expect(Array.isArray((t.parameters as any).required)).toBe(true);
       expect(typeof t.run).toBe("function");
     }
-    expect((tool("read").parameters as any).required).toEqual(["path"]);
-    expect([...(tool("write").parameters as any).required].sort()).toEqual(["content", "path"]);
-    expect([...(tool("edit").parameters as any).required].sort()).toEqual(["new_string", "old_string", "path"]);
-    expect((tool("shell").parameters as any).required).toEqual(["command"]);
-    expect((tool("search").parameters as any).required).toEqual(["pattern"]);
+    expect(required("read")).toEqual(["path"]);
+    expect(required("write")?.sort()).toEqual(["content", "path"]);
+    expect(required("edit")?.sort()).toEqual(["new_string", "old_string", "path"]);
+    expect(required("shell")).toEqual(["command"]);
+    expect(required("search")).toEqual(["pattern"]);
+    expect(required("web")).toEqual([]);
   });
 
-  test("write, edit and shell are dangerous; read and search are not", () => {
+  test("write, edit and shell are dangerous; read, search and web are not", () => {
     expect(tool("write").dangerous).toBe(true);
     expect(tool("edit").dangerous).toBe(true);
     expect(tool("edit").alwaysable).toBe(false);
     expect(tool("shell").dangerous).toBe(true);
     expect(tool("read").dangerous).toBeFalsy();
     expect(tool("search").dangerous).toBeFalsy();
+    expect(tool("web").dangerous).toBeFalsy();
   });
 
   test("read returns the file's text", async () => {

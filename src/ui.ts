@@ -65,7 +65,7 @@ export function formatThinking(format: string, effort: string): string {
   return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
 }
 
-const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", edit: "path", search: "pattern" };
+const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", edit: "path", search: "pattern", web: "url" };
 // Tools that change a file: their path is shown as the real target, and their approval lists the change rows (changeRows).
 const PATH_TOOLS = new Set(["write", "edit"]);
 
@@ -128,9 +128,14 @@ function oneLine(label: string, text: string): string {
 export function formatToolStart(call: ToolCall, cwd = process.cwd()): string {
   return oneLine(`● ${call.function.name} `, argText(call, cwd));
 }
-// §7c block head: `$ command`, `read path`, `write real-target`, `edit real-target`, `search pattern`, else `name arguments`.
+// §7c block head: `$ command`, `read path`, `write real-target`, `edit real-target`, `search pattern`, `web <url>`,
+// `web search "query"` (a query-only web call must not read like the local search tool), else `name arguments`.
 export function formatToolHead(call: ToolCall, cwd = process.cwd()): string {
   const name = call.function.name;
+  if (name === "web") {
+    const a = argsOf(call);
+    if (typeof a?.query === "string" && a?.url == null) return oneLine("web search ", JSON.stringify(a.query));
+  }
   const label = name === "shell" ? "$ " : `${name} `;
   return oneLine(label, argText(call, cwd));
 }

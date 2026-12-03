@@ -3,18 +3,32 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+export type ToolCtx = {
+  cwd: string;
+  signal: AbortSignal;
+  env?: Record<string, string | undefined>; // variables a tool may use (e.g. the search key); never process.env
+  protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
+};
+
 export type Tool = {
   name: string;
   description: string;
   parameters: object; // JSON Schema
   dangerous?: boolean; // needs approve() before it runs
   alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
-  run(args: any, ctx: { cwd: string; signal: AbortSignal }): Promise<string>;
+  run(args: any, ctx: ToolCtx): Promise<string>;
 };
 
 // Every child process gets its env from here. Bun.spawn's default env is a startup snapshot that ignores
 // `delete process.env.X`, and index.ts deletes the API key there; a copy of the live env keeps it out of children.
-export const childEnv = () => ({ ...process.env });
+// `TAVILY_API_KEY` is also removed by name: index.ts deletes it before tools run, but a tool imported by a test or a
+// future caller must not hand it to a child either. Project `.env` loading is deliberately left alone here; shell.ts
+// disables it only when the mte config itself lives inside cwd (see below).
+export const childEnv = () => {
+  const env: Record<string, string | undefined> = { ...process.env };
+  delete env.TAVILY_API_KEY;
+  return env;
+};
 
 // The one spawn: nothing in this repo starts a child process without the live env (a caller's own variables are added on top).
 export function spawnTool<
@@ -69,8 +83,27 @@ export function realTargetIn(cwd: string, p: string): string {
   return real;
 }
 
-export function resolveIn(cwd: string, p: string): string {
-  realTargetIn(cwd, p); // throws when the path (or where a link sends it) leaves the working directory
+// Paths are compared after resolving links. macOS and Windows filesystems fold case (macOS also normalizes Unicode);
+// Linux does not. The same fold is used by search.ts to reject link-crossed hits.
+export const foldPath = (p: string) => (process.platform === "linux" ? p : p.normalize("NFC").toLowerCase());
+
+const realOr = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
+
+// Whether a REAL path (already through realpath) names one of the protected files.
+export const isProtectedReal = (real: string, protectedPaths?: readonly string[]) => {
+  if (!protectedPaths?.length) return false;
+  const p = foldPath(real);
+  return protectedPaths.some((q) => foldPath(realOr(q)) === p);
+};
+
+// The config file must be unreadable through every tool, even behind a symlink: judge the real target, not the typed path.
+export function assertNotProtected(cwd: string, p: string, protectedPaths?: readonly string[]): void {
+  const real = realTargetIn(cwd, p); // also enforces "inside the working directory", even with no protected paths
+  if (isProtectedReal(real, protectedPaths)) throw new Error(`path is protected (mte config): ${p}`);
+}
+
+export function resolveIn(cwd: string, p: string, protectedPaths?: readonly string[]): string {
+  assertNotProtected(cwd, p, protectedPaths);
   return resolve(cwd, p);
 }
 
