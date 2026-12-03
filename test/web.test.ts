@@ -1241,6 +1241,12 @@ describe("L4 real-world edges", () => {
     // an enclosing skipped element (noscript) stays skipped: a breakout ends only the svg
     routes.set("/svg-in-script", () => htmlResponse("<p>x</p><noscript><svg><p>nsSecret</p></noscript><p>y</p>"));
     expect(bodyOf(await runWeb(t, { url: `${origin}/svg-in-script` }))).not.toContain("nsSecret");
+    // a style/script left open inside the svg is foreign too: the breakout ends it with the svg, and its late end tag changes nothing
+    routes.set("/svg-style", () => htmlResponse("<svg><style>.a{}<script>x()<p>visible</p></style><p>tail</p>"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-style` }))).toBe("visible\n\ntail");
+    // a closed style inside an svg still leaves the svg's text hidden and the page after it shown
+    routes.set("/svg-style-closed", () => htmlResponse("<svg><style>.a{}</style><text>svgSecret</text></svg><p>after</p>"));
+    expect(bodyOf(await runWeb(t, { url: `${origin}/svg-style-closed` }))).toBe("after");
   });
 
   test("source and config types served as application/* are read as text", async () => {
@@ -1538,6 +1544,8 @@ describe("L3 search errors and recovery", () => {
       [401, "search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)"],
       [403, "search failed: HTTP 403 (Tavily key or plan does not allow search)"],
       [429, "search failed: HTTP 429 (rate limited)"],
+      [432, "search failed: HTTP 432 (Tavily key or plan credit limit reached; upgrade the plan or use another TAVILY_API_KEY)"],
+      [433, "search failed: HTTP 433 (Tavily pay-as-you-go limit reached; raise the limit or use another TAVILY_API_KEY)"],
       [400, "search failed: HTTP 400"],
       [500, "search failed: HTTP 500"],
     ] as const) {

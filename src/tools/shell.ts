@@ -1,9 +1,10 @@
-import { readdirSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { cutAt, isInside, isProtectedReal, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
+const ENV_GLOB = new Bun.Glob(".env*"); // one directory's candidates for the env files Bun auto-loads (links and dangling links included)
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
@@ -64,7 +65,7 @@ export const shell: Tool = {
       if (!protectedPaths?.length) return false;
       for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
         let names: string[];
-        try { names = readdirSync(dir); } catch { continue; } // absent or unreadable dir: nothing to load from it
+        try { names = [...ENV_GLOB.scanSync({ cwd: dir, dot: true, onlyFiles: false })]; } catch { continue; } // absent or unreadable dir: nothing to load from it
         const hit = names.some((n) => {
           if (n !== ".env" && !n.startsWith(".env.")) return false;
           try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; } // a dangling link loads nothing

@@ -214,6 +214,8 @@ describe("L3 errors", () => {
       s.proc.stdin.end();
       expect(await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")])).not.toBe("hung");
       expect(s.out).not.toContain("stdin closed during setup");
+      // stdin is gone (Ctrl+D in a terminal ends it for good): stop after saving instead of starting a bar that gets no keys
+      expect(s.out).toContain(`config saved to ${f}; input ended, run mte again to start`);
       return s;
     };
     const f = join(cfgDir, "piped.env");

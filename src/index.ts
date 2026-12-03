@@ -203,18 +203,26 @@ async function main() {
   let rl: ReturnType<typeof createInterface> | undefined;
   let lines: AsyncIterator<string> | undefined;
   const reader = () => (lines ??= (rl = createInterface({ input: process.stdin }))[Symbol.asyncIterator]());
+  let ended = false; // stdin ended at an optional setup prompt: nothing more can be read once the config is written
   const ask: Ask = async (q, eof) => {
     out(q);
     const r = await reader().next();
     if (r.done) {
       if (eof === undefined) throw new Error("stdin closed during setup");
       out("\n"); // the prompt got no line of its own
+      ended = true;
       return eof;
     }
     return r.value.trim();
   };
 
   const { cfg, envFile } = await resolveConfig(flags, ask);
+  // In a terminal, Ctrl+D ends stdin for good: a bar started on it gets no keys and cannot even be quit with Ctrl+C.
+  // The config is saved, so stop here; an ended pipe has nothing left to send either.
+  if (ended) {
+    out(`config saved to ${envFile}; input ended, run mte again to start\n`);
+    process.exit(0);
+  }
 
   // Search needs a key, fetch does not: one startup line (the query mode is still in the schema) with the place to create one.
   if (!cfg.tavilyApiKey) out("web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.\n");
@@ -223,7 +231,7 @@ async function main() {
   // reach a child command through childEnv(). loadConfig reads the file only, so this delete is the whole env path.
   delete process.env.TAVILY_API_KEY;
   // POSIX: setup writes 0600; an old or hand-made file that group or other can read is only warned about, never silently chmod-ed.
-  if (process.platform !== "win32" && (statSync(envFile).mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
+  if (process.platform !== "win32" && ((await Bun.file(envFile).stat()).mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
 
   // The keys must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts), and a key
   // can sit there under any name (a project .env, an export under another name).

@@ -167,7 +167,7 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
   const pieces: { pre: boolean; br: boolean; text: string }[] = [];
   let title = "";
   let skip = 0; // inside script/style/noscript/template/svg/iframe
-  let svg = 0; // the part of `skip` that is open <svg> elements
+  let svg = 0; // the part of `skip` opened as or inside an <svg>: everything a breakout tag ends
   let svgGen = 0; // bumped when a breakout tag ends every open svg, so their late end tags change nothing
   let titles = 0; // non-SVG <title> elements seen: only the first is the page title
   let head = false; // inside <head> (title is captured separately, everything else there is ignored)
@@ -186,7 +186,16 @@ const htmlToText = async (html: string): Promise<{ text: string; title: string }
   // content in its place (a block tag, <pre>, <br> or real text) closes it too. Whitespace between head elements stays ignored.
   const closeHead = () => { if (head && !inTitle) head = false; };
   let rw = new HTMLRewriter();
-  for (const tag of SKIP) rw = rw.on(tag, { element(el) { if (onEnd(el, () => { skip--; })) skip++; } });
+  // A skipped element opened inside an svg is foreign content too: it counts in `svg`, so a breakout releases it with the svg.
+  for (const tag of SKIP) {
+    rw = rw.on(tag, {
+      element(el) {
+        const inSvg = svg > 0;
+        const gen = svgGen;
+        if (onEnd(el, () => { if (inSvg && gen !== svgGen) return; skip--; if (inSvg) svg--; })) { skip++; if (inSvg) svg++; }
+      },
+    });
+  }
   rw = rw.on("svg", {
     element(el) {
       const gen = svgGen;
@@ -395,6 +404,8 @@ export function createWeb(opts: WebOptions = {}): Tool {
       if (res.status === 401) { cancel(); throw new Error("search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)"); }
       if (res.status === 403) { cancel(); throw new Error("search failed: HTTP 403 (Tavily key or plan does not allow search)"); }
       if (res.status === 429) { cancel(); throw new Error("search failed: HTTP 429 (rate limited)"); }
+      if (res.status === 432) { cancel(); throw new Error("search failed: HTTP 432 (Tavily key or plan credit limit reached; upgrade the plan or use another TAVILY_API_KEY)"); }
+      if (res.status === 433) { cancel(); throw new Error("search failed: HTTP 433 (Tavily pay-as-you-go limit reached; raise the limit or use another TAVILY_API_KEY)"); }
       if (!res.ok) { cancel(); throw new Error(`search failed: HTTP ${res.status}`); }
 
       let text: string;
