@@ -7,7 +7,7 @@ import {
   clean, formatApprovalDetails, formatAsk, formatHeader, formatToolActivity, formatToolGroup, formatToolSummary,
   formatUserCard, type ToolRecord,
 } from "../src/ui.ts";
-import { initEditor, renderBar } from "../src/term.ts";
+import { initEditor, parseKeys, renderBar } from "../src/term.ts";
 
 const call = (name: string, args: object | string) => ({
   id: "c1", type: "function" as const,
@@ -63,12 +63,15 @@ describe("L1 theme and palette", () => {
 });
 
 describe("L1 header, user card and activity", () => {
-  test("header: mte · model · cwd (branch), with ~ and cleaning, no hello guys", () => {
+  test("header: fx-style bold+italic mte with command hints, no hello guys", () => {
     expect(formatHeader("deepseek-flash", "/home/a/mte", { home: "/home/a", branch: "feat/ui-fx", color: false }))
-      .toBe("mte · deepseek-flash · ~/mte (feat/ui-fx)");
-    expect(formatHeader("m\x1b[2J", "/a", { color: false })).toBe("mte · m\\x1b[2J · /a");
-    expect(formatHeader("m", "/a", { color: false })).toBe("mte · m · /a");
+      .toBe("mte · /model · /thinking · /exit");
     expect(formatHeader("m", "/a", { color: false })).not.toContain("hello guys");
+    withNoColor(undefined, () => {
+      const styled = formatHeader("m", "/a", { color: true });
+      expect(plain(styled)).toBe("mte · /model · /thinking · /exit");
+      expect(styled).toContain("\x1b[1m\x1b[3m\x1b[38;5;255mmte\x1b[0m");
+    });
   });
 
   test("header is cut to width with … instead of wrapping", () => {
@@ -302,28 +305,47 @@ describe("L2 bar layout", () => {
     }
   });
 
-  test("rules are plain ─ to cols; the activity row sits above the top rule", () => {
+  test("borderless fx bar: activity above ┃ input, blank gap, then status (no ─ rules or grey fill)", () => {
     const r = bar({ busy: true, activity: "Reading a.ts" });
     expect(plain(r.lines[0]!)).toBe("⏺ Reading a.ts");
-    expect(plain(r.lines[1]!)).toBe("─".repeat(80));
-    expect(plain(r.lines[3]!)).toBe("─".repeat(80));
+    expect(plain(r.lines[1]!)).toBe("┃ ");
+    expect(plain(r.lines[2]!)).toBe("");
+    expect(r.lines.some((l) => /^─+$/.test(plain(l)))).toBe(false);
     expect(r.lines.join("")).not.toContain("48;5;236");
   });
 
-  test("the cursor row counts the activity row: it sits on the input row, below the top rule", () => {
+  test("the cursor row counts the activity row: it sits on the ┃ input row", () => {
     const s = { ...initEditor(), text: "hi", cursor: 2 };
     const busy = renderBar(s, { cols: 80, rows: 24, busy: true, frame: 0, model: "m", cwd: "/w", color: false, activity: "Reading a.ts" });
-    expect(plain(busy.lines[2]!).startsWith("› hi")).toBe(true);
-    expect(busy.cursor).toEqual({ row: 2, col: 4 });
+    expect(plain(busy.lines[1]!).startsWith("┃ hi")).toBe(true);
+    expect(busy.cursor).toEqual({ row: 1, col: 4 });
     expect(renderBar(s, { cols: 80, rows: 24, busy: false, frame: 0, model: "m", cwd: "/w", color: false }).cursor)
-      .toEqual({ row: 1, col: 4 });
+      .toEqual({ row: 0, col: 4 });
   });
 
-  test("status: model [· effort] [· cwd (branch)]; narrow fallbacks", () => {
+  test("status: model [· effort] [· cwd (branch)]; effort is accented when color is on; narrow fallbacks", () => {
     expect(plain(bar({ effort: "high", branch: "main", cwd: "/w", home: "/w" }).lines.at(-1)!)).toBe("m · high · ~ (main)");
     expect(plain(bar({ cols: 39, effort: "high" }).lines.at(-1)!)).toBe("m · high");
     expect(plain(bar({ cols: 29 }).lines.at(-1)!)).toBe("m");
     expect(plain(bar({ cols: 19 }).lines.at(-1)!)).toBe("");
+    withNoColor(undefined, () => {
+      const colored = bar({ effort: "high", branch: "main", cwd: "/w", home: "/w", color: true }).lines.at(-1)!;
+      expect(colored).toContain(`${theme.palette.accent}high${theme.palette.reset}`);
+      expect(colored).toContain(`${theme.palette.dim}m${theme.palette.reset}`);
+    });
+  });
+
+  test("[#2] newlines/tabs in the approval question, tool and ask prefix are flattened: every bar line stays one row", () => {
+    const std = bar({ approval: { question: "Allow\nshell?\tx", tool: "a\tb", alwaysable: true, selected: 1 } });
+    const rows = std.lines.map(plain);
+    expect(rows.some((l) => /[\t\n]/.test(l))).toBe(false);
+    expect(rows[0]).toBe("Allow shell? x");
+    expect(rows).toContain("  3. Always (every a b call this session)");
+    const tiny = bar({ rows: 9, approval: { question: "q\nx", tool: "a\tb", alwaysable: true, selected: 0 } });
+    expect(tiny.lines.map(plain).some((l) => /[\t\n]/.test(l))).toBe(false);
+    const asked = bar({ ask: "Q\nA\tB" });
+    expect(plain(asked.lines[0]!)).toBe("Q A B");
+    expect(asked.lines.map(plain).some((l) => /[\t\n]/.test(l))).toBe(false);
   });
 
   test("approval selector: title, choices, hint; Always only when alwaysable; compact under 10 rows", () => {
@@ -341,20 +363,46 @@ describe("L2 bar layout", () => {
     expect(tiny.length).toBeLessThanOrEqual(7);
   });
 
-  test("no rule row under 6 rows; activity moves into the status row", () => {
-    const r = bar({ rows: 5, busy: true, activity: "Thinking" });
-    expect(r.lines.length).toBe(2);
-    expect(r.lines.some((l) => plain(l).startsWith("─"))).toBe(false);
-    expect(plain(r.lines[1]!)).toBe("⏺ Thinking · m");
+  test("under 6 rows activity moves into the status row; at 4 rows the blank gap drops", () => {
+    const r5 = bar({ rows: 5, busy: true, activity: "Thinking" });
+    expect(r5.lines.length).toBe(3); // input + blank gap + status
+    expect(plain(r5.lines[2]!)).toBe("⏺ Thinking · m");
+    const r4 = bar({ rows: 4, busy: true, activity: "Thinking" });
+    expect(r4.lines.length).toBe(2); // input + status
+    expect(plain(r4.lines[1]!)).toBe("⏺ Thinking · m");
   });
 
   test("activity in the status row never passes cols, from 4 columns to 80", () => {
     const activity = "Reading a very long activity label that keeps going past the edge of any screen";
-    for (const rows of [4, 5, 6]) for (const cols of [4, 10, 19, 20, 25, 40, 80]) for (const color of [false, true]) {
+    for (const rows of [4, 5]) for (const cols of [4, 10, 19, 20, 25, 40, 80]) for (const color of [false, true]) {
       const status = bar({ rows, cols, busy: true, activity, color }).lines.at(-1)!;
       expect({ rows, cols, color, fits: W(status) <= cols }).toEqual({ rows, cols, color, fits: true });
       expect(plain(status).startsWith("⏺ ")).toBe(true);
     }
+  });
+
+  test("Ctrl+T parses cleanly and inline picker always fits rows - 2", () => {
+    expect(parseKeys("\x14").events).toEqual([{ kind: "ctrlT" }]);
+    const items = ["default", "none", "minimal", "low", "medium", "high", "xhigh", "max"].map((v) => ({ value: v, label: v }));
+    for (const rows of [4, 5, 6, 8, 12, 24]) {
+      const r = bar({ rows, picker: { title: "Thinking effort (openai)", items, selected: 5 } });
+      expect({ rows, fits: r.lines.length <= rows - 2 }).toEqual({ rows, fits: true });
+      expect(r.lines.map(plain).some((l) => l === "▸ high")).toBe(true);
+    }
+  });
+
+  test("picker title, labels and hint are flattened: no newline or tab can break the one-row-per-entry layout", () => {
+    const items = [
+      { value: "a", label: "one\nTWO\tthree" },
+      { value: "b", label: "four" },
+    ];
+    const r = bar({ picker: { title: "A\nB\tC", items, selected: 0, hint: "up/down\nmove\tEnter" } });
+    for (const line of r.lines) expect(line.includes("\n") || line.includes("\t")).toBe(false);
+    const text = plain(r.lines.join("\n"));
+    expect(text).toContain("A B C");
+    expect(text).toContain("one TWO three");
+    expect(text).toContain("up/down move Enter");
+    expect(r.lines.length).toBeLessThanOrEqual(24 - 2);
   });
 });
 

@@ -165,7 +165,7 @@ describe("L1 end to end: index.ts sends dynamic system prompt", () => {
     writeFileSync(envFile, `OPENAI_BASE_URL=http://localhost:${server.port}/v1\nOPENAI_API_KEY=\nMODEL=fake\n`);
     const child = spawnMte({ cwd, home, envFile });
     try {
-      await child.waitFor(/mte · fake · /);
+      await child.waitFor(/mte · /);
       child.proc.stdin.write("hi\n");
       child.proc.stdin.flush();
       await child.waitFor(/ok from fake/);
@@ -337,7 +337,7 @@ describe("L4 real-world edges", () => {
     writeFileSync(envFile, `OPENAI_BASE_URL=http://localhost:${server.port}/v1\nOPENAI_API_KEY=\nMODEL=fake-1\n`);
     const child = spawnMte({ cwd, home, envFile });
     try {
-      await child.waitFor(/mte · fake-1 · /);
+      await child.waitFor(/mte · /);
       child.proc.stdin.write("first\n");
       child.proc.stdin.flush();
       await child.waitFor(/reply-1/);

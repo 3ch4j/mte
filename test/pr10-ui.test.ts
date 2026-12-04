@@ -54,25 +54,28 @@ async function withTerm(body: (t: any, out: () => string, resize: (cols: number,
   }
 }
 
-// the input rows of a bar (between the rules, or all but the status row when there are none)
-const inputs = (r: { lines: string[] }) => { const L = P(r); return isTop(L[0]!) ? L.slice(1, -2) : L.slice(0, -1); };
+// the input rows of a borderless fx bar (all rows before the optional blank gap and status row)
+const inputs = (r: { lines: string[] }) => {
+  const L = P(r);
+  const start = L[0]?.startsWith("⏺ ") ? 1 : 0;
+  const end = L.length >= 3 && L.at(-2) === "" ? L.length - 2 : L.length - 1;
+  return L.slice(start, end);
+};
 
 describe("L1 contract basics", () => {
-  test("idle 80x24: thin rules, prompt, status row; rules exactly cols wide, top rule has no word", () => {
+  test("idle 80x24: borderless ┃ prompt, blank gap, status row; no ─ rules or state word", () => {
     const L = P(bar("hi"));
-    expect(L.length).toBe(4);
-    expect(L[0]).toBe("─".repeat(80));
-    expect(L[1]).toBe("› hi");
-    expect(L[2]).toBe("─".repeat(80));
+    expect(L.length).toBe(3);
+    expect(L[0]).toBe("┃ hi");
+    expect(L[1]).toBe("");
     expect(L.join("\n")).not.toMatch(/rảnh|idle|running/);
   });
 
-  test("busy: a transient ⏺ activity row above a plain top rule, and the wave changes with the frame", () => {
+  test("busy: a transient ⏺ activity row above the ┃ prompt, and the wave changes with the frame", () => {
     for (const frame of [0, 3, 9, 13]) {
       const r = bar("hi", { busy: true, frame, activity: "Thinking" });
       expect(plain(r.lines[0]!)).toMatch(/^⏺ Thinking$/);
-      expect(plain(r.lines[1]!)).toBe("─".repeat(80));
-      expect(W(r.lines[1]!)).toBe(80);
+      expect(plain(r.lines[1]!)).toBe("┃ hi");
     }
     const saved = process.env.NO_COLOR;
     delete process.env.NO_COLOR; // the wave is a palette effect; this shell may run with NO_COLOR=1
@@ -99,14 +102,13 @@ describe("L1 contract basics", () => {
     expect(plain(bar("", { cwd: "/home/a", home: "/home/a" }).lines.at(-1)!)).toBe("fake-model · ~");
   });
 
-  test("size ladder: maxIn = clamp(floor(rows/4), 1, 5); rules iff rows >= 6", () => {
+  test("size ladder: maxIn = clamp(floor(rows/4), 1, 5); blank gap iff rows >= 5", () => {
     const long = Array.from({ length: 12 }, (_, i) => `line${i}`).join("\n");
-    const want: [number, number, boolean][] = [[4, 1, false], [5, 1, false], [6, 1, true], [7, 1, true], [8, 2, true], [10, 2, true], [12, 3, true], [16, 4, true], [20, 5, true], [24, 5, true], [60, 5, true]];
-    for (const [rows, n, rules] of want) {
+    const want: [number, number, boolean][] = [[4, 1, false], [5, 1, true], [6, 1, true], [7, 1, true], [8, 2, true], [10, 2, true], [12, 3, true], [16, 4, true], [20, 5, true], [24, 5, true], [60, 5, true]];
+    for (const [rows, n, gap] of want) {
       const r = bar(long, { rows });
-      expect(isTop(r.lines[0]!)).toBe(rules);
       expect(inputs(r).length).toBe(n);
-      expect(r.lines.length).toBe(n + (rules ? 3 : 1));
+      expect(r.lines.length).toBe(n + (gap ? 2 : 1));
     }
   });
 
@@ -222,7 +224,7 @@ describe("L2 format and framing", () => {
     expect(inputs(atEnd).join("")).toContain("abcdefgh"); // the text stays visible
     // one input row available (rows 6): the full row is shown, not an empty pending row, unless the cursor is past it
     const short = bar(t, { cols: 10, rows: 6 }, 3);
-    expect(inputs(short)[0]).toBe("› abcdefgh");
+    expect(inputs(short)[0]).toBe("┃ abcdefgh");
   });
 
   test("cursor before \\n at an exactly full row: different positions never share a cell", () => {
@@ -296,8 +298,10 @@ describe("L3 errors and recovery", () => {
       const s = out();
       const at = s.indexOf("\x1b[31m");
       expect(at).toBeGreaterThan(-1);
-      const between = s.slice(s.indexOf("$ echo hi") + "$ echo hi".length, at); // escapes included: only CRLFs are counted
-      expect((between.match(/\r\n/g) ?? []).length).toBe(1); // one blank row after the block (§7c), never two
+      // After erasing the inline bar, the error starts with a single \n (not \n\n): no doubled blank row.
+      const before = s.slice(Math.max(0, at - 64), at);
+      expect(before.endsWith("\x1b[J")).toBe(true);
+      expect(s.slice(at, at + 25)).toBe("\x1b[31m\r\nError: HTTP 500: b");
     });
   });
 });
@@ -308,7 +312,7 @@ describe("L4 real-world edges", () => {
     const t0 = performance.now();
     const r = bar(big, { busy: true });
     expect(performance.now() - t0).toBeLessThan(250);
-    expect(r.lines.length).toBe(8);
+    expect(r.lines.length).toBe(7); // 5 input rows + blank gap + status
   });
 
   test("a tiny 10x4 screen: one input row and a status row, nothing wider than 10", () => {
@@ -320,14 +324,14 @@ describe("L4 real-world edges", () => {
 
   test("IDE panel 60x10: two input rows max, scroll area keeps at least half the screen", () => {
     const r = bar("a\nb\nc\nd", { cols: 60, rows: 10 });
-    expect(r.lines.length).toBe(5);
+    expect(r.lines.length).toBe(4); // 2 input rows + blank gap + status
     expect(10 - r.lines.length).toBeGreaterThanOrEqual(5);
   });
 
-  test("busy at 6+ rows but under 12 cols: the top rule stays plain, the activity is clipped above it", () => {
+  test("busy at 6+ rows but under 12 cols: activity is clipped above the ┃ input row", () => {
     for (const cols of [6, 10, 11]) {
       const r = bar("", { cols, rows: 8, busy: true, frame: 2, activity: "Thinking" });
-      expect(plain(r.lines[1]!)).toBe("─".repeat(cols));
+      expect(plain(r.lines[1]!)).toBe("┃ ");
       expect(plain(r.lines[0]!)).toContain("⏺");
       expect(W(r.lines[0]!)).toBeLessThanOrEqual(cols);
     }
@@ -358,7 +362,7 @@ describe("L4 real-world edges", () => {
       await Bun.sleep(120); // the real 50 ms debounce has to fire; fake timers would not drive the bar's screen work
       const s = out();
       expect(s).toContain("DELTA"); // never dropped
-      expect(s.indexOf("DELTA")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // and written after the wipe (§7c resize)
+      expect(s.indexOf("DELTA")).toBeGreaterThan(s.indexOf("\x1b[J")); // and written after the wipe
     });
   });
 
@@ -369,9 +373,8 @@ describe("L4 real-world edges", () => {
       t.write("AFTER"); // the next output: §7c gives every block exactly one blank row after it
       await Bun.sleep(120);
       const s = out();
-      expect(s.indexOf("$ echo hi")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // the block is after the wipe too
-      const between = s.slice(s.indexOf("$ echo hi") + "$ echo hi".length, s.indexOf("AFTER"));
-      expect((between.match(/\r\n/g) ?? []).length).toBe(2); // the row's own end, then the one blank row, never one or three
+      expect(s.indexOf("$ echo hi")).toBeGreaterThan(s.indexOf("\x1b[J")); // the block is after the wipe too
+      expect(s).toContain("\x1b[J\r\nAFTER"); // one blank row before AFTER once the inline bar is erased
     });
   });
 });

@@ -212,28 +212,24 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
     resize: (c: number, r: number) => { t.resize(c, r); screen.resize(c, r); },
   };
 }
-const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/^mte · fake-model · /m);
+const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/^mte · /m);
 const count = (hay: string, re: RegExp) => (hay.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
-// the bar's rows at the bottom: index of the top rule (searching upward from the bottom)
-// both rules are ─ (§7c): the top rule is the second rule row from the bottom
-const RULE = /^─{3,}$/;
-const topRule = (L: string[]) => { let seen = 0; for (let i = L.length - 1; i >= 0; i--) if (RULE.test(L[i]!) && ++seen === 2) return i; return -1; };
 
 describe("L1 contract basics", () => {
-  test("header is 'mte · model · cwd (branch)'; idle bar: ─ rule, prompt, ─ rule, left-aligned status", async () => {
+  test("header is fx-style 'mte · /model · /thinking · /exit'; inline borderless bar: ┃ prompt, blank gap, status", async () => {
     const r = router([]);
     const s = tty(r.url);
     await ready(s);
+    await s.waitScreen(/^fake-model · /m);
     const L = s.lines();
-    expect(L.find((l) => l.trim() !== "")).toMatch(/^mte · fake-model · .+ \(.+\)$/);
-    expect(s.text()).not.toMatch(/hello guys|\/model · \/exit|localhost:/);
-    const n = L.length;
-    expect(L[n - 4]).toMatch(/^─+$/);
-    expect(L[n - 4]!.length).toBe(80);
-    expect(L[n - 3]).toBe("›");
-    expect(L[n - 2]).toMatch(/^─+$/);
-    expect(L[n - 1]).toMatch(/^fake-model · /);
-    expect(Bun.stringWidth(L[n - 1]!)).toBeLessThanOrEqual(80);
+    expect(L[0]).toBe("mte · /model · /thinking · /exit");
+    expect(s.text()).not.toMatch(/hello guys|localhost:/);
+    expect(L[1]).toBe("");
+    expect(L[2]).toBe("┃");
+    expect(L[3]).toBe("");
+    expect(L[4]).toMatch(/^fake-model · /);
+    expect(Bun.stringWidth(L[4]!)).toBeLessThanOrEqual(80);
+    expect(L.some((l) => /^─+$/.test(l))).toBe(false);
     expect(s.text()).not.toMatch(/rảnh|idle|running/);
   });
 
@@ -246,20 +242,21 @@ describe("L1 contract basics", () => {
     expect(s.text()).not.toContain("◆");
   });
 
-  test("busy: a transient ⏺ activity row above the top rule; gone when idle again", async () => {
+  test("busy: a transient ⏺ activity row above the ┃ input row; gone when idle again", async () => {
     const g = gate();
     const r = router([{ texts: ["done"], gate: g.p }]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
     await s.waitScreen(/^⏺ Thinking$/m);
-    expect(s.lines().at(-5)).toBe("⏺ Thinking");
-    expect(s.lines().at(-4)).toMatch(/^─+$/);
-    expect(s.lines().at(-1)).not.toContain("running");
+    const L = s.lines();
+    const act = L.indexOf("⏺ Thinking");
+    expect(act).toBeGreaterThan(0);
+    expect(L[act + 1]).toBe("┃");
+    expect(L.find((l) => l.startsWith("fake-model · "))).not.toContain("running");
     g.open();
     await s.waitScreen(/done$/m);
-    await s.waitFor(() => !s.lines().slice(-5).some((l) => l.startsWith("⏺ ")), "activity row gone after the turn");
-    expect(s.lines().at(-4)).toMatch(/^─+$/);
+    await s.waitFor(() => !s.lines().some((l) => l.startsWith("⏺ ")), "activity row gone after the turn");
   });
 
   test.skipIf(!POSIX)("a completed tool is one compact ● row, with no background fill", async () => {
@@ -354,7 +351,8 @@ describe("L2 format and framing", () => {
     const r = router([]);
     const s = tty(r.url, { env: { HOME: join(dir, "..") } });
     await ready(s);
-    expect(s.lines().at(-1)!.startsWith("fake-model · ~/")).toBe(true);
+    await s.waitScreen(/^fake-model · ~\//m);
+    expect(s.lines().some((l) => l.startsWith("fake-model · ~/"))).toBe(true);
   });
 });
 
@@ -365,22 +363,22 @@ describe("L3 errors and recovery", () => {
     await ready(s);
     await s.type("run it\r");
     const Q = /^Allow shell: echo hi\?  \[y\]es \[n\]o \[a\]lways/;
-    await s.waitFor(() => Q.test(s.lines()[s.lines().length - 7]!), "the selector title row");
+    await s.waitFor(() => s.lines().some((l) => Q.test(l)), "the selector title row");
     let L = s.lines();
-    expect(L.at(-1)).toMatch(/^fake-model · /);
-    expect(L.at(-2)).toMatch(/^─+$/);
-    expect(L.at(-6)).toBe("▸ 1. Yes");
-    expect(L.at(-5)).toBe("  2. No");
-    const t = topRule(L);
+    const qRow = L.findIndex((l) => Q.test(l));
+    expect(L[qRow + 1]).toBe("▸ 1. Yes");
+    expect(L[qRow + 2]).toBe("  2. No");
+    expect(L[qRow + 5]).toBe("");
+    expect(L[qRow + 6]).toMatch(/^fake-model · /);
     const head = L.indexOf("  $ echo hi");
     expect(head).toBeGreaterThan(0);
-    expect(head).toBeLessThan(t);
+    expect(head).toBeLessThan(qRow);
     expect(s.text()).toContain("3. Always (every shell call this session)");
     expect(L.filter((l) => l.includes("echo hi") && !l.startsWith("Allow")).length).toBe(1); // details once
     expect(s.text()).not.toMatch(/┌|cho phép|muốn chạy/);
     await s.type("x"); // not a selector key: ignored, the question stays up
     await Bun.sleep(150);
-    expect(s.lines().at(-7)).toMatch(Q);
+    expect(s.lines().some((l) => Q.test(l))).toBe(true);
     await s.type("\r"); // Enter confirms the highlighted Yes
     await s.waitScreen(/ok$/m);
     L = s.lines();
@@ -413,7 +411,7 @@ describe("L3 errors and recovery", () => {
     await s.waitFor(() => s.text().includes("Allow write: "), "the approval question");
     expect(s.text()).toContain("\\x1b[2Jb.txt"); // visible text, not a control sequence
     expect(s.raw()).not.toContain("\x1b[2J"); // ED 2 never reached the terminal
-    expect(s.text()).toContain("mte · fake-model"); // an executed ED 2 would have wiped the header
+    expect(s.text()).toContain("mte · /model"); // an executed ED 2 would have wiped the header
     await s.type("n");
   });
 
@@ -448,10 +446,10 @@ describe("L3 errors and recovery", () => {
     const s = tty(r.url, { cols: 30, rows: 6 });
     await ready(s);
     await s.type("go\r");
-    await s.waitFor(() => s.lines().slice(-4).some((l) => l.includes("1. Yes")), "selector in a 30x6 bar");
+    await s.waitFor(() => s.lines().some((l) => l.includes("1. Yes")), "selector in a 30x6 bar");
     s.resize(20, 5);
     await Bun.sleep(400);
-    expect(s.lines().slice(-3).some((l) => l.includes("1. Yes"))).toBe(true);
+    expect(s.lines().some((l) => l.includes("1. Yes"))).toBe(true);
     await s.type("y");
     await s.waitScreen(/ok$/m);
   });
@@ -470,7 +468,7 @@ describe("L3 errors and recovery", () => {
     await wait("ok\n");
     proc.stdin.end();
     await proc.exited;
-    expect(out.startsWith("mte · fake-model · ")).toBe(true);
+    expect(out.startsWith("mte · /model · /thinking · /exit\n")).toBe(true);
     expect(out).toContain("\n  $ echo hi\n");
     expect(out).toContain("● Ran echo hi");
     expect(out).toContain("  └ hi");
@@ -514,18 +512,18 @@ describe("L4 real-world edges", () => {
   const sizes: [number, number][] = [[40, 24], [120, 10], [30, 6], [80, 24]];
   const oneBar = (s: ReturnType<typeof tty>, input: RegExp) => {
     const L = s.lines();
-    expect(L.filter((l) => RULE.test(l)).length).toBe(2); // exactly one bar: its two rules, no orphan rule rows
-    expect(L.at(-2)).toMatch(/^─+$/);
-    expect(L.at(-3)).toMatch(input);
-    expect(L.at(-4)).toMatch(/^─+/);
+    expect(L.filter((l) => input.test(l)).length).toBe(1); // exactly one inline bar, no orphan duplicates
+    const i = L.findIndex((l) => input.test(l));
+    expect(L[i + 1]).toBe("");
+    expect(L[i + 2]).toMatch(/^fake-model/);
   };
 
-  test.skipIf(!POSIX)("reflowing resize sequence while idle: one bar at the bottom, draft intact", async () => {
+  test.skipIf(!POSIX)("reflowing resize sequence while idle: one inline bar, draft intact", async () => {
     const r = router([]);
     const s = tty(r.url, { cols: 80, rows: 24, reflow: true });
     await ready(s);
     await s.type("draft text");
-    for (const [c, rr] of sizes) { s.resize(c, rr); await Bun.sleep(400); oneBar(s, /^› draft text$/); }
+    for (const [c, rr] of sizes) { s.resize(c, rr); await Bun.sleep(400); oneBar(s, /^┃ draft text$/); }
   });
 
   test.skipIf(!POSIX)("reflowing resize sequence while busy and while asking", async () => {
@@ -538,7 +536,7 @@ describe("L4 real-world edges", () => {
     for (const [c, rr] of sizes) {
       s.resize(c, rr);
       await Bun.sleep(400);
-      oneBar(s, /^› steer draft$/);
+      oneBar(s, /^┃ steer draft$/);
       expect(s.lines().some((l) => /^⏺ /.test(l))).toBe(true); // the activity row survives the resize
     }
     await s.type(BS.repeat(11));
@@ -548,8 +546,7 @@ describe("L4 real-world edges", () => {
       s.resize(c, rr);
       await Bun.sleep(400);
       const L = s.lines();
-      expect(L.filter((l) => RULE.test(l)).length).toBe(2);
-      expect(L.at(-1)).toMatch(/^fake-model/);
+      expect(L.some((l) => /^fake-model/.test(l))).toBe(true);
       expect(s.text()).toContain("1. Yes"); // selector intact after the resize
     }
     await s.type("y");
@@ -565,8 +562,8 @@ describe("L4 real-world edges", () => {
     for (let i = 0; i < 15; i++) { s.resize(i % 2 ? 70 : 78, 24); await Bun.sleep(5); }
     s.resize(75, 24);
     await Bun.sleep(500);
-    expect(count(s.raw().slice(from), /─{60,}/g)).toBe(2); // one draw = its two rules
-    oneBar(s, /^›$/);
+    expect(count(s.raw().slice(from), /fake-model/g)).toBe(1); // one draw = status row painted once
+    oneBar(s, /^┃$/);
   });
 
   test("not a git repo: the English warning", async () => {

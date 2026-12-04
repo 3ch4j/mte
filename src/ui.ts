@@ -348,19 +348,18 @@ export function displayPath(p: string, home?: string): string {
   return p;
 }
 
-// `mte · <model> · <cwd> [(<branch>)]`: the one startup line (§7c retired `hello guys !`). Plain text when color is off.
+// `mte · /model · /thinking · /exit`: the compact `fx`-style startup line (`mte` bold + italic + bright, hints dim).
+// Plain text when color is off.
 export function formatHeader(
-  model: string, cwd: string,
+  _model: string, _cwd: string,
   o: { home?: string; branch?: string; color?: boolean; width?: number } = {},
 ): string {
   const color = o.color ?? true;
-  const m = clean(model).replace(/\s+/g, " ").trim();
-  const p = clean(displayPath(cwd, o.home)).replace(/\s+/g, " ");
-  const b = o.branch ? clean(o.branch).replace(/\s+/g, " ").trim() : "";
-  const plain = `mte · ${m} · ${p}${b ? ` (${b})` : ""}`;
+  const hints = " · /model · /thinking · /exit";
+  const plain = `mte${hints}`;
   const w = o.width && o.width > 0 ? Math.floor(o.width) : Infinity;
   if (Bun.stringWidth(plain) > w) {
-    // §7c: the header is ONE compact line; a narrow terminal cuts it with … rather than wrapping it under the bar.
+    // The header is ONE compact line; a narrow terminal cuts it with … rather than wrapping.
     let out = "";
     let used = 0;
     for (const g of BLOCK_SEG.segment(plain)) {
@@ -372,7 +371,8 @@ export function formatHeader(
     return theme.dim(`${out}…`, color);
   }
   if (theme.noColor(color)) return plain;
-  return `${theme.dim("mte", color)} · ${theme.accent(m, color)} · ${theme.dim(p, color)}${b ? theme.dim(` (${b})`, color) : ""}`;
+  const brand = theme.paint(`${theme.palette.bold}${theme.palette.italic}${theme.palette.bright}`, "mte", color);
+  return `${brand}${theme.dim(hints, color)}`;
 }
 
 // A submitted prompt echoed into scrollback: wrapped to width - 2, every row carrying the bright ┃ rail.

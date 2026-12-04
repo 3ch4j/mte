@@ -76,17 +76,33 @@ export function loadConfig(env: Env) {
 // "not a repo" gets the `git init` hint; any other failure (safe.directory, git missing, inside .git/) shows what git itself said.
 export async function checkGit(cwd: string) {
   let why: string;
+  // Resolve symlinks and clear inherited GIT_* overrides so a symlinked repo, mount boundary, or parent git hook env
+  // never causes a false "not a git repository" warning.
+  const dir = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
+  const gitEnv = {
+    LC_ALL: "C",
+    GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
+    GIT_DIR: undefined,
+    GIT_WORK_TREE: undefined,
+    GIT_COMMON_DIR: undefined,
+    GIT_INDEX_FILE: undefined,
+  };
   try {
-    const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
+    const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gitEnv });
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     if (code === 0 && stdout.trim() === "true") {
-      // The branch names the checkout in the header and the status row. A detached HEAD (or an old git without the
-      // subcommand) has no current branch: the parenthesised part is simply absent, never an empty "()".
+      // The branch names the checkout in the status row. A detached HEAD (or an old git without the
+      // subcommand) has no current branch: fall back to symbolic-ref (unborn branch on old git), never an empty "()".
       let branch: string | undefined;
       try {
-        const b = spawnTool(["git", "branch", "--show-current"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } });
+        const b = spawnTool(["git", "branch", "--show-current"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gitEnv });
         const [bo, , bc] = await Promise.all([new Response(b.stdout).text(), new Response(b.stderr).text(), b.exited]);
         if (bc === 0) branch = bo.trim() || undefined;
+        if (!branch) {
+          const s = spawnTool(["git", "symbolic-ref", "--short", "HEAD"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gitEnv });
+          const [so, , sc] = await Promise.all([new Response(s.stdout).text(), new Response(s.stderr).text(), s.exited]);
+          if (sc === 0) branch = so.trim() || undefined;
+        }
       } catch {
         branch = undefined; // git present enough for rev-parse but not for this: no branch shown
       }
@@ -438,6 +454,12 @@ async function main() {
       // Ctrl+C is a byte in raw mode, not a signal: same rules as the SIGINT handler (stop the turn, or leave)
       onCtrlC: () => (busy ? agent.abort() : void shutdown(0)),
       onExit: () => void shutdown(0),
+      // Ctrl+T cycles reasoning effort live on the status row (fx-style), with no scrollback clutter.
+      onCtrlT: () => {
+        const next = EFFORTS[(EFFORTS.indexOf(cfg.reasoningEffort) + 1) % EFFORTS.length]!;
+        cfg.reasoningEffort = next;
+        term?.setEffort(next);
+      },
     }));
     out = (s) => t.write(s);
     process.stdin.resume(); // raw mode reads its own bytes; say so instead of relying on the listener alone
@@ -449,7 +471,7 @@ async function main() {
   }
 
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
-  // §7c: one compact header, `mte · <model> · <cwd> [(<branch>)]`; `hello guys !` is retired.
+  // §7c: one compact `fx`-style header, `mte · /model · /thinking · /exit`; the model, cwd and branch live on the status row.
   const branch = git?.ok ? git.branch : undefined;
   out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
@@ -542,14 +564,31 @@ async function main() {
           flushText();
           flushTools();
           const level = m.args.toLowerCase();
-          if (isEffort(level)) cfg.reasoningEffort = level;
-          else if (level) {
-            // The rejected value came from the user's own line: it is cleaned like every other echoed input.
-            print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
+          if (level) {
+            if (isEffort(level)) cfg.reasoningEffort = level;
+            else {
+              // The rejected value came from the user's own line: it is cleaned like every other echoed input.
+              print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
+              break;
+            }
+            if (term) term.setEffort(cfg.reasoningEffort);
+            else print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
+            break;
+          }
+          if (term) {
+            const picked = await term.pick({
+              title: `Thinking effort (${cfg.reasoningFormat})`,
+              items: EFFORTS.map((e) => ({ value: e, label: e })),
+              selected: Math.max(0, EFFORTS.indexOf(cfg.reasoningEffort)),
+              hint: "↑/↓ move · Enter select · Esc cancel · Ctrl+T cycle",
+            });
+            if (picked && isEffort(picked)) {
+              cfg.reasoningEffort = picked;
+              term.setEffort(picked);
+            }
             break;
           }
           print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
-          term?.setEffort(cfg.reasoningEffort); // the status row follows /thinking at once
           break;
         }
         default: {

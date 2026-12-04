@@ -192,13 +192,18 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
 const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/mte · /);
 
 describe("L1 header, user card and tool group", () => {
-  test("header: mte · model · ~/cwd (branch); user prompt echoes as a ┃ card", async () => {
+  test("header: fx-style mte with command hints, inline ┃ prompt and status below; user prompt echoes as a ┃ card", async () => {
     const r = router([]);
     const parent = join(dir, "..");
     const s = tty(r.url, { env: { HOME: parent, USERPROFILE: parent } });
     await ready(s);
+    await s.waitScreen(/^fake-model · ~/m);
     const L = s.lines();
-    expect(L.find((l) => l.startsWith("mte · fake-model · ~"))).toMatch(/ \(.+\)$/);
+    expect(L[0]).toBe("mte · /model · /thinking · /exit");
+    expect(L[1]).toBe("");
+    expect(L[2]).toBe("┃");
+    expect(L[3]).toBe("");
+    expect(L[4]).toMatch(/^fake-model · ~.+ \(.+\)$/);
     await s.type("hello card\r");
     await s.waitScreen(/^┃ hello card$/m);
   });
@@ -234,7 +239,7 @@ describe("L1 streaming Markdown and activity", () => {
     expect(s.text()).not.toContain("```"); // fence delimiters are not printed
   });
 
-  test("while busy the ⏺ activity row appears above the top rule and vanishes when idle", async () => {
+  test("while busy the ⏺ activity row appears above the ┃ input row and vanishes when idle", async () => {
     let open!: () => void;
     const gate = new Promise<void>((res) => { open = res; });
     const r = router([{ texts: ["slow\n"], gate }]);
@@ -243,10 +248,13 @@ describe("L1 streaming Markdown and activity", () => {
     await s.type("go\r");
     await s.waitScreen(/^⏺ Thinking$/m);
     const L = s.lines();
-    expect(L.at(-4)).toMatch(/^─+$/); // activity row directly above the top divider
+    const act = L.indexOf("⏺ Thinking");
+    expect(act).toBeGreaterThan(0);
+    expect(L[act + 1]).toBe("┃"); // activity row directly above the borderless ┃ input row
+    expect(L.some((l) => /^─+$/.test(l))).toBe(false);
     open();
     await s.waitScreen(/^slow$/m);
-    await s.waitFor(() => !s.lines().slice(-6).some((l) => /^⏺ /.test(l)), "activity gone");
+    await s.waitFor(() => !s.lines().some((l) => /^⏺ /.test(l)), "activity gone");
   });
 });
 
@@ -335,7 +343,11 @@ describe("L3 approval selector", () => {
     await s.type("go\r");
     await s.waitScreen(/▸ 1\. Yes/);
     await s.type("\x03");
-    await s.waitFor(() => Boolean(s.lines().at(-4)?.match(/^─+$/) && s.lines().at(-3) === "›"), "idle bar after Ctrl+C");
+    await s.waitFor(() => {
+      const L = s.lines();
+      const i = L.lastIndexOf("┃");
+      return i > 0 && L[i + 1] === "" && Boolean(L[i + 2]?.startsWith("fake-model"));
+    }, "idle bar after Ctrl+C");
     expect(s.proc.exitCode).toBeNull();
     await s.type("/exit\r");
     expect(await s.exit()).toBe(0);
@@ -399,7 +411,11 @@ describe("L4 real-world edges", () => {
     await ready(s);
     await s.type("go\r");
     await s.waitScreen(/● Read a\.txt/);
-    await s.waitFor(() => s.lines().at(-4)?.match(/^─+$/) !== null, "idle bar after the turn");
+    await s.waitFor(() => {
+      const L = s.lines();
+      const i = L.lastIndexOf("┃");
+      return i > 0 && !L.some((l) => /^⏺ /.test(l)) && L[i + 1] === "" && Boolean(L[i + 2]?.startsWith("fake-model"));
+    }, "idle bar after the turn");
   });
 
   test.skipIf(!POSIX)("long shell output is a short head/tail preview", async () => {
@@ -440,5 +456,39 @@ describe("L4 real-world edges", () => {
     expect(detail).toBeGreaterThan(said);
     await s.type("n");
     await s.waitScreen(/done$/m);
+  });
+
+  test("Ctrl+T cycles thinking effort on the status row and /thinking opens an inline picker", async () => {
+    const r = router([]);
+    const s = tty(r.url);
+    await ready(s);
+    await s.waitScreen(/^fake-model · /m);
+    // Ctrl+T cycles default -> none -> minimal -> low on the status row without printing scrollback text
+    await s.type("\x14");
+    await s.waitScreen(/^fake-model · none · /m);
+    await s.type("\x14\x14");
+    await s.waitScreen(/^fake-model · low · /m);
+    expect(s.text()).not.toContain("thinking:");
+    // /thinking (no arg) opens the inline picker; ↓ moves low -> medium, Enter confirms
+    await s.type("/thinking\r");
+    await s.waitScreen(/Thinking effort \(openai\)/);
+    await s.waitScreen(/^▸ low$/m);
+    await s.type("\x1b[B");
+    await s.waitScreen(/^▸ medium$/m);
+    await s.type("\r");
+    await s.waitScreen(/^fake-model · medium · /m);
+    expect(s.text()).not.toContain("Thinking effort");
+    await s.type("/exit\r");
+    expect(await s.exit()).toBe(0);
+  });
+
+  test("git detection works even when a parent GIT_DIR env var is polluted", async () => {
+    const r = router([]);
+    const s = tty(r.url, { env: { GIT_DIR: "/nonexistent/git/dir" } });
+    await ready(s);
+    await s.waitScreen(/^fake-model · .+ \(.+\)$/m);
+    expect(s.text()).not.toContain("not a git repo");
+    await s.type("/exit\r");
+    expect(await s.exit()).toBe(0);
   });
 });
