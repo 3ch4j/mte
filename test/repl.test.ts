@@ -348,16 +348,23 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test("the static system prompt is sent first and exactly once, byte for byte from src/system.md", async () => {
+  test("the static system prompt prefix is sent first and exactly once, byte for byte from src/system.md", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "static prompt check" }]);
+    // An empty HOME keeps a developer's real ~/.mte/AGENTS.md out of the prompt.
+    const home = join(cfgDir, "home");
+    mkdirSync(home);
     try {
-      const s = repl(cfg(r.url), dir);
+      const s = repl(cfg(r.url), dir, { HOME: home, USERPROFILE: home });
       await s.waitFor(READY);
       s.send("hi");
       await s.waitFor(/static prompt check/);
       const md = await Bun.file(join(import.meta.dir, "..", "src", "system.md")).text();
-      expect(r.bodies[0].messages[0]).toEqual({ role: "system", content: md });
+      const sys = r.bodies[0].messages[0];
+      expect(sys.role).toBe("system");
+      expect(sys.content.startsWith(md.trimEnd() + "\n\n# Environment\n")).toBe(true);
+      expect(sys.content).toContain(`- cwd: ${dir}`);
+      expect(sys.content).toContain("- git repo: yes");
       expect(r.bodies[0].messages.filter((m: { role: string }) => m.role === "system")).toHaveLength(1);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
