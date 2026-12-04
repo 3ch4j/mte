@@ -230,12 +230,13 @@ describe("L1 streaming Markdown and activity", () => {
     const r = router([{ texts: ["# Title\n", "\n", "- **bold** item\n", "`code` and *it*\n", "```\n", "raw\x1b[2Jline\n", "```\n"] }]);
     const s = tty(r.url);
     await ready(s);
+    const before = s.raw().length; // Windows ConPTY emits ESC[2J during PTY startup; ignore it
     await s.type("markdown\r");
     await s.waitScreen(/^• bold item$/m);
     expect(s.text()).toContain("Title");
     expect(s.text()).toContain("code and it");
     expect(s.text()).toContain("raw\\x1b[2Jline");
-    expect(s.raw()).not.toContain("\x1b[2J");
+    expect(s.raw().slice(before)).not.toContain("\x1b[2J");
     expect(s.text()).not.toContain("```"); // fence delimiters are not printed
   });
 
