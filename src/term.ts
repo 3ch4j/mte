@@ -1,13 +1,14 @@
 // The TTY screen: a scroll region on top, a prompt bar pinned to the bottom, and raw-mode line editing.
-// See docs/architecture.md §7b. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
+// See docs/architecture.md §7b/§7c. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
 // Everything mte prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { homedir } from "node:os";
-import { blockRows, clean, startsWithNl } from "./ui.ts";
+import type { Approval } from "./agent.ts";
+import * as theme from "./theme.ts";
+import { blockRows, clean, displayPath, startsWithNl } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
 
 const ESC = "\x1b[";
 const SGR = /(\x1b\[[0-9;:?]*[@-~])/; // a colour/mode sequence (styleText): no columns, goes through untouched
-const FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const graphemes = (s: string) => [...SEG.segment(s)];
 const width = (s: string) => Bun.stringWidth(s);
@@ -371,57 +372,63 @@ function tail(s: string, n: number) {
   return out;
 }
 
-const DIM = "\x1b[2m";
-const RESET = "\x1b[0m";
-const BLOCK_BG = "\x1b[48;5;236m"; // §7c: one constant; ESC[K paints the rest of the row with it
-const dim = (s: string) => `${DIM}${s}${RESET}`;
-const frameOf = (f: number) => FRAMES[((f % 10) + 10) % 10];
+const colorOn = () => !process.env.NO_COLOR;
 
-// The top rule (§7c): all ─ when idle; busy ends at the right edge with the spinner and " running", or just the
-// spinner when cols < 12 (the rule still fills, and the state is visible without a chopped word).
-function topRule(cols: number, busy: boolean, frame: number) {
-  if (!busy) return dim("─".repeat(cols));
-  const word = cols < 12 ? ` ${frameOf(frame)}` : ` ${frameOf(frame)} running`;
-  return width(word) > cols ? dim("─".repeat(cols)) : dim("─".repeat(cols - width(word)) + word);
-}
+// A plain divider (§7c): exactly cols columns of ─, no spinner or state word inside the border.
+const rule = (cols: number, color: boolean) => theme.divider("─".repeat(Math.max(1, cols)), color);
 
-// The status row (§7c): cwd left (home as ~, cut from the left when short of room), model flush right, both dim.
-// `late` (a paste that never closed) replaces cwd; it is the reason for the state, so it is kept before the model.
-// No rules: the busy state lives here, right-aligned with the model. `cols < 40` drops cwd, `cols < 20` drops the model.
-function statusLine(o: { cols: number; busy: boolean; frame: number; model: string; cwd: string; home?: string; late?: boolean; rules: boolean }) {
+// The status row (§7c): left-aligned, dim, ` · `-separated: model [· effort] [· ~/cwd [(branch)]]. Narrow fallbacks:
+// < 40 cols drops cwd/branch, < 30 drops effort, < 20 drops model. A late paste's notice overrides the whole row, and
+// when there are no rules the activity indicator lives here (with the model when it fits).
+function statusLine(o: {
+  cols: number; frame: number; model: string; cwd: string; home?: string; effort?: string;
+  branch?: string; late?: boolean; activity?: string; activityInStatus?: boolean; color: boolean;
+}) {
   const cols = Math.max(1, o.cols);
-  const state = `${frameOf(o.frame)} running`;
-  let left = "";
-  if (o.late) left = PASTE_LATE;
-  else {
-    let shown = o.cwd;
-    const rawHome = o.home ?? "";
-    const stripped = rawHome.replace(/[\\/]+$/, "");
-    const home = stripped || rawHome.slice(0, 1); // "/" is home, not "": the equality check below still has to match it
-    if (home && shown === home) shown = "~";
-    else if (home && (shown.startsWith(home + "/") || shown.startsWith(home + "\\"))) shown = "~" + shown.slice(home.length);
-    left = flat(clean(shown));
+  if (o.late) {
+    const t = clip(PASTE_LATE, Math.max(0, cols - 1));
+    return theme.dim(width(PASTE_LATE) > cols - 1 ? t + "…" : t, o.color);
   }
   const model = flat(clean(o.model));
-  let right = "";
-  if (!o.rules && o.busy) { // no rule row to hold the spinner: it goes here, before the model
-    if (cols < 20) right = width(state) > cols ? clip(state, cols) : state;
-    else {
-      const room = cols - width(state) - 3; // "⠋ running · "
-      right = room >= 1 ? `${state} · ${width(model) > room ? "…" + tail(model, room - 1) : model}` : state;
-    }
-  } else if (cols >= 20) right = model;
-  if (cols < 40 && !o.late) left = ""; // cwd goes first, but the paste notice is the more urgent message
-  if (o.late && right && width(left) + 1 + width(right) > cols) right = ""; // keep the notice, drop the model
-  if (left && right) { // drop cwd first, then cut the model from the left (keep its tail)
-    const room = cols - width(right) - 1;
-    if (room < 2) left = "";
-    else if (width(left) > room) left = "…" + tail(left, room - 1);
+  if (o.activityInStatus && o.activity) {
+    const label = clip(clean(o.activity), cols);
+    if (cols < 20 || !model) return theme.shimmer(label, o.frame, o.color);
+    const sep = " · ";
+    const m = clip(model, Math.max(1, cols - width(sep) - 2));
+    const room = cols - width(sep) - width(m);
+    if (room < 2) return theme.shimmer(clip(clean(o.activity), cols), o.frame, o.color);
+    return theme.shimmer(clip(clean(o.activity), room), o.frame, o.color) + theme.dim(sep + m, o.color);
   }
-  if (right && width(right) > cols) right = "…" + tail(right, Math.max(0, cols - 1));
-  if (left && !right && width(left) > cols) left = clip(left, Math.max(0, cols - 1)) + "…"; // only the notice can be alone here
-  if (!left && !right) return "";
-  return dim(left + " ".repeat(Math.max(0, cols - width(left) - width(right))) + right);
+  const parts: string[] = [];
+  if (cols >= 20) parts.push(model);
+  if (cols >= 30 && o.effort && o.effort !== "default") parts.push(flat(clean(o.effort)));
+  if (cols >= 40) {
+    let p = flat(clean(displayPath(o.cwd, o.home)));
+    if (o.branch) p += ` (${flat(clean(o.branch))})`;
+    parts.push(p);
+  }
+  let line = parts.filter(Boolean).join(" · ");
+  if (width(line) > cols) line = clip(line, Math.max(0, cols - 1)) + "…";
+  return line ? theme.dim(line, o.color) : "";
+}
+
+// The interactive approval selector rows (§7c). Standard screens get a title, the selectable choices and one key-hint
+// row; a tiny screen (rows < 10) collapses to a single inline row. `selected` indexes `values`.
+export type ChoiceRequest = { question: string; tool: string; alwaysable: boolean };
+function selectorRows(a: { question: string; tool: string; alwaysable: boolean; selected: number }, cols: number, color: boolean, compact: boolean): string[] {
+  const w = Math.max(1, cols);
+  const labels = a.alwaysable ? ["Yes", "No", `Always (every ${clean(a.tool)} call this session)`] : ["Yes", "No"];
+  // Measure and cut the PLAIN row first: the palette escapes take no columns, and clipping after them would count every
+  // byte and cut the visible text far too early.
+  if (compact) {
+    const row = labels.map((l, i) => `${i === a.selected ? "▸" : " "} ${i + 1}. ${l}`).join("  ");
+    return [theme.accent(clip(row, w), color)];
+  }
+  const choices = labels.map((l, i) => {
+    const row = clip(`${i === a.selected ? "▸" : " "} ${i + 1}. ${l}`, w);
+    return i === a.selected ? theme.accent(row, color) : row;
+  });
+  return [theme.bright(clip(clean(a.question), w), color), ...choices, theme.dim(clip("↑/↓ move · Enter confirm · Esc deny", w), color)];
 }
 
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
@@ -567,31 +574,56 @@ function buildRow(text: string, g: Layout, i: number, head: string) {
   return out;
 }
 
-// lines: top rule, the input rows (1..5, cursor always visible), bottom rule, status row. `rows` is the whole screen, and the
-// bar always leaves two rows of scroll region above it (a one-row DECSTBM is ignored by xterm, VTE and tmux).
+// lines: [activity], [top rule], input rows or approval selector, [bottom rule], status row. `rows` is the whole screen;
+// lines.length never exceeds rows - 2, so the scroll region always keeps at least the 2 rows DECSTBM needs.
 export function renderBar(
   s: Editor,
-  o: { cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string; home?: string },
+  o: {
+    cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string; home?: string;
+    activity?: string; effort?: string; branch?: string; color?: boolean;
+    approval?: { question: string; tool: string; alwaysable: boolean; selected: number };
+  },
   memo?: BarMemo,
 ) {
   const cols = Math.max(4, o.cols);
   const rows = Math.max(4, o.rows); // below four rows a bar and a scroll region cannot both fit: not supported
-  // §7c: the question is cut to cols - 4 so the answer still fits on its row; without that, a question that fills the row
-  // leaves a pending wrap row and the bar grows (the old approval-prompt overlap).
+  const color = o.color ?? colorOn();
+  const rules = rows >= 6; // too low for both rules and an input row: drop the rules
+  // The activity row sits above the top rule. At exactly 6 rows it cannot fit beside both rules, one input row and the
+  // status row without eating the scroll region: it moves to the status row there (and below 6).
+  const activityRow = Boolean(o.busy && o.activity && rules && !o.approval && rows >= 7);
+  const activityInStatus = Boolean(o.busy && o.activity && !activityRow && !o.approval);
+  const maxInBase = Math.min(5, Math.max(1, Math.floor(rows / 4))); // §7c ladder: 24→5, 10→2, 6–7→1, 4–5→1
+  const room = Math.max(1, rows - 2 - (activityRow ? 1 : 0) - (rules ? 2 : 0) - 1);
+  const maxIn = Math.min(maxInBase, room);
+  // §7c: the question is cut to cols - 4 so the answer still fits on its row (legacy inline question; the selector below
+  // is the §7c TUI path).
   const prefix = clip(o.ask !== undefined ? clean(o.ask) : "› ", o.ask !== undefined ? Math.max(1, cols - 4) : cols);
   const pad = " ".repeat(Math.min(2, cols - 1));
-  const rules = rows >= 6; // too low for both rules and an input row: drop the rules
-  const maxIn = Math.min(5, Math.max(1, Math.floor(rows / 4))); // §7c ladder: 24→5, 10→2, 6–7→1, 4–5→1
-  // one pass: every row, where the cursor lands and how many rows the draft takes; then the window that shows the cursor
-  const p = place(s.text, { cols, prefix, pad, cursor: s.cursor }, memo);
-  const g = p.g;
-  const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
-  const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
-  const lines = rules ? [topRule(cols, o.busy, o.frame)] : [];
-  for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
-  if (rules) lines.push(dim("─".repeat(cols)));
-  lines.push(statusLine({ cols, busy: o.busy, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, rules }));
-  return { lines, cursor: { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) }, memo: p.memo };
+  const lines: string[] = [];
+  if (activityRow) lines.push(theme.shimmer(clip(clean(o.activity!), Math.max(1, cols - 2)), o.frame, color));
+  if (rules) lines.push(rule(cols, color));
+  let cursor: { row: number; col: number };
+  if (o.approval) {
+    const rowsSel = selectorRows(o.approval, cols, color, rows < 10);
+    lines.push(...rowsSel.slice(0, room));
+    cursor = { row: rules ? 1 : 0, col: 0 };
+  } else {
+    // one pass: every row, where the cursor lands and how many rows the draft takes; then the window that shows the cursor
+    const p = place(s.text, { cols, prefix, pad, cursor: s.cursor }, memo);
+    const g = p.g;
+    const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
+    const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
+    for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
+    cursor = { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) };
+    memo = p.memo;
+  }
+  if (rules) lines.push(rule(cols, color));
+  lines.push(statusLine({
+    cols, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, effort: o.effort,
+    branch: o.branch, activity: o.activity, activityInStatus, color,
+  }));
+  return { lines, cursor, memo };
 }
 
 export type Submission = { text: string; answer: boolean }; // typed while an approval question showed (an answer) or not (text for the agent)
@@ -599,12 +631,16 @@ export type Submission = { text: string; answer: boolean }; // typed while an ap
 export type Term = {
   write(s: string): void;
   writeLine(s: string): void; // command output: on a line of its own, even when a streamed answer ended mid-line
-  block(text: string, cont?: boolean): void; // a tool block: grey to the edge, 2-col indent, one blank row around it
+  block(text: string, cont?: boolean): void; // plain scrollback rows, 2-col indent, one blank row around them (no fill)
   send(text: string): void; // a line typed before the bar existed: taken in as if it had been submitted
   read(): Promise<Submission | undefined>; // the next submission, and whether it was typed as an answer to the question showing
   setBusy(busy: boolean): void;
   setModel(model: string): void;
+  setActivity(activity?: string): void;
+  setEffort(level: string): void;
+  setBranch(branch?: string): void;
   ask(q: string | undefined): void;
+  askChoice(req: ChoiceRequest, signal: AbortSignal): Promise<Approval>;
   close(): void;
 };
 
@@ -622,7 +658,15 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let askText: string | undefined;
   let busy = false;
   let model = o.model;
+  let effort = "";
+  let branch: string | undefined;
+  let activity: string | undefined; // the transient activity row's label (undefined: no row while busy)
   let frame = 0;
+  // The active approval selector: its draft is stashed, the cursor hidden, and every key below is consumed here.
+  let choice: {
+    question: string; tool: string; alwaysable: boolean; selected: number; values: Approval[];
+    resolve: (a: Approval) => void; signal: AbortSignal; onAbort: () => void;
+  } | undefined;
   const home = homedir(); // §7c: the status row shows the user's home as ~
   let timer: ReturnType<typeof setInterval> | undefined;
   let escTimer: ReturnType<typeof setTimeout> | undefined; // an unfinished escape sequence is dropped once nothing follows it
@@ -650,7 +694,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let col = 0; // output cursor column on the bar's row above (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw
   // The one memo: the last bar lines and the layout they came from. Closing drops it, so a 1 MB draft is not kept (§7c).
-  let memo: { text: string; cursor: number; ask: string | undefined; cols: number; rows: number; busy: boolean; frame: number; lines: string[]; at: { row: number; col: number }; bar: BarMemo } | undefined;
+  let memo: {
+    text: string; cursor: number; ask: string | undefined; cols: number; rows: number; busy: boolean; frame: number;
+    activity: string | undefined; effort: string; branch: string | undefined; approval: string;
+    lines: string[]; at: { row: number; col: number }; bar: BarMemo | undefined;
+  } | undefined;
   let closed = false;
   let eof = false;
   const queued: Submission[] = [];
@@ -666,14 +714,23 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // bar that is 50 ms late, and the debounced draw renders the latest editor/question/busy state.
     if (closed || resizeTimer) return;
     const { cols, rows } = size();
-    // A spinner frame changes only the row that holds `running`: the input rows are re-rendered only when the editor, the size
-    // or the question changed (a 1 MB draft costs more than a spinner cycle). The layout memo inside is still reused.
-    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame)) {
-      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home }, memo?.bar);
-      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, lines: out.lines, at: out.cursor, bar: out.memo };
+    const color = colorOn();
+    const approval = choice
+      ? { question: choice.question, tool: choice.tool, alwaysable: choice.alwaysable, selected: choice.selected }
+      : undefined;
+    const approvalKey = approval ? `${approval.question}\u0000${approval.tool}\u0000${approval.alwaysable}\u0000${approval.selected}` : "";
+    // The bar is rendered only when something it shows changed: a shimmer frame alone rewrites its one row (drawStatus), so a
+    // 1 MB draft is not re-laid out ten times a second. The layout memo inside is still reused.
+    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame && memo.activity === activity && memo.effort === effort && memo.branch === branch && memo.approval === approvalKey)) {
+      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home, activity, effort, branch, approval }, memo?.bar);
+      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, activity, effort, branch, approval: approvalKey, lines: out.lines, at: out.cursor, bar: out.memo };
     }
-    const m = memo;
-    const lines = [...m.lines.slice(0, -1), statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: rows >= 6 })];
+    const m = memo!;
+    const activityInStatus = Boolean(busy && activity && !approval && rows < 7);
+    const lines = [...m.lines.slice(0, -1), statusLine({
+      cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
+      activity, activityInStatus, color,
+    })];
     const top = rows - lines.length + 1;
     let s = "";
     if (!barTop) {
@@ -696,16 +753,22 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     raw(s + barPos());
   }
 
-  // A spinner frame redraws the one row that holds `running` alone (§7c: the top rule, or the status row when there are no
-  // rules): the input rows are the same, and rewriting the whole bar ten times a second flickers on a big draft and
-  // repaints every row over SSH. Everything else goes through draw().
+  // A shimmer frame rewrites ONLY the activity row (or the status row when the activity lives there): the input rows are the
+  // same, and rewriting the whole bar ten times a second flickers on a big draft and repaints every row over SSH.
   function drawStatus() {
-    if (closed || !barTop || resizeTimer) return;
+    if (closed || !barTop || resizeTimer || choice || !busy || !activity) return;
     const { cols, rows } = size();
-    const onRule = rows >= 6;
-    const row = onRule ? barTop : barTop + barRows - 1;
-    const text = onRule ? topRule(cols, busy, frame) : statusLine({ cols, busy, frame, model, cwd: o.cwd, home, late: mode === "late", rules: false });
-    raw(`${ESC}${row};1H${ESC}2K${text}${barPos()}`);
+    const color = colorOn();
+    if (rows >= 7) {
+      const text = theme.shimmer(clip(clean(activity), Math.max(1, cols - 2)), frame, color);
+      raw(`${ESC}${barTop};1H${ESC}2K${text}${barPos()}`);
+      return;
+    }
+    const text = statusLine({
+      cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
+      activity, activityInStatus: true, color,
+    });
+    raw(`${ESC}${barTop + barRows - 1};1H${ESC}2K${text}${barPos()}`);
   }
 
   // Everything written here is already clean text: the caller holds a trailing CR for its LF and clean() shows a bare CR as ␍,
@@ -782,9 +845,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     write(s);
   };
 
-  // One tool block (§7c): each row is 2-space indented, background to the right edge via ESC[K, default fg. `cont` appends
-  // to the block whose head is already on screen (tool_start then tool_end). The blank row before and after is written by the
-  // block's own rows on demand, so three tools in a row are three blocks with one blank row between them, not two.
+  // Plain scrollback rows: 2-space indent, no fill (§7c retired the grey block). `cont` appends to the rows already on
+  // screen. The blank row around a block is written on demand, so three rows in a row have one blank row between them.
   const block = (text: string, cont = false) => {
     if (closed) return;
     if (resizeTimer) { resizePending.push(() => block(text, cont)); return; } // blockOpen and the width settle at replay
@@ -795,19 +857,43 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       else { writeLine(""); write("\n"); } // end a partial line, then the blank row before the block
     }
     const width = Math.max(1, size().cols - 2);
-    const bg = process.env.NO_COLOR ? "" : BLOCK_BG;
-    // Erase the row with the block background BEFORE its text: a full-width row leaves the cursor in the pending-wrap cell,
-    // and a later ESC[K would erase the last character (the vt and xterm both do). The whole row is still painted to the edge,
-    // text or no text, and the text is written on that background at default fg.
-    const erase = bg ? `${ESC}K` : "";
-    const end = bg ? RESET : "";
-    for (const row of blockRows(text, width)) write(`${bg}${erase}  ${row}${end}\n`);
+    for (const row of blockRows(text, width)) write(`  ${row}\n`);
     blockOpen = true;
     inBlock = false;
   };
 
-  // One key, applied to the editor. Ctrl+C and Ctrl+D are the caller's: they never change the bar.
+  // Close the approval selector: show the cursor, restore the stashed draft, answer the waiting promise. Fail-closed callers
+  // pass "no" (Esc, Ctrl+C, abort, a closed bar).
+  const resolveChoice = (a: Approval) => {
+    const c = choice;
+    if (!c) return;
+    choice = undefined;
+    c.signal.removeEventListener("abort", c.onAbort);
+    raw(`${ESC}?25h`);
+    if (stash) { ed = stash; stash = undefined; }
+    c.resolve(a);
+    draw();
+  };
+
+  // One key, applied to the editor. Ctrl+C and Ctrl+D are the caller's: they never change the bar. While the approval
+  // selector is up every key belongs to it; unknown keys are ignored, so a stray paste or a draft key can never approve.
   const press = (k: Key) => {
+    if (choice) {
+      const c = choice;
+      if (k.kind === "ctrlC") { resolveChoice("no"); o.onCtrlC(); return; } // abort the turn, deny the call
+      if (k.kind === "up") { c.selected = Math.max(0, c.selected - 1); draw(); return; }
+      if (k.kind === "down") { c.selected = Math.min(c.values.length - 1, c.selected + 1); draw(); return; }
+      if (k.kind === "enter") { resolveChoice(c.values[c.selected]!); return; }
+      if (k.kind === "text") {
+        for (const ch of k.text) {
+          if (ch === "\t") { c.selected = (c.selected + 1) % c.values.length; draw(); continue; }
+          if (ch === "1" || ch === "y" || ch === "Y") { resolveChoice("yes"); return; }
+          if (ch === "2" || ch === "n" || ch === "N") { resolveChoice("no"); return; }
+          if ((ch === "3" || ch === "a" || ch === "A") && c.alwaysable) { resolveChoice("always"); return; }
+        }
+      }
+      return; // ctrlD, paste, delete, arrows left/right...: ignored, never an answer
+    }
     if (k.kind === "ctrlC") { o.onCtrlC(); return; }
     if (k.kind === "ctrlD") { // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
       if (!ed.text && !busy) o.onExit();
@@ -865,7 +951,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // ends the state. A held CR waits for its LF; a prefix that could still be the end marker waits for the marker.
   const escTimeout = () => {
     escTimer = undefined;
-    if (mode !== "late") { buf = ""; waitEnter(); return; }
+    if (mode !== "late") {
+      buf = "";
+      if (choice) resolveChoice("no"); // a lone Esc while the selector is up denies the call
+      waitEnter();
+      return;
+    }
     if (!buf.startsWith("\x1b") || markerPrefix(buf)) return;
     const esc = buf === "\x1b";
     buf = "";
@@ -1043,16 +1134,27 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       } else { flushEnter(); flushed = true; } // a send changes the box even when this chunk produced no key
     }
     let armed = false;
+    let answered = false; // the selector resolved earlier in this chunk: keys behind the answer are not a draft submission
     events.forEach((k, n) => {
+      if (answered) return;
       // Enter is a line break when another key or an open paste follows it in this chunk, and a send only when it is the last
       // thing the stream has held for 15 ms (an unfinished escape waits for its own resolution first). Either way the bar is
       // asked for a whole block, and the line break comes before whatever followed it.
       if (k.kind === "enter") {
+        if (choice) { // the selector's Enter confirms now; it is never a line break in a hidden draft
+          press(k);
+          answered = true;
+          return;
+        }
         if (n < events.length - 1 || moreInput()) press(NL);
         else armed = true; // stamped after this chunk's draw: drawing is not input
         return;
       }
+      const was = choice;
       press(k);
+      // "n" resolves the selector and restores the stashed draft; the CRLF of the same keystroke must not then submit that
+      // draft as a steer. Every key after the answer in the same chunk belongs to the answer, not to the bar.
+      if (was && !choice) answered = true;
     });
     if (enterAt) waitEnter(); // nothing came behind it: still a send, on the deadline it arrived with
     if (events.length || flushed || redraw) draw();
@@ -1098,6 +1200,13 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     resizeTimer = stop(resizeTimer); // a pending redraw never runs after the bar is gone
     if (resizePending.length) { const q = resizePending; resizePending = []; for (const f of q) f(); } // the drag held them back: replay above the bar
     if (held) write(""); // a grapheme still waiting for its pair is the last piece of the line it was streamed on
+    if (choice) { // a bar closing while its selector waits must answer, or the approval promise never settles
+      const c = choice;
+      choice = undefined;
+      c.signal.removeEventListener("abort", c.onAbort);
+      raw(`${ESC}?25h`);
+      c.resolve("no");
+    }
     closed = true;
     if (timer) clearInterval(timer);
     timer = undefined;
@@ -1118,6 +1227,24 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   };
 
   const spin = () => { frame++; drawStatus(); };
+
+  // §7c interactive approval: stash the draft, hide the cursor, and consume every key until one of the contract's answers
+  // resolves. Enter takes the highlighted choice; Esc, Ctrl+C and an abort all deny. `always` exists only when the tool may
+  // be remembered (alwaysable); on any other tool the key is ignored, so it can never approve.
+  const askChoice = (req: ChoiceRequest, signal: AbortSignal): Promise<Approval> =>
+    new Promise((resolve) => {
+      flushEnter(); // a pending Enter is the user's own send: a steer, never an answer
+      if (choice) resolveChoice("no"); // never two selectors at once
+      stash = ed;
+      ed = state("", 0, ed.history);
+      const values: Approval[] = req.alwaysable ? ["yes", "no", "always"] : ["yes", "no"];
+      const onAbort = () => resolveChoice("no");
+      choice = { question: req.question, tool: req.tool, alwaysable: req.alwaysable, selected: 0, values, resolve, signal, onAbort };
+      signal.addEventListener("abort", onAbort, { once: true });
+      raw(`${ESC}?25l`);
+      if (signal.aborted) onAbort();
+      else draw();
+    });
   const setBusy = (b: boolean) => {
     busy = b;
     if (b && !timer) timer = setInterval(spin, 100); // at most 10 frames a second; nothing runs while idle
@@ -1143,6 +1270,10 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     read: next,
     setBusy,
     setModel: (m: string) => { model = m; draw(); },
+    setActivity: (a?: string) => { activity = a || undefined; draw(); },
+    setEffort: (level: string) => { effort = level; draw(); },
+    setBranch: (b?: string) => { branch = b || undefined; draw(); },
+    askChoice,
     // A question takes over the input row, and the draft being typed is set aside (never answered as if it were `y`). A pending
     // Enter is the user's own send: it is applied first, so a steer never turns into an empty "no" for the question.
     ask: (q: string | undefined) => {

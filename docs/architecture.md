@@ -11,8 +11,10 @@ src/
 ├── session.ts      # write/read session history as JSONL
 ├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md
 ├── system.md       # fixed system prompt
-├── ui.ts           # functions for the UI (input routing, formatting, clean()); no printing, no colour; pure except formatApproval (reads the file system)
-├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar); pure functions + one screen controller
+├── ui.ts           # functions for the UI (input routing, formatting, clean()); pure except write/edit target resolution (reads the file system)
+├── md.ts           # pure line-buffered streaming Markdown renderer for assistant replies
+├── theme.ts        # monochrome fx-dark 256-color palette and activity shimmer helper (NO_COLOR aware)
+├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar, activity row, approval selector); pure functions + one screen controller
 └── tools/
     ├── index.ts    # registry (one array)
     ├── guard.ts    # Tool type, resolveIn(), realTargetIn() (which also enforces the protected paths), replaceFile(), isInside(), isProtectedReal(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): leaf module, imports no tool
@@ -336,87 +338,68 @@ export function renderBar(s: Editor, o: { cols: number; rows: number; busy: bool
 
 ---
 
-## 7c. Compact interface (PR 10)
+## 7c. Compact `fx`-style interface (`feat/ui-fx`)
 
-The owner decided on 2026-11-19/20. This section **wins** over anything in §7, §7b, §8 that says otherwise about layout, displayed strings, approval and tool results. Logic not stated here (reading keys, line editing, paste, routing, fail-closed approval, `clean()`, exit code) stays as it is.
+Plan: `docs/plan-ui-fx.md`. This section **wins** over anything in §7, §7b, §8 that says otherwise about layout, displayed strings, approval and tool results. Logic not stated here (reading keys, line editing, paste, routing, fail-closed approval, `clean()`, exit code) stays as it is.
 
 ### Target screen
 
 ```
-hello guys !
+mte · deepseek-flash · ~/mte (feat/ui-fx)
 
-◆ Checking the tree first.
+┃ Checking the tree first.
 
-  $ git status                                           ← tool block: grey background to the right edge, default text colour
-  └ On branch main
-    nothing to commit, working tree clean
+I'll inspect the repo status and term.ts.
 
-  read src/term.ts                                       ← second block, one blank row after the previous block
-  └ 997 lines
+● 2 tools
+├ Ran git status
+└ Read src/term.ts
 
-───────────────────────────────────────────────────────── ⠋ running
+⏺ Thinking
+────────────────────────────────────────────────────────────────────
 › also run the tests▌
 ────────────────────────────────────────────────────────────────────
-~/mte                                                  deepseek-flash
+deepseek-flash · high · ~/mte (feat/ui-fx)
 ```
 
-While asking for approval, the input row is `Allow shell: bun test?  [y]es [n]o [a]lways▌`; the full command sits in the grey block above, shown exactly once.
+While asking for approval in TUI mode, the details print cleanly in the scroll region (no grey fill) and the footer switches to an interactive selector (`▸ 1. Yes`, `  2. No`, optional `  3. Always`, controlled via `↑`/`↓`/`Tab`, `1–3`/`y`/`n`/`a`, `Enter`, `Esc`).
+
+### Palette (`theme.ts`)
+
+Monochrome `fx-dark` 256-color palette (`240` dividers, `245` status/dim/output, `252` accent, `255` bright/code/user rail, `71` diff add, `167` diff del & error, `220` warning). When `NO_COLOR` is set (non-empty), all style wrappers return plain text with zero ANSI escapes.
 
 ### Header
 
-The first line mte prints (both TUI and line mode) is exactly `hello guys !`, then one blank line. There is no more `mte · model …` line, no base URL host, no `cwd … · /model · /exit …` line. The git warning (if any) is printed right after, as before.
+A single compact line: `mte · <model> · <cwd>` (with `~` home substitution, and ` (<branch>)` when inside a git repo), followed by the git warning if any. `hello guys !` is retired.
 
-### Bar (`renderBar`)
+### User message card
 
-The signature grows one optional field: `renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home? }, memo?)`, with the same result as before. `lines` from top to bottom: [top border], input rows (≥ 1), [bottom border], status line. `lines` may contain SGR; every measurement below is on text with SGR removed, width by `Bun.stringWidth`.
+In TUI mode, submitted prompts echo into scrollback via `formatUserCard`: wrapped to `cols − 2` with a bright `┃ ` vertical rail on every row.
 
-- **Borders.** Both borders are `─` (U+2500, thin mid-cell line), as in the PR 7–9 version; each border is exactly `cols` columns wide, drawn dim. The owner tried `▁`/`▔` (too tight) and `⎼`/`⎻` (2026-11-20) and then settled on keeping the original wide spacing.
-- **`running`.** While `busy`, the top border ends with `" " + FRAMES[frame % 10] + " running"` against the right edge (`─` fills the rest, the total is still exactly `cols`); the spinner is `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`. When `cols < 12` (the text does not fit but at least 2 `─` columns remain), only `" " + spinner` sits against the right edge, without the word `running`. While idle the top border is only `─`, with no text (the old idle labels are gone). Toggling `busy` does not change the bar's row count. Each spinner frame rewrites only the row containing `running` (the top border, or the status line when there is no border).
-- **Size scale** (`rows` is the whole screen height):
-  - Borders exist if and only if `rows ≥ 6`.
-  - Maximum input rows `maxIn = clamp(⌊rows / 4⌋, 1, 5)` (24 rows → 5, 10 → 2, 6–7 → 1, 4–5 → 1). The scroll region always keeps at least `rows − (maxIn + 3)` ≥ 2 rows.
-  - No borders (`rows` 4–5): the bar is 1 input row + the status line, and `running` moves to the status line (see below).
-- **Status line.** cwd on the left, model on the right, both dim, width ≤ `cols`, never wrapped. When both are present, the model sits against the right edge (the line is exactly `cols` wide) and is at least 1 column away from cwd.
-  - displayed cwd: if `home` has a value and cwd equals `home` or starts with `home` + a separator (`/` or `\`), that part becomes `~` (`/home/a` → `~`, `/home/a/x` → `~/x`, but `/home/ab` stays as it is). If there is not enough room it is clipped from the left with `…` (keeping the tail, where the directory name is).
-  - A model wider than its space is clipped from the left with `…` (keeping the tail, like cwd); the right part never makes the line exceed `cols`.
-  - `cols < 40`: drop cwd, keep only the right part. `cols < 20`: drop the model too.
-  - No border and `busy`: the right part is `⠋ running · model` (or just `⠋ running` when `cols < 20`).
-  - The unclosed-paste notice (`paste not closed: Enter adds a line · Esc to leave`) replaces cwd on the left.
-  - `\t`/`\n` in model or cwd become spaces; all text goes through `clean()`.
-- **Input rows.** As in §7b (wrap by `cols`, continuation rows indent 2 columns, a window of ≤ `maxIn` rows always containing the cursor). Plus:
-  - **Pending-wrap row**: an empty input row that exists only to place the cursor after a just-filled row is shown only when the cursor is there; it never pushes text or the question out of the window when the cursor is not there.
-  - **Cursor before `\n` on a full row**: two different cursor positions never draw into the same cell (cols 6, `"abcd\nef"`: cursors 4 and 5 are in two different cells).
-- **Approval question (`ask`).** The first input row starts with the question, clipped to at most `cols − 4` columns so the answer has room on the same row. With an answer up to 3 characters (`yes`), the question is always inside the window at every size `cols ≥ 10`, `rows ≥ 4`.
-- **One memo.** The previous draw's layout lives in one place only; closing the bar (`restore`) drops it.
+### Model answers (`md.ts`)
 
-### Resize
+Assistant replies stream through a line-buffered Markdown renderer (`createMarkdownStream`): each line is cleaned via `clean()` before trusted SGR escapes are applied, then flushed on `\n` or on any non-text boundary (`tool_start`, `tool_end`, approval, error, `end`). Supports fenced code blocks, headings, unordered/ordered lists, blockquotes, horizontal rules, inline code, bold, and italic. No `◆ ` prefix.
 
-- Bursty `resize` events (an IDE firing continuously while a panel is dragged) are batched: the bar is redrawn only after no new `resize` for 50 ms, and drawn exactly once for the whole burst.
-- Redraw after resize: set DECSTBM again for the new size; clear from row `top = max(1, rows_new − min(rows_new, h_old × k) + 1)` to the bottom (`ESC[top;1H` + `ESC[J`), where `h_old` is the old bar height and `k = ⌈cols_old / cols_new⌉` when narrowing (terminal reflow turns each full row into `k` rows), `k = 1` when widening. When the old bar's first row is still on the new screen and sits above `top` (the window grew taller: the old bar stayed at its old row, above the new bottom), the clear region starts at that row instead of `top`; when shrinking, this rule coincides with the formula. Then draw the new bar. After any sequence of resizes, the screen has only one bar, at the bottom, with the draft and the approval question intact.
-- Output already in the scroll region is not redrawn. The tool block uses `ESC[K` (down), so reflow does not create extra grey rows.
+### Compact tool rows & grouping (`ui.ts`)
 
-### Model answers
+No grey background boxes (`ESC[48;5;236m` is retired). While a tool runs, the transient activity row displays its present-participle label (`Reading ...`, `Editing ...`, `Running ...`). Completed consecutive tools are batched until the next text segment, approval, user steer/follow-up, error, or turn end:
+- Single tool: `● <summary>` (or `✗ <summary>` on error) plus optional indented `  └ <detail>` lines (dim) for shell output or errors.
+- Multiple tools: `● <N> tools` followed by `├` / `└` child rows (`Read <path>`, `Edited <target> +A/-R`, `Wrote <target> +N`, `Ran <cmd>`, `Searched <pattern>`, `Fetched <url>`, `Searched web "<query>"`).
 
-Each text segment from the model (turn start, or the first segment after a tool block) opens with `◆ ` at the start of a new line, with one blank row above. An empty delta does not open a segment. Text still streams as before, `clean()` as before.
+### Bar (`renderBar`), Activity row & Status line (`term.ts`)
 
-### Tool blocks
-
-Every line of a tool (block head, approval details, result) is part of one block:
-
-- Each row of the block: set the background `ESC[48;5;236m`, `ESC[K` (erase the whole row with that background colour, so the background covers to the right edge without padding spaces), then write `"  " + text`, then `ESC[0m` before the newline. Erase BEFORE the text, because a row exactly `cols` wide leaves the cursor in the pending-wrap cell and an `ESC[K` after the text would erase the last character (pi found this in step 6). Default text colour, no cyan/dim/red. Long text wraps at `cols − 2` when writing, each wrapped row also has the background and indents 2.
-- **Block head** (`formatToolHead(call, cwd)` in ui.ts, one line, clipped at 160 columns like the old `formatToolStart`): `shell` → `$ <command>`; `read` → `read <path>`; `write` → `write <real target>`; `edit` → `edit <real target>`; `search` → `search <pattern>`; `web` → `web <url>` (or `web search "<query>"` when only `query` is given, so it never reads like the local `search` tool); other tools → `<name> <arguments>`. Collapse whitespace, `clean()`.
-- **Result**: as the old `formatToolEnd` (first 3 lines, `… (+N hidden lines)`, last line; `✗` for errors instead of `└`), rows in the same block as the head, with no blank row in between.
-- **Spacing**: one blank row (no background) before each block and after each block; three tools in a row are three separate blocks.
-- **Each block head appears exactly once**: the UI remembers the `call.id`s whose head was shown. `tool_start` for a call whose head was already shown (through approval) prints nothing; `tool_end` for a call whose head was not shown (skipped because of a steer, aborted, bad JSON, denied before asking) prints the block head first and then the result.
-- `Term.block(text: string): void` writes `text` (several lines) as block rows in the scroll region, starting at the beginning of a line (like `writeLine`). Line mode and `NO_COLOR` differ from a TTY in having no SGR/`ESC[K`: same text, same 2-column indent, same blank rows.
+`renderBar(s, { cols, rows, busy, frame, model, cwd, ask?, home?, activity?, effort?, branch?, approval? }, memo?)`:
+- **Activity row**: when `busy` and `rows ≥ 6`, `lines[0]` is a transient shimmer row (`⏺ Thinking` / `⏺ Running ...`) immediately above the top divider. Each 100 ms tick rewrites only this single row. When `busy` becomes `false`, the row vanishes cleanly via DECSTBM scroll-down (`ESC[1T`). When `rows < 6`, the activity indicator moves into the status line.
+- **Borders**: both borders are plain `─` repeated to `cols` in `divider` (`38;5;240m`), present iff `rows ≥ 6`.
+- **Size scale**: `maxIn = clamp(⌊rows / 4⌋, 1, 5)`, clamped so `lines.length ≤ rows − 2` always leaves at least 2 scrollback rows.
+- **Status line**: left-aligned, dim (`38;5;245m`), ` · `-separated: `model [· effort] [· ~/cwd [(branch)]]`. Narrow fallbacks: `<40` cols drops cwd/branch, `<30` cols drops effort, `<20` cols drops model. Unclosed-paste notice overrides when active.
+- **Resize**: 50 ms debounce, single redraw clearing the union of the reflow zone and old bar rows, preserving draft, activity, and active approval selector.
 
 ### Approval
 
-- **In the scroll region**: one tool block, and the argument is shown **once**. `shell`: the block head is `$ ` + the whole command, wrapped at a maximum of 20 lines + `… (+N hidden lines: command too long, deny if unsure)` (no extra `$ …` shortened line repeating the command); `write`: block head `write <real target>` (wrapped, not clipped), then 5 `+` lines + `(+N more lines)`; `edit`: block head `edit <real target>` (wrapped, not clipped), then the lines that really change: the lines both sides share at the top and bottom (models pad `old_string`/`new_string` with context) are left out and counted in one `(N same lines above)` / `(N same lines below)` row (`line` when N = 1), then at most 3 `-` lines + `(-N more lines)` and at most 3 `+` lines + `(+N more lines)`, with `- (no lines removed)` / `+ (no lines added)` for a pure insertion/removal, an empty `old_string` shown as `- (empty: the tool will refuse)` and an empty `new_string` as `+ (deletes the matched text)`, and a non-string side as `- / + (not a string: the tool will refuse)`; when trimming leaves nothing (only a final newline differs), both sides are shown whole; a `\r` ending a line is not printed; other tools: block head `<name> <argument>`, argument clipped at 500. For a tool that can be remembered, add a final row `[a]lways = every <tool> call, for the rest of the session`. No more `┌`/`└ allow?`.
-- **Question** (`formatAsk(call, alwaysable, cwd)` in ui.ts): `Allow <tool>: <arg>?  [y]es [n]o [a]lways`, dropping ` [a]lways` when `alwaysable === false`. `<arg>` is the main argument (like the block head but without `$`/the tool name), whitespace collapsed, `clean()`, clipped to 40 columns with `…`; `write` and `edit` use the real target.
-- TUI: the question lives in the input row (`term.ask`). Line mode: the question is printed on its own line right after the block, followed by a space, and the answer is typed on that line.
-- The approval block and the question never draw over the bar or get hidden by it: the block fits entirely in the scroll region, the question only in the input row.
-- An unclear answer asks the same question again, in the same place; all fail-closed rules in §8 are unchanged.
+- **Scrollback details**: `formatApprovalDetails` prints 2-space indented details with no grey background (`shell`: `$ <wrapped command>` up to 20 lines; `write`: `write <real target>` + green `+` lines; `edit`: `edit <real target>` + `(N same lines)` + red `-` / green `+` lines).
+- **TUI selector (`term.askChoice`)**: replaces the input rows between the dividers while stashing the draft and hiding the cursor (`ESC[?25l`). `↑`/`↓`/`Tab` move selection, `Enter` confirms, `Esc` denies (`"no"`), `1`/`y` → `"yes"`, `2`/`n` → `"no"`, `3`/`a` → `"always"` (only when `alwaysable`; ignored otherwise), `Ctrl+C` aborts (`"no"`). Collapses to a single compact row on tiny screens (`rows < 10`).
+- **Line mode / `NO_TUI=1`**: prints `formatAsk` (`Allow <tool>: <arg>?  [y]es [n]o [a]lways `) and reads text input through `parseApproval`, with all fail-closed rules unchanged.
 
 ### English strings
 

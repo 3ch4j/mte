@@ -1,5 +1,6 @@
-// Helpers for the REPL (input routing, formatting). See docs/architecture.md §7.
-// Everything here returns PLAIN text (no colour): styling is index.ts's job, so lengths and tests do not depend on a TTY.
+// Helpers for the REPL (input routing, formatting). See docs/architecture.md §7/§7c.
+// The legacy line-mode formatters here return PLAIN text; the §7c formatters (header, user card, tool rows, approval
+// details) take a `color` flag and only add trusted palette escapes after clean().
 // All of it is pure except where a write/edit path is shown (writeTarget, used by the heads, formatAsk and both approval
 // formatters): it asks the file system where the write would really land (realTargetIn, which follows links), because that is
 // what the user is agreeing to.
@@ -8,6 +9,7 @@ import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
 import { EFFORTS } from "./reasoning.ts";
+import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
@@ -331,4 +333,174 @@ export function formatApproval(call: ToolCall, cwd: string): string {
     return wrap(writeTarget(a.path, cwd)) + changeRows(name, a).map((l) => `\n    ${l}`).join("");
   }
   return shorten(call.function.arguments, 500);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// §7c `fx`-style formatters (colour-aware; every untrusted string is cleaned before a palette escape is added).
+
+// Path with the home directory shortened to ~, only at a path boundary. Exported so term.ts's status row and the header
+// agree on exactly one rule.
+export function displayPath(p: string, home?: string): string {
+  if (!home) return p;
+  const stripped = home.replace(/[\\/]+$/, "") || home.slice(0, 1); // "/" is home, not ""
+  if (p === stripped) return "~";
+  if (p.startsWith(stripped + "/") || p.startsWith(stripped + "\\")) return "~" + p.slice(stripped.length);
+  return p;
+}
+
+// `mte · <model> · <cwd> [(<branch>)]`: the one startup line (§7c retired `hello guys !`). Plain text when color is off.
+export function formatHeader(
+  model: string, cwd: string,
+  o: { home?: string; branch?: string; color?: boolean; width?: number } = {},
+): string {
+  const color = o.color ?? true;
+  const m = clean(model).replace(/\s+/g, " ").trim();
+  const p = clean(displayPath(cwd, o.home)).replace(/\s+/g, " ");
+  const b = o.branch ? clean(o.branch).replace(/\s+/g, " ").trim() : "";
+  const plain = `mte · ${m} · ${p}${b ? ` (${b})` : ""}`;
+  const w = o.width && o.width > 0 ? Math.floor(o.width) : Infinity;
+  if (Bun.stringWidth(plain) > w) {
+    // §7c: the header is ONE compact line; a narrow terminal cuts it with … rather than wrapping it under the bar.
+    let out = "";
+    let used = 0;
+    for (const g of BLOCK_SEG.segment(plain)) {
+      const gw = Bun.stringWidth(g.segment);
+      if (used + gw > w - 1) break;
+      out += g.segment;
+      used += gw;
+    }
+    return theme.dim(`${out}…`, color);
+  }
+  if (theme.noColor(color)) return plain;
+  return `${theme.dim("mte", color)} · ${theme.accent(m, color)} · ${theme.dim(p, color)}${b ? theme.dim(` (${b})`, color) : ""}`;
+}
+
+// A submitted prompt echoed into scrollback: wrapped to width - 2, every row carrying the bright ┃ rail.
+export function formatUserCard(text: string, width: number, color = true): string {
+  const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1) - 2);
+  const rail = theme.bright("┃ ", color);
+  return blockRows(clean(text), w).map((row) => rail + row).join("\n");
+}
+
+// The live activity label: a present participle plus the tool's main argument. One cleaned, collapsed line.
+const PARTICIPLE: Record<string, string> = { shell: "Running", read: "Reading", write: "Writing", edit: "Editing", search: "Searching" };
+export function formatToolActivity(call: ToolCall, cwd = process.cwd()): string {
+  const name = call.function.name;
+  if (name === "web") {
+    const a = argsOf(call);
+    if (typeof a?.query === "string" && a?.url == null) return oneLine("Searching web ", JSON.stringify(a.query));
+    return oneLine("Fetching ", typeof a?.url === "string" ? a.url : argText(call, cwd));
+  }
+  const verb = PARTICIPLE[name] ?? name.slice(0, 1).toUpperCase() + name.slice(1);
+  return oneLine(`${verb} `, argText(call, cwd));
+}
+
+// The changed-line counts of an edit, with the shared context at both ends left out exactly as editRows does.
+function changeCounts(v: any): { add: number; del: number } {
+  const o = v?.old_string;
+  const n = v?.new_string;
+  const count = (s: unknown) => (typeof s === "string" && s ? firstLines(s, 0).total : 0);
+  if (typeof o !== "string" || !o || typeof n !== "string" || !n) return { add: count(n), del: count(o) };
+  const ol = splitLines(o);
+  const nl = splitLines(n);
+  let top = 0;
+  while (top < ol.length && top < nl.length && ol[top] === nl[top]) top++;
+  let end = 0;
+  while (end < ol.length - top && end < nl.length - top && ol[ol.length - 1 - end] === nl[nl.length - 1 - end]) end++;
+  return { add: nl.length - top - end, del: ol.length - top - end };
+}
+
+// One compact completed-tool line: `Read …`, `Edited … +A/-R`, `Wrote … +N`, `Ran …`, `Searched …`, `Fetched …`.
+export function formatToolSummary(call: ToolCall, result: string, error: boolean, cwd = process.cwd()): string {
+  const name = call.function.name;
+  const a = argsOf(call);
+  if (name === "edit") {
+    const { add, del } = changeCounts(a);
+    const target = typeof a?.path === "string" ? writeTarget(a.path, cwd) : argText(call, cwd);
+    return oneLine("Edited ", `${target} +${add}/-${del}`);
+  }
+  if (name === "write") {
+    const n = typeof a?.content === "string" && a.content ? firstLines(a.content, 0).total : 0;
+    const target = typeof a?.path === "string" ? writeTarget(a.path, cwd) : argText(call, cwd);
+    return oneLine("Wrote ", `${target} +${n}`);
+  }
+  if (name === "web") {
+    if (typeof a?.query === "string" && a?.url == null) return oneLine("Searched web ", JSON.stringify(a.query));
+    return oneLine("Fetched ", typeof a?.url === "string" ? a.url : argText(call, cwd));
+  }
+  const verb: Record<string, string> = { shell: "Ran", read: "Read", search: "Searched" };
+  const label = verb[name];
+  return oneLine(label ? `${label} ` : `${name} `, argText(call, cwd));
+}
+
+// A shell result as one head/tail row: the first and last output line, nothing in between. Empty output has no row.
+function shellPreview(result: string): string | undefined {
+  const lines = result.replace(/\r\n?/g, "\n").split("\n");
+  while (lines.length && !lines.at(-1)!.trim()) lines.pop();
+  while (lines.length && !lines[0]!.trim()) lines.shift();
+  if (!lines.length) return undefined;
+  const first = shortLine(lines[0]!);
+  if (lines.length === 1) return first;
+  return `${first} … ${shortLine(lines.at(-1)!)}`;
+}
+
+// The detail row under a single tool: the error's first line (red) or a shell head/tail preview (dim).
+function toolDetail(r: ToolRecord, color: boolean): { text: string; error: boolean } | undefined {
+  if (r.error) {
+    const lines = clean(r.result).split("\n").map((l) => l.trim()).filter(Boolean);
+    if (!lines.length) return { text: "failed", error: true };
+    const first = shortLine(lines[0]!);
+    return { text: lines.length > 1 ? `${first} … ${shortLine(lines.at(-1)!)}` : first, error: true };
+  }
+  if (r.call.function.name === "shell") {
+    const p = shellPreview(r.result);
+    if (p) return { text: p, error: false };
+  }
+  return undefined;
+}
+
+export type ToolRecord = { call: ToolCall; result: string; error: boolean };
+
+// Completed tools as one compact scrollback block: `● <summary>` (+ one indented detail) for one tool, or `● N tools`
+// with ├/└ rows for several. `✗` marks a failed call even without colour. No background fill anywhere.
+export function formatToolGroup(records: ToolRecord[], cwd = process.cwd(), color = true): string {
+  if (!records.length) return "";
+  const summary = (r: ToolRecord) => formatToolSummary(r.call, r.result, r.error, cwd);
+  if (records.length === 1) {
+    const r = records[0]!;
+    const mark = r.error ? theme.error("✗", color) : theme.accent("●", color);
+    let out = `${mark} ${summary(r)}`;
+    const d = toolDetail(r, color);
+    if (d) out += `\n  ${theme.dim("└", color)} ${d.error ? theme.error(d.text, color) : theme.dim(d.text, color)}`;
+    return out;
+  }
+  const rows = records.map((r, i) => {
+    const tree = theme.dim(i === records.length - 1 ? "└" : "├", color);
+    const fail = r.error ? `${theme.error("✗", color)} ` : "";
+    return `${tree} ${fail}${summary(r)}`;
+  });
+  return `${theme.accent("●", color)} ${records.length} tools\n${rows.join("\n")}`;
+}
+
+// The approval details in the scroll region: 2-space indented, no fill. shell: `$ <whole command>` (wrapped, up to 20
+// lines); write/edit: the real target then the change rows, + green / - red; other tools: the head, cleaned.
+export function formatApprovalDetails(call: ToolCall, cwd = process.cwd(), color = true): string {
+  const name = call.function.name;
+  const a = argsOf(call);
+  if (name === "shell" && typeof a?.command === "string") {
+    return wrap(a.command)
+      .split("\n")
+      .map((l, i) => (i === 0 ? `  ${theme.accent("$", color)} ${l}` : `  ${l}`))
+      .join("\n");
+  }
+  if (PATH_TOOLS.has(name) && typeof a?.path === "string") {
+    const target = clean(writeTarget(a.path, cwd)).split("\n");
+    const head = [`  ${name} ${target[0]}`, ...target.slice(1).map((l) => `  ${l}`)];
+    const rows = changeRows(name, a).map((line) => {
+      const styled = line.startsWith("+ ") ? theme.diffAdd(line, color) : line.startsWith("- ") ? theme.diffDel(line, color) : theme.dim(line, color);
+      return `  ${styled}`;
+    });
+    return [...head, ...rows].join("\n");
+  }
+  return `  ${short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500)}`;
 }

@@ -31,7 +31,7 @@ function run(keys: Key[], s: Editor = initEditor()) {
 const typeText = (text: string) => k("text", text);
 const opts = { cols: 60, rows: 20, busy: false, frame: 0, model: "fake-model", cwd: "C:\\proj" };
 const width = (s: string) => Bun.stringWidth(s);
-// §7c: top rule `─` (busy: ends with " <spinner> running"), bottom rule `─`
+// §7c: both rules are plain `─`; while busy a ⏺ activity row sits above the top rule
 const isRule = (s: string) => /^(─+( [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running)?|─+)$/.test(Bun.stripANSI(s).trim());
 const plain = (s: string) => Bun.stripANSI(s);
 const SPINNER = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
@@ -212,8 +212,8 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
 const idleRows = (L: string[]) => /fake-model/.test(L.at(-1) ?? "") && !/running/.test(L.slice(-4).join("\n"));
 const idle = (s: ReturnType<typeof tty>) => idleRows(s.lines());
 const ready = async (s: ReturnType<typeof tty>) => s.waitFor(() => idle(s), "the idle bar");
-// a status row on screen (§7c: the model flush right)
-const STATUS = /fake-model$/;
+// a status row on screen (§7c: left-aligned model · cwd)
+const STATUS = /^fake-model · /;
 
 // =====================================================================================================================
 describe("L1 contract basics", () => {
@@ -246,18 +246,23 @@ describe("L1 contract basics", () => {
     expect(plain(lines[1]!).startsWith("› hi")).toBe(true);
     expect(plain(lines[2]!)).toBe("─".repeat(60));
     const status = plain(lines[3]!);
-    expect(status.startsWith("C:\\proj")).toBe(true);
-    expect(status.endsWith("fake-model")).toBe(true);
+    expect(status.startsWith("fake-model · C:\\proj")).toBe(true);
     expect(status).not.toMatch(SPINNER);
     expect(cursor).toEqual({ row: 1, col: 4 }); // "› " is 2 columns, "hi" is 2
   });
 
-  test("renderBar (busy): the top rule ends with a spinner + 'running' that changes with the frame", () => {
-    const a = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 0 }).lines[0]!);
-    const b = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 1 }).lines[0]!);
-    expect(a.endsWith("running")).toBe(true);
-    expect(a).toMatch(SPINNER);
-    expect(a).not.toBe(b);
+  test("renderBar (busy): a ⏺ activity row above a plain top rule, changing with the frame", () => {
+    const a = plain(renderBar(initEditor(), { ...opts, busy: true, frame: 0, activity: "Thinking" }).lines[0]!);
+    expect(a).toBe("⏺ Thinking");
+    expect(plain(renderBar(initEditor(), { ...opts, busy: true, frame: 0, activity: "Thinking" }).lines[1]!)).toBe("─".repeat(opts.cols));
+    expect(a).not.toMatch(/running/);
+    const saved = process.env.NO_COLOR;
+    delete process.env.NO_COLOR; // the wave is a palette effect
+    try {
+      expect(renderBar(initEditor(), { ...opts, busy: true, frame: 0, activity: "Thinking" }).lines[0]).not.toBe(renderBar(initEditor(), { ...opts, busy: true, frame: 1, activity: "Thinking" }).lines[0]);
+    } finally {
+      if (saved !== undefined) process.env.NO_COLOR = saved;
+    }
   });
 
   test("in a real terminal the bar sits on the bottom rows, a prompt is answered above it, and /exit exits 0", async () => {
@@ -265,20 +270,20 @@ describe("L1 contract basics", () => {
     try {
       const s = tty(r.url);
       await ready(s);
-      await s.waitScreen(/hello guys !/); // the header is its own write after the first draw: wait for it, not just the idle bar
+      await s.waitScreen(/^mte · fake-model · /m); // the header is its own write after the first draw: wait for it, not just the idle bar
       let b = s.bar();
       expect(isRule(b.rule1)).toBe(true);
       expect(b.input.startsWith("›")).toBe(true);
       expect(isRule(b.rule2)).toBe(true);
-      expect(b.status).toContain("fake-model");
-      expect(s.lines().slice(0, -4).join("\n")).toContain("hello guys !"); // the header is in the scroll area
+      expect(b.status).toMatch(STATUS);
+      expect(s.lines().slice(0, -4).join("\n")).toMatch(/^mte · fake-model · /m); // the header is in the scroll area
       await s.type("hi" + ENTER);
       await s.waitScreen(/Hello from the model/);
       await ready(s);
       b = s.bar();
       expect(b.status).toMatch(STATUS);
       expect(s.lines().slice(0, -4).join("\n")).toContain("Hello from the model");
-      expect(s.lines().slice(0, -4).join("\n")).toMatch(/› hi/); // the sent prompt is echoed into the scroll area
+      expect(s.lines().slice(0, -4).join("\n")).toMatch(/┃ hi/); // the sent prompt is echoed into the scroll area as a card
       expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hi" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
@@ -379,7 +384,7 @@ describe("L2 format", () => {
       const L = s.lines();
       expect(L.slice(0, -4).join("\n")).not.toContain("zqx"); // not mixed into the output
       expect(s.bar().input).toContain("zqx typed mid stream");
-      expect(s.bar().rule1).toMatch(/running$/);
+      expect(s.lines().slice(-5).some((l) => /^⏺ /.test(l))).toBe(true); // the activity row, above the top rule
       await s.type(ENTER);
       await s.waitScreen(/↳ steer: zqx typed mid stream/, 15_000);
       await s.waitScreen(/steer seen/, 15_000);
@@ -442,11 +447,11 @@ describe("L3 errors", () => {
     }
   });
 
-  test("renderBar: a long cwd is cut from the LEFT with '…' so the project folder stays visible", () => {
+  test("renderBar: a status longer than cols is cut on the right with '…', keeping the model first", () => {
     const status = plain(renderBar(initEditor(), { ...opts, cols: 40, cwd: "C:\\Users\\someone\\work\\clients\\acme\\my-project" }).lines.at(-1)!);
     expect(width(status)).toBeLessThanOrEqual(40);
-    expect(status).toContain("…");
-    expect(status).toMatch(/my-project\s+fake-model$/); // §7c: cwd cut from the left, model flush right
+    expect(status.startsWith("fake-model · ")).toBe(true);
+    expect(status.endsWith("…")).toBe(true);
   });
 
   test("renderBar with ask: the first input row starts with the approval question instead of '› '", () => {
@@ -462,7 +467,7 @@ describe("L3 errors", () => {
     const r = fakeRouter([{ texts: ["line mode answer"] }]);
     try {
       const s = tty(r.url, { env: { NO_TUI: "1" } });
-      await s.waitScreen(/hello guys !/);
+      await s.waitScreen(/^mte · fake-model · /m);
       await s.type("hi" + ENTER);
       await s.waitScreen(/line mode answer/);
       expect(s.lines().some((l) => STATUS.test(l))).toBe(false);
@@ -523,9 +528,11 @@ describe("L4 real-world edges", () => {
       await ready(s);
       await s.type("write it" + ENTER);
       await s.waitScreen(/\[y\]es \[n\]o/);
-      expect(s.bar().input).toMatch(/^Allow write: out\.txt\?  \[y\]es \[n\]o/);
-      expect(s.lines().slice(0, -4).join("\n")).toMatch(/^  write out\.txt$/m); // the approval block is above the bar
-      await s.type("y" + ENTER);
+      const screen = s.lines().join("\n");
+      expect(screen).toMatch(/^▸ 1\. Yes$/m);
+      expect(screen).toMatch(/^Allow write: out\.txt\?  \[y\]es \[n\]o$/m);
+      expect(screen).toMatch(/^  write out\.txt$/m); // the approval details are above the bar
+      await s.type("y");
       await s.waitScreen(/written/);
       expect(await Bun.file(join(dir, "out.txt")).text()).toBe("from the bar");
       await s.type("/exit" + ENTER);
@@ -534,7 +541,7 @@ describe("L4 real-world edges", () => {
   }, 30_000);
 
   test("Ctrl+C mid-turn stops the turn and the bar goes back to idle; mte keeps running", async () => {
-    const slow = Array.from({ length: 200 }, (_, i) => `chunk ${i} `);
+    const slow = Array.from({ length: 200 }, (_, i) => `chunk ${i}\n`);
     const r = fakeRouter([{ texts: slow, delay: 50 }, { texts: ["after the stop"] }]);
     try {
       const s = tty(r.url);
@@ -552,7 +559,7 @@ describe("L4 real-world edges", () => {
   }, 40_000);
 
   test("Ctrl+D while the model runs is ignored: the turn finishes and mte stays up", async () => {
-    const r = fakeRouter([{ texts: Array.from({ length: 30 }, (_, i) => `part ${i} `), delay: 40 }]);
+    const r = fakeRouter([{ texts: Array.from({ length: 30 }, (_, i) => `part ${i}\n`), delay: 40 }]);
     try {
       const s = tty(r.url);
       await ready(s);
@@ -604,15 +611,17 @@ describe("L4 real-world edges", () => {
     // color codes around it (styleText "dim") are not counted as columns
     const cols = 60;
     const line = "x".repeat(cols - 4);
-    const r = fakeRouter([{ tool: { name: "read", args: { path: "w.txt" } } }, { texts: ["read done"] }]);
+    const r = fakeRouter([{ tool: { name: "shell", args: { command: "cat w.txt" } } }, { texts: ["read done"] }]);
     try {
-      writeFileSync(join(dir, "w.txt"), line);
+      writeFileSync(join(dir, "w.txt"), line + "\n");
       const s = tty(r.url, { cols, env: { NO_COLOR: "", FORCE_COLOR: "1" } });
       await ready(s);
       await s.type("read it" + ENTER);
+      await s.waitScreen(/Allow shell: cat w\.txt\?/);
+      await s.type("y"); // shell is dangerous: approve once
       await s.waitScreen(/read done/);
       const shown = s.lines().find((l) => l.includes("xxxx")) ?? "";
-      expect(shown).toContain(line); // the whole result on one row, not broken early by miscounted color codes
+      expect(shown).toContain(line); // the whole preview on one row, not broken early by miscounted color codes
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -867,7 +876,7 @@ describe("L3 errors (review fixes)", () => {
 
 describe("L4 real-world edges (review fixes)", () => {
   test("[#8][#7] a draft typed while streaming never answers the approval; it comes back afterwards, and the answer is not in history", async () => {
-    const lead = Array.from({ length: 20 }, (_, i) => `think ${i} `);
+    const lead = Array.from({ length: 20 }, (_, i) => `think ${i}\n`);
     const r = fakeRouter([{ texts: lead, delay: 60, tool: { name: "write", args: { path: "out.txt", content: "x" } } }, { texts: ["after deny"] }]);
     try {
       const s = tty(r.url);
@@ -897,7 +906,7 @@ describe("L4 real-world edges (review fixes)", () => {
   }, 40_000);
 
   test("[#8] a draft typed before the question is not glued to the answer: 'n' typed at the question denies", async () => {
-    const lead = Array.from({ length: 15 }, (_, i) => `step ${i} `);
+    const lead = Array.from({ length: 15 }, (_, i) => `step ${i}\n`);
     const r = fakeRouter([{ texts: lead, delay: 60, tool: { name: "write", args: { path: "o2.txt", content: "x" } } }, { texts: ["denied ok"] }]);
     try {
       const s = tty(r.url);
@@ -998,7 +1007,7 @@ describe("L4 real-world edges (review fixes)", () => {
 
   test.skipIf(process.platform === "win32")("[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules, mte's breaks are not visible
     const cols = 40;
-    // "◆ " (2, §7c) + 34 x + a 2-person ZWJ family (2 columns) + "y" = 39 columns: one row. Counted per delta it would be
+    // 34 x + a 2-person ZWJ family (2 columns) + "y" = 37 columns: one row. Counted per delta it would be
     // 2 + 34 + 2 + 2 = 40, and mte would break the line before "y".
     const r = fakeRouter([{ texts: ["x".repeat(34) + "👨‍", "👩", "y"] }]);
     try {
@@ -1029,7 +1038,7 @@ describe("L4 real-world edges (review fixes)", () => {
   }, 20_000);
 
   test.skipIf(process.platform === "win32")("[#12] while busy, a spinner frame redraws only the status row, not a big draft's input rows (POSIX: ConPTY re-diffs)", async () => { // ConPTY sends only changed cells, so the bytes cannot show a full redraw
-    const r = fakeRouter([{ texts: ["start"], delay: 2500 }]);
+    const r = fakeRouter([{ texts: ["start\n"], delay: 2500 }]);
     try {
       const s = tty(r.url);
       await ready(s);
@@ -1118,7 +1127,7 @@ describe("L4 real-world edges (Esc + control key)", () => {
   }, 20_000);
 
   test("Esc and Ctrl+C batched mid-turn stop the turn; Alt+Enter breaks the line and a plain Enter sends both lines", async () => {
-    const slow = Array.from({ length: 200 }, (_, i) => `tick ${i} `);
+    const slow = Array.from({ length: 200 }, (_, i) => `tick ${i}\n`);
     const r = fakeRouter([{ texts: slow, delay: 50 }, { texts: ["sent after esc"] }]);
     try {
       const s = tty(r.url);
@@ -1270,7 +1279,7 @@ describe("L3 errors (review round 2)", () => {
   }, 60_000);
 
   test("[R15] a crash MID-TURN prints nothing below the stack (no stray line-mode '›' when the turn ends)", async () => {
-    const r = fakeRouter([{ texts: Array.from({ length: 200 }, (_, i) => `tick ${i} `), delay: 50 }]);
+    const r = fakeRouter([{ texts: Array.from({ length: 200 }, (_, i) => `tick ${i}\n`), delay: 50 }]);
     try {
       // the crash fires when the test says so (a flag file), so it lands while the turn is running
       const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
@@ -1320,7 +1329,7 @@ describe("L4 real-world edges (review round 2)", () => {
   }, 30_000);
 
   test("[R1] a streamed line keeps its column when the bar grows and shrinks between deltas", async () => {
-    const r = fakeRouter([{ texts: ["part one ", "part two ", "part three"], delay: 1200 }]);
+    const r = fakeRouter([{ texts: ["part one\n", "part two\n", "part three\n"], delay: 1200 }]);
     try {
       const s = tty(r.url, { rows: 24 });
       await ready(s);
@@ -1331,7 +1340,8 @@ describe("L4 real-world edges (review round 2)", () => {
       for (let i = 0; i < 11; i++) await s.type(BS); // the draft goes away: the bar shrinks before "part three"
       await s.waitScreen(/part three/, 5_000);
       await s.waitFor(() => idle(s), "idle");
-      expect(s.lines().some((l) => l.includes("part one part two part three"))).toBe(true);
+      expect(s.lines().some((l) => l === "part one")).toBe(true);
+      expect(s.lines().some((l) => l === "part three")).toBe(true);
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -1339,7 +1349,7 @@ describe("L4 real-world edges (review round 2)", () => {
 
   test.skipIf(process.platform === "win32")("[R3] a cut just BEFORE a ZWJ is still one grapheme for the line width (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules
     const cols = 40;
-    const r = fakeRouter([{ texts: ["x".repeat(34) + "👨", "‍👩", "y"] }]); // "◆ " opens the answer (§7c): 2 + 34 + 2 + 1 = 39
+    const r = fakeRouter([{ texts: ["x".repeat(34) + "👨", "‍👩", "y"] }]); // 34 + 2 + 1 = 37 columns
     try {
       const s = tty(r.url, { cols });
       await ready(s);
@@ -1859,7 +1869,7 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
   }, 60_000);
 
   test("[C2] a crash while text streams (no tool pending) still says the running turn was aborted, under the stack", async () => {
-    const r = fakeRouter([{ texts: Array.from({ length: 80 }, (_, i) => `part${i} `), delay: 100 }]);
+    const r = fakeRouter([{ texts: Array.from({ length: 80 }, (_, i) => `part${i}\n`), delay: 100 }]);
     try {
       const boom = join(cfgDir, "boom.ts"), flag = join(cfgDir, "crash-now");
       await Bun.write(boom, `const t = setInterval(() => { if (Bun.file(${JSON.stringify(flag)}).size > 0) { clearInterval(t); throw new Error("boom-crash-marker"); } }, 20);\n`);

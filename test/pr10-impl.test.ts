@@ -35,58 +35,62 @@ const plain = (s: string) => Bun.stripANSI(s);
 const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
   renderBar(initEditor(), { cols: 80, rows: 24, busy: false, frame: 0, model: "deepseek-flash", cwd: "/home/a/proj", home: "/home/a", ...o });
 
- describe("L1 §7c bar", () => {
-  test("idle: dim ─ / ─ rules, cwd left and model flush right, no state word", () => {
+describe("L1 §7c bar", () => {
+  test("idle: plain ─ / ─ rules, left-aligned status (model · cwd), no state word", () => {
     const { lines } = bar();
     expect(lines.length).toBe(4);
-    expect(lines[0]).toContain("\x1b[2m"); // dim
     expect(plain(lines[0]!)).toBe("─".repeat(80));
     expect(plain(lines[2]!)).toBe("─".repeat(80));
-    const status = plain(lines[3]!);
-    expect(status.startsWith("~/proj")).toBe(true);
-    expect(status.endsWith("deepseek-flash")).toBe(true);
-    expect(Bun.stringWidth(status)).toBe(80);
-    expect(status).not.toMatch(/idle|rảnh/);
+    const st = plain(lines[3]!);
+    expect(st.startsWith("deepseek-flash · ~/proj")).toBe(true);
+    expect(Bun.stringWidth(st)).toBeLessThanOrEqual(80);
+    expect(st).not.toMatch(/idle|rảnh|running/);
   });
 
-  test("busy: the top rule ends with ' <spinner> running' and the bar height does not change", () => {
+  test("busy with an activity: one shimmer row above the top rule; the bar gains exactly one row", () => {
     const idle = bar({ busy: false });
-    const busy = bar({ busy: true, frame: 3 });
-    expect(busy.lines.length).toBe(idle.lines.length);
-    expect(plain(busy.lines[0]!)).toMatch(/ ⠸ running$/);
-    expect(Bun.stringWidth(plain(busy.lines[0]!))).toBe(80);
+    const busy = bar({ busy: true, activity: "Thinking", frame: 3 });
+    expect(busy.lines.length).toBe(idle.lines.length + 1);
+    expect(plain(busy.lines[0]!)).toBe("⏺ Thinking");
+    expect(plain(busy.lines[1]!)).toBe("─".repeat(80));
+    expect(plain(busy.lines[3]!)).toBe("─".repeat(80));
+    expect(plain(busy.lines[4]!)).not.toContain("running");
   });
 
-  test("cols < 12 while busy: the rule keeps a spinner, no 'running' word", () => {
-    const { lines } = bar({ cols: 10, busy: true, frame: 0 });
-    expect(plain(lines[0]!)).toBe("──────── ⠋");
-    expect(plain(lines[0]!)).not.toContain("running");
+  test("busy without an activity word: no extra row and no running text", () => {
+    const { lines } = bar({ busy: true, frame: 3 });
+    expect(lines.length).toBe(4);
+    expect(plain(lines[0]!)).toBe("─".repeat(80));
+    expect(plain(lines.at(-1)!)).not.toMatch(/running|⠋/);
   });
 
-  test("a model wider than its room is cut from the left; the row never passes cols", () => {
+  test("effort and branch join the status row; a narrow screen drops cwd, effort, then model", () => {
+    const wide = plain(bar({ effort: "high", branch: "feat/x" }).lines[3]!);
+    expect(wide).toContain("deepseek-flash · high · ~/proj (feat/x)");
+    expect(plain(bar({ cols: 39, effort: "high" }).lines[3]!)).toBe("deepseek-flash · high");
+    expect(plain(bar({ cols: 30 }).lines[3]!)).toBe("deepseek-flash");
+    expect(plain(bar({ cols: 19 }).lines[3]!)).toBe("");
+  });
+
+  test("a model wider than its room is cut on the right; the row never passes cols", () => {
     const model = "provider/" + "m".repeat(60);
     const { lines } = bar({ cols: 40, model });
     const status = plain(lines[3]!);
     expect(Bun.stringWidth(status)).toBeLessThanOrEqual(40);
-    expect(status.startsWith("…")).toBe(true);
-    expect(status.endsWith(model.slice(-10))).toBe(true);
+    expect(status.startsWith("provider/")).toBe(true);
+    expect(status.endsWith("…")).toBe(true);
   });
 
-  test("cols < 40 drops cwd; cols < 20 drops the model too", () => {
-    expect(plain(bar({ cols: 30 }).lines[3]!).trim()).toBe("deepseek-flash");
-    expect(plain(bar({ cols: 19 }).lines[3]!)).toBe("");
-  });
-
-  test("rows 4-5: no rules, and busy moves '⠋ running' to the status row before the model", () => {
-    const { lines } = bar({ rows: 5, busy: true, frame: 0, cwd: "/home/a/proj" });
+  test("rows 4-5: no rules, and the activity moves to the status row", () => {
+    const { lines } = bar({ rows: 5, busy: true, frame: 0, activity: "Thinking", cwd: "/home/a/proj" });
     expect(lines.length).toBe(2);
-    expect(plain(lines[1]!)).toMatch(/⠋ running · deepseek-flash$/);
-    expect(plain(bar({ rows: 5, busy: true, cols: 19 }).lines[1]!)).toMatch(/⠋ running$/);
+    expect(plain(lines[1]!)).toMatch(/^⏺ Thinking · deepseek-flash$/);
+    expect(plain(bar({ rows: 5, busy: true, cols: 19, activity: "Thinking" }).lines[1]!)).toBe("⏺ Thinking");
   });
 
   test("home is shortened only at a path boundary", () => {
-    expect(plain(bar({ cwd: "/home/a" }).lines[3]!).startsWith("~ ")).toBe(true);
-    expect(plain(bar({ cwd: "/home/ab/x" }).lines[3]!).startsWith("/home/ab/x")).toBe(true);
+    expect(plain(bar({ cwd: "/home/a" }).lines[3]!).endsWith(" · ~")).toBe(true);
+    expect(plain(bar({ cwd: "/home/ab/x" }).lines[3]!).endsWith("/home/ab/x")).toBe(true);
   });
 });
 
