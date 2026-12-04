@@ -372,7 +372,7 @@ async function main() {
     }
   }
 
-  const system = await buildSystem().catch((e) => die(e, " (system prompt)"));
+  const system = await buildSystem(cwd).catch((e) => die(e, " (system prompt)"));
   const agent = createAgent({ provider, tools, cwd, system, env: { TAVILY_API_KEY: cfg.tavilyApiKey }, protectedPaths: [realpathSync.native(envFile)], approve, onEvent });
 
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.

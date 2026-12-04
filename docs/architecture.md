@@ -9,7 +9,7 @@ src/
 ├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions
 ├── context.ts      # token counting, prune, compact
 ├── session.ts      # write/read session history as JSONL
-├── prompt.ts       # buildSystem(): reads system.md at startup (dynamic part later)
+├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md
 ├── system.md       # fixed system prompt
 ├── ui.ts           # functions for the UI (input routing, formatting, clean()); no printing, no colour; pure except formatApproval (reads the file system)
 ├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar); pure functions + one screen controller
@@ -196,7 +196,7 @@ The **fixed part comes first**, the **dynamic part last**, so a router forwardin
   the contents of ~/.mte/AGENTS.md and <cwd>/AGENTS.md
 ```
 
-`buildSystem()` currently only reads `system.md` with `Bun.file(join(import.meta.dir, "system.md")).text()`, once at startup (not a text import: its type is not reliable under `bun check`). `index.ts` passes that string to `createAgent({ system })`; the agent keeps its own history (without the system message) and puts it first in **every** request. The dynamic part above is still to come.
+`buildSystem(cwd, opts?)` reads `system.md` with `Bun.file(...).text()` (not a text import: its type is not reliable under `bun check`) and builds the whole prompt once at startup. It appends `# Environment` (`cwd`, `os`, local `date`, and whether `cwd` is inside a git repo, detected by walking up for a `.git` directory or file without spawning `git`), then the non-blank contents of `~/.mte/AGENTS.md` (global) and `<cwd>/AGENTS.md` (project), in that order. `index.ts` passes the string to `createAgent({ system })`; the agent keeps its own history (without the system message) and puts it first in **every** request. Switching models or reasoning levels does not rebuild it.
 
 Do not put anything that changes per turn (time of day, `git status`) into the system prompt: it loses the cache.
 

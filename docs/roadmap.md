@@ -17,8 +17,8 @@ Build in order, each step must run and be hand-testable before moving on to the 
 ## Step 2: System prompt and long-term memory
 
 - [x] `system.md` + `prompt.ts`: `buildSystem()` sends the static system prompt first in every request
-- [ ] `buildSystem()` dynamic part: cwd, OS, date, whether it is a git repo
-- [ ] Load `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`
+- [x] `buildSystem()` dynamic part: cwd, OS, date, whether it is a git repo
+- [x] Load `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`
 
 ## Step 2b: Reasoning level (`/thinking`)
 
