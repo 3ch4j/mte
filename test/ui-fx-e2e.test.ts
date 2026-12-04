@@ -485,9 +485,11 @@ describe("L4 real-world edges", () => {
 
   test("git detection works even when a parent GIT_DIR env var is polluted", async () => {
     const r = router([]);
-    const s = tty(r.url, { env: { GIT_DIR: "/nonexistent/git/dir" } });
+    // Shorten tmpdir via HOME so macOS /private/var/folders/... never clips "(branch)" past 80 cols.
+    const parent = join(dir, "..");
+    const s = tty(r.url, { env: { HOME: parent, USERPROFILE: parent, GIT_DIR: "/nonexistent/git/dir" } });
     await ready(s);
-    await s.waitScreen(/^fake-model · .+ \(.+\)$/m);
+    await s.waitScreen(/^fake-model · ~.+ \(.+\)$/m);
     expect(s.text()).not.toContain("not a git repo");
     await s.type("/exit\r");
     expect(await s.exit()).toBe(0);
