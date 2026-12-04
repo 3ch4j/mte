@@ -310,8 +310,8 @@ function repl(mteEnv: Record<string, string> | null, cwd: string, procEnv: Recor
   const exit = async () => { send("/exit"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); };
   return { proc, envFile, waitFor, send, exit, get out() { return out; } };
 }
-// mte is up once its header is printed (§7c: exactly `hello guys !`).
-const READY = /hello guys !/;
+// mte is up once its compact header is printed (§7c: `mte · <model> · <cwd> [(<branch>)]`).
+const READY = /mte · /;
 // docs/plan-web-access.md §8.1: the exact fourth wizard prompt and the exact startup warning when no Tavily key is configured.
 const TAVILY_FIRST = `TAVILY_API_KEY (Tavily Search key — create one at https://app.tavily.com/home, paste it here; Enter to skip, web search will be off): `;
 const TAVILY_KEEP = `TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): `;

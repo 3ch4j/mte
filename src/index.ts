@@ -1,17 +1,23 @@
 #!/usr/bin/env -S bun --no-env-file
-// Entry point: mte config, setup wizard, REPL. See docs/architecture.md §8 (and §7 for the text it prints).
+// Entry point: mte config, setup wizard, REPL. See docs/architecture.md §8 (and §7c for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { accessSync, chmodSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { parseArgs, parseEnv, styleText } from "node:util";
+import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
+import { createMarkdownStream } from "./md.ts";
 import { createProvider, type ToolCall } from "./provider.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { buildSystem } from "./prompt.ts";
+import * as theme from "./theme.ts";
 import { tools } from "./tools/index.ts";
-import { childEnv, cutAt, spawnTool, type Tool } from "./tools/guard.ts";
-import { blockRows, clean, formatApprovalBlock, formatAsk, formatThinking, formatToolEnd, formatToolHead, parseApproval, routeBlock, routeInput, startsWithNl } from "./ui.ts";
+import { childEnv, spawnTool, type Tool } from "./tools/guard.ts";
+import {
+  clean, formatApprovalDetails, formatAsk, formatHeader, formatThinking, formatToolActivity, formatToolGroup,
+  formatUserCard, parseApproval, routeBlock, routeInput, type ToolRecord,
+} from "./ui.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
@@ -70,10 +76,38 @@ export function loadConfig(env: Env) {
 // "not a repo" gets the `git init` hint; any other failure (safe.directory, git missing, inside .git/) shows what git itself said.
 export async function checkGit(cwd: string) {
   let why: string;
+  // Resolve symlinks and clear inherited GIT_* overrides so a symlinked repo, mount boundary, or parent git hook env
+  // never causes a false "not a git repository" warning.
+  const dir = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
+  const gitEnv = {
+    LC_ALL: "C",
+    GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
+    GIT_DIR: undefined,
+    GIT_WORK_TREE: undefined,
+    GIT_COMMON_DIR: undefined,
+    GIT_INDEX_FILE: undefined,
+  };
   try {
-    const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } }); // LC_ALL: the "not a git repository" text below is English
+    const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gitEnv });
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-    if (code === 0 && stdout.trim() === "true") return { ok: true, message: "" };
+    if (code === 0 && stdout.trim() === "true") {
+      // The branch names the checkout in the status row. A detached HEAD (or an old git without the
+      // subcommand) has no current branch: fall back to symbolic-ref (unborn branch on old git), never an empty "()".
+      let branch: string | undefined;
+      try {
+        const b = spawnTool(["git", "branch", "--show-current"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gitEnv });
+        const [bo, , bc] = await Promise.all([new Response(b.stdout).text(), new Response(b.stderr).text(), b.exited]);
+        if (bc === 0) branch = bo.trim() || undefined;
+        if (!branch) {
+          const s = spawnTool(["git", "symbolic-ref", "--short", "HEAD"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: gitEnv });
+          const [so, , sc] = await Promise.all([new Response(s.stdout).text(), new Response(s.stderr).text(), s.exited]);
+          if (sc === 0) branch = so.trim() || undefined;
+        }
+      } catch {
+        branch = undefined; // git present enough for rev-parse but not for this: no branch shown
+      }
+      return { ok: true, message: "", branch };
+    }
     if (code === 0) why = "inside the .git directory, not a working tree";
     else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it." };
     else why = stderr.trim().split("\n")[0] || `git exited with code ${code}`;
@@ -244,61 +278,68 @@ async function main() {
   let busy = false;
   let crashed = false; // a crash closed the bar: output goes back to the terminal, and no prompt is printed under it
   let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
-  let held = ""; // the tail of a text delta that its pair may complete in the next one: a CR (its LF may follow) or a lone high surrogate
-  let plainOpen = false; // line mode: a block's rows are on screen and its one blank row after it is not written yet
-  let lastWasBlock = false; // the last output was a tool block: the next ◆ paragraph uses the block's trailing blank
-  let openParagraph = false; // the next non-empty model text starts a paragraph (turn start, or after a tool block)
-  // The one writer for everything except streamed text: a held tail is written first, so it can never land after other output.
-  const flush = () => { if (held) { out(clean(held)); held = ""; } };
-  // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x").
+  let md: ReturnType<typeof createMarkdownStream> | undefined; // the assistant's line-buffered Markdown stream
+  let batch: ToolRecord[] = []; // completed tools waiting for the next text/approval/end boundary (§7c grouping)
+  const color = !process.env.NO_COLOR && Boolean(process.stdout.isTTY); // zero SGR on pipes; NO_COLOR wins everywhere
+  // One blank row before a section. In a TTY there is no prompt line to end; in line mode a piped prompt (`› `) may still
+  // be open, so that line is ended first and the blank row follows it.
+  const lead = () => (term && !crashed ? "\n" : plainCol > 0 ? "\n\n" : "\n");
+  // The assistant's Markdown renders a whole line at a time; flush it before ANY other output, so a tool row or a prompt can
+  // never land in the middle of a model sentence.
+  const flushText = () => {
+    if (!md) return;
+    const s = md.flush();
+    md = undefined;
+    if (s) out(s);
+  };
   const print = (s: string) => {
-    flush();
-    if (term && !crashed) term.writeLine(s);
-    else {
-      if (plainOpen) { plainOpen = false; if (!startsWithNl(s)) out("\n"); }
-      out(s);
-    }
-    lastWasBlock = false; // any non-block output closes the block (its blank row is written above)
+    flushText();
+    if (term && !crashed) term.write(s);
+    else out(s);
   };
-  // One tool block, in the scroll area (or the same text with no background in line mode, §7c). `cont` appends to the block
-  // whose head is already shown.
-  const printBlock = (text: string, cont = false) => {
-    if (term && !crashed) { term.block(text, cont); return; }
-    if (cont && !plainOpen) cont = false;
-    if (!cont) { // one blank row before the block, on its own line
-      if (plainCol > 0) out("\n"); // end the partial line first
-      out("\n");
-    }
-    const rows = blockRows(text, Math.max(1, (process.stdout.columns || 80) - 2));
-    out(rows.map((r) => `  ${r}`).join("\n") + "\n");
-    plainOpen = true;
+  const section = (s: string) => {
+    flushText();
+    print(`${lead()}${s}\n`);
   };
-  const shown = new Set<string>(); // call.ids whose block head was already printed: never print one twice
+  // Consecutive completed tools are one compact block. It is held until the next text segment, approval, steer, error or the
+  // end of the turn, so three tools in a row read as one group instead of three blocks.
+  const flushTools = () => {
+    if (!batch.length) return;
+    const records = batch;
+    batch = [];
+    section(formatToolGroup(records, cwd, color));
+  };
+  const startText = () => {
+    if (md) return;
+    print(lead());
+    md = createMarkdownStream({ color, cols: Math.max(1, process.stdout.columns || 80) });
+  };
   let last: Promise<void> = Promise.resolve();
-  let pending: ((a: Approval) => void) | undefined; // an approval waiting for the next line
+  let pending: ((a: Approval) => void) | undefined; // line mode: an approval waiting for the next stdin line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
   let askAlways = false; // whether `a` is a valid answer to askText
 
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
-      flush(); // a held text tail is written before the approval block, never after it
+      flushText(); // a model sentence ends before the approval details, never after them
+      flushTools(); // finished tools are one block above the question
       askAlways = tool.alwaysable !== false;
       askText = formatAsk(call, askAlways, cwd);
-      // The head and details are one tool block in the scroll area, printed once: the approved call's tool_start must not print
-      // the head again (§7c). The question itself only ever lives in the bar, so it cannot land under or inside it; it is cut
-      // to cols - 4, so it never fills the row and leaves a pending wrap row that would grow the bar after this block.
-      shown.add(call.id);
-      const always = askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
-      printBlock(`${formatApprovalBlock(call, cwd)}${always}`);
-      lastWasBlock = true;
-      openParagraph = true;
-      term?.ask(askText);
-      if (!term) print(`${askText} `); // line mode: the question on its own row, the answer typed after the space
+      term?.setActivity("Asking");
+      // §7c: plain 2-space-indented details in the scroll region (no grey fill), then either the interactive selector in the
+      // bar or the line-mode question. The `always` hint is the line-mode wording; the TUI selector names it on choice 3.
+      const always = !term && askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
+      section(`${formatApprovalDetails(call, cwd, color)}${always}`);
+      if (term) {
+        term.askChoice({ question: askText, tool: call.function.name, alwaysable: askAlways }, signal)
+          .then((a) => { term?.setActivity("Thinking"); resolve(a); }, () => resolve("no"));
+        return;
+      }
+      print(`${askText} `); // line mode: the question on its own row, the answer typed after the space
       const onAbort = () => done("no");
       const done = (a: Approval) => {
         signal.removeEventListener("abort", onAbort);
         pending = undefined;
-        term?.ask(undefined);
         resolve(a);
       };
       // A submission typed before this question was asked is tagged as text for the agent (Term.submit), so it is never read as
@@ -309,65 +350,48 @@ async function main() {
     });
 
   function onEvent(e: AgentEvent) {
-    if (e.type !== "text") flush(); // a held tail that never got its pair is written before any other output
     switch (e.type) {
       case "text": {
-        if (!e.delta) break; // an empty delta does not open a paragraph
-        if (openParagraph) {
-          openParagraph = false;
-          // A pipe does not echo the line it read, so the prompt bar's `› ` is still open: end it, then the blank row. In the
-          // TTY the echo already ended the line, and one newline is the blank; after a block its trailing blank is the one.
-          print(lastWasBlock ? "◆ " : !term && plainCol > 0 ? "\n\n◆ " : "\n◆ ");
-          lastWasBlock = false;
-        }
-        const s = held + e.delta;
-        const keep = s.endsWith("\r") ? s.length - 1 : cutAt(s, s.length); // cutAt backs off one unit when s ends in a lone high surrogate
-        held = s.slice(keep);
-        out(clean(s.slice(0, keep).replace(/\r\n/g, "\n")));
+        if (!e.delta) break; // an empty delta opens nothing
+        flushTools(); // the text segment closes a tool group
+        startText();
+        out(md!.push(e.delta));
         break;
       }
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
         if (e.via !== "prompt") {
-          print(`\n${styleText("dim", `↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`)}\n`);
-          lastWasBlock = false;
+          flushText();
+          flushTools();
+          section(theme.dim(`↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`, color));
         }
         break;
       case "tool_start":
-        if (!shown.has(e.call.id)) { // an approved call already had its head printed with the question (§7c)
-          shown.add(e.call.id);
-          printBlock(formatToolHead(e.call, cwd));
-          lastWasBlock = true;
-        }
-        openParagraph = true;
+        flushText(); // the label replaces whatever sentence was streaming
+        term?.setActivity(formatToolActivity(e.call, cwd));
         break;
-      case "tool_end": {
-        const body = formatToolEnd(e.result, e.error);
-        if (shown.has(e.call.id)) {
-          printBlock(body, true); // the head is already on screen: same block, no gap
-        } else {
-          shown.add(e.call.id);
-          printBlock(`${formatToolHead(e.call, cwd)}\n${body}`); // skipped/aborted/denied before any start head
-        }
-        shown.delete(e.call.id);
-        lastWasBlock = true;
-        openParagraph = true;
+      case "tool_end": // held for the group; the next non-tool event flushes it
+        flushText();
+        batch.push({ call: e.call, result: e.result, error: e.error });
+        term?.setActivity("Thinking");
         break;
-      }
       case "error": { // one line, no stack; in the TTY it belongs to the scroll area like everything else
-        const msg = styleText("red", `\nError: ${clean(errText(e.error).replace(/\s+/g, " "))}`);
-        if (term) print(`${msg}\n`);
+        flushText();
+        flushTools();
+        const msg = theme.error(`Error: ${clean(errText(e.error).replace(/\s+/g, " "))}`, color);
+        if (term && !crashed) section(msg);
         else {
-          if (plainOpen) { plainOpen = false; if (!startsWithNl(msg)) out("\n"); }
-          console.error(msg);
+          if (plainCol > 0) out("\n");
+          console.error(`\n${msg}`);
         }
-        lastWasBlock = false;
         break;
       }
       case "end":
+        flushText();
+        flushTools();
         busy = false;
-        openParagraph = false;
+        term?.setActivity(undefined);
         if (term) term.setBusy(false);
-        else if (!crashed) { out("\n› "); plainOpen = false; lastWasBlock = false; }
+        else if (!crashed) out("\n› ");
         break;
     }
   }
@@ -430,6 +454,12 @@ async function main() {
       // Ctrl+C is a byte in raw mode, not a signal: same rules as the SIGINT handler (stop the turn, or leave)
       onCtrlC: () => (busy ? agent.abort() : void shutdown(0)),
       onExit: () => void shutdown(0),
+      // Ctrl+T cycles reasoning effort live on the status row (fx-style), with no scrollback clutter.
+      onCtrlT: () => {
+        const next = EFFORTS[(EFFORTS.indexOf(cfg.reasoningEffort) + 1) % EFFORTS.length]!;
+        cfg.reasoningEffort = next;
+        term?.setEffort(next);
+      },
     }));
     out = (s) => t.write(s);
     process.stdin.resume(); // raw mode reads its own bytes; say so instead of relying on the listener alone
@@ -440,9 +470,16 @@ async function main() {
     }
   }
 
-  out("hello guys !\n"); // §7c: the one startup line; the blank row after it comes from the cursor's row (bar) or the prompt's leading newline
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
-  if (git && !git.ok) out(`${styleText("yellow", git.message)}\n`);
+  // §7c: one compact `fx`-style header, `mte · /model · /thinking · /exit`; the model, cwd and branch live on the status row.
+  const branch = git?.ok ? git.branch : undefined;
+  if (term) {
+    // Set branch and effort before printing the header so the first bar drawn under the header already carries them.
+    term.setBranch(branch);
+    term.setEffort(cfg.reasoningEffort);
+  }
+  out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
+  if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
   if (!term) out("\n› ");
 
   // One read in flight; a race that loses must keep it, or the line it holds is dropped and the next read starts after it.
@@ -486,7 +523,7 @@ async function main() {
     if (r.value.answer) { // typed while the question was showing: an answer, never a steer
       if (!pending) continue; // the question went away before this was read (abort): it is not a command either
       const a = parseApproval(r.value.text);
-      const reask = () => (term ? term.ask(askText) : print(`${askText} `)); // line mode: the answer follows the space
+      const reask = () => print(`${askText} `); // line mode only: a TUI selector never reaches this path
       // `a` where it is not offered is not an answer (it means "this once" for a write, never a silent denial): ask again
       if (a && a === "always" && !askAlways) reask();
       else if (a) pending(a);
@@ -504,11 +541,10 @@ async function main() {
     if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
       busy = true;
-      openParagraph = true; // §7c: the turn's first model text opens with ◆ on a new line, a blank row above
-      lastWasBlock = false;
-      if (term) { // raw mode does not echo: the sent line goes back to the scroll area
+      if (term) { // raw mode does not echo: the sent prompt goes back to the scroll area as a ┃ card
         term.setBusy(true);
-        print(`\n› ${clean(m.text)}\n`);
+        section(formatUserCard(m.text, Math.max(1, process.stdout.columns || 80), color));
+        term.setActivity("Thinking");
       }
       last = agent.prompt(m.text);
     } else if (m.kind === "steer") agent.steer(m.text);
@@ -519,17 +555,39 @@ async function main() {
           await shutdown(0);
           break;
         case "model": // this session only: the file is never rewritten
+          flushText();
+          flushTools();
           if (m.args) cfg.model = m.args;
           print(`model: ${clean(cfg.model)}\n`);
           term?.setModel(cfg.model);
           break;
         case "thinking": {
           // Session-only, like /model: the file is never rewritten and the old level survives a bad argument.
+          flushText();
+          flushTools();
           const level = m.args.toLowerCase();
-          if (isEffort(level)) cfg.reasoningEffort = level;
-          else if (level) {
-            // The rejected value came from the user's own line: it is cleaned like every other echoed input.
-            print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
+          if (level) {
+            if (isEffort(level)) cfg.reasoningEffort = level;
+            else {
+              // The rejected value came from the user's own line: it is cleaned like every other echoed input.
+              print(`thinking: unknown level "${clean(m.args)}" (use ${EFFORTS.join("|")})\n`);
+              break;
+            }
+            if (term) term.setEffort(cfg.reasoningEffort);
+            else print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
+            break;
+          }
+          if (term) {
+            const picked = await term.pick({
+              title: `Thinking effort (${cfg.reasoningFormat})`,
+              items: EFFORTS.map((e) => ({ value: e, label: e })),
+              selected: Math.max(0, EFFORTS.indexOf(cfg.reasoningEffort)),
+              hint: "↑/↓ move · Enter select · Esc cancel · Ctrl+T cycle",
+            });
+            if (picked && isEffort(picked)) {
+              cfg.reasoningEffort = picked;
+              term.setEffort(picked);
+            }
             break;
           }
           print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");

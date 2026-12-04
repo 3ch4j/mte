@@ -12,7 +12,7 @@ const W = (s: string) => Bun.stringWidth(plain(s));
 const SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
 const ed = (text: string, cursor = text.length) => ({ text, cursor, history: [] as string[] });
 const base = { cols: 80, rows: 24, busy: false, frame: 0, model: "fake-model", cwd: "/work/proj" };
-const bar = (text: string, o: Partial<typeof base & { ask: string; home: string }> = {}, cursor?: number) =>
+const bar = (text: string, o: Partial<typeof base & { ask: string; home: string; activity: string; effort: string; branch: string; approval: unknown }> = {}, cursor?: number) =>
   (term as any).renderBar(ed(text, cursor ?? text.length), { ...base, ...o }) as { lines: string[]; cursor: { row: number; col: number } };
 const P = (r: { lines: string[] }) => r.lines.map(plain);
 const isTop = (s: string) => /^─+/.test(plain(s));
@@ -54,24 +54,35 @@ async function withTerm(body: (t: any, out: () => string, resize: (cols: number,
   }
 }
 
-// the input rows of a bar (between the rules, or all but the status row when there are none)
-const inputs = (r: { lines: string[] }) => { const L = P(r); return isTop(L[0]!) ? L.slice(1, -2) : L.slice(0, -1); };
+// the input rows of a borderless fx bar (all rows before the optional blank gap and status row)
+const inputs = (r: { lines: string[] }) => {
+  const L = P(r);
+  const start = L[0]?.startsWith("⏺ ") ? 1 : 0;
+  const end = L.length >= 3 && L.at(-2) === "" ? L.length - 2 : L.length - 1;
+  return L.slice(start, end);
+};
 
 describe("L1 contract basics", () => {
-  test("idle 80x24: thin rules, prompt, status row; rules exactly cols wide, top rule has no word", () => {
+  test("idle 80x24: borderless ┃ prompt, blank gap, status row; no ─ rules or state word", () => {
     const L = P(bar("hi"));
-    expect(L.length).toBe(4);
-    expect(L[0]).toBe("─".repeat(80));
-    expect(L[1]).toBe("› hi");
-    expect(L[2]).toBe("─".repeat(80));
+    expect(L.length).toBe(3);
+    expect(L[0]).toBe("┃ hi");
+    expect(L[1]).toBe("");
     expect(L.join("\n")).not.toMatch(/rảnh|idle|running/);
   });
 
-  test("busy: the top rule ends with ' <spinner> running' at the right edge, still exactly cols wide", () => {
+  test("busy: a transient ⏺ activity row above the ┃ prompt, and the wave changes with the frame", () => {
     for (const frame of [0, 3, 9, 13]) {
-      const top = plain(bar("hi", { busy: true, frame }).lines[0]!);
-      expect(top).toBe("─".repeat(80 - " ⠋ running".length) + ` ${SPIN[frame % 10]} running`);
-      expect(W(top)).toBe(80);
+      const r = bar("hi", { busy: true, frame, activity: "Thinking" });
+      expect(plain(r.lines[0]!)).toMatch(/^⏺ Thinking$/);
+      expect(plain(r.lines[1]!)).toBe("┃ hi");
+    }
+    const saved = process.env.NO_COLOR;
+    delete process.env.NO_COLOR; // the wave is a palette effect; this shell may run with NO_COLOR=1
+    try {
+      expect(bar("hi", { busy: true, frame: 0, activity: "Thinking" }).lines[0]).not.toBe(bar("hi", { busy: true, frame: 1, activity: "Thinking" }).lines[0]);
+    } finally {
+      if (saved !== undefined) process.env.NO_COLOR = saved;
     }
   });
 
@@ -80,26 +91,24 @@ describe("L1 contract basics", () => {
       expect(bar(text, { rows, busy: true }).lines.length).toBe(bar(text, { rows }).lines.length);
   });
 
-  test("status row: cwd at the left, model flush right, line exactly cols wide", () => {
+  test("status row: left-aligned model · cwd, never wider than cols", () => {
     const s = plain(bar("").lines.at(-1)!);
-    expect(s.startsWith("/work/proj")).toBe(true);
-    expect(s.endsWith("fake-model")).toBe(true);
-    expect(W(s)).toBe(80);
+    expect(s.startsWith("fake-model · /work/proj")).toBe(true);
+    expect(W(s)).toBeLessThanOrEqual(80);
   });
 
   test("home becomes ~", () => {
-    expect(plain(bar("", { cwd: "/home/a/proj", home: "/home/a" }).lines.at(-1)!).startsWith("~/proj ")).toBe(true);
-    expect(plain(bar("", { cwd: "/home/a", home: "/home/a" }).lines.at(-1)!).startsWith("~ ")).toBe(true);
+    expect(plain(bar("", { cwd: "/home/a/proj", home: "/home/a" }).lines.at(-1)!)).toBe("fake-model · ~/proj");
+    expect(plain(bar("", { cwd: "/home/a", home: "/home/a" }).lines.at(-1)!)).toBe("fake-model · ~");
   });
 
-  test("size ladder: maxIn = clamp(floor(rows/4), 1, 5); rules iff rows >= 6", () => {
+  test("size ladder: maxIn = clamp(floor(rows/4), 1, 5); blank gap iff rows >= 5", () => {
     const long = Array.from({ length: 12 }, (_, i) => `line${i}`).join("\n");
-    const want: [number, number, boolean][] = [[4, 1, false], [5, 1, false], [6, 1, true], [7, 1, true], [8, 2, true], [10, 2, true], [12, 3, true], [16, 4, true], [20, 5, true], [24, 5, true], [60, 5, true]];
-    for (const [rows, n, rules] of want) {
+    const want: [number, number, boolean][] = [[4, 1, false], [5, 1, true], [6, 1, true], [7, 1, true], [8, 2, true], [10, 2, true], [12, 3, true], [16, 4, true], [20, 5, true], [24, 5, true], [60, 5, true]];
+    for (const [rows, n, gap] of want) {
       const r = bar(long, { rows });
-      expect(isTop(r.lines[0]!)).toBe(rules);
       expect(inputs(r).length).toBe(n);
-      expect(r.lines.length).toBe(n + (rules ? 3 : 1));
+      expect(r.lines.length).toBe(n + (gap ? 2 : 1));
     }
   });
 
@@ -133,7 +142,7 @@ describe("L1 contract basics", () => {
 
   test("home '/' is shown as ~: a root home is not stripped to nothing", () => {
     const row = P(bar("", { cols: 60, cwd: "/", home: "/" })).at(-1)!;
-    expect(row.startsWith("~ ")).toBe(true); // §7c: cwd equal to home is ~
+    expect(row).toBe("fake-model · ~"); // §7c: cwd equal to home is ~
   });
 });
 
@@ -161,37 +170,34 @@ describe("L2 format and framing", () => {
     expect(s40).toContain("/work/proj");
   });
 
-  test("no rules + busy: the right part is '<spinner> running · model', or just '<spinner> running' under 20 cols", () => {
-    expect(plain(bar("", { rows: 5, busy: true, frame: 1 }).lines.at(-1)!).endsWith("⠙ running · fake-model")).toBe(true);
-    const s = plain(bar("", { rows: 4, cols: 15, busy: true, frame: 2 }).lines.at(-1)!);
-    expect(s.trim()).toBe("⠹ running");
-    // with rules, the status row never carries the busy state
-    expect(plain(bar("", { busy: true }).lines.at(-1)!)).not.toContain("running");
+  test("no rules + busy: the activity moves into the status row, with the model when it fits", () => {
+    expect(plain(bar("", { rows: 5, busy: true, frame: 1, activity: "Thinking" }).lines.at(-1)!)).toBe("⏺ Thinking · fake-model");
+    const s = plain(bar("", { rows: 4, cols: 15, busy: true, frame: 2, activity: "Thinking" }).lines.at(-1)!);
+    expect(s.trim()).toBe("⏺ Thinking");
+    // with rules, the activity row is above the top rule, never in the status row
+    expect(plain(bar("", { busy: true, activity: "Thinking" }).lines.at(-1)!)).not.toContain("Thinking");
   });
 
   test("~ only on a path boundary; Windows separators too", () => {
-    expect(plain(bar("", { cwd: "/home/ab/x", home: "/home/a" }).lines.at(-1)!).startsWith("/home/ab/x")).toBe(true);
-    expect(plain(bar("", { cwd: "/home/a/x" }).lines.at(-1)!).startsWith("/home/a/x")).toBe(true); // no home given: no ~
+    expect(plain(bar("", { cwd: "/home/ab/x", home: "/home/a" }).lines.at(-1)!).endsWith("/home/ab/x")).toBe(true);
+    expect(plain(bar("", { cwd: "/home/a/x" }).lines.at(-1)!).endsWith("/home/a/x")).toBe(true); // no home given: no ~
     const w = plain(bar("", { cwd: "C:\\Users\\a\\proj", home: "C:\\Users\\a" }).lines.at(-1)!);
-    expect(w.startsWith("~")).toBe(true);
-    expect(w).toContain("proj");
+    expect(w).toContain("~\\proj");
     expect(w).not.toContain("Users");
   });
 
-  test("a long cwd is cut from the left with …, keeping its tail; model stays flush right", () => {
+  test("a status longer than cols is cut on the right with … and never wraps", () => {
     const cwd = "/very/long/" + "segment/".repeat(15) + "target-dir";
     const s = plain(bar("", { cols: 50, cwd }).lines.at(-1)!);
-    expect(s.startsWith("…")).toBe(true);
-    expect(s).toContain("target-dir");
-    expect(s.endsWith("fake-model")).toBe(true);
+    expect(s.startsWith("fake-model · /very/long/")).toBe(true);
+    expect(s.endsWith("…")).toBe(true);
     expect(W(s)).toBe(50);
-    expect(s).toMatch(/target-dir +fake-model$/);
   });
 
   test("tab and newline in model/cwd become spaces; control characters are cleaned", () => {
     const s = plain(bar("", { model: "m\tx\ny", cwd: "/a\tb" }).lines.at(-1)!);
     expect(s).not.toMatch(/[\t\n]/);
-    expect(s.endsWith("m x y")).toBe(true);
+    expect(s.startsWith("m x y · /a b")).toBe(true);
     const e = plain(bar("", { model: "evil\x1b[2Jm" }).lines.at(-1)!);
     expect(e).not.toContain("\x1b");
     expect(e).toContain("\\x1b");
@@ -218,7 +224,7 @@ describe("L2 format and framing", () => {
     expect(inputs(atEnd).join("")).toContain("abcdefgh"); // the text stays visible
     // one input row available (rows 6): the full row is shown, not an empty pending row, unless the cursor is past it
     const short = bar(t, { cols: 10, rows: 6 }, 3);
-    expect(inputs(short)[0]).toBe("› abcdefgh");
+    expect(inputs(short)[0]).toBe("┃ abcdefgh");
   });
 
   test("cursor before \\n at an exactly full row: different positions never share a cell", () => {
@@ -292,8 +298,10 @@ describe("L3 errors and recovery", () => {
       const s = out();
       const at = s.indexOf("\x1b[31m");
       expect(at).toBeGreaterThan(-1);
-      const between = s.slice(s.indexOf("$ echo hi") + "$ echo hi".length, at); // escapes included: only CRLFs are counted
-      expect((between.match(/\r\n/g) ?? []).length).toBe(1); // one blank row after the block (§7c), never two
+      // After erasing the inline bar, the error starts with a single \n (not \n\n): no doubled blank row.
+      const before = s.slice(Math.max(0, at - 64), at);
+      expect(before.endsWith("\x1b[J")).toBe(true);
+      expect(s.slice(at, at + 25)).toBe("\x1b[31m\r\nError: HTTP 500: b");
     });
   });
 });
@@ -304,34 +312,35 @@ describe("L4 real-world edges", () => {
     const t0 = performance.now();
     const r = bar(big, { busy: true });
     expect(performance.now() - t0).toBeLessThan(250);
-    expect(r.lines.length).toBe(8);
+    expect(r.lines.length).toBe(7); // 5 input rows + blank gap + status
   });
 
   test("a tiny 10x4 screen: one input row and a status row, nothing wider than 10", () => {
-    const r = bar("hello world", { cols: 10, rows: 4, busy: true });
+    const r = bar("hello world", { cols: 10, rows: 4, busy: true, activity: "Thinking" });
     expect(r.lines.length).toBe(2);
     for (const l of r.lines) expect(W(l)).toBeLessThanOrEqual(10);
-    expect(plain(r.lines[1]!)).toContain("running");
+    expect(plain(r.lines[1]!)).toContain("⏺ Thinking");
   });
 
   test("IDE panel 60x10: two input rows max, scroll area keeps at least half the screen", () => {
     const r = bar("a\nb\nc\nd", { cols: 60, rows: 10 });
-    expect(r.lines.length).toBe(5);
+    expect(r.lines.length).toBe(4); // 2 input rows + blank gap + status
     expect(10 - r.lines.length).toBeGreaterThanOrEqual(5);
   });
 
-  test("busy at 6+ rows but under 12 cols: spinner only at the right edge of the top rule", () => {
+  test("busy at 6+ rows but under 12 cols: activity is clipped above the ┃ input row", () => {
     for (const cols of [6, 10, 11]) {
-      const top = plain(bar("", { cols, rows: 8, busy: true, frame: 2 }).lines[0]!);
-      expect(top).toBe("─".repeat(cols - 2) + " ⠹");
+      const r = bar("", { cols, rows: 8, busy: true, frame: 2, activity: "Thinking" });
+      expect(plain(r.lines[1]!)).toBe("┃ ");
+      expect(plain(r.lines[0]!)).toContain("⏺");
+      expect(W(r.lines[0]!)).toBeLessThanOrEqual(cols);
     }
-    expect(plain(bar("", { cols: 12, rows: 8, busy: true }).lines[0]!)).toBe("── ⠋ running");
   });
 
-  test("a model wider than its room is cut from the left with …, keeping the tail", () => {
+  test("a status wider than its room is cut on the right with …", () => {
     const s = plain(bar("", { cols: 30, model: "org/" + "x".repeat(60) + "-tail:v2" }).lines.at(-1)!);
-    expect(s.startsWith("…")).toBe(true);
-    expect(s.endsWith("-tail:v2")).toBe(true);
+    expect(s.startsWith("org/")).toBe(true);
+    expect(s.endsWith("…")).toBe(true);
     expect(W(s)).toBeLessThanOrEqual(30);
   });
 
@@ -353,7 +362,7 @@ describe("L4 real-world edges", () => {
       await Bun.sleep(120); // the real 50 ms debounce has to fire; fake timers would not drive the bar's screen work
       const s = out();
       expect(s).toContain("DELTA"); // never dropped
-      expect(s.indexOf("DELTA")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // and written after the wipe (§7c resize)
+      expect(s.indexOf("DELTA")).toBeGreaterThan(s.indexOf("\x1b[J")); // and written after the wipe
     });
   });
 
@@ -364,9 +373,8 @@ describe("L4 real-world edges", () => {
       t.write("AFTER"); // the next output: §7c gives every block exactly one blank row after it
       await Bun.sleep(120);
       const s = out();
-      expect(s.indexOf("$ echo hi")).toBeGreaterThan(s.indexOf("\x1b[1;12r")); // the block is after the wipe too
-      const between = s.slice(s.indexOf("$ echo hi") + "$ echo hi".length, s.indexOf("AFTER"));
-      expect((between.match(/\r\n/g) ?? []).length).toBe(2); // the row's own end, then the one blank row, never one or three
+      expect(s.indexOf("$ echo hi")).toBeGreaterThan(s.indexOf("\x1b[J")); // the block is after the wipe too
+      expect(s).toContain("\x1b[J\r\nAFTER"); // one blank row before AFTER once the inline bar is erased
     });
   });
 });

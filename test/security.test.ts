@@ -476,7 +476,7 @@ function fakeRouter(replies: Reply[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
 }
 
-const READY = /hello guys !/;
+const READY = /mte · /;
 const strip = (s: string) => Bun.stripANSI(s);
 const lineCount = (s: string, line: string) => strip(s).split(/\r?\n/).filter((l) => l.trim() === line).length;
 
