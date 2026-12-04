@@ -611,6 +611,41 @@ describe("L3 review fixes: a failed write leaves the file whole", () => {
     expect(readFileSync(join(outside, "x.txt"), "utf8")).toBe("outside\n");
     expect(readdirSync(outside)).toEqual(["x.txt"]);
   });
+
+  test.skipIf(!POSIX)("replaceFile refuses before mkdir when an ancestor directory became a link, creating nothing outside", async () => {
+    mkdirSync(join(cwd, "a"));
+    const real = guard.realTargetIn(cwd, "a/b/c.txt");
+    renameSync(join(cwd, "a"), join(cwd, "a-old"));
+    symlinkSync(outside, join(cwd, "a"));
+    await expect(guard.replaceFile(real, "pwned\n")).rejects.toThrow("the directory changed during the write");
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  test("write to an existing directory fails fast with EISDIR and never writes a temp file", async () => {
+    mkdirSync(join(cwd, "sub"));
+    const spy = spyOn(Bun, "write");
+    try {
+      const e = await run({ path: "sub", content: "nope" }, "write").then(() => null, (err: any) => err);
+      expect(e?.code).toBe("EISDIR");
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(readdirSync(cwd)).toEqual(["sub"]);
+  });
+
+  test("edit and write refuse protectedPaths (direct, traversal, and symlink alias)", async () => {
+    const secret = put(".env", "API_KEY=secret\n");
+    mkdirSync(join(cwd, "sub"));
+    if (POSIX) symlinkSync(secret, join(cwd, "alias.env"));
+    const paths = POSIX ? [".env", "sub/../.env", "alias.env"] : [".env", "sub/../.env"];
+    const ctx = { cwd, signal: new AbortController().signal, protectedPaths: [secret] };
+    for (const p of paths) {
+      await expect(tool("edit").run({ path: p, old_string: "secret", new_string: "leaked" }, ctx)).rejects.toThrow("path is protected (mte config)");
+      await expect(tool("write").run({ path: p, content: "overwritten\n" }, ctx)).rejects.toThrow("path is protected (mte config)");
+    }
+    expect(text(".env")).toBe("API_KEY=secret\n");
+  });
 });
 
 describe("L4 review fixes: real target, mode and links", () => {
@@ -654,5 +689,32 @@ describe("L4 review fixes: real target, mode and links", () => {
       chmodSync(join(cwd, "ro.txt"), 0o644);
     }
     expect(text("ro.txt")).toBe("keep\n");
+  });
+
+  test.skipIf(!POSIX)("temp file is 0o600 while data is written, and special mode bits are dropped", async () => {
+    put("priv.txt", "old\n");
+    chmodSync(join(cwd, "priv.txt"), 0o1750);
+    let tmpModeDuringWrite: number | undefined;
+    const orig = Bun.write;
+    const spy = spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
+      tmpModeDuringWrite = statSync(String(dest)).mode & 0o777;
+      return orig(dest, data);
+    }) as any);
+    try {
+      await run({ path: "priv.txt", old_string: "old", new_string: "new" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(tmpModeDuringWrite).toBe(0o600);
+    expect(statSync(join(cwd, "priv.txt")).mode & 0o7777).toBe(0o750);
+    expect(text("priv.txt")).toBe("new\n");
+  });
+
+  test("250-byte filename succeeds through both write and edit without ENAMETOOLONG", async () => {
+    const longName = "a".repeat(246) + ".txt";
+    await run({ path: longName, content: "v1\n" }, "write");
+    await run({ path: longName, old_string: "v1", new_string: "v2" }, "edit");
+    expect(text(longName)).toBe("v2\n");
+    expect(readdirSync(cwd)).toEqual([longName]);
   });
 });
