@@ -473,12 +473,14 @@ async function main() {
   const git = await Promise.race([gitCheck, Bun.sleep(2_000).then(() => undefined)]); // a slow git must not hold up the prompt
   // §7c: one compact `fx`-style header, `mte · /model · /thinking · /exit`; the model, cwd and branch live on the status row.
   const branch = git?.ok ? git.branch : undefined;
-  out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
-  if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
   if (term) {
+    // Set branch and effort before printing the header so the first bar drawn under the header already carries them.
     term.setBranch(branch);
     term.setEffort(cfg.reasoningEffort);
-  } else out("\n› ");
+  }
+  out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
+  if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
+  if (!term) out("\n› ");
 
   // One read in flight; a race that loses must keep it, or the line it holds is dropped and the next read starts after it.
   let inFlight: Promise<IteratorResult<string>> | undefined;

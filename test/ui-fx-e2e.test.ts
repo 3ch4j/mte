@@ -197,7 +197,7 @@ describe("L1 header, user card and tool group", () => {
     const parent = join(dir, "..");
     const s = tty(r.url, { env: { HOME: parent, USERPROFILE: parent } });
     await ready(s);
-    await s.waitScreen(/^fake-model · ~/m);
+    await s.waitScreen(/^fake-model · ~.+ \(.+\)$/m);
     const L = s.lines();
     expect(L[0]).toBe("mte · /model · /thinking · /exit");
     expect(L[1]).toBe("");
