@@ -36,11 +36,14 @@ export const bold = (text: string, color = true) => paint(palette.bold, text, co
 export const italic = (text: string, color = true) => paint(palette.italic, text, color);
 
 const SEG = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const ACTIVITY_BULLET = "⏺";
+export const ACTIVITY_MARK = `${ACTIVITY_BULLET} `; // every shimmer row starts with this 2-column mark; width budgets subtract it
+
 // The transient activity row: a 3-cell brightness wave (dim → accent → bright → accent → dim) travelling across the
 // label, with a pulsing bullet. `frame` is the 100 ms tick; the same frame always draws the same row. The bullet is the
 // activity mark, the label carries the wave. NO_COLOR: exactly `⏺ <label>`, no escape bytes.
 export function shimmer(label: string, frame: number, color = true): string {
-  if (noColor(color)) return `⏺ ${label}`;
+  if (noColor(color)) return `${ACTIVITY_MARK}${label}`;
   const cells = [...SEG.segment(label)].map((g) => g.segment);
   const n = cells.length;
   const span = n + 4; // the wave starts two cells before the label and leaves it two cells after
@@ -50,7 +53,7 @@ export function shimmer(label: string, frame: number, color = true): string {
     const d = Math.abs(i - center);
     return d === 0 ? palette.bright : d === 1 ? palette.accent : palette.dim;
   };
-  let out = `${frame % 2 === 0 ? palette.accent : palette.bright}⏺${RESET} `;
+  let out = `${frame % 2 === 0 ? palette.accent : palette.bright}${ACTIVITY_BULLET}${RESET} `;
   let run = "";
   let code: string | undefined;
   const flush = () => {

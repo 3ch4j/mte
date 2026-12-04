@@ -199,6 +199,36 @@ describe("L1 streaming Markdown", () => {
     expect(s.push("after\n")).toBe("after\n");
   });
 
+  test("italic requires non-space on both sides, so prose and math asterisks stay literal", () => {
+    expect(plain(line("result is 2 * 3 * 4 here").text)).toBe("result is 2 * 3 * 4 here");
+    expect(plain(line("a *b* c").text)).toBe("a b c");
+    expect(plain(line("a * b").text)).toBe("a * b");
+    expect(plain(line("*unclosed").text)).toBe("*unclosed");
+    expect(plain(line("trailing *").text)).toBe("trailing *");
+    expect(plain(line("**bold**").text)).toBe("bold");
+  });
+
+  test("a fence closes only on the same character and at least the opening length", () => {
+    const s = createMarkdownStream({ color: false });
+    expect(s.push("```sh\n")).toBe("");
+    expect(s.push("~~~\necho ok\n")).toBe("~~~\necho ok\n"); // another fence kind is content
+    expect(s.push("``` js\n")).toBe("``` js\n"); // info text: not a closing fence
+    expect(s.push("```\n")).toBe("");
+    expect(s.push("after\n")).toBe("after\n");
+
+    const t = createMarkdownStream({ color: false });
+    expect(t.push("~~~~\n")).toBe("");
+    expect(t.push("~~~\n")).toBe("~~~\n"); // shorter than the opener: still code
+    expect(t.push("~~~~  \n")).toBe(""); // same character, long enough, trailing space only
+    expect(t.push("after\n")).toBe("after\n");
+
+    const u = createMarkdownStream({ color: false });
+    expect(u.push("~~~\n")).toBe("");
+    expect(u.push("```\n")).toBe("```\n"); // other character: still code
+    expect(u.push("~~~\n")).toBe("");
+    expect(u.push("after\n")).toBe("after\n");
+  });
+
   test("clean() runs before any SGR: model text cannot inject a control sequence", () => {
     withNoColor(undefined, () => {
       const r = renderMarkdownLine("x\x1b[2J**y**\x1b[31m", { color: true });
@@ -280,6 +310,15 @@ describe("L2 bar layout", () => {
     expect(r.lines.join("")).not.toContain("48;5;236");
   });
 
+  test("the cursor row counts the activity row: it sits on the input row, below the top rule", () => {
+    const s = { ...initEditor(), text: "hi", cursor: 2 };
+    const busy = renderBar(s, { cols: 80, rows: 24, busy: true, frame: 0, model: "m", cwd: "/w", color: false, activity: "Reading a.ts" });
+    expect(plain(busy.lines[2]!).startsWith("› hi")).toBe(true);
+    expect(busy.cursor).toEqual({ row: 2, col: 4 });
+    expect(renderBar(s, { cols: 80, rows: 24, busy: false, frame: 0, model: "m", cwd: "/w", color: false }).cursor)
+      .toEqual({ row: 1, col: 4 });
+  });
+
   test("status: model [· effort] [· cwd (branch)]; narrow fallbacks", () => {
     expect(plain(bar({ effort: "high", branch: "main", cwd: "/w", home: "/w" }).lines.at(-1)!)).toBe("m · high · ~ (main)");
     expect(plain(bar({ cols: 39, effort: "high" }).lines.at(-1)!)).toBe("m · high");
@@ -308,21 +347,48 @@ describe("L2 bar layout", () => {
     expect(r.lines.some((l) => plain(l).startsWith("─"))).toBe(false);
     expect(plain(r.lines[1]!)).toBe("⏺ Thinking · m");
   });
+
+  test("activity in the status row never passes cols, from 4 columns to 80", () => {
+    const activity = "Reading a very long activity label that keeps going past the edge of any screen";
+    for (const rows of [4, 5, 6]) for (const cols of [4, 10, 19, 20, 25, 40, 80]) for (const color of [false, true]) {
+      const status = bar({ rows, cols, busy: true, activity, color }).lines.at(-1)!;
+      expect({ rows, cols, color, fits: W(status) <= cols }).toEqual({ rows, cols, color, fits: true });
+      expect(plain(status).startsWith("⏺ ")).toBe(true);
+    }
+  });
 });
 
 describe("L3 cleaning and errors", () => {
   test("every formatter neutralises control characters from tool arguments and output", () => {
     const evil = "x\x1b[2J\r\x07\u202e";
-    const outs = [
+    const BAD = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e]/;
+    // color: true legitimately emits SGR: the injected erase sequence must never survive, and stripping trusted SGR must
+    // leave no control or bidi character behind. Deleting NO_COLOR exercises this path even in a NO_COLOR shell.
+    withNoColor(undefined, () => {
+      const outs = [
+        formatToolActivity(call("shell", { command: evil })),
+        formatToolSummary(call("shell", { command: evil }), evil, false),
+        formatToolGroup([rec("shell", { command: evil }, evil)], process.cwd(), true),
+        formatApprovalDetails(call("shell", { command: evil }), process.cwd(), true),
+        formatHeader("m" + evil, "/a" + evil, { color: true }),
+        formatUserCard(evil, 40, true),
+      ];
+      for (const s of outs) {
+        expect(s).not.toContain("\x1b[2J");
+        expect(plain(s)).not.toMatch(BAD);
+      }
+    });
+    const plainOuts = [
       formatToolActivity(call("shell", { command: evil })),
       formatToolSummary(call("shell", { command: evil }), evil, false),
-      formatToolGroup([rec("shell", { command: evil }, evil)], process.cwd(), true),
-      formatApprovalDetails(call("shell", { command: evil }), process.cwd(), true),
-      formatHeader("m" + evil, "/a" + evil, { color: true }),
-      formatUserCard(evil, 40, true),
+      formatToolGroup([rec("shell", { command: evil }, evil)], process.cwd(), false),
+      formatApprovalDetails(call("shell", { command: evil }), process.cwd(), false),
+      formatHeader("m" + evil, "/a" + evil, { color: false }),
+      formatUserCard(evil, 40, false),
     ];
-    for (const s of outs) {
-      expect(s).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e]/);
+    for (const s of plainOuts) {
+      expect(s).not.toContain("\x1b");
+      expect(s).not.toMatch(BAD);
     }
   });
 

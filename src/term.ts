@@ -391,13 +391,15 @@ function statusLine(o: {
   }
   const model = flat(clean(o.model));
   if (o.activityInStatus && o.activity) {
-    const label = clip(clean(o.activity), cols);
-    if (cols < 20 || !model) return theme.shimmer(label, o.frame, o.color);
+    const label = clean(o.activity);
+    const mark = width(theme.ACTIVITY_MARK); // shimmer prefixes "⏺ ": the row's budget must include it
+    if (cols < mark) return clip(label, cols); // no room for the mark: the plain label still fits
+    if (cols < 20 || !model) return theme.shimmer(clip(label, cols - mark), o.frame, o.color);
     const sep = " · ";
-    const m = clip(model, Math.max(1, cols - width(sep) - 2));
-    const room = cols - width(sep) - width(m);
-    if (room < 2) return theme.shimmer(clip(clean(o.activity), cols), o.frame, o.color);
-    return theme.shimmer(clip(clean(o.activity), room), o.frame, o.color) + theme.dim(sep + m, o.color);
+    const m = clip(model, Math.max(1, cols - mark - width(sep) - 1)); // keep one column for the label
+    const room = cols - mark - width(sep) - width(m);
+    if (room < 1) return theme.shimmer(clip(label, cols - mark), o.frame, o.color);
+    return theme.shimmer(clip(label, room), o.frame, o.color) + theme.dim(sep + m, o.color);
   }
   const parts: string[] = [];
   if (cols >= 20) parts.push(model);
@@ -615,7 +617,7 @@ export function renderBar(
     const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
     const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
     for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, i === 0 ? prefix : pad));
-    cursor = { row: (rules ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) };
+    cursor = { row: (rules ? 1 : 0) + (activityRow ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) };
     memo = p.memo;
   }
   if (rules) lines.push(rule(cols, color));

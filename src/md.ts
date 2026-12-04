@@ -5,10 +5,22 @@ import { clean } from "./ui.ts";
 import { accent, bold, bright, dim, divider, italic } from "./theme.ts";
 
 // Per-line output. `code` is the fence/code-line state that must carry to the next line; `skip` means the row is a
-// fence delimiter and is not printed at all (the code block itself is the visible content).
-export type MdLine = { text: string; code: boolean; skip?: boolean };
+// fence delimiter and is not printed at all (the code block itself is the visible content). `fence` carries the opening
+// delimiter (character and length), so only that kind can close it.
+export type MdFence = { ch: "`" | "~"; len: number };
+export type MdLine = { text: string; code: boolean; skip?: boolean; fence?: MdFence };
 
-const FENCE = /^\s*(```|~~~)/;
+const FENCE = /^\s*(`{3,}|~{3,})/;
+const FENCE_CLOSE = /^\s*(`{3,}|~{3,})\s*$/;
+const fenceOf = (m: RegExpExecArray): MdFence => ({ ch: m[1]![0] as "`" | "~", len: m[1]!.length });
+const opensFence = (text: string) => {
+  const m = FENCE.exec(text);
+  return m ? fenceOf(m) : undefined;
+};
+const closesFence = (text: string, f: MdFence) => {
+  const m = FENCE_CLOSE.exec(text);
+  return Boolean(m && m[1]![0] === f.ch && m[1]!.length >= f.len);
+};
 const RULE = /^\s{0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
 const HEADING = /^\s{0,3}(#{1,6})\s+(.*)$/;
 const QUOTE = /^\s{0,3}>\s?(.*)$/;
@@ -40,8 +52,10 @@ function inline(text: string, color: boolean): string {
         continue;
       }
     }
-    if (ch === "*" && text[i + 1] !== "*") {
-      const end = text.indexOf("*", i + 1);
+    if (ch === "*" && text[i - 1] !== "*" && text[i + 1] !== "*" && text[i + 1] !== undefined && !/\s/.test(text[i + 1]!)) {
+      // An opener needs non-space after it; a closer needs non-space before it and may not be one half of a ** pair.
+      let end = text.indexOf("*", i + 2);
+      while (end > i + 1 && (text[end - 1] === "*" || text[end + 1] === "*" || /\s/.test(text[end - 1]!))) end = text.indexOf("*", end + 1);
       if (end > i + 1) {
         out += italic(text.slice(i + 1, end), color);
         i = end + 1;
@@ -58,15 +72,16 @@ function inline(text: string, color: boolean): string {
 // clean() runs first; every branch then adds only palette escapes.
 export function renderMarkdownLine(
   line: string,
-  o: { color?: boolean; inCode?: boolean; cols?: number } = {},
+  o: { color?: boolean; inCode?: boolean; fence?: MdFence; cols?: number } = {},
 ): MdLine {
   const color = o.color ?? true;
   const text = clean(line);
   if (o.inCode) {
-    if (FENCE.test(text)) return { text: "", code: false, skip: true }; // closing fence
-    return { text: bright(text, color), code: true };
+    if (o.fence ? closesFence(text, o.fence) : opensFence(text)) return { text: "", code: false, skip: true }; // closing fence
+    return { text: bright(text, color), code: true, fence: o.fence };
   }
-  if (FENCE.test(text)) return { text: "", code: true, skip: true }; // opening fence
+  const fence = opensFence(text);
+  if (fence) return { text: "", code: true, skip: true, fence }; // opening fence
   if (!text.trim()) return { text: "", code: false };
   if (RULE.test(text)) return { text: divider("─".repeat(Math.max(3, o.cols ?? 80)), color), code: false };
   const h = HEADING.exec(text);
@@ -89,14 +104,14 @@ export function createMarkdownStream(o: { color?: boolean; cols?: number } = {})
   const cols = o.cols ?? 80;
   let buf = ""; // the current, unfinished line (no newline)
   let held = ""; // a trailing CR or high surrogate that the next delta may complete
-  let inCode = false;
+  let fence: MdFence | undefined;
 
   // `complete` is a line that ended with LF: only there is a trailing CR the other half of CRLF. A CR that ends the
   // whole stream is real text and clean() shows it as ␍.
   const render = (line: string, complete: boolean) => {
     const src = complete && line.endsWith("\r") ? line.slice(0, -1) : line;
-    const r = renderMarkdownLine(src, { color, inCode, cols });
-    inCode = r.code;
+    const r = renderMarkdownLine(src, { color, inCode: fence !== undefined, fence, cols });
+    fence = r.code ? r.fence : undefined;
     return r.skip ? "" : r.text + "\n";
   };
 
@@ -132,7 +147,7 @@ export function createMarkdownStream(o: { color?: boolean; cols?: number } = {})
       out += render(buf, false);
       buf = "";
     }
-    inCode = false; // an unclosed fence ends with the turn; every emitted row already ends with its own reset
+    fence = undefined; // an unclosed fence ends with the turn; every emitted row already ends with its own reset
     return out;
   };
 
