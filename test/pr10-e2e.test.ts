@@ -224,7 +224,6 @@ describe("L1 contract basics", () => {
     const r = router([]);
     const s = tty(r.url);
     await ready(s);
-    await s.waitScreen(/hello guys !/); // the header is its own write after the bar's first draw: wait for it, not just the bar
     const L = s.lines();
     expect(L.find((l) => l.trim() !== "")).toBe("hello guys !");
     expect(s.text()).not.toMatch(/(harness|mte) ·|\/model · \/exit|localhost:/);
