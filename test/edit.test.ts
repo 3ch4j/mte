@@ -3,13 +3,14 @@
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
 // HARNESS_ROOT=<worktree> runs this suite against another checkout (two-agent comparison, plan §15).
 // The "(holdout)" groups were the hidden suite of that comparison: run against both agents before being merged in here.
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`;
 const { tools } = await import(`${ROOT}/src/tools/index.ts`);
+const guard = await import(`${ROOT}/src/tools/guard.ts`);
 const ui = await import(`${ROOT}/src/ui.ts`);
 
 const POSIX = process.platform !== "win32";
@@ -352,7 +353,7 @@ describe("L4 approval and UI", () => {
     expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "", new_string: "y" }), cwd))
       .toBe("edit a.txt\n  - (empty: the tool will refuse)\n  + y");
     expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: 5, new_string: "y" }), cwd))
-      .toContain("- (empty: the tool will refuse)");
+      .toContain("- (not a string: the tool will refuse)");
   });
 
   test.skipIf(!POSIX)("head, question and block show the real target behind a link", () => {
@@ -494,9 +495,9 @@ describe("L4 approval and UI (holdout): display rules", () => {
       .toBe("edit a.txt\n  - (empty: the tool will refuse)\n  + (deletes the matched text)");
   });
 
-  test("a non-string new_string is shown as empty (deletion marker)", () => {
+  test("a non-string new_string gets the refusal marker, not the deletion marker", () => {
     expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x", new_string: 5 }), cwd))
-      .toBe("edit a.txt\n  - x\n  + (deletes the matched text)");
+      .toBe("edit a.txt\n  - x\n  + (not a string: the tool will refuse)");
   });
 
   test("CRLF lines in the preview carry no \\r", () => {
@@ -510,5 +511,210 @@ describe("L4 approval and UI (holdout): display rules", () => {
     const s = ui.formatToolStart(call("edit", { path: "innocent/pre-commit", old_string: "a", new_string: "b" }), cwd);
     expect(s).toContain(".git/hooks/pre-commit");
     expect(s).not.toContain("innocent");
+  });
+});
+
+// Review fixes on df57cfa: the edit approval shows the changed lines (shared context trimmed), non-string arguments get a
+// refusal marker for write and edit, and both tools write through replaceFile (temp file + rename, at the checked real path).
+describe("L1 review fixes: approval rows show what changes", () => {
+  test("shared context lines are trimmed and counted; the changed line shows on both sides", () => {
+    const o = "function f() {\n  const a = 1;\n  const b = 2;\n  return a;\n}";
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: o, new_string: o.replace("return a", "return b") }), cwd))
+      .toBe("edit a.txt\n  (3 same lines above)\n  -   return a;\n  +   return b;\n  (1 same line below)");
+  });
+
+  test("the prompt uses the same rows at a 4-column indent", () => {
+    expect(ui.formatApproval(call("edit", { path: "a.txt", old_string: "ctx\nold\nctx2", new_string: "ctx\nnew\nctx2" }), cwd))
+      .toBe("a.txt\n    (1 same line above)\n    - old\n    + new\n    (1 same line below)");
+  });
+
+  test("non-string write content gets the refusal marker instead of a stringified value", () => {
+    for (const content of [123, null, { a: 1 }, ["x"]]) {
+      expect(ui.formatApprovalBlock(call("write", { path: "a.txt", content }), cwd)).toBe("write a.txt\n  + (not a string: the tool will refuse)");
+    }
+    expect(ui.formatApprovalBlock(call("write", { path: "a.txt" }), cwd)).toBe("write a.txt\n  + (not a string: the tool will refuse)");
+  });
+
+  test("both edit sides not strings: both markers", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: 1, new_string: null }), cwd))
+      .toBe("edit a.txt\n  - (not a string: the tool will refuse)\n  + (not a string: the tool will refuse)");
+  });
+});
+
+describe("L2 review fixes: trimming edge shapes", () => {
+  test("a pure insertion shows no removed lines; a pure removal shows no added lines", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nb", new_string: "a\nX\nb" }), cwd))
+      .toBe("edit a.txt\n  (1 same line above)\n  - (no lines removed)\n  + X\n  (1 same line below)");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nX\nb", new_string: "a\nb" }), cwd))
+      .toBe("edit a.txt\n  (1 same line above)\n  - X\n  + (no lines added)\n  (1 same line below)");
+  });
+
+  test("only a final newline differs: nothing is trimmed away, both sides are shown whole", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nb", new_string: "a\nb\n" }), cwd))
+      .toBe("edit a.txt\n  - a\n  - b\n  + a\n  + b");
+  });
+
+  test("CRLF vs LF lines count as different and are shown without \\r", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "k\r\nv\r\n", new_string: "k\r\nv\n" }), cwd))
+      .toBe("edit a.txt\n  (1 same line above)\n  - v\n  + v");
+  });
+
+  test("the 3-line cap applies to the changed lines after trimming", () => {
+    const ctx = "c1\nc2\nc3\nc4\n";
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: ctx + "o1\no2\no3\no4\n" + ctx, new_string: ctx + "n1\n" + ctx }), cwd))
+      .toBe("edit a.txt\n  (4 same lines above)\n  - o1\n  - o2\n  - o3\n  (-1 more lines)\n  + n1\n  (4 same lines below)");
+  });
+
+  test("a repeated line shared at both ends is not counted twice", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x\nx", new_string: "x\nx\nx" }), cwd))
+      .toBe("edit a.txt\n  (2 same lines above)\n  - (no lines removed)\n  + x");
+  });
+
+  test("single-line edits are not trimmed", () => {
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "foo", new_string: "bar" }), cwd))
+      .toBe("edit a.txt\n  - foo\n  + bar");
+  });
+});
+
+describe("L3 review fixes: a failed write leaves the file whole", () => {
+  // Bun.write truncates before it writes: this fake writes part of the data, then fails like a full disk.
+  const fullDisk = () => spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
+    writeFileSync(String(dest), String(data).slice(0, 2));
+    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  }) as any);
+
+  for (const [name, args] of [
+    ["edit", { path: "f.txt", old_string: "beta", new_string: "BETA" }],
+    ["write", { path: "f.txt", content: "replaced\n" }],
+  ] as const) {
+    test(`${name}: the error surfaces, the file is byte-identical and no temp file is left`, async () => {
+      put("f.txt", "alpha\nbeta\ngamma\n");
+      const spy = fullDisk();
+      try {
+        const e = await run(args, name).then(() => null, (e: Error) => e);
+        expect(e?.message).toContain("ENOSPC");
+      } finally {
+        spy.mockRestore();
+      }
+      expect(text("f.txt")).toBe("alpha\nbeta\ngamma\n");
+      expect(readdirSync(cwd)).toEqual(["f.txt"]);
+    });
+  }
+
+  test.skipIf(!POSIX)("replaceFile refuses when the checked directory became a link, and writes nothing there", async () => {
+    put("d/x.txt", "inside\n");
+    const real = guard.realTargetIn(cwd, "d/x.txt");
+    writeFileSync(join(outside, "x.txt"), "outside\n");
+    renameSync(join(cwd, "d"), join(cwd, "d-old")); // the swap a racing process makes after the check
+    symlinkSync(outside, join(cwd, "d"));
+    await expect(guard.replaceFile(real, "pwned\n")).rejects.toThrow("the directory changed during the write");
+    expect(readFileSync(join(outside, "x.txt"), "utf8")).toBe("outside\n");
+    expect(readdirSync(outside)).toEqual(["x.txt"]);
+  });
+
+  test.skipIf(!POSIX)("replaceFile refuses before mkdir when an ancestor directory became a link, creating nothing outside", async () => {
+    mkdirSync(join(cwd, "a"));
+    const real = guard.realTargetIn(cwd, "a/b/c.txt");
+    renameSync(join(cwd, "a"), join(cwd, "a-old"));
+    symlinkSync(outside, join(cwd, "a"));
+    await expect(guard.replaceFile(real, "pwned\n")).rejects.toThrow("the directory changed during the write");
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  test("write to an existing directory fails fast with EISDIR and never writes a temp file", async () => {
+    mkdirSync(join(cwd, "sub"));
+    const spy = spyOn(Bun, "write");
+    try {
+      const e = await run({ path: "sub", content: "nope" }, "write").then(() => null, (err: any) => err);
+      expect(e?.code).toBe("EISDIR");
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(readdirSync(cwd)).toEqual(["sub"]);
+  });
+
+  test("edit and write refuse protectedPaths (direct, traversal, and symlink alias)", async () => {
+    const secret = put(".env", "API_KEY=secret\n");
+    mkdirSync(join(cwd, "sub"));
+    if (POSIX) symlinkSync(secret, join(cwd, "alias.env"));
+    const paths = POSIX ? [".env", "sub/../.env", "alias.env"] : [".env", "sub/../.env"];
+    const ctx = { cwd, signal: new AbortController().signal, protectedPaths: [secret] };
+    for (const p of paths) {
+      await expect(tool("edit").run({ path: p, old_string: "secret", new_string: "leaked" }, ctx)).rejects.toThrow("path is protected (mte config)");
+      await expect(tool("write").run({ path: p, content: "overwritten\n" }, ctx)).rejects.toThrow("path is protected (mte config)");
+    }
+    expect(text(".env")).toBe("API_KEY=secret\n");
+  });
+});
+
+describe("L4 review fixes: real target, mode and links", () => {
+  test.skipIf(!POSIX)("edit and write keep the file mode", async () => {
+    put("run.sh", "echo a\n");
+    chmodSync(join(cwd, "run.sh"), 0o750);
+    await run({ path: "run.sh", old_string: "a", new_string: "b" });
+    expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
+    await run({ path: "run.sh", content: "echo c\n" }, "write");
+    expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
+    expect(text("run.sh")).toBe("echo c\n");
+  });
+
+  test.skipIf(!POSIX)("write through an inside link replaces the target and keeps the link", async () => {
+    put("real.txt", "v1\n");
+    symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
+    expect(await run({ path: "alias.txt", content: "v2\n" }, "write")).toBe("wrote 3 bytes to alias.txt");
+    expect(text("real.txt")).toBe("v2\n");
+    expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
+  });
+
+  test("write still creates missing parent directories and leaves no temp file", async () => {
+    await run({ path: "n/e/w.txt", content: "ok" }, "write");
+    expect(text("n/e/w.txt")).toBe("ok");
+    expect(readdirSync(join(cwd, "n/e"))).toEqual(["w.txt"]);
+  });
+
+  test("repeated edits leave only the file behind", async () => {
+    put("r.txt", "0");
+    for (let i = 0; i < 5; i++) await run({ path: "r.txt", old_string: String(i), new_string: String(i + 1) });
+    expect(text("r.txt")).toBe("5");
+    expect(readdirSync(cwd)).toEqual(["r.txt"]);
+  });
+
+  test.skipIf(!POSIX || ROOTUSER)("write to a read-only file is refused, as before", async () => {
+    put("ro.txt", "keep\n");
+    chmodSync(join(cwd, "ro.txt"), 0o444);
+    try {
+      await expect(run({ path: "ro.txt", content: "lose\n" }, "write")).rejects.toThrow();
+    } finally {
+      chmodSync(join(cwd, "ro.txt"), 0o644);
+    }
+    expect(text("ro.txt")).toBe("keep\n");
+  });
+
+  test.skipIf(!POSIX)("temp file is 0o600 while data is written, and special mode bits are dropped", async () => {
+    put("priv.txt", "old\n");
+    chmodSync(join(cwd, "priv.txt"), 0o1750);
+    let tmpModeDuringWrite: number | undefined;
+    const orig = Bun.write;
+    const spy = spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
+      tmpModeDuringWrite = statSync(String(dest)).mode & 0o777;
+      return orig(dest, data);
+    }) as any);
+    try {
+      await run({ path: "priv.txt", old_string: "old", new_string: "new" });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(tmpModeDuringWrite).toBe(0o600);
+    expect(statSync(join(cwd, "priv.txt")).mode & 0o7777).toBe(0o750);
+    expect(text("priv.txt")).toBe("new\n");
+  });
+
+  test("250-byte filename succeeds through both write and edit without ENAMETOOLONG", async () => {
+    const longName = "a".repeat(246) + ".txt";
+    await run({ path: longName, content: "v1\n" }, "write");
+    await run({ path: longName, old_string: "v1", new_string: "v2" }, "edit");
+    expect(text(longName)).toBe("v2\n");
+    expect(readdirSync(cwd)).toEqual([longName]);
   });
 });

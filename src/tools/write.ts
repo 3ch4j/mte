@@ -1,4 +1,4 @@
-import { resolveIn, str, type Tool } from "./guard.ts";
+import { realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
 
 export const write: Tool = {
   name: "write",
@@ -16,7 +16,7 @@ export const write: Tool = {
   async run(args, { cwd, protectedPaths }) {
     const path = str(args, "path");
     const content = str(args, "content");
-    const n = await Bun.write(resolveIn(cwd, path, protectedPaths), content); // creates parent dirs; refuses the mte config first
+    const n = await replaceFile(realTargetIn(cwd, path, protectedPaths), content); // temp file + rename; creates parent dirs
     return `wrote ${n} bytes to ${path}`;
   },
 };

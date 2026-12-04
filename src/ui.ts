@@ -199,7 +199,7 @@ function firstLines(text: string, max: number) {
   let total = 0;
   let from = 0;
   for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) {
-    if (head.length < max) head.push(text.slice(from, i).replace(/\r$/, ""));
+    if (head.length < max) head.push(text.slice(from, i));
     total++;
     from = i + 1;
   }
@@ -210,25 +210,59 @@ function firstLines(text: string, max: number) {
   return { head, total };
 }
 
-// The `-`/`+` rows of one side of a change: up to `max` source lines, then how many were left out. With `empty`, an empty side
-// says what the tool will do instead (edit: refuse the match, or delete it), so the user still sees both halves of the change.
-function changeLines(text: string, sign: "-" | "+", max: number, empty?: string): string[] {
-  if (!text && empty) return [`${sign} ${empty}`];
-  const { head, total } = firstLines(text, max);
-  const rows = head.map((l) => `${sign} ${shortLine(l)}`);
+// The `-`/`+` rows of one side of a change: the first `max` of its lines (shown without a trailing \r), then how many were left out.
+function lineRows(head: string[], total: number, sign: "-" | "+", max: number): string[] {
+  const rows = head.slice(0, max).map((l) => `${sign} ${shortLine(l.replace(/\r$/, ""))}`);
   if (total > max) rows.push(`(${sign}${total - max} more lines)`);
   return rows;
 }
 
-const strOr = (v: unknown) => (typeof v === "string" ? v : "");
-// The rows under a PATH_TOOLS approval head: write's first 5 `+` lines; edit's first 3 `-` lines and first 3 `+` lines.
-const changeRows = (name: string, a: any): string[] =>
-  name === "write"
-    ? changeLines(String(a.content ?? ""), "+", 5)
-    : [
-        ...changeLines(strOr(a.old_string), "-", 3, "(empty: the tool will refuse)"),
-        ...changeLines(strOr(a.new_string), "+", 3, "(deletes the matched text)"),
-      ];
+// One whole side of a change. A value that is not a string is refused by the tool (str()), so it gets its own marker rather
+// than passing for empty text; with `empty`, an empty side says what the tool will do instead (edit: refuse, or delete).
+const NOT_STRING = "(not a string: the tool will refuse)";
+function sideRows(v: unknown, sign: "-" | "+", max: number, empty?: string): string[] {
+  if (typeof v !== "string") return [`${sign} ${NOT_STRING}`];
+  if (!v && empty) return [`${sign} ${empty}`];
+  const { head, total } = firstLines(v, max);
+  return lineRows(head, total, sign, max);
+}
+
+// Lines as firstLines counts them: a trailing newline ends the last line, it does not start an empty one.
+const splitLines = (t: string) => {
+  const l = t.split("\n");
+  if (l.length > 1 && l.at(-1) === "") l.pop();
+  return l;
+};
+const same = (n: number, where: string) => `(${n} same line${n === 1 ? "" : "s"} ${where})`;
+
+// edit's rows. Models pad old_string and new_string with the same context lines, so the lines both sides share at the top and
+// bottom are left out (counted in a `same lines` row) before 3 lines a side are picked: the rows show what really changes.
+// Lines compare raw (a CRLF line differs from its LF twin). When nothing is left after trimming (only a final newline
+// differs), or a side is empty or not a string, both sides are shown whole.
+function editRows(a: any): string[] {
+  const o = a.old_string;
+  const n = a.new_string;
+  const whole = () => [...sideRows(o, "-", 3, "(empty: the tool will refuse)"), ...sideRows(n, "+", 3, "(deletes the matched text)")];
+  if (typeof o !== "string" || typeof n !== "string" || !o || !n) return whole();
+  const ol = splitLines(o);
+  const nl = splitLines(n);
+  let top = 0;
+  while (top < ol.length && top < nl.length && ol[top] === nl[top]) top++;
+  let end = 0;
+  while (end < ol.length - top && end < nl.length - top && ol[ol.length - 1 - end] === nl[nl.length - 1 - end]) end++;
+  const om = ol.slice(top, ol.length - end);
+  const nm = nl.slice(top, nl.length - end);
+  if (!om.length && !nm.length) return whole();
+  return [
+    ...(top ? [same(top, "above")] : []),
+    ...(om.length ? lineRows(om, om.length, "-", 3) : ["- (no lines removed)"]),
+    ...(nm.length ? lineRows(nm, nm.length, "+", 3) : ["+ (no lines added)"]),
+    ...(end ? [same(end, "below")] : []),
+  ];
+}
+
+// The rows under a PATH_TOOLS approval head: write's first 5 `+` lines; edit's changed lines (editRows).
+const changeRows = (name: string, a: any): string[] => (name === "write" ? sideRows(a.content, "+", 5) : editRows(a));
 
 // Rows for a tool block (§7c): every source line wrapped to `width` display columns, with no indent (the block writer adds the
 // 2-column indent). A trailing newline ends the last row; it does not start an empty one.

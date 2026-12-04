@@ -1,4 +1,4 @@
-import { resolveIn, str, type Tool } from "./guard.ts";
+import { realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
 
 export const edit: Tool = {
   name: "edit",
@@ -26,8 +26,10 @@ export const edit: Tool = {
     if (!newS.isWellFormed()) throw new Error(`argument "new_string" is not valid UTF-16 text`);
     if (oldS === "") throw new Error(`argument "old_string" must not be empty`);
     if (oldS === newS) throw new Error(`old_string and new_string are identical; nothing to change`);
-    const abs = resolveIn(cwd, path, protectedPaths); // throws when the path (or where a link sends it) leaves the working directory or is the mte config
-    const file = Bun.file(abs);
+    // Read and write the one real target that was judged (links already followed, config refused); not the lexical path,
+    // which the OS would resolve through links again.
+    const real = realTargetIn(cwd, path, protectedPaths);
+    const file = Bun.file(real);
 
     // exists() is false for a directory too: stat tells "missing" from "not a regular file" (and never opens a FIFO).
     const st = await file.stat().catch((e: any) => {
@@ -50,7 +52,8 @@ export const edit: Tool = {
     if (i < 0) throw new Error(`old_string not found in ${path} (read the file and match its exact text, line endings included)`);
     if (text.indexOf(oldS, i + 1) >= 0) throw new Error(`old_string matches more than once in ${path}; include more surrounding text to make it unique`);
     signal.throwIfAborted(); // the stat/bytes calls above can outlive an abort; a pre-write check stops the write
-    await Bun.write(abs, text.slice(0, i) + newS + text.slice(i + oldS.length)); // slice, not replace: `$&` in new_string is text
+    // slice, not replace: `$&` in new_string is text. replaceFile: temp file + rename, so a failed write leaves the file whole.
+    await replaceFile(real, text.slice(0, i) + newS + text.slice(i + oldS.length));
     return `edited ${path}`;
   },
 };
