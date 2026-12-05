@@ -39,11 +39,12 @@ export const glob: Tool = {
     signal.throwIfAborted();
 
     const root = realpathSync.native(cwd);
+    const targetReal = realpathSync.native(target); // match root's canonical form (Windows 8.3 short paths, macOS /var -> /private/var)
     const results: string[] = [];
-    for await (const entry of new Bun.Glob(pattern).scan({ cwd: target, dot: false, onlyFiles: true, followSymlinks: false })) {
+    for await (const entry of new Bun.Glob(pattern).scan({ cwd: targetReal, dot: false, onlyFiles: true, followSymlinks: false })) {
       signal.throwIfAborted();
       if (INSIDE_GIT.test(entry.replaceAll("\\", "/"))) continue;
-      const full = resolve(target, entry);
+      const full = resolve(targetReal, entry);
       let real: string;
       try { real = realpathSync.native(full); } catch { continue; } // a broken link is not a file to list
       // A link that escapes cwd, or the mte config, is dropped silently: the list must not show or count protected paths.
