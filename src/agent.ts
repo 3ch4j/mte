@@ -70,7 +70,12 @@ export function createAgent(o: {
   const backfill = () => {
     const i = messages.findLastIndex((m) => m.role === "assistant");
     const calls = (messages[i] as AssistantMessage | undefined)?.tool_calls ?? [];
-    for (const c of calls.slice(messages.length - 1 - i)) messages.push({ role: "tool", tool_call_id: c.id, content: "Error: the run failed before this call finished" });
+    const from = messages.length - 1 - i;
+    for (const c of calls.slice(from)) {
+      const message: Message = { role: "tool", tool_call_id: c.id, content: "Error: the run failed before this call finished" };
+      messages.push(message);
+      notify(message); // the session keeps the result: an assistant(tool_calls) without one is unsendable after a resume
+    }
   };
 
   // A UI bug in onEvent must never break the loop or the history.
@@ -92,6 +97,15 @@ export function createAgent(o: {
   };
   // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
   // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
+  // A user turn is persisted only once the model answers it: a prompt that is aborted or fails before any reply is
+  // retracted from `messages`, and the session must not keep a user turn the history no longer has. `pendingUser` is
+  // the latest merged object, so a steer joining it is stored once, as the text the provider really received.
+  let pendingUser: Message | undefined;
+  const flushUser = () => {
+    const m = pendingUser;
+    pendingUser = undefined;
+    if (m) notify(m);
+  };
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
@@ -100,8 +114,8 @@ export function createAgent(o: {
       : { role: "user", content: text };
     if (last?.role === "user") messages[messages.length - 1] = message;
     else messages.push(message);
+    pendingUser = message;
     emit({ type: "user", text, via });
-    notify(message);
   };
 
   // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
@@ -175,6 +189,7 @@ export function createAgent(o: {
       if (empty && !cutOff) error(new Error("empty reply from the model"));
       if (!empty) {
         const message = blank ? { ...reply, content: null } : reply;
+        flushUser(); // the model answered: the user turn it answered is now part of the settled history
         messages.push(message); // never store an empty assistant message
         notify(message, usage);
       }
@@ -229,6 +244,8 @@ export function createAgent(o: {
         backfill();
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
+        // The model never answered this turn: it was never persisted either, and a failed run leaves no trace of it.
+        pendingUser = undefined;
         await pendingWrites; // the session file is complete before the UI is told the run ended
         // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
         // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool

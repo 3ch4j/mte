@@ -264,17 +264,19 @@ export function buildSessionContext(entries: readonly SessionEntry[], leafId?: s
       break;
     }
   }
-  const selected = compactionIdx < 0 ? chain : chain.slice(compactionIdx + 1);
+  let selected = compactionIdx < 0 ? chain : chain.slice(compactionIdx + 1);
   let latestSummary: string | undefined;
-  let start = 0;
   if (compactionIdx >= 0) {
     const comp = chain[compactionIdx] as Extract<SessionEntry, { type: "compaction" }>;
     latestSummary = comp.summary.trim() || undefined; // an empty fallback summary adds no message
-    const at = comp.firstKeptEntryId === null ? -1 : selected.findIndex((e) => e.id === comp.firstKeptEntryId);
-    start = at >= 0 ? at : 0;
+    // The writer appends the compaction entry AFTER the messages it keeps, so firstKeptEntryId normally names an entry
+    // EARLIER in the lineage: search the whole chain, not only the entries that follow the compaction node. From the
+    // first kept entry to the leaf; the message filter below skips the compaction node itself. A null or dangling id
+    // keeps only what was appended after the compaction entry.
+    const at = comp.firstKeptEntryId === null ? -1 : chain.findIndex((e) => e.id === comp.firstKeptEntryId);
+    if (at >= 0) selected = chain.slice(at);
   }
-  const keptEntries = selected.slice(start);
-  const body = keptEntries.filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
+  const body = selected.filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
   const messages = latestSummary === undefined
     ? sanitizeMessages(body.map((e) => e.message))
     : sanitizeMessages([{ role: "user", content: formatCompactionMessage(latestSummary) }, ...body.map((e) => e.message)]);
@@ -394,7 +396,8 @@ export async function restoreGitSnapshot(
 ): Promise<{ ok: boolean; restored: number; removed: number; warning?: string; reason?: string }> {
   if (!(await isWorkTree(cwd))) return { ok: false, restored: 0, removed: 0, reason: "not a git repository" };
   const now = await headInfo(cwd);
-  if (snapshot.head && now.head !== snapshot.head && !opts.force) {
+  // Compared on the value, empty included: an unborn HEAD captured as "" must still refuse when a commit appeared since.
+  if (now.head !== snapshot.head && !opts.force) {
     return {
       ok: false,
       restored: 0,

@@ -18,7 +18,7 @@ import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasonin
 import { buildSystem } from "./prompt.ts";
 import {
   buildSessionContext, captureGitSnapshot, createSession, listSessions, loadSession, restoreGitSnapshot,
-  type SessionStore, type SessionSummary,
+  type GitSnapshot, type SessionStore, type SessionSummary,
 } from "./session.ts";
 import * as theme from "./theme.ts";
 import { tools } from "./tools/index.ts";
@@ -336,6 +336,11 @@ async function main() {
   let previousSummary: string | undefined;
   let turn = 0;
   let sessionWarned = false;
+  // The turn's checkpoint is captured with the prompt but appended with the turn's first persisted message: a prompt that
+  // is aborted or fails before any reply is retracted from the history, and the session must not keep a checkpoint for it.
+  let pendingCheckpoint: { turn: number; git?: GitSnapshot } | undefined;
+  let persistedThisTurn = false; // whether any message of the current run reached the session
+  let retracted = false; // the last prompt persisted nothing, so /undo must not step over an older turn's checkpoint
   let cmdAbort: AbortController | undefined; // explicit /compact, so Ctrl+C can stop it
 
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
@@ -419,6 +424,7 @@ async function main() {
       case "end":
         flushText();
         flushTools();
+        retracted = !persistedThisTurn; // nothing of this run reached the session: /undo has no turn of its own to undo
         busy = false;
         term?.setActivity(undefined);
         if (term) {
@@ -465,10 +471,14 @@ async function main() {
     }
   };
   const checkpoint = async () => {
+    // The git state is captured now (it describes the tree this turn starts from); the checkpoint entry is appended by
+    // the first persisted message, so a run that persists nothing leaves no orphan checkpoint for /undo to trip over.
+    persistedThisTurn = false;
+    pendingCheckpoint = undefined;
     if (!session) return;
     turn++;
     const snap = await captureGitSnapshot(cwd).catch(() => undefined);
-    await session.appendCheckpoint(turn, snap).catch(warnSession);
+    pendingCheckpoint = { turn, ...(snap && { git: snap }) };
   };
   const refuseBusy = (cmd: string) => print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
   const gitLabel = (g: { head: string; branch?: string }) => `${g.branch ?? "detached"}@${g.head ? g.head.slice(0, 7) : "unborn"}`;
@@ -486,11 +496,18 @@ async function main() {
   };
 
   const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
-    if (tracker.status(messages).used / cfg.contextWindow < PRUNE_THRESHOLD) return;
+    const before = tracker.status(messages); // the router's own usage when it sent one, otherwise the estimate
+    if (before.used / cfg.contextWindow < PRUNE_THRESHOLD) return;
     const pruned = pruneToolResults(messages, { contextWindow: cfg.contextWindow, system });
     const next = pruned.messages;
-    if (pruned.prunedCount) agent.emit({ type: "context", action: "prune", before: pruned.tokensBefore, after: pruned.tokensAfter });
-    if (estimateMessagesTokens(next, system) / cfg.contextWindow < COMPACT_THRESHOLD) return pruned.prunedCount ? next : undefined;
+    if (pruned.prunedCount) {
+      agent.emit({ type: "context", action: "prune", before: pruned.tokensBefore, after: pruned.tokensAfter });
+      tracker.reset(); // that usage record counted the unpruned prefix: only a fresh estimate describes `next`
+    }
+    // The usage figure is the router's count, not the estimate: whittle it by what pruning just removed so a large
+    // real prompt still compacts even when the local estimate looks small (and vice versa it never under-triggers).
+    const used = Math.max(estimateMessagesTokens(next, system), before.used - (pruned.tokensBefore - pruned.tokensAfter));
+    if (used / cfg.contextWindow < COMPACT_THRESHOLD) return pruned.prunedCount ? next : undefined;
     const res = await compactMessages(next, {
       provider,
       contextWindow: cfg.contextWindow,
@@ -499,7 +516,7 @@ async function main() {
       signal,
       allowFallback: true,
     });
-    if (res.chunks === 0) return pruned.prunedCount ? next : undefined; // "nothing old enough to compact"
+    if (res.chunks === 0 && !res.fallback) return pruned.prunedCount ? next : undefined; // "nothing old enough to compact"
     const firstKept = next[res.firstKeptIndex];
     const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
     if (session) {
@@ -532,9 +549,18 @@ async function main() {
   const onMessage = (m: Message, usage?: Usage) => {
     if (!session) return;
     const store = session;
-    return store.appendMessage(m, usage).then((entry) => {
-      entryId.set(m, entry.id);
-    }).catch(warnSession);
+    // The checkpoint precedes the message: its parent is the history from BEFORE the turn, which is where /undo returns.
+    // A failed checkpoint is warned about but never costs the message: the history is the part that must survive.
+    const cp = pendingCheckpoint;
+    pendingCheckpoint = undefined;
+    const ready = cp ? store.appendCheckpoint(cp.turn, cp.git).catch(warnSession) : Promise.resolve();
+    return ready
+      .then(() => store.appendMessage(m, usage))
+      .then((entry) => {
+        persistedThisTurn = true;
+        entryId.set(m, entry.id);
+      })
+      .catch(warnSession);
   };
 
   const system = await buildSystem(cwd).catch((e) => die(e, " (system prompt)"));
@@ -784,6 +810,8 @@ async function main() {
           agent.replaceMessages([]);
           previousSummary = undefined;
           turn = 0;
+          retracted = false;
+          pendingCheckpoint = undefined;
           session = await startSession();
           entryId = new WeakMap();
           tracker.reset();
@@ -794,6 +822,13 @@ async function main() {
         case "undo": {
           if (busy) {
             refuseBusy("undo");
+            break;
+          }
+          // The last prompt was retracted (aborted or failed before any reply): the checkpoint /undo would read belongs to
+          // an older turn, and following it would silently drop that turn too. The flag clears so the next /undo targets it.
+          if (retracted) {
+            retracted = false;
+            print("nothing to undo\n");
             break;
           }
           const lastTurn = session?.lastTurnCheckpoint();
@@ -867,6 +902,8 @@ async function main() {
             const loaded = await loadSession(target.path);
             const ctx = buildSessionContext(loaded.entries());
             session = loaded;
+            retracted = false;
+            pendingCheckpoint = undefined;
             agent.replaceMessages(ctx.messages);
             seat(ctx);
             const header = loaded.entries()[0];

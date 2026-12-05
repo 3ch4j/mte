@@ -1,10 +1,9 @@
 // Sharded project memory, kept outside the project: ~/.mte/memory/<encoded-cwd>/. See docs/plan-memory-context.md §5.3.
 // index.md is the only shard injected into the system prompt; topic shards are read on demand through the memory tool.
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { lstatSync, realpathSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { cutAt, isInside, replaceFile } from "./tools/guard.ts";
+import { cutAt, isInside, realTarget, replaceFile } from "./tools/guard.ts";
 import { encodeProjectPath } from "./session.ts";
 
 export const MAX_INDEX_CHARS = 2_000;
@@ -26,34 +25,21 @@ export function isValidTopic(topic: string): boolean {
   return topic !== "index" && /^[a-z0-9][a-z0-9-]{0,47}$/.test(topic);
 }
 
-// The real path a target lands on, even when it does not exist yet: the nearest existing ancestor is resolved (links
-// followed) and the missing tail is appended. A link that points outside is caught before any read or write.
-function realPathOf(abs: string): string {
-  for (let q = abs; ; q = dirname(q)) {
-    try {
-      return join(realpathSync.native(q), relative(q, abs));
-    } catch {
-      try {
-        lstatSync(q);
-      } catch {}
-      if (q === dirname(q)) return abs;
-    }
-  }
-}
-
+// Every memory path is judged as the real target it lands on (guard.ts realTarget: links followed, a dangling link
+// refused), so a link inside the memory directory can never move a read or write outside it.
 function shardPath(cwd: string, topic: string, home?: string): string {
   if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const dir = memoryDir(cwd, home);
-  const realDir = realPathOf(dir);
-  const real = realPathOf(join(dir, `${topic}.md`));
+  const realDir = realTarget(dir);
+  const real = realTarget(join(dir, `${topic}.md`));
   if (!isInside(realDir, real)) throw new Error(`memory path escapes the memory directory: ${topic}`);
   return real;
 }
 
 function indexPath(cwd: string, home?: string): string {
   const dir = memoryDir(cwd, home);
-  const real = realPathOf(join(dir, "index.md"));
-  if (!isInside(realPathOf(dir), real)) throw new Error("memory path escapes the memory directory: index");
+  const real = realTarget(join(dir, "index.md"));
+  if (!isInside(realTarget(dir), real)) throw new Error("memory path escapes the memory directory: index");
   return real;
 }
 
