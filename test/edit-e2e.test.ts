@@ -37,21 +37,22 @@ function fakeRouter(replies: Reply[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
 }
 
-let dir: string, cfgDir: string, stop: (() => void) | undefined;
+let dir: string, cfgDir: string, isoHome: string, stop: (() => void) | undefined;
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "e2e-edit-")));
   cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "e2e-cfg-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "e2e-home-")));
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
-afterEach(() => { stop?.(); for (const d of [dir, cfgDir]) try { rmSync(d, { recursive: true, force: true }); } catch {} });
+afterEach(() => { stop?.(); for (const d of [dir, cfgDir, isoHome]) try { rmSync(d, { recursive: true, force: true }); } catch {} });
 
 async function session(replies: Reply[], answers: string[]) {
   const r = fakeRouter(replies);
   stop = r.stop;
   const cfg = join(cfgDir, ".env");
   writeFileSync(cfg, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
-  const env: Record<string, string> = { TERM: "xterm-256color" };
-  for (const k of ["PATH", "HOME", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
+  const env: Record<string, string> = { TERM: "xterm-256color", HOME: isoHome, USERPROFILE: isoHome };
+  for (const k of ["PATH", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfg], { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   let out = "";
   const dec = new TextDecoder();

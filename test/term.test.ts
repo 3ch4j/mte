@@ -167,13 +167,14 @@ function fakeRouter(replies: Reply[]) {
 // ---------- mte inside a pseudo-terminal ----------
 const procs: { kill(): void }[] = [];
 afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
-let dir: string, cfgDir: string;
+let dir: string, cfgDir: string, isoHome: string;
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "term-")));
   cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "term-cfg-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "term-home-")));
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
-afterEach(() => { for (const d of [dir, cfgDir]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
+afterEach(() => { for (const d of [dir, cfgDir, isoHome]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
 
 const BS = process.platform === "win32" ? "\b" : "\x7f"; // ConPTY drops a raw 0x7f written to its input; 0x08 reaches the app
 const ENTER = "\r";
@@ -188,7 +189,7 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
   let raw = "";
   const proc = Bun.spawn([process.execPath, "--no-env-file", ...(o.bunArgs ?? []), join(import.meta.dir, "..", "src", "index.ts"), "--config", envFile], {
     cwd: dir,
-    env: { ...os, NO_COLOR: "1", ...o.env },
+    env: { ...os, HOME: isoHome, USERPROFILE: isoHome, NO_COLOR: "1", ...o.env },
     terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { const s = dec.decode(d, { stream: true }); raw += s; screen.feed(s); } },
   } as any);
   procs.push(proc);
@@ -969,7 +970,7 @@ describe("L4 real-world edges (review fixes)", () => {
       const os: Record<string, string> = {};
       for (const key of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
       const proc = Bun.spawn([process.execPath, "--no-env-file", wrapper], {
-        cwd: dir, env: { ...os, NO_COLOR: "1" },
+        cwd: dir, env: { ...os, HOME: isoHome, USERPROFILE: isoHome, NO_COLOR: "1" },
         terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { screen.feed(dec.decode(d, { stream: true })); } },
       } as any);
       procs.push(proc);

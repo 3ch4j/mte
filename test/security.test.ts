@@ -21,10 +21,12 @@ afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} })
 let cwd: string; // the tools' working directory; the mte config lives inside it for most unit tests
 let outside: string; // a sibling temp dir, for configs deliberately outside cwd
 let config: string;
+let isoHome: string;
 let protectedPaths: string[];
 beforeEach(() => {
   cwd = realpathSync(mkdtempSync(join(tmpdir(), "sec-cwd-")));
   outside = realpathSync(mkdtempSync(join(tmpdir(), "sec-out-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "sec-home-")));
   config = join(cwd, ".env");
   writeFileSync(config, configText(SECRET));
   if (process.platform !== "win32") chmodSync(config, 0o600);
@@ -32,7 +34,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   // Windows can keep a dir locked briefly after a killed child exits (EBUSY); a leftover temp dir must not fail a test
-  for (const d of [cwd, outside]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const d of [cwd, outside, isoHome]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 
 function configText(tavily?: string, url = "http://localhost:1/v1") {
@@ -498,7 +500,7 @@ function start(cwd: string, envFile: string, procEnv: Record<string, string> = {
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, entry, "--config", envFile], {
     cwd,
-    env: { ...os, ...procEnv, NO_COLOR: "1" },
+    env: { ...os, HOME: isoHome, USERPROFILE: isoHome, ...procEnv, NO_COLOR: "1" },
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",

@@ -64,7 +64,7 @@ export const isInside = (base: string, target: string) => {
 // Where a write to `abs` really lands: the real path of the nearest existing ancestor (symlinks and junctions followed),
 // plus the segments below it that do not exist yet (write targets may not exist).
 // A dangling link counts as existing (lstat) and is refused, since writing would follow it.
-const realTarget = (abs: string): string => {
+export const realTarget = (abs: string): string => {
   for (let q = abs; ; q = dirname(q)) {
     try {
       return join(realpathSync.native(q), relative(q, abs));

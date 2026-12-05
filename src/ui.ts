@@ -17,7 +17,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model" | "thinking"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking" | "resume" | "clear" | "undo" | "compact" | "remember" | "memory"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -29,16 +29,24 @@ export function parseApproval(s: string): Approval | null {
   return null;
 }
 
-// A command is the WHOLE line and nothing else: "/exit", "/model", "/thinking", "/model <one token>" (a model name like `org/m:tag`) or "/thinking <one token>". Anything
-// else that starts with a slash ("/tmp is full", "/model is returning 404, why?", "/exit now please") is text for the model:
-// a sentence must never rename the model or quit the session.
+// A command is the WHOLE line and nothing else: `/exit`, `/clear`, `/undo` (no argument at all), `/model`/`/thinking`/`/resume`
+// (no token or exactly one whitespace-free token), `/compact [focus…]`, `/remember [note…]`, `/memory [list | read <topic>]`.
+// Anything else that starts with a slash ("/tmp is full", "/undo that", "/resume the work") is text for the model:
+// a sentence must never undo a turn or quit the session.
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
-  if (t === "/exit") return { kind: "command", name: "exit", args: "" };
+  if (t === "/exit" || t === "/clear" || t === "/undo") return { kind: "command", name: t.slice(1) as "exit" | "clear" | "undo", args: "" };
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
-  const cmd = t.match(/^\/(model|thinking)(?:\s+(\S+))?$/);
-  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking", args: cmd[2] ?? "" };
+  const cmd = t.match(/^\/(model|thinking|resume)(?:\s+(\S+))?$/);
+  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "resume", args: cmd[2] ?? "" };
+  const compact = t.match(/^\/compact(?:\s+(.+))?$/);
+  if (compact) return { kind: "command", name: "compact", args: (compact[1] ?? "").trim() };
+  const remember = t.match(/^\/remember(?:\s+(.+))?$/);
+  if (remember) return { kind: "command", name: "remember", args: (remember[1] ?? "").trim() };
+  if (t === "/memory" || t === "/memory list") return { kind: "command", name: "memory", args: t === "/memory" ? "" : "list" };
+  const memRead = t.match(/^\/memory read (\S+)$/);
+  if (memRead) return { kind: "command", name: "memory", args: `read ${memRead[1]}` };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();
