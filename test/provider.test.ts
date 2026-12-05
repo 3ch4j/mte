@@ -124,6 +124,7 @@ describe("L1 contract basics", () => {
     expect(captured!.headers.get("content-type")).toMatch(/^application\/json/);
     expect(captured!.body.model).toBe("test-model");
     expect(captured!.body.messages).toEqual(user);
+    expect(captured!.body.max_tokens).toBe(64_000);
     expect(captured!.body.stream).toBe(true);
     expect(captured!.body.stream_options).toEqual({ include_usage: true });
     expect("tools" in captured!.body).toBe(false);

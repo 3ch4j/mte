@@ -176,7 +176,7 @@ describe("L1 end to end: index.ts sends dynamic system prompt", () => {
       const messages = bodies[0]!.messages;
       expect(messages.filter((m) => m.role === "system")).toHaveLength(1);
       const sys = messages[0]!.content ?? "";
-      expect(sys).toContain("You are a coding assistant");
+      expect(sys).toContain("You are `mte`");
       expect(sys).toContain(`- cwd: ${cwd}`);
       expect(sys).toContain("GLOBAL-MEMORY-MARK");
       expect(sys).toContain("PROJECT-MEMORY-MARK");

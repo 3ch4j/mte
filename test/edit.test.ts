@@ -54,8 +54,8 @@ const many = (p: string) => `old_string matches more than once in ${p}; include 
 const call = (name: string, args: object | string) => ({ id: "c1", type: "function" as const, function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } });
 
 describe("L1 contract basics", () => {
-  test("registered between read and write: read, edit, write, shell, search, web", () => {
-    expect(tools.map((t: any) => t.name)).toEqual(["read", "edit", "write", "shell", "search", "web"]);
+  test("registered between read and write: read, edit, write, shell, search, glob, web", () => {
+    expect(tools.map((t: any) => t.name)).toEqual(["read", "edit", "write", "shell", "search", "glob", "web"]);
   });
 
   test("schema: three required string parameters", () => {

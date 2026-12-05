@@ -7,6 +7,243 @@ const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
 const ENV_GLOB = new Bun.Glob(".env*"); // one directory's candidates for the env files Bun auto-loads (links and dangling links included)
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 
+// ---- file-deletion guard (docs/plan-glob-and-delete-guard.md §3.3) ----
+// `shell` may be marked [a]lways, but "never delete files" is absolute: the command is refused before it spawns.
+// Only direct command words are judged; hiding deletion behind an interpreter (`python -c`, `make clean`) is
+// deliberately out of scope for V1 (approval plus the system prompt still cover it).
+const DELETERS: Readonly<Record<string, true>> = { rm: true, rmdir: true, unlink: true, shred: true, del: true, erase: true, rd: true };
+const WRAPPERS: Readonly<Record<string, true>> = { sudo: true, env: true, command: true, nohup: true, time: true, nice: true, exec: true, builtin: true };
+const NO_VALUE_FLAGS: Readonly<Record<string, true>> = {};
+// A wrapper flag that takes the next token as its value, so `sudo -u root rm` judges `rm`, not `root`.
+const WRAPPER_VALUE_FLAGS: Readonly<Record<string, Readonly<Record<string, true>>>> = {
+  sudo: {
+    "-u": true, "--user": true, "-g": true, "--group": true, "-h": true, "--host": true, "-p": true, "--prompt": true,
+    "-C": true, "--close-from": true, "-T": true, "--command-timeout": true, "-D": true, "--chdir": true,
+    "-R": true, "--chroot": true, "-U": true, "--other-user": true, "-r": true, "--role": true, "-t": true, "--type": true,
+  },
+  env: { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-S": true, "--split-string": true },
+  time: { "-o": true, "--output": true, "-f": true, "--format": true },
+  nice: { "-n": true, "--adjustment": true },
+  exec: { "-a": true },
+};
+const XARGS_VALUE_FLAGS: Readonly<Record<string, true>> = {
+  "-I": true, "-n": true, "-L": true, "-P": true, "-s": true, "-d": true, "-E": true, "-a": true,
+  "--arg-file": true, "--delimiter": true, "--max-args": true, "--max-chars": true, "--max-lines": true, "--max-procs": true, "--replace": true, "--eof": true,
+};
+const GIT_VALUE_FLAGS: Readonly<Record<string, true>> = {
+  "-C": true, "--git-dir": true, "--work-tree": true, "-c": true, "--namespace": true, "--super-prefix": true, "--exec-path": true, "--config-env": true,
+};
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+// The executable word as it would run: quotes were already removed by the tokenizer; a Windows path keeps its
+// backslashes there, so the basename is taken after either separator. Case-folded for `RM`/`Rm` and `DEL`.
+const executable = (token: string) => token.slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1).toLowerCase();
+
+// Skip a run of leading options; `values` names those whose value is the next token. `--` ends the options.
+function skipFlags(tokens: string[], start: number, values: Readonly<Record<string, true>>): number {
+  let i = start;
+  while (i < tokens.length) {
+    const t = tokens[i]!;
+    if (t === "--") return i + 1;
+    if (!t.startsWith("-") || t === "-") return i;
+    i += values[t] === true ? 2 : 1;
+  }
+  return i;
+}
+
+// One command's words, judged for the executable and for the forms that hide it (`xargs`, git/find subcommands).
+// Returns the blocked command as the model wrote it, or undefined when the command is unrelated to deletion.
+function judgeSegment(tokens: string[]): string | undefined {
+  let i = 0;
+  const skipAssignments = () => {
+    while (i < tokens.length && ASSIGNMENT.test(tokens[i]!)) i++;
+  };
+  skipAssignments();
+  while (i < tokens.length) {
+    const name = executable(tokens[i]!);
+    if (name === "xargs") return judgeXargs(tokens.slice(i + 1));
+    if (WRAPPERS[name] !== true) break;
+    i++;
+    i = skipFlags(tokens, i, WRAPPER_VALUE_FLAGS[name] ?? NO_VALUE_FLAGS);
+    skipAssignments(); // `env FOO=1 rm` is still `rm`
+  }
+  if (i >= tokens.length) return undefined;
+  const exe = executable(tokens[i]!);
+  if (DELETERS[exe] === true) return exe;
+  if (exe === "git") return judgeGit(tokens.slice(i + 1));
+  if (exe === "find") return tokens.slice(i + 1).includes("-delete") ? "find -delete" : undefined;
+  return undefined;
+}
+
+function judgeGit(tokens: string[]): string | undefined {
+  const i = skipFlags(tokens, 0, GIT_VALUE_FLAGS); // -C <dir>, --git-dir=..., -c k=v, --no-pager, ...
+  const sub = i < tokens.length ? executable(tokens[i]!) : "";
+  return sub === "rm" ? "git rm" : sub === "clean" ? "git clean" : undefined;
+}
+
+// `... | xargs -0 rm` runs `rm`: judge the command xargs was given, after xargs' own options.
+function judgeXargs(tokens: string[]): string | undefined {
+  const i = skipFlags(tokens, 0, XARGS_VALUE_FLAGS);
+  return i < tokens.length ? judgeSegment(tokens.slice(i)) : undefined;
+}
+
+// `$(...)` bodies execute too: find the matching `)` while respecting quotes, escapes and nesting.
+function readDollarParen(s: string, start: number): [string, number] {
+  let i = start + 2; // past "$("
+  let depth = 1;
+  let inner = "";
+  while (i < s.length) {
+    const c = s[i]!;
+    if (c === "\\") {
+      inner += c + (s[i + 1] ?? "");
+      i += 2;
+      continue;
+    }
+    if (c === "'") {
+      const end = s.indexOf("'", i + 1);
+      const stop = end === -1 ? s.length : end + 1;
+      inner += s.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (c === '"' || c === "`") {
+      // The closing quote may be escaped; `${...}` and nested substitutions keep their own quotes, which the
+      // recursive scan parses again.
+      let j = i + 1;
+      while (j < s.length) {
+        if (s[j] === "\\") j += 2;
+        else if (s[j] === c) { j++; break; }
+        else j++;
+      }
+      inner += s.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (c === "(") depth++;
+    if (c === ")") {
+      depth--;
+      if (depth === 0) return [inner, i + 1];
+    }
+    inner += c;
+    i++;
+  }
+  return [inner, s.length];
+}
+
+// The body of a backtick substitution, up to the next unescaped backtick.
+function readBacktick(s: string, start: number): [string, number] {
+  let i = start + 1;
+  let inner = "";
+  while (i < s.length) {
+    const c = s[i]!;
+    if (c === "\\") {
+      inner += s[i + 1] ?? "";
+      i += 2;
+      continue;
+    }
+    if (c === "`") return [inner, i + 1];
+    inner += c;
+    i++;
+  }
+  return [inner, s.length];
+}
+
+// The deletion commands in a shell line, as written (e.g. "rm", "git rm", "find -delete"), or undefined.
+// Segments split on unquoted `; && || | & \n ( ) { }`; quotes hide words, but `$(...)` and backticks still run.
+export function findDeleteCommand(command: string): string | undefined {
+  let tokens: string[] = [];
+  let word = "";
+  let hasWord = false;
+  const endWord = () => {
+    if (!hasWord) return;
+    tokens.push(word);
+    word = "";
+    hasWord = false;
+  };
+  const endSegment = (): string | undefined => {
+    endWord();
+    if (!tokens.length) return undefined;
+    const hit = judgeSegment(tokens);
+    tokens = [];
+    return hit;
+  };
+  for (let i = 0; i < command.length; ) {
+    const c = command[i]!;
+    if (c === "'") {
+      const end = command.indexOf("'", i + 1);
+      const stop = end === -1 ? command.length : end;
+      word += command.slice(i + 1, stop); // single quotes: every character literal, no substitutions
+      hasWord = true;
+      i = stop + 1;
+    } else if (c === '"') {
+      hasWord = true;
+      i++;
+      while (i < command.length) {
+        const d = command[i]!;
+        if (d === '"') {
+          i++;
+          break;
+        }
+        if (d === "\\" && i + 1 < command.length) {
+          const n = command[i + 1]!;
+          word += n === "$" || n === "`" || n === '"' || n === "\\" || n === "\n" ? n : d + n; // keep Windows path separators
+          i += 2;
+          continue;
+        }
+        if (d === "$" && command[i + 1] === "(") {
+          const [inner, next] = readDollarParen(command, i);
+          const hit = findDeleteCommand(inner); // a substitution runs even inside double quotes
+          if (hit) return hit;
+          word += "$()"; // unknown until run; only the subcommand itself is judged
+          i = next;
+          continue;
+        }
+        if (d === "`") {
+          const [inner, next] = readBacktick(command, i);
+          const hit = findDeleteCommand(inner);
+          if (hit) return hit;
+          word += "``";
+          i = next;
+          continue;
+        }
+        word += d;
+        i++;
+      }
+    } else if (c === "\\") {
+      word += c + (command[i + 1] ?? ""); // `\rm` reaches the basename check, `C:\bin\rm` keeps its separators
+      hasWord = true;
+      i += 2;
+    } else if (c === "$" && command[i + 1] === "(") {
+      const [inner, next] = readDollarParen(command, i);
+      const hit = findDeleteCommand(inner);
+      if (hit) return hit;
+      word += "$()";
+      hasWord = true;
+      i = next;
+    } else if (c === "`") {
+      const [inner, next] = readBacktick(command, i);
+      const hit = findDeleteCommand(inner);
+      if (hit) return hit;
+      word += "``";
+      hasWord = true;
+      i = next;
+    } else if (c === " " || c === "\t" || c === "\r") {
+      endWord();
+      i++;
+    } else if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
+      const hit = endSegment();
+      if (hit) return hit;
+      i++;
+    } else {
+      word += c;
+      hasWord = true;
+      i++;
+    }
+  }
+  return endSegment();
+}
+
+
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
 // `budget` is shared by both pipes; `over` fires once per pipe when the command has written more than we want to keep.
 // At the cap the reader is cancelled and the pipe left unread: the kill takes a moment, and a flood writes hundreds of MB in it.
@@ -48,6 +285,9 @@ export const shell: Tool = {
   async run(args, { cwd, signal, protectedPaths }) {
     const command = str(args, "command");
     if (!command.trim()) throw new Error("command is empty");
+    // Refused before any spawn: a deletion command must never run, even if the user picked [a]lways for shell.
+    const hit = findDeleteCommand(command);
+    if (hit) throw new Error(`blocked: file deletion is forbidden in mte (${hit}). Ask the user to delete files manually.`);
     // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
     const secs = typeof args.timeout === "number" && args.timeout > 0 ? Math.min(args.timeout, MAX_SECS) : 120;
     signal.throwIfAborted(); // a pre-aborted signal must never start the command
