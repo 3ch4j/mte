@@ -1,5 +1,6 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
-import type { AssistantMessage, Message, Provider, ToolCall } from "./provider.ts";
+import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
+import type { ContextStatus } from "./context.ts";
 import { clip, type Tool } from "./tools/index.ts";
 
 export type AgentEvent =
@@ -7,10 +8,22 @@ export type AgentEvent =
   | { type: "tool_start"; call: ToolCall }
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
+  | { type: "usage"; usage: Usage; context?: ContextStatus }
+  | { type: "context"; action: "prune" | "compact" | "fallback"; before: number; after: number; chunks?: number; warning?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 
 export type Approval = "yes" | "no" | "always";
+
+export type Agent = {
+  messages: Message[];
+  emit(e: AgentEvent): void;
+  replaceMessages(next: readonly Message[]): void;
+  prompt(text: string): Promise<void>;
+  steer(text: string): void;
+  followUp(text: string): void;
+  abort(): void;
+};
 
 const SKIPPED = "skipped: user sent a new message";
 const SKIPPED_CANCELLED = "skipped: the run was cancelled"; // the steer that caused a skip was retracted
@@ -37,9 +50,12 @@ export function createAgent(o: {
   maxTurns?: number;
   env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
+  beforeModelCall?: (messages: Message[], signal: AbortSignal) => Promise<Message[] | void>; // prune/compact hook, each turn
+  onUsage?: (usage: Usage, messageCount: number) => ContextStatus | undefined;
+  onMessage?: (message: Message, usage?: Usage) => void | Promise<void>; // persistence hook (session JSONL)
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
-}) {
+}): Agent {
   const messages: Message[] = [];
   const maxTurns = o.maxTurns ?? 50;
   const byName = new Map(o.tools.map((t) => [t.name, t]));
@@ -64,14 +80,24 @@ export function createAgent(o: {
     } catch {}
   };
   const error = (e: unknown) => emit({ type: "error", error: e });
+  // Persistence hook: awaited so a message is in the session before the next request, and never allowed to break the loop.
+  const notify = async (m: Message, usage?: Usage) => {
+    try {
+      await o.onMessage?.(m, usage);
+    } catch {}
+  };
   // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
   // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
-  const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
+  const addUser = async (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
-    if (last?.role === "user") messages[messages.length - 1] = { role: "user", content: `${last.content}\n\n${text}` };
-    else messages.push({ role: "user", content: text });
+    const message: Message = last?.role === "user"
+      ? { role: "user", content: `${last.content}\n\n${text}` }
+      : { role: "user", content: text };
+    if (last?.role === "user") messages[messages.length - 1] = message;
+    else messages.push(message);
     emit({ type: "user", text, via });
+    await notify(message);
   };
 
   // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
@@ -119,12 +145,20 @@ export function createAgent(o: {
     for (let turn = 0; ; turn++) {
       if (turn >= maxTurns) return error(new Error(`stopped after ${maxTurns} turns (maxTurns reached)`));
 
+      // Context hook: prune first, compact if still heavy. Returning a new array replaces the live history in place.
+      if (o.beforeModelCall) {
+        const next = await o.beforeModelCall(messages, signal);
+        if (next) messages.splice(0, messages.length, ...next);
+      }
+      if (signal.aborted) return;
+
       let reply: AssistantMessage | undefined;
       let finishReason: string | null = null;
+      let usage: Usage | undefined;
       const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
       for await (const ev of o.provider(sent, schemas, signal)) {
         if (ev.type === "text") emit(ev);
-        else ({ message: reply, finishReason } = ev);
+        else ({ message: reply, finishReason, usage } = ev);
       }
       if (signal.aborted) return; // nothing partial is kept
       if (!reply) throw new Error("provider ended without a reply");
@@ -135,7 +169,18 @@ export function createAgent(o: {
       const blank = !reply.content?.trim(); // whitespace-only text counts as no text
       const empty = blank && !calls.length;
       if (empty && !cutOff) error(new Error("empty reply from the model"));
-      if (!empty) messages.push(blank ? { ...reply, content: null } : reply); // never store an empty assistant message
+      if (!empty) {
+        const message = blank ? { ...reply, content: null } : reply;
+        messages.push(message); // never store an empty assistant message
+        await notify(message, usage);
+      }
+      if (usage) {
+        let context: ContextStatus | undefined;
+        try {
+          context = o.onUsage?.(usage, messages.length);
+        } catch {}
+        emit({ type: "usage", usage, ...(context && { context }) });
+      }
 
       // Exactly one result per call, in order, before anything else is appended.
       for (const c of calls) {
@@ -145,29 +190,36 @@ export function createAgent(o: {
         else if (steers.length) result = SKIPPED;
         else [result, isError] = await execute(c, signal);
         const content = clip(result) || "(no output)";
-        messages.push({ role: "tool", tool_call_id: c.id, content });
+        const message: Message = { role: "tool", tool_call_id: c.id, content };
+        messages.push(message);
         emit({ type: "tool_end", call: c, result: content, error: isError });
+        await notify(message);
       }
       if (signal.aborted) return;
 
       if (steers.length) {
-        for (const q of steers.splice(0)) addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
+        for (const q of steers.splice(0)) await addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
       } else if (!calls.length) {
         const next = followUps.shift(); // only when the agent would stop, one at a time
         if (next === undefined) return;
-        addUser(next, "follow_up");
+        await addUser(next, "follow_up");
       }
     }
   }
 
   return {
     messages,
+    emit, // context actions from index.ts travel through the one UI event path
+    replaceMessages(next: readonly Message[]) {
+      if (running) throw new Error("agent is busy: cannot modify history while running");
+      messages.splice(0, messages.length, ...next);
+    },
     async prompt(text: string) {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
       const mark = messages.length;
       try {
-        addUser(text, "prompt");
+        await addUser(text, "prompt");
         await loop(ctl.signal);
       } catch (e) {
         backfill();

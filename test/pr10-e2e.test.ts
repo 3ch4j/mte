@@ -163,22 +163,23 @@ const gate = () => { let open!: () => void; const p = new Promise<void>((r) => (
 
 const procs: { kill(): void }[] = [];
 const routers: { stop(): void }[] = [];
-let dir: string, cfgDir: string;
+let dir: string, cfgDir: string, isoHome: string;
 const extraDirs: string[] = [];
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "pr10-")));
   cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "pr10-cfg-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "pr10-home-")));
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
 afterEach(() => {
   for (const p of procs.splice(0)) try { p.kill(); } catch {}
   for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  for (const d of [dir, cfgDir, ...extraDirs.splice(0)]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const d of [dir, cfgDir, isoHome, ...extraDirs.splice(0)]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 const router = (replies: Reply[]) => { const r = fakeRouter(replies); routers.push(r); return r; };
 const baseEnv = () => {
-  const os: Record<string, string> = { TERM: "xterm-256color" };
-  for (const key of ["PATH", "HOME", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
+  const os: Record<string, string> = { TERM: "xterm-256color", HOME: isoHome, USERPROFILE: isoHome };
+  for (const key of ["PATH", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
   return os;
 };
 const writeCfg = (url: string) => {

@@ -27,11 +27,23 @@ export type ToolSchema = {
   function: { name: string; description: string; parameters: object };
 };
 
+// Token accounting the router reports (OpenAI `stream_options.include_usage`). `cached_tokens` covers both the
+// OpenAI/OpenRouter `prompt_tokens_details.cached_tokens` shape and Anthropic-compatible `cache_read_input_tokens`.
+export type Usage = {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens?: number;
+  cached_tokens?: number;
+};
+
 export type Provider = (
   messages: Message[],
   tools: ToolSchema[],
   signal: AbortSignal,
-) => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
+) => AsyncGenerator<
+  | { type: "text"; delta: string }
+  | { type: "done"; message: AssistantMessage; finishReason: string | null; usage?: Usage }
+>;
 
 // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
 // schema answer 400 too). So the hint names only what mte itself ADDED to this request, as a POSSIBLE cause, and
@@ -154,6 +166,7 @@ export function createProvider(cfg: {
     const calls: ToolCall[] = []; // one call per slot: by delta index when the router sends one (may be sparse), else appended
     let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
     let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
+    let usage: Usage | undefined; // latest valid usage chunk; usage-only chunks have no choices
     let sawData = false;
     let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
     for await (const line of lines(res.body, () => watch(ended ? drainMs : idleMs), idle.signal)) {
@@ -178,6 +191,27 @@ export function createProvider(cfg: {
         throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
       }
       if (chunk?.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
+
+      // Usage arrives on its own chunk (choices: [], or no choices at all) AFTER finish_reason, so it is read before
+      // the delta is looked at. Only finite non-negative numbers count; a bad field invalidates the whole chunk.
+      const u = chunk?.usage;
+      if (u !== null && typeof u === "object") {
+        const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+        const prompt = finite(u.prompt_tokens) ? u.prompt_tokens : undefined;
+        const completion = finite(u.completion_tokens) ? u.completion_tokens : undefined;
+        if (prompt !== undefined && completion !== undefined) {
+          const total = finite(u.total_tokens) ? u.total_tokens : undefined;
+          const cached = finite(u.prompt_tokens_details?.cached_tokens)
+            ? u.prompt_tokens_details.cached_tokens
+            : finite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : undefined;
+          usage = {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            ...(total !== undefined && { total_tokens: total }),
+            ...(cached !== undefined && { cached_tokens: cached }),
+          };
+        }
+      }
 
       const choice = chunk?.choices?.[0]; // usage-only chunks have no choices
       if (choice?.finish_reason) {
@@ -239,6 +273,7 @@ export function createProvider(cfg: {
         ...(details && { reasoning_details: renumberDetails(details) }),
       },
       finishReason,
+      ...(usage && { usage }),
     };
   };
 }

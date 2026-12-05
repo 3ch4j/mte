@@ -9,7 +9,8 @@
   "private": true,
   "scripts": {
     "start": "bun --no-env-file src/index.ts",
-    "typecheck": "bun check"
+    "typecheck": "bun check",
+    "eval:context": "bun --no-env-file scripts/eval-context.ts"
   },
   "devDependencies": {
     "@types/bun": "latest"

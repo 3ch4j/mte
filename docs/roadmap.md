@@ -22,22 +22,30 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 ## Step 2b: Reasoning level (`/thinking`)
 
-> Ordering exception: inserted before Step 2 is done because it is independent of Step 2 (does not depend on the system prompt or `AGENTS.md`); owner approved 2026-11-23. The box was ticked in the PR but the PR only merges after the hand-test (plan-reasoning §10). Do not start Step 3 while Step 2 is not fully ticked.
+> Ordering exception: inserted before Step 2 is done because it is independent of Step 2 (does not depend on the system prompt or `AGENTS.md`); owner approved 2026-11-23.
 
 - [x] `reasoning.ts`: `bodyFor()` + `reasoning_details` merge + replay sanitize + DeepSeek placeholder
 - [x] `provider.ts`: fragment per request, accumulate reasoning + `extra_content`, echo back in history
 - [x] `/thinking` + `REASONING_FORMAT`/`REASONING_EFFORT`
 
-## Step 3: Sessions
+## Step 3: Sessions (`feat/memory-context`)
 
-- [ ] `session.ts`: write JSONL per message
-- [ ] `/resume`, `/clear`, `/undo`
+- [x] `session.ts`: append-only tree JSONL (`id`/`parentId`/`head`) under `~/.mte/sessions/<encoded-cwd>/`, `0o600` files
+- [x] `buildSessionContext()`: active lineage, last compaction, tool-call repair, consecutive-user merge
+- [x] Git shadow snapshots (`captureGitSnapshot`, `restoreGitSnapshot`) with a temporary `GIT_INDEX_FILE`; the real index, HEAD, stash and ignored files are never touched
+- [x] `/resume` (list/pick by id or unique prefix, git-drift warning), `/clear`, `/undo` (chat head + files)
+- [x] Checkpoints before every turn; append-only writes serialized (crash-safe, corrupt tail tolerated)
 
-## Step 4: Context
+## Step 4: Context engine and sharded memory (`feat/memory-context`)
 
-- [ ] Count tokens (`usage` or estimate)
-- [ ] Prune old tool results
-- [ ] Compact with an LLM + `/compact`
+- [x] `provider.ts`: parse SSE `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, `cached_tokens`), including usage-only chunks
+- [x] `context.ts`: token estimation + real `usage` tracking (`createContextTracker`)
+- [x] `context.ts`: cache-friendly selective tool pruning (~60% → 50%, dedup + superseded reads, stub format) and `findCutIndex()` user-turn boundaries
+- [x] `context.ts`: structured 5-section incremental distillation + chunked map-reduce (`tools: []`, active model) + emergency fallback; `/compact [focus]`
+- [x] `memory.ts` + `tools/memory.ts`: sharded project memory under `~/.mte/memory/<encoded-cwd>/`, atomic writes, `index.md` (≤ 2000 chars) in the system prompt, `memory` tool (`list`/`read`/`save`)
+- [x] `/remember [topic:] <note>` and `/memory [list | read <topic>]`
+- [x] TUI status-line context meter (`42.1k/128k (33%)`, warn ≥ 75%, error ≥ 90%)
+- [x] `scripts/eval-context.ts` + `bun run eval:context`: opt-in live-router benchmark of `full`, `pruned`, `distilled-single`, `distilled-chunked` (never runs in `bun test`)
 
 ## Later (only when really needed)
 
@@ -46,3 +54,4 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - Show reasoning
 - Ink or OpenTUI
 - Plugin tools loaded from a directory
+- Interactive `/tree` branch browser (the JSONL format already supports branches)

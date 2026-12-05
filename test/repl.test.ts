@@ -284,8 +284,12 @@ function fakeRouter(replies: Reply[]) {
 
 // The mte env file lives in its own temp dir, never in the cwd, so "config follows mte" is really exercised.
 let cfgDir: string;
-beforeEach(() => { cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "repl-cfg-"))); });
-afterEach(() => { try { rmSync(cfgDir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
+let isoHome: string; // every spawned mte gets its own HOME: ~/.mte must never be the developer's
+beforeEach(() => {
+  cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "repl-cfg-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "repl-home-")));
+});
+afterEach(() => { for (const d of [cfgDir, isoHome]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
 const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
 
 // mteEnv: contents of the mte env file (null = no file yet: first run). procEnv: extra variables in the process environment.
@@ -298,7 +302,7 @@ function repl(mteEnv: Record<string, string> | null, cwd: string, procEnv: Recor
   // a minimal OS environment (so the user's real .env / OPENAI_* never leak in), plus the test's variables
   const os: Record<string, string> = {};
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
-  const proc = Bun.spawn([process.execPath, entry, ...(args ? args(envFile) : ["--config", envFile])], { cwd, env: { ...os, ...procEnv, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([process.execPath, entry, ...(args ? args(envFile) : ["--config", envFile])], { cwd, env: { ...os, HOME: isoHome, USERPROFILE: isoHome, ...procEnv, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   procs.push(proc);
   let out = "";
   (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
@@ -715,7 +719,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "clean start" }]);
     try {
       writeFileSync(join(cfgDir, ".env"), envText(cfg(r.url)));
-      const proc = Bun.spawn([process.execPath, ...flags, join(import.meta.dir, "..", "src", "index.ts"), "--config", join(cfgDir, ".env")], { cwd: dir, env: { ...process.env, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const proc = Bun.spawn([process.execPath, ...flags, join(import.meta.dir, "..", "src", "index.ts"), "--config", join(cfgDir, ".env")], { cwd: dir, env: { ...process.env, HOME: isoHome, USERPROFILE: isoHome, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
       procs.push(proc);
       let out = "";
       (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();

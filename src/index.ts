@@ -6,11 +6,20 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv } from "node:util";
-import { createAgent, errText, type AgentEvent, type Approval } from "./agent.ts";
+import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
+import {
+  COMPACT_THRESHOLD, PRUNE_THRESHOLD, compactMessages, createContextTracker, estimateMessagesTokens, pruneToolResults,
+  type ContextTracker,
+} from "./context.ts";
+import { appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard } from "./memory.ts";
 import { createMarkdownStream } from "./md.ts";
-import { createProvider, type ToolCall } from "./provider.ts";
+import { createProvider, type Message, type ToolCall, type Usage } from "./provider.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { buildSystem } from "./prompt.ts";
+import {
+  buildSessionContext, captureGitSnapshot, createSession, listSessions, loadSession, restoreGitSnapshot,
+  type SessionStore, type SessionSummary,
+} from "./session.ts";
 import * as theme from "./theme.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, spawnTool, type Tool } from "./tools/guard.ts";
@@ -318,6 +327,16 @@ async function main() {
   let pending: ((a: Approval) => void) | undefined; // line mode: an approval waiting for the next stdin line
   let askText = ""; // the prompt that approval showed, so an unclear answer asks the same question again
   let askAlways = false; // whether `a` is a valid answer to askText
+  // Sessions / context engine. `tracker` and `agent` are assigned after the system prompt is built and the agent exists;
+  // the closures below only run from then on.
+  let session: SessionStore | undefined;
+  let tracker: ContextTracker;
+  let agent: Agent;
+  let entryId = new WeakMap<Message, string>(); // live message object -> session entry id (for firstKeptEntryId)
+  let previousSummary: string | undefined;
+  let turn = 0;
+  let sessionWarned = false;
+  let cmdAbort: AbortController | undefined; // explicit /compact, so Ctrl+C can stop it
 
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
@@ -374,6 +393,18 @@ async function main() {
         batch.push({ call: e.call, result: e.result, error: e.error });
         term?.setActivity("Thinking");
         break;
+      case "usage":
+        if (e.context) term?.setContext({ used: e.context.used, limit: e.context.limit });
+        break;
+      case "context": {
+        flushText();
+        flushTools();
+        const kind = e.action === "prune" ? "pruned context" : e.action === "compact" ? "compacted context" : "context fallback";
+        const chunks = e.chunks && e.chunks > 1 ? ` (${e.chunks} chunks)` : "";
+        const warning = e.warning ? ` — ${clean(e.warning)}` : "";
+        section(theme.dim(`${kind}: ${e.before} → ${e.after} tokens${chunks}${warning}`, color));
+        break;
+      }
       case "error": { // one line, no stack; in the TTY it belongs to the scroll area like everything else
         flushText();
         flushTools();
@@ -390,14 +421,138 @@ async function main() {
         flushTools();
         busy = false;
         term?.setActivity(undefined);
-        if (term) term.setBusy(false);
-        else if (!crashed) out("\n› ");
+        if (term) {
+          term.setBusy(false);
+          setMeter();
+        } else if (!crashed) out("\n› ");
         break;
     }
   }
 
+  const warnSession = (e: unknown) => {
+    if (sessionWarned) return;
+    sessionWarned = true;
+    print(`⚠ session unavailable: ${clean(errText(e))}\n`);
+  };
+  const setMeter = () => {
+    if (!term) return;
+    const st = tracker.status(agent.messages);
+    term.setContext({ used: st.used, limit: st.limit });
+  };
+  // After a reload (resume/undo/clear): re-map message objects to session entries so the next compaction can name the
+  // first kept entry, and let the tracker start again from a fresh estimate.
+  const seat = (ctx: { latestSummary?: string }) => {
+    entryId = new WeakMap();
+    if (session) for (const e of session.entries()) if (e.type === "message") entryId.set(e.message, e.id);
+    previousSummary = ctx.latestSummary;
+    tracker.reset();
+    setMeter();
+  };
+  const startSession = async (): Promise<SessionStore | undefined> => {
+    try {
+      const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+      const s = await createSession({
+        cwd,
+        model: cfg.model,
+        ...(snap && { git: { head: snap.head, ...(snap.branch && { branch: snap.branch }) } }),
+      });
+      entryId = new WeakMap();
+      for (const e of s.entries()) if (e.type === "message") entryId.set(e.message, e.id);
+      return s;
+    } catch (e) {
+      warnSession(e);
+      return undefined;
+    }
+  };
+  const checkpoint = async () => {
+    if (!session) return;
+    turn++;
+    const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+    await session.appendCheckpoint(turn, snap).catch(warnSession);
+  };
+  const refuseBusy = (cmd: string) => print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
+  const gitLabel = (g: { head: string; branch?: string }) => `${g.branch ?? "detached"}@${g.head ? g.head.slice(0, 7) : "unborn"}`;
+  // The first kept message is normally the exact object the session stored. After a resume, the message that opens a
+  // previous summary is a NEW object (summary merged into the user turn); match the kept text back to its entry so a
+  // second compaction still names firstKeptEntryId.
+  const entryIdFor = (m: Message): string | null => {
+    const direct = entryId.get(m);
+    if (direct) return direct;
+    if (!session || m.role !== "user") return null;
+    for (const e of session.activeLineage()) {
+      if (e.type === "message" && e.message.role === "user" && m.content.endsWith(e.message.content)) return e.id;
+    }
+    return null;
+  };
+
+  const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
+    if (tracker.status(messages).used / cfg.contextWindow < PRUNE_THRESHOLD) return;
+    const pruned = pruneToolResults(messages, { contextWindow: cfg.contextWindow, system });
+    const next = pruned.messages;
+    if (pruned.prunedCount) agent.emit({ type: "context", action: "prune", before: pruned.tokensBefore, after: pruned.tokensAfter });
+    if (estimateMessagesTokens(next, system) / cfg.contextWindow < COMPACT_THRESHOLD) return pruned.prunedCount ? next : undefined;
+    const res = await compactMessages(next, {
+      provider,
+      contextWindow: cfg.contextWindow,
+      system,
+      previousSummary,
+      signal,
+      allowFallback: true,
+    });
+    if (res.chunks === 0) return pruned.prunedCount ? next : undefined; // "nothing old enough to compact"
+    const firstKept = next[res.firstKeptIndex];
+    const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
+    if (session) {
+      await session.appendCompaction({
+        summary: res.summary,
+        firstKeptEntryId,
+        tokensBefore: res.tokensBefore,
+        tokensAfter: res.tokensAfter,
+        ...(res.chunks && { chunks: res.chunks }),
+      }).catch(warnSession);
+    }
+    previousSummary = res.summary || undefined;
+    await distillMemoryFromSummary(cwd, res.summary).catch(() => {});
+    tracker.reset();
+    agent.emit({
+      type: "context",
+      action: res.fallback ? "fallback" : "compact",
+      before: res.tokensBefore,
+      after: res.tokensAfter,
+      ...(res.chunks && { chunks: res.chunks }),
+      ...(res.warning && { warning: res.warning }),
+    });
+    return res.messages;
+  };
+  const onUsage = (usage: Usage, count: number) => {
+    tracker.recordUsage(usage, count);
+    return tracker.status(agent.messages);
+  };
+  // Awaiting this keeps the session append ordered; the agent swallows failures so a disk error never kills a run.
+  const onMessage = (m: Message, usage?: Usage) => {
+    if (!session) return;
+    const store = session;
+    return store.appendMessage(m, usage).then((entry) => {
+      entryId.set(m, entry.id);
+    }).catch(warnSession);
+  };
+
   const system = await buildSystem(cwd).catch((e) => die(e, " (system prompt)"));
-  const agent = createAgent({ provider, tools, cwd, system, env: { TAVILY_API_KEY: cfg.tavilyApiKey }, protectedPaths: [realpathSync.native(envFile)], approve, onEvent });
+  tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
+  session = await startSession();
+  agent = createAgent({
+    provider,
+    tools,
+    cwd,
+    system,
+    env: { TAVILY_API_KEY: cfg.tavilyApiKey },
+    protectedPaths: [realpathSync.native(envFile)],
+    beforeModelCall,
+    onUsage,
+    onMessage,
+    approve,
+    onEvent,
+  });
 
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.
   let closing: Promise<void> | undefined;
@@ -421,7 +576,11 @@ async function main() {
     aborted(why);
     return shutdown(busy ? 1 : 0);
   };
-  process.on("SIGINT", () => (busy ? agent.abort() : void shutdown(0)));
+  process.on("SIGINT", () => {
+    if (cmdAbort) cmdAbort.abort();
+    else if (busy) agent.abort();
+    else void shutdown(0);
+  });
   for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void stop(s));
   // a crash is a bug: keep the stack, but cleaned (a router's text may be in it). The terminal comes back first: the stack
   // would otherwise be printed over the bar, unreadable. Bun does not route a rejection to uncaughtException.
@@ -451,8 +610,12 @@ async function main() {
     const t = (term = createTerm({
       model: cfg.model,
       cwd,
-      // Ctrl+C is a byte in raw mode, not a signal: same rules as the SIGINT handler (stop the turn, or leave)
-      onCtrlC: () => (busy ? agent.abort() : void shutdown(0)),
+      // Ctrl+C is a byte in raw mode, not a signal: same rules as the SIGINT handler (stop the turn/compact, or leave)
+      onCtrlC: () => {
+        if (cmdAbort) cmdAbort.abort();
+        else if (busy) agent.abort();
+        else void shutdown(0);
+      },
       onExit: () => void shutdown(0),
       // Ctrl+T cycles reasoning effort live on the status row (fx-style), with no scrollback clutter.
       onCtrlT: () => {
@@ -477,30 +640,43 @@ async function main() {
     // Set branch and effort before printing the header so the first bar drawn under the header already carries them.
     term.setBranch(branch);
     term.setEffort(cfg.reasoningEffort);
+    setMeter(); // the fixed system prompt already occupies part of the window
   }
   out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
   if (!term) out("\n› ");
 
-  // One read in flight; a race that loses must keep it, or the line it holds is dropped and the next read starts after it.
-  let inFlight: Promise<IteratorResult<string>> | undefined;
+  // Line mode has ONE read in flight and keeps its result in `nextLine` until a consumer takes it. A gather race that
+  // pauses therefore never drops the line typed while a command runs, and never delivers it twice.
+  let nextLine: Submission | undefined;
+  let nextDone = false;
+  let pendingRead: Promise<void> | undefined;
+  const pump = () => {
+    if (pendingRead || nextLine !== undefined || nextDone) return;
+    pendingRead = reader().next().then((r) => {
+      if (r.done) nextDone = true;
+      else nextLine = { text: r.value, answer: pending !== undefined };
+    }, () => { nextDone = true; }).finally(() => { pendingRead = undefined; });
+  };
+  const resetCol = () => { if (process.stdin.isTTY && process.stdout.isTTY) plainCol = 0; }; // the echoed line already ended the prompt's row
+  const take = async (): Promise<IteratorResult<Submission>> => {
+    if (nextLine !== undefined) {
+      const value = nextLine;
+      nextLine = undefined;
+      resetCol();
+      return { done: false, value };
+    }
+    if (nextDone) return { done: true, value: undefined };
+    pump();
+    await pendingRead;
+    return take();
+  };
   const read = async (): Promise<IteratorResult<Submission>> => {
     if (term) { // one bar submission is one block: the editor already handled the keys, so there is nothing to gather
       const v = await term.read();
       return v === undefined ? { done: true, value: undefined } : { done: false, value: v };
     }
-    const p = (inFlight ??= reader().next());
-    try {
-      const r = await p;
-      // With both streams on the terminal it echoed the line (and wrote its Enter): line mode's column would otherwise still be
-      // the prompt's, and the next paragraph or block would add a second blank row. stdout piped (mte | tee) has no echo in
-      // the printed stream, so the prompt's column still stands.
-      if (!r.done && process.stdin.isTTY && process.stdout.isTTY) plainCol = 0;
-      // a line read while an approval question is pending is its answer (the bar tags its own submissions instead)
-      return r.done ? r : { done: false, value: { text: r.value, answer: pending !== undefined } };
-    } finally {
-      if (inFlight === p) inFlight = undefined;
-    }
+    return take();
   };
   const PAUSE = Symbol("pause");
   // Lines typed or pasted together arrive before the event loop goes idle (and a pipe delivers them in one chunk): gather
@@ -508,10 +684,16 @@ async function main() {
   const gather = async (first: string) => {
     const block = [first];
     for (;;) {
-      const r = await Promise.race([read(), new Promise<typeof PAUSE>((res) => setImmediate(() => res(PAUSE)))]);
-      if (r === PAUSE) return { block };
-      if (r.done) return { block, eof: true };
-      block.push(r.value.text);
+      if (nextLine !== undefined) {
+        block.push(nextLine.text);
+        nextLine = undefined;
+        resetCol();
+        continue;
+      }
+      if (nextDone) return { block, eof: true };
+      pump();
+      const r = await Promise.race([pendingRead, new Promise<typeof PAUSE>((res) => setImmediate(() => res(PAUSE)))]);
+      if (r === PAUSE) return { block }; // the pending read keeps its line for the next loop turn
     }
   };
 
@@ -546,6 +728,7 @@ async function main() {
         section(formatUserCard(m.text, Math.max(1, process.stdout.columns || 80), color));
         term.setActivity("Thinking");
       }
+      await checkpoint(); // the checkpoint's parent is the history BEFORE this turn: /undo returns there
       last = agent.prompt(m.text);
     } else if (m.kind === "steer") agent.steer(m.text);
     else if (m.kind === "followUp") agent.followUp(m.text);
@@ -591,6 +774,218 @@ async function main() {
             break;
           }
           print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
+          break;
+        }
+        case "clear": {
+          if (busy) {
+            refuseBusy("clear");
+            break;
+          }
+          agent.replaceMessages([]);
+          previousSummary = undefined;
+          turn = 0;
+          session = await startSession();
+          entryId = new WeakMap();
+          tracker.reset();
+          term?.setContext(undefined);
+          print(session ? `cleared: started new session ${session.id.slice(0, 8)}\n` : "cleared: history reset (sessions unavailable)\n");
+          break;
+        }
+        case "undo": {
+          if (busy) {
+            refuseBusy("undo");
+            break;
+          }
+          const lastTurn = session?.lastTurnCheckpoint();
+          if (!session || !lastTurn) {
+            print("nothing to undo\n");
+            break;
+          }
+          try {
+            await session.moveHead(lastTurn.parentBeforeTurn, "undo");
+          } catch (e) {
+            print(`undo failed: ${clean(errText(e))}\n`);
+            break;
+          }
+          const ctx = buildSessionContext(session.entries());
+          agent.replaceMessages(ctx.messages);
+          seat(ctx);
+          if (lastTurn.checkpoint.git) {
+            const r = await restoreGitSnapshot(cwd, lastTurn.checkpoint.git).catch((e) => ({ ok: false, restored: 0, removed: 0, reason: errText(e) }));
+            if (r.ok) print(`undid last turn (restored ${r.restored} files, removed ${r.removed} files)\n`);
+            else print(`undid last turn in chat; files not restored: ${clean(r.reason ?? "unknown error")}\n`);
+          } else print("undid last turn\n");
+          break;
+        }
+        case "resume": {
+          if (busy) {
+            refuseBusy("resume");
+            break;
+          }
+          let sessions: SessionSummary[];
+          try {
+            sessions = await listSessions(cwd);
+          } catch (e) {
+            print(`resume failed: ${clean(errText(e))}\n`);
+            break;
+          }
+          let target: SessionSummary | undefined;
+          if (m.args) {
+            const exact = sessions.find((s) => s.id === m.args);
+            const matches = exact ? [exact] : sessions.filter((s) => s.id.startsWith(m.args));
+            if (!matches.length) {
+              print(`no session matches "${clean(m.args)}"\n`);
+              break;
+            }
+            if (matches.length > 1) {
+              print(`session id "${clean(m.args)}" is ambiguous (${matches.length} matches)\n`);
+              break;
+            }
+            target = matches[0];
+          } else if (!sessions.length) {
+            print("no saved sessions for this project\n");
+            break;
+          } else if (term) {
+            const picked = await term.pick({
+              title: "Resume session",
+              items: sessions.slice(0, 20).map((s) => ({
+                value: s.id,
+                label: `${s.id.slice(0, 8)} · ${s.messageCount} messages · ${clean(s.preview || "(no preview)")}`,
+              })),
+              selected: 0,
+              hint: "↑/↓ move · Enter resume · Esc cancel",
+            });
+            if (!picked) break;
+            target = sessions.find((s) => s.id === picked);
+          } else {
+            const rows = sessions.slice(0, 10).map((s, i) => `${i + 1}. ${s.id.slice(0, 8)} · ${s.messageCount} messages · ${clean(s.preview || "(no preview)")}`);
+            print(`sessions:\n${rows.join("\n")}\nresume with /resume <id>\n`);
+            break;
+          }
+          if (!target) break;
+          try {
+            const loaded = await loadSession(target.path);
+            const ctx = buildSessionContext(loaded.entries());
+            session = loaded;
+            agent.replaceMessages(ctx.messages);
+            seat(ctx);
+            const header = loaded.entries()[0];
+            if (header?.type === "session" && header.git) {
+              const now = await captureGitSnapshot(cwd).catch(() => undefined);
+              if (!now || now.head !== header.git.head || now.branch !== header.git.branch) {
+                const cur = now ? clean(gitLabel(now)) : "not a git repository";
+                print(`⚠ Repo state changed since session was saved (saved: ${clean(gitLabel(header.git))}, now: ${cur}). /undo will not overwrite newer commits.\n`);
+              }
+            }
+            print(`resumed session ${loaded.id.slice(0, 8)} (${ctx.messages.length} messages)\n`);
+          } catch (e) {
+            print(`resume failed: ${clean(errText(e))}\n`);
+          }
+          break;
+        }
+        case "compact": {
+          if (busy) {
+            refuseBusy("compact");
+            break;
+          }
+          flushText();
+          flushTools();
+          busy = true;
+          term?.setBusy(true);
+          term?.setActivity("Compacting");
+          const ctl = new AbortController();
+          cmdAbort = ctl;
+          try {
+            const res = await compactMessages(agent.messages, {
+              provider,
+              contextWindow: cfg.contextWindow,
+              system,
+              previousSummary,
+              focus: m.args || undefined,
+              signal: ctl.signal,
+            });
+            if (res.chunks === 0) {
+              print(`compact: ${res.warning ?? "nothing to compact"}\n`);
+              break;
+            }
+            const firstKept = agent.messages[res.firstKeptIndex];
+            const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
+            if (session) {
+              await session.appendCompaction({
+                summary: res.summary,
+                firstKeptEntryId,
+                tokensBefore: res.tokensBefore,
+                tokensAfter: res.tokensAfter,
+                ...(res.chunks && { chunks: res.chunks }),
+              }).catch(warnSession);
+            }
+            previousSummary = res.summary || undefined;
+            await distillMemoryFromSummary(cwd, res.summary).catch(() => {});
+            agent.replaceMessages(res.messages);
+            tracker.reset();
+            setMeter();
+            print(`compacted: ${res.tokensBefore} → ${res.tokensAfter} tokens (${res.chunks} chunk(s))\n`);
+          } catch (e) {
+            print(ctl.signal.aborted ? "compact aborted\n" : `compact failed: ${clean(errText(e))}\n`);
+          } finally {
+            busy = false;
+            cmdAbort = undefined;
+            term?.setActivity(undefined);
+            term?.setBusy(false);
+          }
+          break;
+        }
+        case "remember": {
+          flushText();
+          flushTools();
+          if (!m.args) {
+            print("usage: /remember [topic:] <note>\n");
+            break;
+          }
+          const prefixed = m.args.match(/^([a-z0-9][a-z0-9-]{0,47}):\s+(.+)$/s);
+          const topic = prefixed && isValidTopic(prefixed[1]!) ? prefixed[1]! : "decisions";
+          const note = prefixed && isValidTopic(prefixed[1]!) ? prefixed[2]! : m.args;
+          try {
+            const r = await appendMemoryNote(cwd, topic, note);
+            print(r.added ? `remembered in memory/${topic}.md\n` : `already in memory/${topic}.md\n`);
+          } catch (e) {
+            print(`remember failed: ${clean(errText(e))}\n`);
+          }
+          break;
+        }
+        case "memory": {
+          flushText();
+          flushTools();
+          const arg = m.args.trim();
+          if (arg === "" || arg === "list") {
+            try {
+              const shards = await listShards(cwd);
+              if (!shards.length) print("no memory shards yet\n");
+              else {
+                const rows = shards.map((s) => `memory/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`);
+                print(`${rows.join("\n")}\n`);
+              }
+            } catch (e) {
+              print(`memory failed: ${clean(errText(e))}\n`);
+            }
+            break;
+          }
+          const topic = arg.startsWith("read ") ? arg.slice(5).trim() : "";
+          if (!topic) {
+            print("usage: /memory list | /memory read <topic>\n");
+            break;
+          }
+          if (!isValidTopic(topic)) {
+            print(`invalid topic "${clean(topic)}" (lowercase letters, digits, dashes)\n`);
+            break;
+          }
+          try {
+            const text = await readShard(cwd, topic);
+            if (text === undefined) print(`no memory shard "${clean(topic)}"\n`);
+            else print(clean(text).replace(/\n?$/, "\n"));
+          } catch (e) {
+            print(`memory failed: ${clean(errText(e))}\n`);
+          }
           break;
         }
         default: {

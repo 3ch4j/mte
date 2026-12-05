@@ -1,0 +1,445 @@
+// Append-only session tree JSONL + shadow-index git snapshots. See docs/plan-memory-context.md §5.2.
+// Sessions live outside the project (`~/.mte/sessions/<encoded-cwd>/`), never inside cwd: git status stays clean.
+import { chmod, mkdir, readdir, rm, unlink, writeFile, appendFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import type { Message, Usage } from "./provider.ts";
+import { cutAt, isInside, spawnTool } from "./tools/guard.ts";
+
+export type GitSnapshot = {
+  head: string; // 40-char commit SHA, or "" for an unborn HEAD
+  branch?: string; // current branch name when attached; missing on a detached HEAD
+  tree: string; // 40-char git tree SHA of the working tree (tracked + untracked non-ignored)
+};
+
+export type SessionEntry =
+  | { id: string; parentId: null; ts: string; type: "session"; version: 1; cwd: string; model: string; git?: { head: string; branch?: string } }
+  | { id: string; parentId: string; ts: string; type: "message"; message: Message; usage?: Usage }
+  | { id: string; parentId: string; ts: string; type: "checkpoint"; turn: number; git?: GitSnapshot }
+  | { id: string; parentId: string; ts: string; type: "compaction"; summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }
+  | { id: string; parentId: string; ts: string; type: "head"; targetId: string; reason: "undo" | "resume" };
+
+export type SessionStore = {
+  readonly id: string;
+  readonly path: string;
+  readonly cwd: string;
+  leafId(): string;
+  entries(): readonly SessionEntry[];
+  appendMessage(message: Message, usage?: Usage): Promise<SessionEntry>;
+  appendCheckpoint(turn: number, git?: GitSnapshot): Promise<SessionEntry>;
+  appendCompaction(data: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }): Promise<SessionEntry>;
+  moveHead(targetId: string, reason: "undo" | "resume"): Promise<SessionEntry>;
+  activeLineage(): SessionEntry[];
+  lastTurnCheckpoint(): { checkpoint: Extract<SessionEntry, { type: "checkpoint" }>; parentBeforeTurn: string } | undefined;
+};
+
+export type SessionSummary = {
+  id: string;
+  path: string;
+  cwd: string;
+  model: string;
+  createdAt: string;
+  updatedAt: string;
+  messageCount: number;
+  preview: string;
+  git?: { head: string; branch?: string };
+};
+
+export const SUMMARY_HEADER = "[Context summary from earlier turns]";
+export const formatCompactionMessage = (summary: string) => `${SUMMARY_HEADER}\n\n${summary.trim()}`;
+
+const newId = () => crypto.randomUUID().replaceAll("-", "").slice(0, 16);
+
+// The hash keeps two projects with the same basename apart; the slug keeps the directory readable by hand.
+export function encodeProjectPath(cwd: string): string {
+  let normalized: string;
+  try {
+    normalized = realpathSync.native(cwd);
+  } catch {
+    normalized = resolve(cwd);
+  }
+  const slug = (normalized.split(/[\\/]/).filter(Boolean).at(-1) ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/, "") || "project";
+  const hash = new Bun.CryptoHasher("sha256").update(normalized).digest("hex").slice(0, 12);
+  return `${slug}-${hash}`;
+}
+
+const sessionDir = (cwd: string, home: string) => join(home, ".mte", "sessions", encodeProjectPath(cwd));
+
+const stamp = (d: Date) =>
+  `${String(d.getFullYear()).padStart(4, "0")}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}` +
+  `-${String(d.getHours()).padStart(2, "0")}${String(d.getMinutes()).padStart(2, "0")}${String(d.getSeconds()).padStart(2, "0")}`;
+
+const isEnoent = (e: unknown) => typeof e === "object" && e !== null && "code" in e && e.code === "ENOENT";
+
+const leafOf = (entries: readonly SessionEntry[]): string => {
+  const last = entries.at(-1);
+  if (!last) return "";
+  return last.type === "head" ? last.targetId : last.id;
+};
+
+function makeStore(path: string, cwd: string, initial: SessionEntry[]): SessionStore {
+  const list = [...initial];
+  const header = initial[0] as Extract<SessionEntry, { type: "session" }>;
+  const byId = new Map(list.map((e) => [e.id, e]));
+  let queue: Promise<void> = Promise.resolve();
+
+  // Every append computes its id/parentId INSIDE the queue: two concurrent appends then form a chain, never a fork,
+  // and the file can never contain an interleaved line.
+  const appendOf = (make: (parentId: string, id: string, ts: string) => SessionEntry): Promise<SessionEntry> => {
+    const p = queue.then(async () => {
+      const entry = make(leafOf(list), newId(), new Date().toISOString());
+      await appendFile(path, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      list.push(entry);
+      byId.set(entry.id, entry);
+      return entry;
+    });
+    queue = p.then(() => undefined, () => undefined);
+    return p;
+  };
+
+  const lineage = (): SessionEntry[] => {
+    const out: SessionEntry[] = [];
+    const visited = new Set<string>();
+    for (let cur = leafOf(list); cur !== ""; ) {
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const e = byId.get(cur);
+      if (!e) break;
+      out.push(e);
+      cur = e.parentId ?? "";
+    }
+    return out.reverse();
+  };
+
+  return {
+    id: header.id,
+    path,
+    cwd,
+    leafId: () => leafOf(list),
+    entries: () => list,
+    appendMessage: (message, usage) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "message", message, ...(usage && { usage }) })),
+    appendCheckpoint: (turn, git) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "checkpoint", turn, ...(git && { git }) })),
+    appendCompaction: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "compaction", ...data })),
+    moveHead: (targetId, reason) => {
+      if (!byId.has(targetId)) throw new Error(`cannot move head: no entry "${targetId}" in this session`);
+      return appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "head", targetId, reason }));
+    },
+    activeLineage: lineage,
+    lastTurnCheckpoint() {
+      const line = lineage();
+      for (let i = line.length - 1; i >= 0; i--) {
+        const e = line[i]!;
+        if (e.type === "checkpoint" && e.parentId) return { checkpoint: e, parentBeforeTurn: e.parentId };
+      }
+      return undefined;
+    },
+  };
+}
+
+export async function createSession(opts: {
+  cwd: string;
+  model: string;
+  home?: string;
+  git?: { head: string; branch?: string };
+  now?: Date;
+}): Promise<SessionStore> {
+  const home = opts.home ?? homedir();
+  const now = opts.now ?? new Date();
+  const dir = sessionDir(opts.cwd, home);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") await chmod(dir, 0o700).catch(() => {});
+  const id = newId();
+  const path = join(dir, `${stamp(now)}_${id}.jsonl`);
+  const header: SessionEntry = {
+    id,
+    parentId: null,
+    ts: now.toISOString(),
+    type: "session",
+    version: 1,
+    cwd: opts.cwd,
+    model: opts.model,
+    ...(opts.git && { git: opts.git }),
+  };
+  await writeFile(path, JSON.stringify(header) + "\n", { mode: 0o600, flag: "wx" });
+  return makeStore(path, opts.cwd, [header]);
+}
+
+const invalid = (why: string) => new Error(`invalid session file: ${why}`);
+
+const isEntry = (v: unknown): v is SessionEntry => {
+  if (v === null || typeof v !== "object" || !("id" in v) || !("ts" in v) || !("type" in v)) return false;
+  return typeof v.id === "string" && typeof v.ts === "string" && typeof v.type === "string";
+};
+
+export async function loadSession(filePath: string): Promise<SessionStore> {
+  const text = await Bun.file(filePath).text();
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const entries: SessionEntry[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim()) {
+      if (i === lines.length - 1) continue; // a trailing blank line is not corruption
+      throw invalid(`line ${i + 1} is empty`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      // A killed process can cut the last write short. Only the LAST line may be dropped; anything earlier is corruption.
+      if (i === lines.length - 1) continue;
+      throw invalid(`line ${i + 1} is not valid JSON`);
+    }
+    if (!isEntry(parsed)) throw invalid(`line ${i + 1} is not a session entry`);
+    if (i === 0) {
+      if (parsed.type !== "session" || parsed.parentId !== null || typeof parsed.cwd !== "string" || typeof parsed.model !== "string" || parsed.version !== 1) {
+        throw invalid("line 1 is not a valid session header");
+      }
+    } else if (parsed.type === "message" && (typeof parsed.message !== "object" || parsed.message === null)) {
+      throw invalid(`line ${i + 1} has no message`);
+    }
+    entries.push(parsed);
+  }
+  if (!entries.length || entries[0]!.type !== "session") throw invalid("missing header");
+  const header = entries[0] as Extract<SessionEntry, { type: "session" }>;
+  return makeStore(filePath, header.cwd, entries);
+}
+
+// Merge adjacent user turns (strict Mistral/Gemma/vLLM templates reject two) and drop an assistant(tool_calls) whose
+// results are missing, together with its orphaned results. Resumed history must be sendable as-is.
+function sanitizeMessages(messages: readonly Message[]): Message[] {
+  const out: Message[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    if (m.role === "system") continue;
+    if (m.role === "tool") continue; // only reachable orphan here: a result whose assistant was dropped
+    if (m.role === "assistant" && m.tool_calls?.length) {
+      let j = i + 1;
+      const results: Extract<Message, { role: "tool" }>[] = [];
+      while (j < messages.length && messages[j]!.role === "tool") results.push(messages[j++] as Extract<Message, { role: "tool" }>);
+      const ids = new Set(m.tool_calls.map((c) => c.id));
+      const answered = new Set(results.map((r) => r.tool_call_id));
+      if (results.every((r) => ids.has(r.tool_call_id)) && m.tool_calls.every((c) => answered.has(c.id))) {
+        out.push(m);
+        for (const c of m.tool_calls) out.push(results.find((r) => r.tool_call_id === c.id)!);
+      }
+      i = j - 1;
+      continue;
+    }
+    const last = out.at(-1);
+    if (m.role === "user" && last?.role === "user") out[out.length - 1] = { role: "user", content: `${last.content}\n\n${m.content}` };
+    else out.push(m);
+  }
+  return out;
+}
+
+export function buildSessionContext(entries: readonly SessionEntry[], leafId?: string): {
+  messages: Message[];
+  latestSummary?: string;
+  lastUsage?: Usage;
+} {
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const chain: SessionEntry[] = [];
+  const visited = new Set<string>();
+  for (let cur = leafId ?? leafOf(entries); cur !== ""; ) {
+    if (visited.has(cur)) break; // a corrupt cycle must not hang a resume
+    visited.add(cur);
+    const e = byId.get(cur);
+    if (!e) break;
+    chain.push(e);
+    cur = e.parentId ?? "";
+  }
+  chain.reverse();
+
+  let compactionIdx = -1;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    if (chain[i]!.type === "compaction") {
+      compactionIdx = i;
+      break;
+    }
+  }
+  const selected = compactionIdx < 0 ? chain : chain.slice(compactionIdx + 1);
+  let latestSummary: string | undefined;
+  let start = 0;
+  if (compactionIdx >= 0) {
+    const comp = chain[compactionIdx] as Extract<SessionEntry, { type: "compaction" }>;
+    latestSummary = comp.summary.trim() || undefined; // an empty fallback summary adds no message
+    const at = comp.firstKeptEntryId === null ? -1 : selected.findIndex((e) => e.id === comp.firstKeptEntryId);
+    start = at >= 0 ? at : 0;
+  }
+  const keptEntries = selected.slice(start);
+  const body = keptEntries.filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
+  const messages = latestSummary === undefined
+    ? sanitizeMessages(body.map((e) => e.message))
+    : sanitizeMessages([{ role: "user", content: formatCompactionMessage(latestSummary) }, ...body.map((e) => e.message)]);
+  let lastUsage: Usage | undefined;
+  for (const e of body) if (e.usage) lastUsage = e.usage;
+  return { messages, ...(latestSummary === undefined ? {} : { latestSummary }), ...(lastUsage && { lastUsage }) };
+}
+
+export async function listSessions(cwd: string, opts: { home?: string; limit?: number } = {}): Promise<SessionSummary[]> {
+  const dir = sessionDir(cwd, opts.home ?? homedir());
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (e) {
+    if (isEnoent(e)) return [];
+    throw e;
+  }
+  const out: SessionSummary[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".jsonl")) continue;
+    const path = join(dir, name);
+    try {
+      const store = await loadSession(path);
+      const header = store.entries()[0] as Extract<SessionEntry, { type: "session" }>;
+      const line = store.activeLineage();
+      const messages = line.filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
+      const firstUser = messages.find((e) => e.message.role === "user");
+      const preview = firstUser?.message.role === "user" ? firstUser.message.content.replace(/\s+/g, " ").trim() : "";
+      out.push({
+        id: store.id,
+        path,
+        cwd: store.cwd,
+        model: header.model,
+        createdAt: header.ts,
+        updatedAt: store.entries().at(-1)?.ts ?? header.ts,
+        messageCount: messages.length,
+        preview: preview.slice(0, cutAt(preview, 80)),
+        ...(header.git && { git: header.git }),
+      });
+    } catch {
+      // A session with no readable header cannot be resumed; one bad file must not hide the others.
+    }
+  }
+  out.sort((a, b) => (a.updatedAt === b.updatedAt ? (a.id < b.id ? 1 : -1) : a.updatedAt < b.updatedAt ? 1 : -1));
+  return opts.limit === undefined ? out : out.slice(0, opts.limit);
+}
+
+// All git children get the live env minus inherited GIT_* overrides, so a parent hook or a worktree env cannot point
+// them at another repository.
+const gitEnv = () => ({
+  LC_ALL: "C",
+  GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_INDEX_FILE: undefined,
+});
+
+async function git(cwd: string, args: string[], env?: Record<string, string | undefined>) {
+  const p = spawnTool(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...gitEnv(), ...env } });
+  const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  return { code, stdout, stderr };
+}
+
+const firstLine = (s: string) => s.trim().split("\n")[0] ?? "";
+
+async function isWorkTree(cwd: string): Promise<boolean> {
+  try {
+    const r = await git(cwd, ["rev-parse", "--is-inside-work-tree"]);
+    return r.code === 0 && r.stdout.trim() === "true";
+  } catch {
+    return false; // git is not installed
+  }
+}
+
+async function headInfo(cwd: string): Promise<{ head: string; branch?: string }> {
+  const h = await git(cwd, ["rev-parse", "HEAD"]);
+  const head = h.code === 0 ? h.stdout.trim() : "";
+  let branch: string | undefined;
+  const b = await git(cwd, ["branch", "--show-current"]);
+  if (b.code === 0) branch = b.stdout.trim() || undefined;
+  if (!branch) {
+    const s = await git(cwd, ["symbolic-ref", "--short", "HEAD"]); // an unborn branch has no commit but does have a name
+    if (s.code === 0) branch = s.stdout.trim() || undefined;
+  }
+  return { head, ...(branch && { branch }) };
+}
+
+const shadowIndex = () => join(tmpdir(), `mte-idx-${crypto.randomUUID()}`); // never pre-created: git rejects a 0-byte index
+
+export async function captureGitSnapshot(cwd: string): Promise<GitSnapshot | undefined> {
+  if (!(await isWorkTree(cwd))) return undefined;
+  const { head, branch } = await headInfo(cwd);
+  const idx = shadowIndex();
+  try {
+    // GIT_INDEX_FILE makes `add -A` read the working tree into a THROWAWAY index: the user's real .git/index is untouched.
+    const added = await git(cwd, ["add", "-A"], { GIT_INDEX_FILE: idx });
+    if (added.code !== 0) throw new Error(`git add -A failed: ${firstLine(added.stderr)}`);
+    const tree = await git(cwd, ["write-tree"], { GIT_INDEX_FILE: idx });
+    if (tree.code !== 0) throw new Error(`git write-tree failed: ${firstLine(tree.stderr)}`);
+    return { head, ...(branch && { branch }), tree: tree.stdout.trim() };
+  } finally {
+    await rm(idx, { force: true }).catch(() => {});
+  }
+}
+
+async function treeFiles(cwd: string, tree: string): Promise<string[] | undefined> {
+  const r = await git(cwd, ["ls-tree", "-r", "-z", "--name-only", tree]);
+  if (r.code !== 0) return undefined;
+  return r.stdout.split("\0").filter(Boolean);
+}
+
+export async function restoreGitSnapshot(
+  cwd: string,
+  snapshot: GitSnapshot,
+  opts: { force?: boolean } = {},
+): Promise<{ ok: boolean; restored: number; removed: number; warning?: string; reason?: string }> {
+  if (!(await isWorkTree(cwd))) return { ok: false, restored: 0, removed: 0, reason: "not a git repository" };
+  const now = await headInfo(cwd);
+  if (snapshot.head && now.head !== snapshot.head && !opts.force) {
+    return {
+      ok: false,
+      restored: 0,
+      removed: 0,
+      reason: "git HEAD changed since checkpoint (external commits or branch switch); chat turn undone, files left untouched",
+    };
+  }
+  const current = await captureGitSnapshot(cwd);
+  if (!current) return { ok: false, restored: 0, removed: 0, reason: "not a git repository" };
+  if (current.tree === snapshot.tree) return { ok: true, restored: 0, removed: 0 };
+
+  const curFiles = await treeFiles(cwd, current.tree);
+  const targetFiles = await treeFiles(cwd, snapshot.tree);
+  if (!curFiles || !targetFiles) return { ok: false, restored: 0, removed: 0, reason: "could not read a git tree" };
+  const target = new Set(targetFiles);
+  const cur = new Set(curFiles);
+
+  let removed = 0;
+  for (const file of curFiles) {
+    if (target.has(file)) continue;
+    const abs = resolve(cwd, file);
+    if (!isInside(cwd, abs)) continue; // a tree path that would escape cwd is never followed
+    try {
+      await unlink(abs);
+      removed++;
+    } catch (e) {
+      if (!isEnoent(e)) return { ok: false, restored: 0, removed, reason: `could not remove ${file}: ${firstLine(String(e))}` };
+    }
+  }
+
+  // Files the target tree adds or changes (diff-tree, so a restored count is not just "all files in the tree").
+  let restored = targetFiles.length;
+  const changed = await git(cwd, ["diff-tree", "-r", "-z", "--name-only", current.tree, snapshot.tree]);
+  if (changed.code === 0) restored = changed.stdout.split("\0").filter((f) => f && target.has(f)).length;
+
+  const idx = shadowIndex();
+  try {
+    // read-tree + checkout-index under a shadow index writes the working tree without touching the real .git/index,
+    // HEAD, the stash, or any .gitignore'd file (those are in neither tree).
+    const read = await git(cwd, ["read-tree", snapshot.tree], { GIT_INDEX_FILE: idx });
+    if (read.code !== 0) return { ok: false, restored: 0, removed, reason: `git read-tree failed: ${firstLine(read.stderr)}` };
+    const co = await git(cwd, ["checkout-index", "-a", "-f"], { GIT_INDEX_FILE: idx });
+    if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
+  } finally {
+    await rm(idx, { force: true }).catch(() => {});
+  }
+  return { ok: true, restored, removed };
+}

@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { arch, homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { errText } from "./agent.ts";
+import { readMemoryIndex } from "./memory.ts";
 
 export function isGitRepo(cwd: string): boolean {
   let dir = resolve(cwd);
@@ -34,10 +35,11 @@ export async function buildSystem(cwd: string, opts: { home?: string; now?: Date
   const globalPath = join(home, ".mte", "AGENTS.md");
   const projectPath = join(cwd, "AGENTS.md");
   const sameMemory = resolve(globalPath) === resolve(projectPath); // running inside ~/.mte must not load the file twice
-  const [fixed, globalMem, projectMem] = await Promise.all([
+  const [fixed, globalMem, projectMem, memoryIndex] = await Promise.all([
     Bun.file(join(import.meta.dir, "system.md")).text(),
     readMemory(globalPath),
     sameMemory ? Promise.resolve(undefined) : readMemory(projectPath),
+    readMemoryIndex(cwd, { home }),
   ]);
   const d = opts.now ?? new Date();
   // Local calendar date, not toISOString(): UTC can be a day off for the user.
@@ -55,5 +57,10 @@ export async function buildSystem(cwd: string, opts: { home?: string; now?: Date
   ];
   if (globalMem) parts.push(`# AGENTS.md (global)\n\n${globalMem}`);
   if (projectMem) parts.push(`# AGENTS.md (project)\n\n${projectMem}`);
+  if (memoryIndex) {
+    parts.push(
+      `# Project Memory Index\n\nUse the \`memory\` tool (\`action: "read"\`, \`topic: "<name>"\`) to load a shard on demand, or \`action: "save"\` to record durable project decisions/gotchas.\n\n${memoryIndex}`,
+    );
+  }
   return parts.join("\n\n") + "\n";
 }

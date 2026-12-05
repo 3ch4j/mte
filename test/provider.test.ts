@@ -671,3 +671,86 @@ describe("L4 real-world edges", () => {
     expect(Date.now() - t0).toBeLessThan(2_500);
   });
 });
+
+async function runUsage(url: string) {
+  const p = createProvider({ baseUrl: url, apiKey: "sk-test", model: "test-model" });
+  let usage: unknown;
+  let content: string | null | undefined;
+  for await (const e of p([{ role: "user", content: "hi" }], [], new AbortController().signal)) {
+    if (e.type === "done") {
+      usage = e.usage;
+      content = e.message.content;
+    }
+  }
+  return { usage, content };
+}
+
+describe("L1 usage parsing", () => {
+  test("a usage-only final chunk (choices: []) populates done.usage including cached_tokens", async () => {
+    const url = serveRaw([
+      chunk({ role: "assistant", content: "hi" }),
+      data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      data({ choices: [], usage: { prompt_tokens: 123, completion_tokens: 4, total_tokens: 127, prompt_tokens_details: { cached_tokens: 100 } } }),
+      DONE,
+    ]);
+    const { usage, content } = await runUsage(url);
+    expect(content).toBe("hi");
+    expect(usage).toEqual({ prompt_tokens: 123, completion_tokens: 4, total_tokens: 127, cached_tokens: 100 });
+  });
+});
+
+describe("L2 usage framing", () => {
+  test("a usage chunk with no `choices` key at all is still read, and cache_read_input_tokens fills cached_tokens", async () => {
+    const url = serveRaw([
+      chunk({ role: "assistant", content: "ok" }),
+      data({ usage: { prompt_tokens: 10, completion_tokens: 2, cache_read_input_tokens: 8 } }),
+      DONE,
+    ]);
+    const { usage } = await runUsage(url);
+    expect(usage).toEqual({ prompt_tokens: 10, completion_tokens: 2, cached_tokens: 8 });
+  });
+
+  test("usage split across network chunks by the transport still parses", async () => {
+    const text = data({ choices: [], usage: { prompt_tokens: 9, completion_tokens: 1 } });
+    const url = serveRaw([chunk({ role: "assistant", content: "x" }), text.slice(0, 20), text.slice(20), DONE]);
+    const { usage } = await runUsage(url);
+    expect(usage).toEqual({ prompt_tokens: 9, completion_tokens: 1 });
+  });
+});
+
+describe("L3 usage errors", () => {
+  test("negative or non-numeric fields invalidate the chunk; no usage reaches done", async () => {
+    for (const bad of [
+      { prompt_tokens: -1, completion_tokens: 2 },
+      { prompt_tokens: 5, completion_tokens: "2" },
+      { prompt_tokens: null, completion_tokens: 2 },
+      { prompt_tokens: 5, completion_tokens: -2 },
+    ]) {
+      const url = serveRaw([chunk({ role: "assistant", content: "x" }), data({ choices: [], usage: bad }), DONE]);
+      const { usage } = await runUsage(url);
+      expect(usage).toBeUndefined();
+      server?.stop(true);
+      server = undefined;
+    }
+  });
+});
+
+describe("L4 usage real-world edges", () => {
+  test("the latest valid usage chunk wins", async () => {
+    const url = serveRaw([
+      chunk({ role: "assistant", content: "x" }),
+      data({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } }),
+      data({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 3, total_tokens: 23 } }),
+      DONE,
+    ]);
+    const { usage } = await runUsage(url);
+    expect(usage).toEqual({ prompt_tokens: 20, completion_tokens: 3, total_tokens: 23 });
+  });
+
+  test("a router that sends no usage omits the field", async () => {
+    const url = serveRaw([chunk({ role: "assistant", content: "plain" }), DONE]);
+    const { usage, content } = await runUsage(url);
+    expect(content).toBe("plain");
+    expect(usage).toBeUndefined();
+  });
+});

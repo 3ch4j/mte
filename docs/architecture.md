@@ -4,26 +4,32 @@
 
 ```
 src/
-├── index.ts        # CLI: config, --setup wizard, REPL, git check, /model /thinking /exit (later: /resume /compact /clear /undo)
-├── agent.ts        # agent loop, tool execution, steering, follow-up, abort
-├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions
-├── context.ts      # token counting, prune, compact
-├── session.ts      # write/read session history as JSONL
-├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md
+├── index.ts        # CLI: config, --setup wizard, REPL, git check, sessions/context wiring, /model /thinking /resume /clear /undo /compact /remember /memory /exit
+├── agent.ts        # agent loop, tool execution, steering, follow-up, abort, persistence/context hooks
+├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions; `usage` on done
+├── context.ts      # token estimation/usage tracking, selective pruning, structured & chunked distillation
+├── session.ts      # append-only tree JSONL sessions + shadow-index git snapshots
+├── memory.ts       # sharded project memory (~/.mte/memory/<encoded-cwd>/) + index.md
+├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md + memory index
 ├── system.md       # fixed system prompt
 ├── ui.ts           # functions for the UI (input routing, formatting, clean()); pure except write/edit target resolution (reads the file system)
 ├── md.ts           # pure line-buffered streaming Markdown renderer for assistant replies
 ├── theme.ts        # monochrome fx-dark 256-color palette and activity shimmer helper (NO_COLOR aware)
-├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar, activity row, approval selector); pure functions + one screen controller
+├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar, activity row, approval selector, context meter); pure functions + one screen controller
 └── tools/
-    ├── index.ts    # registry (one array)
+    ├── index.ts    # registry (one array, 8 tools)
     ├── guard.ts    # Tool type, resolveIn(), realTargetIn() (which also enforces the protected paths), replaceFile(), isInside(), isProtectedReal(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): leaf module, imports no tool
     ├── read.ts
     ├── edit.ts     # replace exactly one place (exact, unique match)
     ├── write.ts
     ├── shell.ts    # Bun Shell via `bun exec`
     ├── search.ts   # git grep
+    ├── glob.ts     # glob file listing inside cwd (read-only)
+    ├── memory.ts   # list/read/save sharded project memory (sandboxed outside cwd)
     └── web.ts      # fetch a URL + Tavily search; SSRF guard, HTML → text
+
+scripts/
+└── eval-context.ts # opt-in live-router distillation/chunking benchmark (`bun run eval:context`)
 ```
 
 Principle: one file does one job, no needless classes/abstractions, no dependencies beyond Bun and git.
@@ -38,7 +44,11 @@ Supports only **OpenAI `POST {OPENAI_BASE_URL}/chat/completions`** with `stream:
 
 ```ts
 type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
-  => AsyncGenerator<{ type: "text"; delta: string } | { type: "done"; message: AssistantMessage; finishReason: string | null }>;
+  => AsyncGenerator<
+    | { type: "text"; delta: string }
+    | { type: "done"; message: AssistantMessage; finishReason: string | null; usage?: Usage }
+  >;
+// Usage = { prompt_tokens; completion_tokens; total_tokens?; cached_tokens? }
 ```
 
 **Supported**
@@ -51,6 +61,7 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - An HTTP 400 appends a hint after the clipped error body when the request carried reasoning data mte itself added: a level other than `default`, at least one inserted DeepSeek placeholder, or both (any 400 can also be context overflow or a bad tool schema, so the hint names what was sent as a possible cause instead of guessing). Level: ` (the reasoning level may be the cause: sent format <format>, level <level>; levels: default|none|minimal|low|medium|high|xhigh|max; a route may accept fewer. Try /thinking default to send no field)`; with `deepseek` and `tools` it ends `Try /thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns` instead, because `default` still inserts the placeholder. Placeholder only: ` (the reasoning_content placeholder may be the cause: sent format <format> with the placeholder on tool-call turns; … Try /thinking none to stop the placeholder)`. Both: the hint names both and offers `/thinking none` for the placeholder while saying `/thinking default` drops only the level field, because `default` still sends the placeholder. No hint when nothing was added or for non-400 statuses
 - A chunk with `{ error }` → throw
 - `AbortSignal` so Ctrl+C can stop it
+- `usage` (requested with `stream_options: { include_usage: true }`): a usage-only chunk has no `choices` (or `choices: []`) and arrives after the finish_reason, so it is read **before** chunks without a delta are skipped. `prompt_tokens` and `completion_tokens` are accepted only as finite non-negative numbers (a chunk with a bad field is ignored whole); `total_tokens` is optional; `cached_tokens` comes from `prompt_tokens_details.cached_tokens` first, then `cache_read_input_tokens`. The latest valid usage object is attached to the `done` event as `usage?`; when the router sends none, the field is omitted
 - The `done` event's `finishReason` is the last non-empty `finish_reason` (`null` if the router only sends `[DONE]`)
 - `idleTimeoutMs` (default 120s): no byte for that long in the middle of the stream throws an `idle` error. `connectTimeoutMs` (defaults to `idleTimeoutMs`) bounds the wait for headers (slow prefill). A value `<= 0` or non-finite means no timer is set; a value above `2^31-1` ms is clamped (otherwise `setTimeout` fires immediately). An HTTP error body that never ends is also bounded by `idleTimeoutMs`
 - After `finish_reason`, read only a short stretch more (`min(2s, idleTimeoutMs)`) to get the `usage` / `[DONE]` chunk: some routers send no `[DONE]` and never close the connection, so treat that as a normal end instead of waiting out `idleTimeoutMs`. A last line cut off mid-way when it hangs: usable if it parses, otherwise dropped
@@ -91,11 +102,17 @@ prompt(text)
 | `onEvent(e)` | Events for the UI |
 
 ```ts
-createAgent({ provider, tools, cwd, system?, maxTurns? /* default 50 */, approve, onEvent })
-  // => { messages, prompt, steer, followUp, abort }
+createAgent({
+  provider, tools, cwd, system?, maxTurns? /* default 50 */,
+  beforeModelCall?, onUsage?, onMessage?, approve, onEvent,
+})
+  // => { messages, emit, replaceMessages, prompt, steer, followUp, abort }
 ```
 
 - `messages` is the live history and does not contain the system message; `system` (if present) leads every request.
+- `beforeModelCall(messages, signal)` runs at the top of **every** loop turn, before the provider call. Returning a `Message[]` replaces the live history in place (prune/compact); returning nothing keeps it. A throw ends the turn like any other run error.
+- `onUsage(usage, messageCount)` is called after the reply is committed; `messageCount` is the history length at that moment (the trailing part a later `status()` must add to the recorded usage). Its return value is attached to the emitted `usage` event as `context`.
+- `onMessage(message, usage?)` is awaited for every committed `user` (after the merge rule), `assistant` and `tool` message; it is the session JSONL append hook. A throw from it never breaks the run. `emit` lets the entry point publish `context` events through the same `onEvent` path; `replaceMessages(next)` replaces the whole history and throws `agent is busy: cannot modify history while running` during a run.
 - `prompt()` resolves after the run's single `end` event and **never rejects because of a run error** (errors go through the `error` event). Calling it while a run is in progress rejects ("busy"); two runs never overlap.
 - `steer()` and `followUp()` while idle: do nothing.
 - **Rollback**: when a run ends (finished, error or abort), every user text the model has not answered is withdrawn: the prompt (cancelled with Ctrl+C), the steering or follow-up whose model call failed. That way no run ends with a user turn, a retry after an error sends nothing twice, and replies and tool rounds already produced are kept. `user` events were already emitted, so the UI still shows what was just withdrawn and the user can type it again. When a steering is withdrawn, that round's tool results already written as `skipped: user sent a new message` are rewritten to `skipped: the run was cancelled` (no result cites a message that no longer exists); a steering that was answered stays as it is. Consistent with "never save anything half-done".
@@ -117,6 +134,8 @@ type AgentEvent =
   | { type: "tool_start"; call: ToolCall }
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
+  | { type: "usage"; usage: Usage; context?: ContextStatus }
+  | { type: "context"; action: "prune" | "compact" | "fallback"; before: number; after: number; chunks?: number; warning?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 ```
@@ -169,7 +188,7 @@ type Tool = {
 - **Every `tool_call` always has exactly one tool result**, even when skipped or aborted. A missing one makes the API reject the next request.
 - `read` reads the whole file into memory (`Bun.file().text()`) before clipping: an acceptable limit, since enormous files are rare.
 
-### 6 tools
+### 8 tools
 
 | Tool | How | Notes |
 |---|---|---|
@@ -177,6 +196,8 @@ type Tool = {
 | `write` | `replaceFile(realTargetIn(cwd, path, protectedPaths), content)` | `dangerous`; blocks paths outside `cwd` and the mte config; writes the one checked real target (links followed once, never re-resolved by the OS) through `replaceFile` like `edit`, which also creates missing parent directories; the approval prompt shows the real target (`realTargetIn`, following links too) + the first 5 lines (no full diff yet), and a non-string `content` shows as `+ (not a string: the tool will refuse)`; `alwaysable: false`: every write asks, there is no `[a]lways` |
 | `edit` | replace `old_string` with `new_string` by `slice` at the single match | `dangerous`; `alwaysable: false` (like `write`: a link can make two edits to the same path land in two different files); blocks paths outside `cwd` and the mte config via `realTargetIn(cwd, path, protectedPaths)`, and then reads and writes exactly that real target (not the lexical path); check order: arguments → valid UTF-16 (no lone surrogate) → empty `old_string` → both strings equal → path → `stat` → read/decode → match; `stat` instead of `exists()` to tell `file not found` from `not a file` (directory/FIFO, never opens a FIFO); reads with `bytes()` + `TextDecoder("utf-8", { fatal: true, ignoreBOM: true })`, not `.text()` (keeps the BOM, bad bytes → `not a UTF-8 text file`); exact match, exactly once, overlaps counted (`aa` in `aaa`) → `signal.throwIfAborted()` (stat/read can run past an abort; a cancelled edit never writes); every error branch `throw`s before `replaceFile`, the file stays byte-for-byte unchanged; empty `new_string` deletes; result `edited <path>` |
 | `shell` | `spawnTool([process.execPath, "exec", "--", command], ...)` | `dangerous`; spawns through `spawnTool()` (no API key leak, see §8); Bun Shell (bash syntax, runs on Windows without Git Bash); has `timeout`, killed via `signal`; kills the whole process tree (POSIX: process group + SIGKILL; Windows: `taskkill /T /F`); a command starting with `-` is still a command (`bun exec -- <command>`); collects at most ~1,000,000 characters of output, beyond which it cancels the reader, stops the command (kill as on timeout) and reports `output limit reached` with the head of the output; if the command exited by itself right at the limit, the result still reports that the limit was reached (no silent clipping); clips with `cutAt()` so it never leaves half an emoji |
+| `glob` | `new Bun.Glob(pattern).scan({ cwd: realpath(target), dot: false, onlyFiles: true, followSymlinks: false })` | Read-only discovery; the pattern must stay inside `cwd` (no absolute, no `..` segment); results under `.git/` are dropped, links escaping `cwd` or naming the protected config are dropped silently; sorted, capped by `limit` (default 200) with a narrowing hint |
+| `memory` | `listShards` / `readShard` / `appendMemoryNote` (`src/memory.ts`) | Not `dangerous`: strictly sandboxed inside `~/.mte/memory/<encoded-cwd>/`, so it can never read or write the project tree. `action: "list" | "read" | "save"`; `topic` must match `/^[a-z0-9][a-z0-9-]{0,47}$/` and not be `index`; a save appends `- [YYYY-MM-DD] <note>` with case-insensitive dedup, rebuilds `index.md`, and refuses a shard over 16,000 chars. Every write is a `replaceFile` (atomic rename, 0o600 on POSIX); a link that resolves outside the memory directory is refused |
 | `search` | `git grep --no-index --no-color --exclude-standard -z -n -I -E -e <pattern> -- :(literal)<path>` | Spawns through `spawnTool()` (like `shell`); works outside a repo too, still respecting `.gitignore`; `-z` so file names are not quoted; git walks through links/junctions, so only results whose realpath equals the ordinary path are kept (no linking: it drops both paths out of `cwd` and duplicates); the pathspec comes from the realpath so letter case is correct; stdout is read chunk by chunk (like `shell.collect()`), keeping the partial record between two chunks, filtering and formatting each hit as it arrives — it does not buffer the whole output (a broad pattern can produce hundreds of MB); once it reaches ~1,000,000 characters it cancels the reader, kills git (on any early exit: limit hit, read error, abort) and returns what it kept; only a complete record becomes a hit, never a dangling row at the end (when the cap is hit it kills git at once, without waiting for the pipe to close), plus a `truncated` note saying the output was cut at the limit, so narrow the path or the pattern (because of the early stop the total hit count is unknown); an enormous record (a 40 MB bundle line) keeps the record's prefix — starting with the path — as a hit and stops, without buffering the whole record; stderr is drained in parallel; abort (including a signal already aborted before starting) → "search aborted"; exit code > 1 is an error, unless we ourselves killed git because the limit was hit |
 | `web` | `fetch` GET + `HTMLRewriter` (`url` mode); `POST https://api.tavily.com/search` with `Authorization: Bearer` (`query` mode) | Not `dangerous`: no approval, the agent calls it on its own (web content is untrusted data, not instructions). Schema `required: []`; exactly one of `url`/`query` is checked at run time. `url`: `http`/`https` only, at most 2048 chars once serialized, no credentials (`null` for `url`/`query`/`offset` means absent; `offset: 0` is accepted beside `query`); IP literals and every non-public DNS address are refused, and every redirect is checked again (`redirect: "manual"`, at most 5 hops, `https` → `http` refused); 30s timeout including DNS, 2 MiB body cap, result at most 30k chars (head kept), `offset` in 0-based chars. `HTMLRewriter` drops script/style/noscript/template/svg/iframe (an unclosed `<svg>` ends at the first HTML breakout tag), separates table cells with a space, takes only the first non-SVG `<title>`, and keeps `<pre>` (CRLF → LF, the leading newline dropped); only ASCII whitespace collapses (`&nbsp;` stays as a space); the charset comes only from the header. A network failure is `fetch failed: <host>: <message>` / `search failed: <message>`. `query` needs `TAVILY_API_KEY` and returns title/URL/snippet (at most 5); it never fetches results itself, the model calls `url` to read a page |
 
@@ -200,43 +221,64 @@ The **fixed part comes first**, the **dynamic part last**, so a router forwardin
   the contents of ~/.mte/AGENTS.md and <cwd>/AGENTS.md
 ```
 
-`buildSystem(cwd, opts?)` reads `system.md` with `Bun.file(...).text()` (not a text import: its type is not reliable under `bun check`) and builds the whole prompt once at startup. It appends `# Environment` (`cwd`, `os`, local `date`, and whether `cwd` is inside a git repo, detected by walking up for a `.git` directory or file without spawning `git`), then the non-blank contents of `~/.mte/AGENTS.md` (global) and `<cwd>/AGENTS.md` (project), in that order. `index.ts` passes the string to `createAgent({ system })`; the agent keeps its own history (without the system message) and puts it first in **every** request. Switching models or reasoning levels does not rebuild it.
+`buildSystem(cwd, opts?)` reads `system.md` with `Bun.file(...).text()` (not a text import: its type is not reliable under `bun check`) and builds the whole prompt once at startup. It appends `# Environment` (`cwd`, `os`, local `date`, and whether `cwd` is inside a git repo, detected by walking up for a `.git` directory or file without spawning `git`), then the non-blank contents of `~/.mte/AGENTS.md` (global) and `<cwd>/AGENTS.md` (project), in that order, then the project's `# Project Memory Index` when `~/.mte/memory/<encoded-cwd>/index.md` is non-empty (the compact map of topic shards; the model reads a shard on demand with the `memory` tool). `index.ts` passes the string to `createAgent({ system })`; the agent keeps its own history (without the system message) and puts it first in **every** request. Switching models or reasoning levels does not rebuild it, and `/remember` updates the shard/index on disk but not the prompt of the running session (the prefix stays cacheable).
 
 Do not put anything that changes per turn (time of day, `git status`) into the system prompt: it loses the cache.
 
 ---
 
-## 5. Memory
+## 5. Memory and sessions
 
-**a) Long-term: `AGENTS.md`** (the common convention of Codex, opencode...)
+**a) Long-term rules: `AGENTS.md`** (the common convention of Codex, opencode...)
 
 - `~/.mte/AGENTS.md`: the user's general preferences
 - `<cwd>/AGENTS.md`: the project's conventions
 - Loaded into the dynamic part of the system prompt.
-- There is no separate memory tool: the model uses `write` to edit `AGENTS.md`; the user can open it and read or edit it.
+- `AGENTS.md` stays the repo-local, hand-edited memory; the model can still change it with `write`.
 
-**b) Session history: JSONL** (`session.ts`)
+**b) Sharded project memory: `~/.mte/memory/<encoded-cwd>/`** (`memory.ts`, `tools/memory.ts`)
 
-- Each message is appended to `~/.mte/sessions/<id>.jsonl` as soon as it is produced (a crash loses nothing).
-- `/resume` lists recent sessions, reads the file, and reloads `agent.messages`.
+- `index.md` (≤ 2,000 chars) is the only shard injected into the system prompt, as `# Project Memory Index`; topic shards (`decisions`, `gotchas`, `architecture`, `preferences`, plus any `[a-z0-9-]+` name) are read on demand through the `memory` tool.
+- `encodeProjectPath(cwd)` = readable slug (basename, `[a-z0-9-]`, max 32) + `-` + `sha256(realpath(cwd)).slice(0,12)`, so two projects with the same basename never share memory and Windows/POSIX paths stay filesystem-safe.
+- Notes are appended as `- [YYYY-MM-DD] <note>` with case-insensitive dedup; a shard is capped at 16,000 chars and `index.md` at 2,000 (clipped at a line boundary). Every write goes through `replaceFile` (temp file + rename) and is `0o600` on POSIX; the directory is `0o700`.
+- The sandbox is the memory directory: `topic` must match `/^[a-z0-9][a-z0-9-]{0,47}$/` and not be `index`; the real path of the shard (links followed) must stay inside the real memory directory, so a symlink cannot escape.
+- After a compaction, `distillMemoryFromSummary` copies durable bullets from `## Decisions & Rationale` into `decisions` and `## Verified Facts & Dead Ends` into `gotchas` (placeholders like `None` and "currently editing" items are skipped; best-effort, never breaks compaction).
+- `/remember [topic:] <note>` and `/memory [list | read <topic>]` expose the same store to the user.
+
+**c) Session history: append-only tree JSONL** (`session.ts`)
+
+- Files live outside the repo: `~/.mte/sessions/<encoded-cwd>/<YYYYMMDD-HHMMSS>_<id>.jsonl` (`0o600`, dir `0o700`).
+- Every line is one entry with `id`/`parentId`: a `session` header (cwd, model, start git state), `message` (the exact `Message` object + optional `usage`), `checkpoint` (turn number + git shadow snapshot), `compaction` (summary, `firstKeptEntryId`, before/after tokens, chunks) or `head` (`targetId`, reason `undo`/`resume`). The last line decides the active leaf; a `head` entry makes its target active, so an undo keeps the old branch in the same file.
+- Appends are serialized through one promise queue and compute their parent inside it, so concurrent writes form a chain and never interleave lines. `loadSession` drops only a truncated **last** line; a missing/invalid header throws `invalid session file: ...`.
+- `buildSessionContext(entries, leafId?)` walks the active lineage (cycle-guarded), applies the last compaction (summary message + messages from `firstKeptEntryId`, or only messages after it when the id is null/missing), merges a summary with a following user turn, and repairs history so every retained `assistant(tool_calls)` has exactly its tool results and no two `user` turns are adjacent.
+- `/resume` lists sessions (id, message count, first-user preview), loads one and replaces `agent.messages`; when the recorded `git.head`/`git.branch` differs from the current repo it warns `⚠ Repo state changed since session was saved (...)`. `/clear` starts a fresh session; `/undo` moves the head to the checkpoint's parent and rebuilds the context.
+
+**d) Git shadow snapshots** (`captureGitSnapshot`, `restoreGitSnapshot`)
+
+- Capture: only inside a work tree; `head`/`branch` from `rev-parse`/`branch --show-current` (unborn HEAD → `""`), then `git add -A` + `git write-tree` with a **temporary `GIT_INDEX_FILE`** in the OS temp dir (never pre-created: git rejects a 0-byte index). The tree covers tracked + untracked non-ignored files; the temp index is always removed.
+- Restore: refuses when `snapshot.head` no longer matches the current HEAD (external commits/branch switch) unless forced, and when the tree is already identical (no-op). Files in the current tree but not the target tree are unlinked strictly inside `cwd`; the target tree is written with `read-tree` + `checkout-index -a -f` under another shadow index. The user's real `.git/index`, `HEAD`, stash and every `.gitignore`'d file are never touched.
+- Every git child goes through `spawnTool()` with inherited `GIT_*` overrides cleared and `LC_ALL=C`.
 
 ---
 
 ## 6. Context (`context.ts`)
 
-Three layers, cheap first, expensive last. They run in the loop **before every model call**.
+Four layers, cheap first, expensive last. The loop calls them through `beforeModelCall` **before every model call**; `CONTEXT_WINDOW` (default 128000) is the budget mte assumes for the router's model.
 
 | Layer | When | What it does | Calls the LLM? |
 |---|---|---|---|
-| 1. Clip output | Every tool run | Limit to 30KB | No |
-| 2. Prune | Past ~60% of context | Replace old tool results with `[pruned: read src/x.ts]` | No |
-| 3. Compact | Past ~80% or `/compact` | LLM summarises older turns; keeps system + summary + a few recent turns | Yes |
+| 1. Clip output | Every tool run | Limit to 30KB (unchanged) | No |
+| 2. Selective prune | ≥ 60% of the window | Duplicate/superseded tool results first, then oldest large ones, until ≤ 50% | No |
+| 3. Structured distillation | ≥ 80% or `/compact [focus]` | Summary in 5 sections of older turns; chunked map-reduce when the older slice exceeds 45% of the window | Yes, active model, `tools: []` |
+| 4. Emergency fallback | Layer 3 throws/returns empty while automatic | Drop older turns, keep previous summary + recent tail, warn | No |
 
-- **Token counting**: prefer `usage` from the API; if the router does not return it, estimate as `characters / 4`.
-- **Context size**: `CONTEXT_WINDOW` in mte's `.env` (default 128000; see §8); mte cannot know the model behind the router.
-- **Cut boundary** only right before a `user` message, and never separates an assistant message with `tool_calls` from its tool results.
-- **Invariant for context pruning (§6)**: while the request still has `tools`, reasoning fields must not be dropped from an assistant message: DeepSeek returns 400, OpenRouter loses the `signature`.
-- **What the summary keeps**: the user's goal, files changed, decisions made, work still in progress.
+- **Token accounting**: `estimateTextTokens` splits ASCII prose (~4 chars/token), symbol-dense code/JSON (~3.2) and non-ASCII/Vietnamese/CJK (~1.8); `estimateMessageTokens` counts role overhead, content, tool-call names/arguments and all reasoning fields. `createContextTracker` reports `estimate` before any usage and `usage` afterwards: `prompt_tokens + completion_tokens` for the counted history, plus an estimate of tool results/user turns appended since. `reset()` runs on `/clear`, `/undo`, `/resume`, `/compact`.
+- **Usage**: the tracker prefers real SSE `usage` (see §1); the TUI meter shows `42.1k/128k (33%)` from `status()`.
+- **Cut boundary** (`findCutIndex`): 0 or the index of a `user` message, walking back in user-turn blocks; an `assistant(tool_calls)` and its `tool` results are never split, and the latest user turn is always kept.
+- **Selective pruning** (`pruneToolResults`): never mutates input or any assistant message (`reasoning*` and `extra_content` stay byte-identical). The recent tail (`20%`, max 20k tokens) is protected. Pass 1 prunes older duplicates (same tool + normalized arguments) and a `read` superseded by a later `write`/`edit` of that path; pass 2 prunes oldest outputs ≥ 400 chars until the 50% target. Stub: `[pruned: <tool> <arg> (<chars> chars, <lines> lines) — re-run if needed]` (no call found: `[pruned: tool output (<chars> chars, <lines> lines)]`). Pruning only starts above 50%, so the hysteresis prevents re-pruning every turn (prefix stability/cache).
+- **Distillation** (`compactMessages`): computes the cut, keeps the recent tail verbatim and asks the **active** provider/model (no `COMPACT_MODEL`, no tool schemas) for exactly `## Goal & Invariants`, `## Decisions & Rationale`, `## Files & Symbols`, `## Verified Facts & Dead Ends`, `## Active Work & Next Step`. `previousSummary` triggers an incremental merge; `focus` prioritises a topic. When the older slice exceeds `max(4000, 45% of the window)`, it is partitioned at user boundaries and each chunk is mapped (a single oversized turn has its tool results pruned first), then one reduce call merges previous + chunk summaries. The summary is wrapped as `[Context summary from earlier turns]` and merged into the first kept user message, so no two `user` turns are ever adjacent. `firstKeptIndex` points at that kept user message.
+- **Fallback**: only automatic compaction passes `allowFallback`; an explicit `/compact` reports the provider error. On failure the older slice is dropped (not summarised), `previousSummary` and the recent tail stay, `fallback: true` and `warning: "compaction failed (<reason>); fell back to truncation"` are returned. An aborted signal rethrows without mutating history.
+- **Invariant**: none of these layers may remove reasoning fields from a retained assistant message or orphan a `tool_call` from its result (DeepSeek 400 / OpenRouter signature loss).
 
 ---
 
@@ -392,7 +434,7 @@ No grey background boxes (`ESC[48;5;236m` is retired). While a tool runs, the tr
 - **Activity row**: when `busy` and `rows ≥ 6`, `lines[0]` is a transient shimmer row (`⏺ Thinking` / `⏺ Running ...`) immediately above the top divider. Each 100 ms tick rewrites only this single row. When `busy` becomes `false`, the row vanishes cleanly via DECSTBM scroll-down (`ESC[1T`). When `rows < 6`, the activity indicator moves into the status line.
 - **Borders**: both borders are plain `─` repeated to `cols` in `divider` (`38;5;240m`), present iff `rows ≥ 6`.
 - **Size scale**: `maxIn = clamp(⌊rows / 4⌋, 1, 5)`, clamped so `lines.length ≤ rows − 2` always leaves at least 2 scrollback rows.
-- **Status line**: left-aligned, dim (`38;5;245m`), ` · `-separated: `model [· effort] [· ~/cwd [(branch)]]`. Narrow fallbacks: `<40` cols drops cwd/branch, `<30` cols drops effort, `<20` cols drops model. Unclosed-paste notice overrides when active.
+- **Status line**: left-aligned, dim (`38;5;245m`), ` · `-separated: `model [· effort] [· ~/cwd [(branch)]] [· 42.1k/128k (33%)]`. The context meter formats used/limit as `850/128k (1%)` below 1k and `42.1k/128k (33%)` above, and is `warn` (`38;5;220m`) at ≥ 75%, `error` (`38;5;167m`) at ≥ 90%. Narrow fallbacks, in order: `<55` cols drops the meter, `<40` drops cwd/branch, `<30` drops effort, `<20` drops model. Unclosed-paste notice overrides when active.
 - **Resize**: 50 ms debounce, single redraw clearing the union of the reflow zone and old bar rows, preserving draft, activity, and active approval selector.
 
 ### Approval
@@ -462,9 +504,17 @@ Strings that were already English (`model: …`, `Error: …`, `stdin closed: th
   | any | any | is a directory | error `config path is not a file`, exit 1 |
 
 - **First run** (no file, default path): asks `OPENAI_BASE_URL`, `OPENAI_API_KEY` (may be left empty), `MODEL`, writes the file and enters the session right away (written like `--setup`, see the bullet above: through `<file>.tmp` at mode 0600, then renamed). Later runs ask nothing. A bad URL or an empty MODEL asks again; a value that cannot be saved correctly into the `.env` file also only makes that value be asked again. The whole file is written using the first quote style (no quotes, `"`, `'`, `` ` ``) under which `parseEnv(whole file)` reads back exactly all three values (it checks the whole file, because one line can change how the next line is read, for example an unclosed quote); if no style works (for example a value containing all three quote types), it asks again from the start.
-- **`/model <name>`** changes the model for the rest of the session, keeps history, and does not write the file. `createProvider(cfg)` reads `cfg.model` on every request, so `/model` only assigns `cfg.model` (agent and history stay as they are); a new provider that caches `model` at creation would break `/model`. `/model` with no argument prints the current model. A command is the whole line and nothing else (`routeInput`): exactly `/exit` (it takes no argument), exactly `/model` or `/thinking`, or one of those two plus exactly one whitespace-free token (`/model org/model:tag`, `/thinking high`). Every other line starting with `/` (such as `/tmp is full`, `/model is returning 404, why?`, `/exit right now`, or `/help` when it does not exist yet) is a normal prompt (or a steer while running) sent to the model: a sentence never changes the model name or exits the session. These three commands also work while a run is in progress (they are checked before the steer step): `/exit` mid-run stops the run and then exits with code 0; `/model` takes effect from the next request. An empty line while idle just redraws `› `. **Pasting several lines**: lines arriving in the same turn (same chunk, before the event loop goes idle — gathered with `setImmediate`) are joined with `
+- **`/model <name>`** changes the model for the rest of the session, keeps history, and does not write the file. `createProvider(cfg)` reads `cfg.model` on every request, so `/model` only assigns `cfg.model` (agent and history stay as they are); a new provider that caches `model` at creation would break `/model`. `/model` with no argument prints the current model. A command is the whole line and nothing else (`routeInput`): exactly `/exit`, `/clear` or `/undo` (they take no argument), exactly `/model`, `/thinking` or `/resume`, or one of those three plus exactly one whitespace-free token (`/model org/model:tag`, `/thinking high`, `/resume abc123`), plus the `/compact`/`/remember`/`/memory` forms listed below. Every other line starting with `/` (such as `/tmp is full`, `/model is returning 404, why?`, `/exit right now`, or `/help` when it does not exist yet) is a normal prompt (or a steer while running) sent to the model: a sentence never changes the model name or exits the session. These three commands also work while a run is in progress (they are checked before the steer step): `/exit` mid-run stops the run and then exits with code 0; `/model` takes effect from the next request. An empty line while idle just redraws `› `. **Pasting several lines**: lines arriving in the same turn (same chunk, before the event loop goes idle — gathered with `setImmediate`) are joined with `
 ` into ONE batch (`routeBlock`), and only then classified: a prompt while idle, a steer while running. A multi-line batch is never a command, even when the first line is `/exit` or `/model`: the whole block is text sent to the model. The pending read is kept when the batch ends (no line is lost).
 - **`/thinking [level]`** is the third session-only command, with the same strict rule as `/model`: the whole line, and **no** token or exactly **one** whitespace-free token (`routeInput`), so `/thinking about it` or `/thinking high now` is a prompt sent to the model. With no argument it prints `thinking: <format> · <level>` (or `· default (no field sent)`; under `REASONING_FORMAT=deepseek`, `· default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)`, see the last sentence of this bullet) followed by `levels: <allowlist> (the route may accept fewer)`; the allowlist is `default|none|minimal|low|medium|high|xhigh|max`. `default` removes the field for later requests; an allowlisted level assigns `cfg.reasoningEffort`, effective from the next request (the provider reads cfg per request, the same mechanism as `/model`); an unknown value prints `thinking: unknown level "<x>" (use default|none|minimal|low|medium|high|xhigh|max)` and **keeps the old level**. The command does not change history (old reasoning is still echoed), does not change `REASONING_FORMAT`, does not write the file; `/model` does not clear the level. The level is sent to every model, with no model allowlist: if the gateway does not accept it, it returns 400 and the error shows as usual, with the hint above naming the level and/or the inserted placeholder. It works while a run is in progress too. With `REASONING_FORMAT=deepseek` and a request that has `tools`, the tool-call turn still carries the placeholder `reasoning_content: " "` at every level except `none`, including `default`/unset.
+- **Sessions, memory and context wiring**: after the system prompt is built, `index.ts` creates a session (`~/.mte/sessions/<encoded-cwd>/`; a failure warns once and runs without persistence), a `ContextTracker`, and passes `beforeModelCall`/`onUsage`/`onMessage` to the agent. `beforeModelCall` prunes at ≥ 60% and distils at ≥ 80% (automatic compaction passes `allowFallback`), persists a `compaction` entry naming the first kept session entry, runs `distillMemoryFromSummary` best-effort, resets the tracker and emits a `context` event; `onUsage` records SSE usage and returns the status carried by the `usage` event to the TUI meter; `onMessage` appends every committed message to the session. Before each prompt a `checkpoint` (turn number + `captureGitSnapshot`) is appended, so `/undo` can return to the pre-turn history and files.
+- **Command parsing**: `routeInput` accepts `/exit`, `/clear`, `/undo` only as the exact whole line; `/model`, `/thinking`, `/resume` with no token or exactly one whitespace-free token; `/compact [focus…]`, `/remember [topic:] <note…>`, `/memory`, `/memory list`, `/memory read <topic>`. Anything else starting with `/` (including `/undo that`, `/resume the work`) is a prompt/steer, and a multi-line block is never a command. `/clear`, `/undo`, `/resume` and `/compact` print `cannot run /<cmd> while a turn is in progress (press Ctrl+C to stop first)` while a run is active; `/remember` and `/memory` are safe at any time.
+- **`/clear`** replaces history with `[]`, starts a fresh session (`cleared: started new session <id>`), resets the tracker and clears the TUI meter.
+- **`/undo`** uses the last checkpoint: `moveHead(parentBeforeTurn, "undo")`, rebuilds the context, then restores the git snapshot (`undid last turn (restored N files, removed M files)`; when HEAD moved or the folder is not a repo: `undid last turn in chat; files not restored: <reason>`). With no checkpoint it prints `nothing to undo`.
+- **`/resume [id]`** lists sessions (TUI picker, or a numbered table plus `resume with /resume <id>` in line mode), accepts an exact id or unique prefix (`no session matches "<id>"` / `session id "<id>" is ambiguous (N matches)`), replaces history, resets the tracker and prints `resumed session <id> (<N> messages)`. Git drift prints `⚠ Repo state changed since session was saved (saved: <branch>@<shortHead>, now: <branch>@<shortHead>). /undo will not overwrite newer commits.`
+- **`/compact [focus]`** calls `compactMessages` with the active provider and `tools: []`, persists the `compaction` entry, distils durable memory, replaces history and prints `compacted: <before> → <after> tokens (<chunks> chunk(s))`; a provider error is reported (`compact failed: …`) instead of falling back. Ctrl+C aborts it (`compact aborted`).
+- **`/remember [topic:] <note>`** appends to memory (topic defaults to `decisions`; the prefix must be a valid topic) and prints `remembered in memory/<topic>.md` or `already in memory/<topic>.md`. **`/memory [list | read <topic>]`** lists shards (`memory/<topic>.md · N lines · M chars` + summary) or prints a shard through `clean()`.
+- **Context meter**: the TUI status row shows `<used>/<limit> (<percent>%)` (format and colour thresholds in §7c), refreshed on every `usage`/`end` and by `/compact`, `/resume` and `/undo`.
 - **Approval** (approval block, compact question and strings per §7c): while waiting for the approval answer, the next stdin line is the answer (never a steer); an unclear answer asks again; an abort signal returns "no"; an empty answer (only Enter) is also "no": Enter never runs a tool. Prompt: `shell` shows the whole command (wrapped by width, not clipped) up to 20 displayed lines, beyond which it adds `… (+N hidden lines: command too long, deny if unsure)` with N being the number of SOURCE lines (separated by newline) not fully shown, and a line shown only in part also counts as hidden; the work is bounded by the shown part (only a prefix enough to fill 20 lines goes through `clean()`, the rest is only scanned to count newlines; `write` takes only the first 5 lines and counts the total by scanning newlines); `write` shows the real target relative to the real cwd (symlinks/junctions are followed, see "Tool results" below) and the `+` lines; `edit` shows the same real target, then the `-` lines (`old_string`) and the `+` lines (`new_string`), at most 3 of each, as in §7c. `a` (always) applies to the whole TOOL NAME for the rest of the session, and the prompt states the scope: `[a]lways: every <tool> call from now on, for the rest of the session`. For `write` and `edit` (`alwaysable: false`) `[a]lways` is never shown and never remembered: typing `a` there is not an answer, the UI asks the same prompt again and sends nothing to the agent (the agent is also defensive, fail-closed: only `yes`/`always` runs a tool, `always` for a tool that cannot be remembered counts as a `yes`, every other value — including `undefined` from a broken UI — is a refusal), so the next write still asks — because a link can make two writes to the same path land in two different targets. A final line ending with `
 ` is not an extra line: exactly 20 lines ending with a newline have no hidden lines (it used to report `+1 hidden line`); `write` has counted this way from the start. A new `dangerous` tool must add a branch in `formatApproval` (ui.ts), otherwise it falls into the 500-character clip branch and loses its tail.
 - **No key leak**: after reading the config, every `process.env` entry whose value equals `OPENAI_API_KEY` is deleted, but only when the key is at least 8 characters long (for a placeholder key such as `true`, `ollama`, deleting by value would delete an unrelated variable, for example `CI=true`). `Bun.spawn` by default uses the env snapshot taken at startup (deleting from `process.env` never reaches a child process), so every child process is spawned through `spawnTool()` (guard.ts), which always passes `env: childEnv()`, a copy of the current env. `TAVILY_API_KEY` is deleted from `process.env` by name before the tools are created, and `childEnv()` drops that name too, so `shell printenv` never sees it.

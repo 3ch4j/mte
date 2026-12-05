@@ -141,21 +141,22 @@ function fakeRouter(replies: Reply[]) {
 
 const procs: { kill(): void }[] = [];
 const routers: { stop(): void }[] = [];
-let dir: string, cfgDir: string;
+let dir: string, cfgDir: string, isoHome: string;
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "uifx-")));
   cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "uifx-cfg-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "uifx-home-")));
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
 afterEach(() => {
   for (const p of procs.splice(0)) try { p.kill(); } catch {}
   for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  for (const d of [dir, cfgDir]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const d of [dir, cfgDir, isoHome]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 const router = (replies: Reply[]) => { const r = fakeRouter(replies); routers.push(r); return r; };
 const baseEnv = () => {
-  const os: Record<string, string> = { TERM: "xterm-256color" };
-  for (const key of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
+  const os: Record<string, string> = { TERM: "xterm-256color", HOME: isoHome, USERPROFILE: isoHome };
+  for (const key of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[key]) os[key] = process.env[key]!;
   return os;
 };
 const writeCfg = (url: string, model = "fake-model") => {
@@ -232,7 +233,8 @@ describe("L1 streaming Markdown and activity", () => {
     await ready(s);
     const before = s.raw().length; // Windows ConPTY emits ESC[2J during PTY startup; ignore it
     await s.type("markdown\r");
-    await s.waitScreen(/^• bold item$/m);
+    // Wait for the LAST streamed visible line: the screen may show earlier lines while later PTY chunks are still arriving.
+    await s.waitScreen(/^raw\\x1b\[2Jline$/m);
     expect(s.text()).toContain("Title");
     expect(s.text()).toContain("code and it");
     expect(s.text()).toContain("raw\\x1b[2Jline");
