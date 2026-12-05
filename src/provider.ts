@@ -57,6 +57,7 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
 const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
 const DRAIN_MS = 2_000; // after the finish_reason, how long to keep reading for the usage chunk / [DONE]
+export const MAX_TOKENS = 64_000; // hard output ceiling (covers reasoning + answer on modern models; raise when models upgrade)
 const MAX_TIMER = 2 ** 31 - 1;
 // <= 0 or non-finite means no timer; above setTimeout's limit it would fire at once, so clamp.
 const arm = (ms: number, f: () => void) => (ms > 0 && Number.isFinite(ms) ? setTimeout(f, Math.min(ms, MAX_TIMER)) : undefined);
@@ -112,6 +113,7 @@ export function createProvider(cfg: {
       model: cfg.model,
       messages: outboundMessages(messages, format, level, hasTools),
       ...(tools.length && { tools }), // some routers reject `tools: []`
+      max_tokens: MAX_TOKENS,
       stream: true,
       stream_options: { include_usage: true },
       ...bodyFor(format, level),

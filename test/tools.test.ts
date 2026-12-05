@@ -43,8 +43,8 @@ const put = (rel: string, body: string | Uint8Array) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("L1 contract basics", () => {
-  test("registers exactly read, edit, write, shell, search, web with OpenAI-ready schemas", () => {
-    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "read", "search", "shell", "web", "write"]);
+  test("registers exactly read, edit, write, shell, search, glob, web with OpenAI-ready schemas", () => {
+    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "glob", "read", "search", "shell", "web", "write"]);
     for (const t of tools) {
       expect(t.description.length).toBeGreaterThan(10);
       expect((t.parameters as any).type).toBe("object");
