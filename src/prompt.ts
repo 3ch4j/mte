@@ -35,12 +35,14 @@ export async function buildSystem(cwd: string, opts: { home?: string; now?: Date
   const globalPath = join(home, ".mte", "AGENTS.md");
   const projectPath = join(cwd, "AGENTS.md");
   const sameMemory = resolve(globalPath) === resolve(projectPath); // running inside ~/.mte must not load the file twice
-  const [fixed, globalMem, projectMem, memoryIndex] = await Promise.all([
+  const [fixed, globalMem, projectMem] = await Promise.all([
     Bun.file(join(import.meta.dir, "system.md")).text(),
     readMemory(globalPath),
     sameMemory ? Promise.resolve(undefined) : readMemory(projectPath),
-    readMemoryIndex(cwd, { home }),
   ]);
+  // The shard index is read only after AGENTS: when ~/.mte itself is unreadable (a regular file, EACCES), the AGENTS
+  // error must surface first with its own path, as it did before memory existed.
+  const memoryIndex = await readMemoryIndex(cwd, { home });
   const d = opts.now ?? new Date();
   // Local calendar date, not toISOString(): UTC can be a day off for the user.
   const date = `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
