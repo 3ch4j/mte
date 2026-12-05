@@ -148,6 +148,23 @@ describe("L3 errors and recovery", () => {
     await expect(loadSession(bad)).rejects.toThrow(/invalid session file/);
   });
 
+  test("a corrupt line before the end is corruption: only the last line may be dropped", async () => {
+    const store = await createSession({ cwd, model: "m", home });
+    await store.appendMessage(user("kept"));
+    await store.appendMessage(assistant("kept too"));
+    const lines = (await Bun.file(store.path).text()).split("\n").filter(Boolean);
+    expect(lines).toHaveLength(3);
+    // A broken line between two readable ones is not a truncated tail: a killed write only ever cuts the LAST line.
+    await Bun.write(store.path, `${lines[0]}\n{"id":"half\n${lines.slice(1).join("\n")}\n`);
+    await expect(loadSession(store.path)).rejects.toThrow("invalid session file: line 2 is not valid JSON");
+    // An empty line in the middle is corruption for the same reason (only a trailing blank line is tolerated).
+    await Bun.write(store.path, `${lines[0]}\n\n${lines.slice(1).join("\n")}\n`);
+    await expect(loadSession(store.path)).rejects.toThrow("invalid session file: line 2 is empty");
+    // The same broken line at the END still loads: that is the tolerance the two cases above must not widen.
+    await Bun.write(store.path, `${lines.join("\n")}\n{"id":"half\n`);
+    expect((await loadSession(store.path)).entries()).toHaveLength(3);
+  });
+
   test("capture/restore in a real repo: modifies, deletes, creates, ignores, and leaves .git/index untouched", async () => {
     gitOk(["init", "-q"]);
     gitOk(["config", "core.autocrlf", "false"]);

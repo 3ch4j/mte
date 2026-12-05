@@ -108,7 +108,7 @@ function fakeRouter(answers: Answer[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies };
 }
 
-function repl(url: string, extra: Record<string, string> = {}) {
+async function repl(url: string, extra: Record<string, string> = {}) {
   const cfg = join(root, "mte.env");
   writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
@@ -138,6 +138,13 @@ function repl(url: string, extra: Record<string, string> = {}) {
       if (Date.now() - t0 > ms) throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
     }
   };
+  // The header, the git warning and the startup prompt are three separate writes, and the git check races a 2s timeout,
+  // so a header on stdout does NOT mean the REPL reads stdin yet. Resolve only once the startup prompt is on stdout:
+  // send()/idle() count prompts, and an early send() would let idle() catch the startup prompt and return before the
+  // turn's own answer. The gate is the same counter idle() reads, so it cannot pass on a prompt idle() would still wait for.
+  for (const t0 = Date.now(); prompts() === 0; await Bun.sleep(20)) {
+    if (Date.now() - t0 > 15_000) throw new Error(`timed out waiting for the startup prompt; stdout:\n${out}\nstderr:\n${err}`);
+  }
   return {
     send: (line: string) => { want = prompts() + 1; proc.stdin.write(line + "\n"); proc.stdin.flush(); },
     waitFor,
@@ -278,8 +285,7 @@ describe("L4 real-world edges", () => {
       { status: 500 },
       { text: "second answer" },
     ]);
-    const s = repl(r.url);
-    await s.waitFor(/mte · /);
+    const s = await repl(r.url); // ready: the startup prompt is on stdout
     s.send("hello");
     await s.idle(); // the run is over: every append of the turn (checkpoint, user, assistant) is on disk
     expect(s.out).toContain("first answer");
@@ -316,8 +322,7 @@ describe("L4 real-world edges", () => {
       { text: "three" },
       { text: "four" },
     ]);
-    const s = repl(r.url, { CONTEXT_WINDOW: "10000" });
-    await s.waitFor(/mte · /);
+    const s = await repl(r.url, { CONTEXT_WINDOW: "10000" }); // ready: the startup prompt is on stdout
     s.send("go");
     await s.idle();
     expect(s.out).toContain("two");
@@ -342,8 +347,7 @@ describe("L4 real-world edges", () => {
       { status: 500 },
       { text: "ok two" },
     ]);
-    const s = repl(r.url, { CONTEXT_WINDOW: "10000" });
-    await s.waitFor(/mte · /);
+    const s = await repl(r.url, { CONTEXT_WINDOW: "10000" }); // ready: the startup prompt is on stdout
     s.send("one");
     await s.idle();
     expect(s.out).toContain("ok one");

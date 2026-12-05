@@ -296,6 +296,38 @@ describe("L4 real-world edges", () => {
     expect(res.messages.some((m) => m.role === "tool" && m.content.length > 1_000)).toBe(false);
   });
 
+  test("pass 2 leaves a small non-duplicate tool result alone, and prunes one exactly at the 400-char line", () => {
+    const small = "s".repeat(MIN_TOOL_PRUNE_CHARS - 1); // a unique read: pass 1 has nothing to prune
+    const messages: Message[] = [
+      user("start"),
+      call("c1", "read", { path: "src/small.ts" }),
+      result("c1", small),
+      assistant("ok"),
+      user("next"),
+      assistant("done"),
+    ];
+    // targetTokens 1 keeps the prompt over the target for the whole prune, so pass 2 runs and would take this result
+    // if the size guard were missing.
+    const kept = pruneToolResults(messages, { contextWindow: 10_000, targetTokens: 1, keepRecentTokens: 1 });
+    expect(kept.tokensBefore).toBeGreaterThan(1);
+    expect(kept.prunedCount).toBe(0);
+    expect(kept.messages[2]).toEqual(result("c1", small));
+    expect(kept.tokensAfter).toBe(kept.tokensBefore);
+    // The contract is `content.length >= MIN_TOOL_PRUNE_CHARS`: at the line it is prunable, one char under it is not.
+    const atLine = "t".repeat(MIN_TOOL_PRUNE_CHARS);
+    const boundary: Message[] = [
+      user("start"),
+      call("c2", "read", { path: "src/edge.ts" }),
+      result("c2", atLine),
+      assistant("ok"),
+      user("next"),
+      assistant("done"),
+    ];
+    const pruned = pruneToolResults(boundary, { contextWindow: 10_000, targetTokens: 1, keepRecentTokens: 1 });
+    expect(pruned.prunedCount).toBe(1);
+    expect((pruned.messages[2] as Extract<Message, { role: "tool" }>).content).toContain("[pruned: read src/edge.ts");
+  });
+
   test("constants and message estimates keep their documented shape", () => {
     expect(PRUNE_THRESHOLD).toBe(0.6);
     expect(COMPACT_THRESHOLD).toBe(0.8);
