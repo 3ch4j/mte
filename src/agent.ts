@@ -80,15 +80,19 @@ export function createAgent(o: {
     } catch {}
   };
   const error = (e: unknown) => emit({ type: "error", error: e });
-  // Persistence hook: awaited so a message is in the session before the next request, and never allowed to break the loop.
-  const notify = async (m: Message, usage?: Usage) => {
-    try {
-      await o.onMessage?.(m, usage);
-    } catch {}
+  // Persistence hook: enqueued immediately (order is preserved by the chain) but never awaited in the hot path. The
+  // prompt flushes it before `end`, so a slow disk cannot delay the approval question or the next tool.
+  let pendingWrites: Promise<void> = Promise.resolve();
+  const notify = (m: Message, usage?: Usage) => {
+    pendingWrites = pendingWrites.then(async () => {
+      try {
+        await o.onMessage?.(m, usage);
+      } catch {}
+    });
   };
   // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
   // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
-  const addUser = async (text: string, via: "prompt" | "steer" | "follow_up") => {
+  const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
     const message: Message = last?.role === "user"
@@ -97,7 +101,7 @@ export function createAgent(o: {
     if (last?.role === "user") messages[messages.length - 1] = message;
     else messages.push(message);
     emit({ type: "user", text, via });
-    await notify(message);
+    notify(message);
   };
 
   // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
@@ -172,7 +176,7 @@ export function createAgent(o: {
       if (!empty) {
         const message = blank ? { ...reply, content: null } : reply;
         messages.push(message); // never store an empty assistant message
-        await notify(message, usage);
+        notify(message, usage);
       }
       if (usage) {
         let context: ContextStatus | undefined;
@@ -193,16 +197,16 @@ export function createAgent(o: {
         const message: Message = { role: "tool", tool_call_id: c.id, content };
         messages.push(message);
         emit({ type: "tool_end", call: c, result: content, error: isError });
-        await notify(message);
+        notify(message);
       }
       if (signal.aborted) return;
 
       if (steers.length) {
-        for (const q of steers.splice(0)) await addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
+        for (const q of steers.splice(0)) addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
       } else if (!calls.length) {
         const next = followUps.shift(); // only when the agent would stop, one at a time
         if (next === undefined) return;
-        await addUser(next, "follow_up");
+        addUser(next, "follow_up");
       }
     }
   }
@@ -219,12 +223,13 @@ export function createAgent(o: {
       const ctl = (running = new AbortController());
       const mark = messages.length;
       try {
-        await addUser(text, "prompt");
+        addUser(text, "prompt");
         await loop(ctl.signal);
       } catch (e) {
         backfill();
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
+        await pendingWrites; // the session file is complete before the UI is told the run ended
         // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
         // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool
         // round stay. The `user` events were already emitted, so the UI still shows it.
