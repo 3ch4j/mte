@@ -8,7 +8,8 @@ import { createInterface } from "node:readline";
 import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
 import {
-  COMPACT_THRESHOLD, PRUNE_THRESHOLD, compactMessages, createContextTracker, estimateMessagesTokens, pruneToolResults,
+  COMPACT_THRESHOLD, DEFAULT_CONTEXT_WINDOW, PRUNE_THRESHOLD, compactMessages, createContextTracker, estimateMessagesTokens,
+  fmtTokens, parseContextWindow, pruneToolResults,
   type ContextTracker,
 } from "./context.ts";
 import { appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard } from "./memory.ts";
@@ -30,6 +31,9 @@ import {
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
+// Where the active context limit came from: the config file (`env`), `/context <value>` (`manual`), the router's `/models`
+// metadata (`router`), or the built-in fallback (`default`). Precedence: manual > env > router > default.
+type ContextSource = "env" | "manual" | "router" | "default";
 
 const isHttpUrl = (s: string) => /^https?:$/.test(URL.parse(s)?.protocol ?? "");
 
@@ -69,11 +73,15 @@ export function loadConfig(env: Env) {
   // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
   const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
   if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
+  // CONTEXT_WINDOW is an optional override: unset means the limit follows the model the router reports (flex context), while
+  // a set value pins one ceiling for every model, exactly as before.
+  const contextWindowOverride = int("CONTEXT_WINDOW", 1);
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
     model: env.MODEL?.trim() ?? "", // optional: /model, or the startup picker, chooses one
-    contextWindow: int("CONTEXT_WINDOW", 1) ?? 128_000,
+    contextWindowOverride,
+    contextWindow: contextWindowOverride ?? DEFAULT_CONTEXT_WINDOW,
     idleTimeoutMs: int("IDLE_TIMEOUT_MS", 0), // 0 = no timer
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
     reasoningFormat,
@@ -534,6 +542,71 @@ async function main() {
     const st = tracker.status(agent.messages);
     term.setContext({ used: st.used, limit: st.limit });
   };
+
+  // ---- Flex context: the limit follows the selected model unless the config or `/context` pins one. ----
+  // `manual` and `env` survive `/model` switches; `router` and `default` are the auto mode that follows the model.
+  let contextSource: ContextSource = cfg.contextWindowOverride === undefined ? "default" : "env";
+  const modelCache = new Map<string, ModelInfo>(); // every id the router listed -> its metadata (the context window lives here)
+  let contextGen = 0; // bumped by every explicit context decision: a background /models applies only at its own gen
+  const bg = new AbortController(); // background /models calls; shutdown aborts them so a hanging list cannot delay the exit
+  const autoMode = () => contextSource === "default" || contextSource === "router";
+  // The one place a limit takes effect: cfg (prune/compact thresholds), the tracker (the percentage) and the status row.
+  const applyContext = (limit: number, source: ContextSource) => {
+    cfg.contextWindow = limit;
+    contextSource = source;
+    tracker.setLimit(limit);
+    setMeter();
+  };
+  // Auto mode for one model: the router's value when the cache has it, the default when the router omitted it.
+  const autoContextFor = (model: string): { limit: number; source: "router" | "default" } => {
+    const w = modelCache.get(model)?.contextWindow;
+    return w === undefined ? { limit: DEFAULT_CONTEXT_WINDOW, source: "default" } : { limit: w, source: "router" };
+  };
+  const resolveModelContext = () => {
+    if (!autoMode()) return; // an explicit override: /model must not touch it
+    const next = autoContextFor(cfg.model);
+    applyContext(next.limit, next.source);
+  };
+  // A silent list lookup: it fills the cache, and applies the router's limit only while it is still the newest decision, the
+  // user is still on the model it started for, and nothing pinned the limit meanwhile. A failure of any kind (network, HTTP,
+  // invalid JSON, timeout, abort) is swallowed: a router that cannot list its models must not change or delay the session.
+  const loadContextInBackground = (startModel: string) => {
+    const gen = contextGen;
+    void listModels(cfg, bg.signal)
+      .then((models) => {
+        modelCache.clear();
+        for (const m of models) modelCache.set(m.id, m);
+        if (gen !== contextGen || !autoMode() || cfg.model !== startModel) return;
+        const next = autoContextFor(cfg.model);
+        applyContext(next.limit, next.source);
+      })
+      .catch(() => {});
+  };
+  // The router's list with the TUI spinner and Ctrl+C, exactly as /model has always done it: the one loading path.
+  const loadModels = async (): Promise<ModelInfo[] | undefined> => {
+    const ctl = new AbortController();
+    cmdAbort = ctl;
+    const spinner = Boolean(term);
+    if (spinner) {
+      busy = true;
+      term!.setBusy(true);
+      term!.setActivity("Loading models");
+    }
+    try {
+      return await listModels(cfg, ctl.signal);
+    } catch (e) {
+      if (ctl.signal.aborted) print("model list cancelled\n");
+      else print(`model list failed: ${clean(errText(e))}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\n`);
+      return undefined;
+    } finally {
+      cmdAbort = undefined;
+      if (spinner) {
+        busy = false;
+        term!.setActivity(undefined);
+        term!.setBusy(false);
+      }
+    }
+  };
   // After a reload (resume/undo/clear): re-map message objects to session entries so the next compaction can name the
   // first kept entry, and let the tracker start again from a fresh estimate.
   const seat = (ctx: { latestSummary?: string }) => {
@@ -581,36 +654,20 @@ async function main() {
       return;
     }
     // The list may be large (hundreds of models) or paginated: Ctrl+C cancels it, like /compact.
-    const ctl = new AbortController();
-    cmdAbort = ctl;
-    const spinner = Boolean(term);
-    if (spinner) {
-      busy = true;
-      term!.setBusy(true);
-      term!.setActivity("Loading models");
-    }
-    let models: ModelInfo[];
-    try {
-      models = await listModels(cfg, ctl.signal);
-    } catch (e) {
-      if (ctl.signal.aborted) print("model list cancelled\n");
-      else print(`model list failed: ${clean(errText(e))}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`);
+    const models = await loadModels();
+    if (!models) {
+      print("use /model <name> to set one manually\n");
       return;
-    } finally {
-      cmdAbort = undefined;
-      if (spinner) {
-        busy = false;
-        term!.setActivity(undefined);
-        term!.setBusy(false);
-      }
     }
+    modelCache.clear();
+    for (const m of models) modelCache.set(m.id, m); // the context badge and the /model resolution read this cache
     if (!models.length) {
       print("model list is empty\nuse /model <name> to set one manually\n");
       return;
     }
     if (!term) {
       print(`model: ${cfg.model ? clean(cfg.model) : "(none)"}\n`);
-      print(`${models.map((m, i) => `${i + 1}. ${clean(m.id).replace(/\s+/g, " ").trim()}`).join("\n")}\nuse /model <name> to select\n`);
+      print(`${models.map((m, i) => `${i + 1}. ${clean(m.id).replace(/\s+/g, " ").trim()}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}`).join("\n")}\nuse /model <name> to select\n`);
       return;
     }
     // The default is the MODEL line in the config, not the session's current model: Ctrl+S can save one without selecting it.
@@ -618,7 +675,7 @@ async function main() {
     try { saved = parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { /* the config warned at startup already */ }
     const picked = await term.pick({
       title: "Select model",
-      items: models.map((m) => ({ value: m.id, label: clean(m.id) })),
+      items: models.map((m) => ({ value: m.id, label: `${clean(m.id)}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}` })),
       selected: Math.max(0, models.findIndex((m) => m.id === cfg.model)),
       searchable: true,
       saved,
@@ -635,8 +692,10 @@ async function main() {
     }
     cfg.model = picked;
     term.setModel(picked);
+    contextGen++; // an explicit model choice: an older background lookup must not land on it
+    resolveModelContext(); // the list is in the cache, so the router's limit is applied right away
     const warning = await saveModelToEnv(envFile, picked);
-    print(`model: ${clean(picked)}\n`);
+    print(`model: ${clean(picked)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
     if (warning) print(`⚠ ${clean(warning)}\n`);
   };
 
@@ -738,12 +797,17 @@ async function main() {
     onEvent,
   });
 
+  // A configured model in auto mode: ask the router once, in the background, so neither the header nor the first prompt
+  // waits for /models. A pinned CONTEXT_WINDOW needs no lookup at all.
+  if (cfg.model !== "" && contextSource !== "env") loadContextInBackground(cfg.model);
+
   // EOF, SIGTERM, SIGHUP, a crash: stop the run first, so the shell tool kills its command instead of orphaning it.
   let closing: Promise<void> | undefined;
   let exitCode = 0;
   const shutdown = (code: number) => {
     exitCode = Math.max(exitCode, code); // a later, milder reason must not turn a failure into a success
     return (closing ??= (async () => {
+      bg.abort(); // a background /models that never answers must not hold the exit
       agent.abort();
       await Promise.race([last, Bun.sleep(2_000)]); // the agent gives a running tool ~1s to clean up; a wedged run must not hang the exit
       process.exit(exitCode);
@@ -938,12 +1002,68 @@ async function main() {
           if (m.args) { // a named model: switch at once, and remember it as the default in the config
             cfg.model = m.args;
             term?.setModel(cfg.model);
+            contextGen++; // an explicit model choice: an older background lookup must not land on it
+            resolveModelContext(); // a warm cache applies the router's limit now; a cold one stays on the default
             const warning = await saveModelToEnv(envFile, cfg.model);
-            print(`model: ${clean(cfg.model)}\n`);
+            // The save awaits file I/O. A startup (or earlier) background /models may have finished during it: its stale
+            // contextGen kept it from applying, but it filled modelCache. Re-read the cache now, or start the lookup when
+            // the model is still unknown, so a warm cache is never mistaken for "already resolved" and the limit cannot
+            // stay stuck on the default for the rest of the session.
+            if (autoMode()) {
+              if (modelCache.has(cfg.model)) resolveModelContext();
+              else loadContextInBackground(cfg.model);
+            }
+            print(`model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
             if (warning) print(`⚠ ${clean(warning)}\n`);
           } else {
             await chooseModel();
           }
+          break;
+        }
+        case "context": {
+          flushText();
+          flushTools();
+          const arg = m.args.trim();
+          if (arg.toLowerCase() === "auto") {
+            contextGen++; // an explicit decision: an older background lookup must not land on it
+            if (!cfg.model.trim()) {
+              applyContext(DEFAULT_CONTEXT_WINDOW, "default");
+              print(`context: ${fmtTokens(cfg.contextWindow)} (${contextSource})\n`);
+              break;
+            }
+            if (!modelCache.has(cfg.model)) {
+              if (busy) {
+                // No list while a turn runs: the default is the honest ceiling to report.
+                applyContext(DEFAULT_CONTEXT_WINDOW, "default");
+                print(`context: ${fmtTokens(cfg.contextWindow)} (${contextSource}; model metadata unavailable while busy)\n`);
+                break;
+              }
+              const models = await loadModels();
+              if (models) {
+                modelCache.clear();
+                for (const m of models) modelCache.set(m.id, m);
+              }
+            }
+            const next = autoContextFor(cfg.model);
+            applyContext(next.limit, next.source);
+            print(`context: ${fmtTokens(cfg.contextWindow)} (${contextSource})\n`);
+            break;
+          }
+          if (!arg) {
+            const st = tracker.status(agent.messages);
+            print(`context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · limit: ${st.limit} (${contextSource})\n`);
+            break;
+          }
+          const limit = parseContextWindow(arg);
+          if (limit === null) {
+            // The rejected value came from the user's own line: it is cleaned like every other echoed input, and the
+            // previous limit and source stay exactly as they were.
+            print(`context: invalid limit "${clean(arg)}" (use a positive integer, e.g. 128000, 128k, 1m, or "auto")\n`);
+            break;
+          }
+          contextGen++; // pinned for the rest of the session, across /model switches, until /context auto
+          applyContext(limit, "manual");
+          print(`context: ${fmtTokens(cfg.contextWindow)} (${contextSource})\n`);
           break;
         }
         case "thinking": {

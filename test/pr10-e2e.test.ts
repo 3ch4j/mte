@@ -143,6 +143,8 @@ function fakeRouter(replies: Reply[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
+      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       await req.json();
       const rep = replies[n++] ?? { texts: ["no more scripted replies"] };
       if (rep.error) return new Response(rep.error.body ?? "boom", { status: rep.error.status }); // a router that fails the request

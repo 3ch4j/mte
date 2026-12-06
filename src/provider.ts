@@ -113,7 +113,35 @@ export function modelsUrl(baseUrl: string): string {
   return u.toString();
 }
 
-export type ModelInfo = { id: string; ownedBy?: string };
+export type ModelInfo = { id: string; ownedBy?: string; contextWindow?: number };
+
+// One item of GET /models, read by the field names the family of routers each uses, in ONE fixed priority order (the first
+// valid value wins). The output-limit fields (`max_tokens`, `max_output_tokens`, `max_completion_tokens`,
+// `output_token_limit`) are never read: they cap the answer, not the context.
+const CONTEXT_WINDOW_FIELDS: ((item: Record<string, unknown>) => unknown)[] = [
+  (i) => i.context_length, // OpenRouter, Together, Fireworks, DeepInfra, 9router, Ollama-compat
+  (i) => i.context_window, // Groq, OpenAI-compatible gateways
+  (i) => i.max_model_len, // vLLM, SGLang, TGI
+  (i) => i.max_context_length, // LM Studio, custom routers
+  (i) => i.max_input_tokens, // LiteLLM, Anthropic-compat
+  (i) => i.input_token_limit, // Gemini / Google OpenAI-compat
+  (i) => (isObj(i.top_provider) ? i.top_provider.context_length : undefined), // OpenRouter nested fallback
+  (i) => (isObj(i.limits) ? i.limits.context : undefined), // aggregator gateways
+  (i) => (isObj(i.meta) ? i.meta.n_ctx_train : undefined), // llama.cpp /v1/models
+];
+
+// A context window is a positive safe integer; `0`, a negative number, a float, `NaN`, `Infinity`, a string, a boolean,
+// `null` and an object are all invalid, and the lookup continues with the next field instead of giving up.
+const isContextWindow = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+
+export function extractContextWindow(item: unknown): number | undefined {
+  if (!isObj(item)) return undefined;
+  for (const field of CONTEXT_WINDOW_FIELDS) {
+    const v = field(item);
+    if (isContextWindow(v)) return v;
+  }
+  return undefined;
+}
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const MAX_PAGE_TIMER = 2 ** 31 - 1;
@@ -183,7 +211,12 @@ export async function listModels(
         if (!id || seenIds.has(id)) continue;
         seenIds.add(id);
         const ownedBy = typeof item?.owned_by === "string" && item.owned_by ? item.owned_by : undefined;
-        models.push(ownedBy ? { id, ownedBy } : { id });
+        const contextWindow = extractContextWindow(item);
+        models.push({
+          id,
+          ...(ownedBy && { ownedBy }),
+          ...(contextWindow !== undefined && { contextWindow }),
+        });
       }
       if (page?.has_more !== true) break;
       const field = ["last_id", "next_cursor", "next_page"].find((k) => {
