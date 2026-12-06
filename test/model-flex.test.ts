@@ -587,7 +587,9 @@ describe("L4 real-world edges", () => {
       if (new URL(req.url).pathname.endsWith("/models")) { models++; return new Response("nope", { status: 500 }); }
       return new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "still-ok" } }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
     });
-    const file = writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "keep-me" });
+    // CONTEXT_WINDOW is pinned so this test sees exactly the one /models request its own command makes: the flex-context
+    // startup lookup (covered by test/context-flex.test.ts) is out of scope here.
+    const file = writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "keep-me", CONTEXT_WINDOW: "32000" });
     const s = line(file);
     await s.waitFor(/mte · /);
     s.send("/model");

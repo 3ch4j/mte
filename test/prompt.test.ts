@@ -150,6 +150,8 @@ describe("L1 end to end: index.ts sends dynamic system prompt", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(req) {
+        // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+        if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
         bodies.push((await req.json()) as Sent);
         const sse = [
           `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok from fake" } }] })}\n\n`,
@@ -322,6 +324,8 @@ describe("L4 real-world edges", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(req) {
+        // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+        if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
         bodies.push((await req.json()) as Sent);
         turn++;
         const sse = [

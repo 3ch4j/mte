@@ -11,6 +11,26 @@ export const KEEP_RECENT_RATIO = 0.2;
 export const KEEP_RECENT_MAX = 20_000;
 export const CHUNK_BUDGET_RATIO = 0.45;
 export const MIN_TOOL_PRUNE_CHARS = 400;
+// The budget mte assumes when neither the config nor the router names one.
+export const DEFAULT_CONTEXT_WINDOW = 128_000;
+
+// `/context <value>` accepts a plain integer (`128000`) or a k/m shorthand (`128k`, `1m`, `1.5m`). Anything else — `0`,
+// a negative number, `1e6`, `128gb`, `1.2.3m`, blanks — is null, so the caller keeps the limit it already had.
+export function parseContextWindow(input: string): number | null {
+  const t = input.trim().toLowerCase();
+  const plain = t.match(/^\d+$/);
+  const short = t.match(/^(\d+(?:\.\d+)?)(k|m)$/);
+  if (!plain && !short) return null;
+  const n = plain ? Number(plain[0]) : Math.round(Number(short![1]) * (short![2] === "k" ? 1_000 : 1_000_000));
+  return Number.isSafeInteger(n) && n >= 1 ? n : null;
+}
+
+// One token count, short: 512, 12.4k, 128k, 1M, 1.05M. The status row, the picker badge and `/context` all use it.
+export function fmtTokens(n: number): string {
+  if (n < 1_000) return String(Math.round(n));
+  if (n < 1_000_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+}
 
 export type ContextStatus = {
   used: number;
@@ -64,14 +84,17 @@ export function estimateMessagesTokens(messages: readonly Message[], system?: st
 export type ContextTracker = {
   status(messages: readonly Message[]): ContextStatus;
   recordUsage(usage: Usage, messageCountAtCall: number): void;
+  setLimit(contextWindow: number): void;
   reset(): void;
 };
 
 export function createContextTracker(opts: { contextWindow: number; system?: string }): ContextTracker {
   let last: { usage: Usage; count: number } | undefined;
+  // The active ceiling. It changes with the model (or with /context) without touching the recorded usage: the router's
+  // count still describes the conversation, only the percentage it is measured against moves.
+  let limit = opts.contextWindow;
   return {
     status(messages: readonly Message[]): ContextStatus {
-      const limit = opts.contextWindow;
       let used = estimateMessagesTokens(messages, opts.system);
       let source: "usage" | "estimate" = "estimate";
       let cachedTokens: number | undefined;
@@ -92,6 +115,9 @@ export function createContextTracker(opts: { contextWindow: number; system?: str
     },
     recordUsage(usage: Usage, messageCountAtCall: number): void {
       last = { usage, count: messageCountAtCall };
+    },
+    setLimit(contextWindow: number): void {
+      if (Number.isSafeInteger(contextWindow) && contextWindow >= 1) limit = contextWindow;
     },
     reset(): void {
       last = undefined;

@@ -464,6 +464,8 @@ function fakeRouter(replies: Reply[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
+      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       bodies.push(await req.json());
       const r = replies[bodies.length - 1] ?? { text: "no more scripted replies" };
       const chunks: string[] = [];

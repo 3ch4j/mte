@@ -3,6 +3,7 @@
 // Everything mte prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { homedir } from "node:os";
 import type { Approval } from "./agent.ts";
+import { fmtTokens } from "./context.ts";
 import * as theme from "./theme.ts";
 import { blockRows, clean, displayPath, startsWithNl } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
@@ -379,8 +380,7 @@ const colorOn = () => !process.env.NO_COLOR;
 // The status row (§7c): left-aligned, ` · `-separated: model [· effort] [· ~/cwd [(branch)]] [· 42.1k/128k (33%)], dim
 // with `effort` accented like `fx`. Narrow fallbacks: < 55 cols drops the context meter, < 40 drops cwd/branch, < 30 drops
 // effort, < 20 drops model. A late paste's notice overrides the whole row, and on tiny screens (rows < 6) the activity
-// indicator lives here.
-const fmtTokens = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`);
+// indicator lives here. `fmtTokens` is shared with the model picker and `/context`, so 1M renders as `1M`, not `1000k`.
 function statusLine(o: {
   cols: number; frame: number; model: string; cwd: string; home?: string; effort?: string;
   branch?: string; late?: boolean; activity?: string; activityInStatus?: boolean; color: boolean;
