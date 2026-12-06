@@ -574,6 +574,7 @@ async function main() {
     const gen = contextGen;
     void listModels(cfg, bg.signal)
       .then((models) => {
+        modelCache.clear();
         for (const m of models) modelCache.set(m.id, m);
         if (gen !== contextGen || !autoMode() || cfg.model !== startModel) return;
         const next = autoContextFor(cfg.model);
@@ -658,6 +659,7 @@ async function main() {
       print("use /model <name> to set one manually\n");
       return;
     }
+    modelCache.clear();
     for (const m of models) modelCache.set(m.id, m); // the context badge and the /model resolution read this cache
     if (!models.length) {
       print("model list is empty\nuse /model <name> to set one manually\n");
@@ -1003,10 +1005,16 @@ async function main() {
             contextGen++; // an explicit model choice: an older background lookup must not land on it
             resolveModelContext(); // a warm cache applies the router's limit now; a cold one stays on the default
             const warning = await saveModelToEnv(envFile, cfg.model);
+            // The save awaits file I/O. A startup (or earlier) background /models may have finished during it: its stale
+            // contextGen kept it from applying, but it filled modelCache. Re-read the cache now, or start the lookup when
+            // the model is still unknown, so a warm cache is never mistaken for "already resolved" and the limit cannot
+            // stay stuck on the default for the rest of the session.
+            if (autoMode()) {
+              if (modelCache.has(cfg.model)) resolveModelContext();
+              else loadContextInBackground(cfg.model);
+            }
             print(`model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
             if (warning) print(`⚠ ${clean(warning)}\n`);
-            // A model the cache has not seen yet: look it up silently, so the limit arrives without another command.
-            if (autoMode() && !modelCache.has(cfg.model)) loadContextInBackground(cfg.model);
           } else {
             await chooseModel();
           }
@@ -1031,7 +1039,10 @@ async function main() {
                 break;
               }
               const models = await loadModels();
-              if (models) for (const m of models) modelCache.set(m.id, m);
+              if (models) {
+                modelCache.clear();
+                for (const m of models) modelCache.set(m.id, m);
+              }
             }
             const next = autoContextFor(cfg.model);
             applyContext(next.limit, next.source);

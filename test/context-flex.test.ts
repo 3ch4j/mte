@@ -2,7 +2,7 @@
 // Levels (CLAUDE.md): L1 contract → L2 format/framing → L3 errors → L4 real-world edges.
 // Every network test uses a local `Bun.serve` fake; no real router is called.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
@@ -448,6 +448,52 @@ describe("L4 real-world edges", () => {
     expect(models).toBe(1); // /context auto read the cache instead of asking again
     expect(await s.exit()).toBe(0);
   }, 25_000);
+
+  test.skipIf(!POSIX)("a startup /models answer that lands during /model's save still applies the router limit", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let models = 0;
+    const url = serve(async (req) => {
+      if (req.method === "GET") {
+        models++;
+        await gate;
+        return Response.json({ data: [{ id: "a", context_length: 1_000_000 }, { id: "b", context_length: 32_000 }] });
+      }
+      return sse({ text: "ok" });
+    });
+    const file = writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "a" });
+    const cfgText = readFileSync(file, "utf8");
+    const s = line(file);
+    await s.waitFor(/mte · /);
+    for (const t0 = Date.now(); models === 0; await Bun.sleep(10)) if (Date.now() - t0 > 10_000) throw new Error("the startup lookup never reached the router");
+    // Replace the config with a FIFO: /model's save blocks reading it, and that blocked read is exactly the I/O window in
+    // which the startup /models answer arrives. Its contextGen is stale, so it fills modelCache but applies nothing.
+    rmSync(file);
+    const mk = Bun.spawnSync(["mkfifo", file]);
+    expect(mk.exitCode).toBe(0);
+    let fd = -1;
+    try {
+      s.send("/model b");
+      // A non-blocking writer opens only after saveModelToEnv has opened the FIFO for reading: the race window is open now.
+      for (const t0 = Date.now(); ; await Bun.sleep(10)) {
+        try { fd = openSync(file, constants.O_WRONLY | constants.O_NONBLOCK); break; } catch (e: any) {
+          if (e?.code !== "ENXIO" && e?.code !== "ENOENT") throw e;
+          if (Date.now() - t0 > 10_000) throw new Error("saveModelToEnv never opened the config FIFO");
+        }
+      }
+      release(); // the startup answer lands while the save still awaits its config read
+      await Bun.sleep(600); // parsed, modelCache filled; the stale generation means applyContext was skipped
+      writeSync(fd, cfgText); // let the save finish: /model resumes with the cache already warm
+      closeSync(fd);
+      fd = -1;
+      await s.waitFor(/model: b \(context: 32k router\)/);
+      await s.sendFor("/context", /limit: 32000 \(router\)/);
+      expect(parseEnv(readFileSync(file, "utf8")).MODEL).toBe("b");
+      expect(await s.exit()).toBe(0);
+    } finally {
+      if (fd >= 0) try { closeSync(fd); } catch {}
+    }
+  }, 30_000);
 
   test("a slow startup /models that lands after /model b leaves the user's model and limit alone", async () => {
     let release!: () => void;
