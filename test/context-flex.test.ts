@@ -335,8 +335,9 @@ describe("L3 errors and recovery", () => {
     const s = line(writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "m" }));
     await s.waitFor(/mte · /);
     await s.sendFor("/context 64k", /context: 64k \(manual\)/);
-    await s.sendFor("/context 12x\x1b[31m", /context: invalid limit "12x\\x1b\[31m" \(use a positive integer, e\.g\. 128000, 128k, 1m, or "auto"\)/);
-    expect(s.out).not.toContain("\x1b[31m");
+    // A bidi override in the rejected value: it reaches the line as typed (no ESC framing to lose) and is echoed escaped.
+    await s.sendFor("/context 12x\u202e", /context: invalid limit "12x\\u\{202e\}" \(use a positive integer, e\.g\. 128000, 128k, 1m, or "auto"\)/);
+    expect(s.out).not.toContain("\u202e");
     await s.sendFor("/context 0", /context: invalid limit "0"/);
     await s.sendFor("/context", /limit: 64000 \(manual\)/);
     expect(await s.exit()).toBe(0);
