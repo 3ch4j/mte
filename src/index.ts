@@ -13,7 +13,7 @@ import {
 } from "./context.ts";
 import { appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard } from "./memory.ts";
 import { createMarkdownStream } from "./md.ts";
-import { createProvider, type Message, type ToolCall, type Usage } from "./provider.ts";
+import { createProvider, listModels, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import { buildSystem } from "./prompt.ts";
 import {
@@ -72,7 +72,7 @@ export function loadConfig(env: Env) {
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
-    model: need("MODEL"),
+    model: env.MODEL?.trim() ?? "", // optional: /model, or the startup picker, chooses one
     contextWindow: int("CONTEXT_WINDOW", 1) ?? 128_000,
     idleTimeoutMs: int("IDLE_TIMEOUT_MS", 0), // 0 = no timer
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
@@ -126,10 +126,11 @@ export async function checkGit(cwd: string) {
   return { ok: false, message: `⚠ Could not check git: ${clean(why)}` };
 }
 
-// The wizard (first run, or --setup): ask for the four settings and write the mte env file. Prompts name the variables on purpose.
-const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "MODEL", "TAVILY_API_KEY"];
+// The wizard (first run, or --setup): ask for the three settings and write the mte env file. The model is not asked:
+// the session picks it from the router's /models list, and an old MODEL= line is kept like every other line.
+const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "TAVILY_API_KEY"];
 const WIZARD_LINE = new RegExp(`^\\s*(export\\s+)?(${WIZARD_KEYS.join("|")})\\s*=`); // a line that sets one of the wizard's keys
-// The wizard replaces only its own four keys: every other key of the old file must read back unchanged.
+// The wizard replaces only its own three keys: every other key of the old file (MODEL included) must read back unchanged.
 const sameOthers = (before: Env, now: Env) => Object.keys(before).filter((k) => !WIZARD_KEYS.includes(k)).every((k) => before[k] === now[k]);
 // The wizard must not ask for the key before it knows it can keep it: the parent must be a writable directory, and an existing
 // file must not be read-only. (On Windows a directory's permission cannot be read this way; a read-only file is still caught.)
@@ -172,20 +173,20 @@ async function setup(envFile: string, ask: Ask) {
     }
   };
   // The WHOLE file must parse back to the answers and keep the other keys: one line can change how the next is read (an unclosed quote).
-  const render = (url: string, key: string, model: string, tavily: string) => {
-    for (const a of quotes(url)) for (const b of quotes(key)) for (const c of quotes(model)) for (const d of quotes(tavily)) {
-      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nMODEL=${c}\nTAVILY_API_KEY=${d}\n${kept}`;
+  // The model is not a wizard key any more: an old MODEL= line travels in `kept`, byte for byte.
+  const render = (url: string, key: string, tavily: string) => {
+    for (const a of quotes(url)) for (const b of quotes(key)) for (const d of quotes(tavily)) {
+      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nTAVILY_API_KEY=${d}\n${kept}`;
       const p = parseEnv(text);
-      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.MODEL === model && p.TAVILY_API_KEY === tavily && sameOthers(before, p)) return text;
+      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.TAVILY_API_KEY === tavily && sameOthers(before, p)) return text;
     }
   };
   for (;;) {
     const url = await field("OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
     const key = await field("OPENAI_API_KEY (leave empty for a local router): ", (v) => check(true, v));
-    const model = await field("MODEL (model name on the router): ", (v) => check(Boolean(v), v));
     // Optional, so a piped setup may end before it: EOF here is Enter (keep the old key, or leave it blank).
     const tavily = (await field(tavilyPrompt, (v) => check(true, v || oldTavily), "")) || oldTavily;
-    const text = render(url, key, model, tavily);
+    const text = render(url, key, tavily);
     if (text) {
       // Atomic: the complete new file is written beside the old one and renamed over it, so a failed write never leaves an empty config.
       // (A rename replaces a symlinked config with a regular file: accepted, the config is mte's own.)
@@ -203,6 +204,82 @@ async function setup(envFile: string, ask: Ask) {
     }
     out("  these values cannot be written together to the .env file (their quotes interfere), start again\n");
   }
+}
+
+// The one way a chosen model is written back to the config. Every other line stays byte for byte (a comment, CRLF, a
+// multi-line quoted value); only the MODEL= line is replaced, or one is appended. The file is verified with parseEnv
+// before the atomic write, so a quoting accident is refused instead of saving a value that reads back differently.
+// A write failure is returned as a one-line warning: a read-only config must not end the chat session.
+export async function saveModelToEnv(envFile: string, model: string): Promise<string | undefined> {
+  const fail = (why: string) => `could not save MODEL to ${envFile}: ${why}`;
+  if (!model || /[\r\n]/.test(model)) return fail("the model name cannot be written to a .env file");
+  const MODEL_LINE = /^\s*(export\s+)?MODEL\s*=/;
+  let text: string;
+  try {
+    text = await Bun.file(envFile).text();
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") return fail(clean(errText(e)));
+    text = "";
+  }
+  // A read-only file is refused even though rename over it would succeed (the directory is what the kernel checks):
+  // the user asked for a read-only config, and the new model must not appear saved when it cannot be edited next time.
+  try { accessSync(envFile, 0o2); } catch (e: any) { if (e?.code !== "ENOENT") return fail("the config file is read-only"); }
+  // Split without normalising: each line keeps its own ending, so CRLF files stay CRLF.
+  const lines: { body: string; eol: string }[] = [];
+  for (let i = 0; i < text.length; ) {
+    const j = text.indexOf("\n", i);
+    if (j < 0) { lines.push({ body: text.slice(i), eol: "" }); break; }
+    let body = text.slice(i, j);
+    let eol = "\n";
+    if (body.endsWith("\r")) { body = body.slice(0, -1); eol = "\r\n"; }
+    lines.push({ body, eol });
+    i = j + 1;
+  }
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const prefixOf = (body: string) => body.match(/^(\s*(?:export\s+)?)MODEL\s*=/)?.[1] ?? "";
+  const first = lines.find((l) => MODEL_LINE.test(l.body));
+  const prefix = first ? prefixOf(first.body) : "";
+  let before: Env;
+  try { before = parseEnv(text); } catch (e) { return fail(clean(errText(e))); }
+  const others = Object.keys(before).filter((k) => k !== "MODEL");
+  // Each value is written in the first quote style (plain, ", ', `) that round-trips through the WHOLE file.
+  for (const q of [model, `"${model}"`, `'${model}'`, `\`${model}\``]) {
+    const row = { body: `${prefix}MODEL=${q}`, eol };
+    const out: { body: string; eol: string }[] = [];
+    let placed = false;
+    for (const l of lines) {
+      if (!MODEL_LINE.test(l.body)) { out.push(l); continue; }
+      if (!placed) { out.push({ body: row.body, eol: l.eol || eol }); placed = true; }
+    }
+    if (!placed) {
+      if (out.length) {
+        if (!out.at(-1)!.eol) out[out.length - 1] = { ...out.at(-1)!, eol };
+        out.push({ body: row.body, eol });
+      } else out.push({ body: row.body, eol });
+    }
+    const next = out.map((l) => l.body + l.eol).join("");
+    let parsed: Env;
+    try { parsed = parseEnv(next); } catch { continue; }
+    if (parsed.MODEL !== model) continue;
+    if (others.some((k) => parsed[k] !== before[k])) continue;
+    if (Object.keys(parsed).some((k) => k !== "MODEL" && !(k in before))) continue;
+    const tmp = `${envFile}.tmp`;
+    try {
+      rmSync(tmp, { force: true }); // never reuse a stale temp file (or a link) from an old crash
+    } catch (e) {
+      return fail(clean(errText(e))); // a directory or a locked file in the way is a warning, not a crash
+    }
+    try {
+      await Bun.write(tmp, next, { mode: 0o600 });
+      if (process.platform !== "win32") chmodSync(tmp, 0o600);
+      renameSync(tmp, envFile);
+      return undefined;
+    } catch (e) {
+      try { rmSync(tmp, { force: true }); } catch { /* the original failure is the one to report */ }
+      return fail(clean(errText(e)));
+    }
+  }
+  return fail("the model name cannot be quoted safely");
 }
 
 // Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
@@ -482,6 +559,75 @@ async function main() {
   };
   const refuseBusy = (cmd: string) => print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
   const gitLabel = (g: { head: string; branch?: string }) => `${g.branch ?? "detached"}@${g.head ? g.head.slice(0, 7) : "unborn"}`;
+  const NO_MODEL = "No model selected. Run /model to choose one, or /model <name> to set manually.";
+  // /model with no argument: load every model the router lists and let the user choose. In line mode the same list is
+  // printed with the manual command. `startup` only changes what happens when the picker closes without a model: the
+  // session then says why, and stays usable for /model <name>.
+  const chooseModel = async (startup = false) => {
+    if (busy) {
+      refuseBusy("model");
+      return;
+    }
+    // The list may be large (hundreds of models) or paginated: Ctrl+C cancels it, like /compact.
+    const ctl = new AbortController();
+    cmdAbort = ctl;
+    const spinner = Boolean(term);
+    if (spinner) {
+      busy = true;
+      term!.setBusy(true);
+      term!.setActivity("Loading models");
+    }
+    let models: ModelInfo[];
+    try {
+      models = await listModels(cfg, ctl.signal);
+    } catch (e) {
+      if (ctl.signal.aborted) print("model list cancelled\n");
+      else print(`model list failed: ${clean(errText(e))}\nuse /model <name> to set one manually\n`);
+      return;
+    } finally {
+      cmdAbort = undefined;
+      if (spinner) {
+        busy = false;
+        term!.setActivity(undefined);
+        term!.setBusy(false);
+      }
+    }
+    if (!models.length) {
+      print("model list is empty\nuse /model <name> to set one manually\n");
+      return;
+    }
+    if (!term) {
+      print(`model: ${cfg.model ? clean(cfg.model) : "(none)"}\n`);
+      print(`${models.map((m, i) => `${i + 1}. ${clean(m.id).replace(/\s+/g, " ").trim()}`).join("\n")}\nuse /model <name> to select\n`);
+      return;
+    }
+    // The default is the MODEL line in the config, not the session's current model: Ctrl+S can save one without selecting it.
+    let saved = cfg.model;
+    try { saved = parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { /* the config warned at startup already */ }
+    const picked = await term.pick({
+      title: "Select model",
+      items: models.map((m) => ({ value: m.id, label: clean(m.id) })),
+      selected: Math.max(0, models.findIndex((m) => m.id === cfg.model)),
+      searchable: true,
+      saved,
+      hint: "↑/↓ move · Enter select · Ctrl+S save default · Esc cancel",
+      onSave: async (v: string) => {
+        const warning = await saveModelToEnv(envFile, v);
+        if (warning) throw new Error(warning); // the picker keeps the old (default) label and shows the warning
+        return "saved as default";
+      },
+    });
+    if (!picked) {
+      if (startup && !cfg.model) print(`${NO_MODEL}\n`);
+      return;
+    }
+    cfg.model = picked;
+    term.setModel(picked);
+    const warning = await saveModelToEnv(envFile, picked);
+    print(`model: ${clean(picked)}\n`);
+    if (warning) print(`⚠ ${clean(warning)}\n`);
+  };
+
   // The first kept message is normally the exact object the session stored. After a resume, the message that opens a
   // previous summary is a NEW object (summary merged into the user turn); match the kept text back to its entry so a
   // second compaction still names firstKeptEntryId.
@@ -670,7 +816,13 @@ async function main() {
   }
   out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
-  if (!term) out("\n› ");
+  if (!term) {
+    if (!cfg.model.trim()) out(`${NO_MODEL}\n`);
+    out("\n› ");
+  }
+  // No MODEL in the config: the session starts, loads the router's list, and opens the picker right away. Esc or a
+  // router error leaves the user in the CLI with the manual /model <name> path still open.
+  if (term && !cfg.model.trim()) await chooseModel(true);
 
   // Line mode has ONE read in flight and keeps its result in `nextLine` until a consumer takes it. A gather race that
   // pauses therefore never drops the line typed while a command runs, and never delivers it twice.
@@ -748,6 +900,11 @@ async function main() {
     const m = routeBlock(block, busy);
     if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
+      if (!cfg.model.trim()) { // the picker was skipped or cancelled: never send a request with an empty model
+        print(`${NO_MODEL}\n`);
+        if (!term) print("› ");
+        continue;
+      }
       busy = true;
       if (term) { // raw mode does not echo: the sent prompt goes back to the scroll area as a ┃ card
         term.setBusy(true);
@@ -763,13 +920,20 @@ async function main() {
         case "exit":
           await shutdown(0);
           break;
-        case "model": // this session only: the file is never rewritten
+        case "model": {
           flushText();
           flushTools();
-          if (m.args) cfg.model = m.args;
-          print(`model: ${clean(cfg.model)}\n`);
-          term?.setModel(cfg.model);
+          if (m.args) { // a named model: switch at once, and remember it as the default in the config
+            cfg.model = m.args;
+            term?.setModel(cfg.model);
+            const warning = await saveModelToEnv(envFile, cfg.model);
+            print(`model: ${clean(cfg.model)}\n`);
+            if (warning) print(`⚠ ${clean(warning)}\n`);
+          } else {
+            await chooseModel();
+          }
           break;
+        }
         case "thinking": {
           // Session-only, like /model: the file is never rewritten and the old level survives a bad argument.
           flushText();

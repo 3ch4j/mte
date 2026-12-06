@@ -101,6 +101,116 @@ async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer |
   if (buf) yield buf;
 }
 
+// The model list lives beside the chat endpoint: `/models` on the same base path, with the query string kept
+// (`?api-version=...`). A base URL that already names an endpoint loses it first, so `/v1/chat/completions` gives
+// `/v1/models` and not `/v1/chat/completions/models`.
+export function modelsUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  let path = u.pathname.replace(/\/+$/, "");
+  if (path.endsWith("/chat/completions")) path = path.slice(0, -"/chat/completions".length).replace(/\/+$/, "");
+  if (!path.endsWith("/models")) path += "/models";
+  u.pathname = path.startsWith("/") ? path : `/${path}`;
+  return u.toString();
+}
+
+export type ModelInfo = { id: string; ownedBy?: string };
+
+const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const MAX_PAGE_TIMER = 2 ** 31 - 1;
+// The cursor is sent under its own name and the common aliases: Anthropic-style `last_id` routes read `after_id`,
+// generic routers read `after`/`cursor`/`page`, and a test or a router that reads the field name itself still works.
+const CURSOR_PARAMS: Record<string, string[]> = {
+  last_id: ["last_id", "after_id", "after"],
+  next_cursor: ["next_cursor", "cursor"],
+  next_page: ["next_page", "page"],
+};
+const urlLike = (v: string) => /^(?:https?:)?\/\//i.test(v) || v.startsWith("/") || v.startsWith("./") || v.startsWith("../") || v.startsWith("?");
+
+// One page of the list endpoint. The timeout covers the headers and the body; a user abort always wins over the timer.
+async function modelsPage(url: string, headers: Record<string, string>, signal: AbortSignal | undefined, timeoutMs: number): Promise<any> {
+  if (signal?.aborted) throw new Error("aborted");
+  const timer = new AbortController();
+  const t = timeoutMs > 0 && Number.isFinite(timeoutMs)
+    ? setTimeout(() => timer.abort(), Math.min(timeoutMs, MAX_PAGE_TIMER))
+    : undefined;
+  try {
+    const res = await fetch(url, { headers, signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      throw new Error(`HTTP ${res.status}: ${clip(body || res.statusText || "(no body)")}`);
+    }
+    const text = await res.text();
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw new Error(`invalid JSON: ${clip(msgOf(e), 200)}`);
+    }
+  } catch (e) {
+    if (signal?.aborted) throw new Error("aborted");
+    if (timer.signal.aborted) throw new Error(`timed out after ${timeoutMs}ms`);
+    throw e;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+// Every model the router lists, in the router's order. No page or item count is capped: a router with 2,000 models
+// returns 2,000. Pagination follows `has_more: true` with `last_id`, `next_cursor` or `next_page` until the router says
+// there is no more; a repeated URL/cursor is an error instead of a loop. Duplicates across pages keep their first place.
+export async function listModels(
+  cfg: { baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number },
+  signal?: AbortSignal,
+): Promise<ModelInfo[]> {
+  const timeoutMs = cfg.connectTimeoutMs ?? cfg.idleTimeoutMs ?? 30_000;
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+  const redact = (s: string) => (cfg.apiKey ? s.split(cfg.apiKey).join("[redacted]") : s);
+  try {
+    const models: ModelInfo[] = [];
+    const seenIds = new Set<string>();
+    const seenUrls = new Set<string>();
+    let url = modelsUrl(cfg.baseUrl);
+    for (;;) {
+      if (seenUrls.has(url)) throw new Error(`pagination looped at ${url}`);
+      seenUrls.add(url);
+      const page = await modelsPage(url, headers, signal, timeoutMs);
+      const data = Array.isArray(page) ? page : Array.isArray(page?.data) ? page.data : undefined;
+      if (!data) throw new Error("response has no model list (expected { data: [...] } or an array)");
+      for (const item of data) {
+        const id = typeof item?.id === "string" ? item.id.trim() : "";
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+        const ownedBy = typeof item?.owned_by === "string" && item.owned_by ? item.owned_by : undefined;
+        models.push(ownedBy ? { id, ownedBy } : { id });
+      }
+      if (page?.has_more !== true) break;
+      const field = ["last_id", "next_cursor", "next_page"].find((k) => {
+        const v = page?.[k];
+        return (typeof v === "string" && v !== "") || typeof v === "number";
+      });
+      if (!field) throw new Error("has_more is true but there is no cursor (last_id, next_cursor or next_page)");
+      const cursor = String(page[field]);
+      let next: string;
+      if (urlLike(cursor)) {
+        next = new URL(cursor, url).toString();
+      } else {
+        const u = new URL(url);
+        // A page carries ONE cursor family: the aliases of every family go first, or an old next_cursor would compete
+        // with the newest last_id on the next page.
+        for (const name of Object.values(CURSOR_PARAMS).flat()) u.searchParams.delete(name);
+        for (const name of CURSOR_PARAMS[field]!) u.searchParams.set(name, cursor);
+        next = u.toString();
+      }
+      if (next === url) throw new Error(`pagination looped at ${url}`);
+      url = next;
+    }
+    return models;
+  } catch (e) {
+    // Every failure is one line: an HTTP body may carry newlines, and the CLI prints this straight into the bar.
+    throw new Error(redact(msgOf(e)).replace(/\s+/g, " ").trim());
+  }
+}
+
 export function createProvider(cfg: {
   baseUrl: string;
   apiKey: string;
@@ -114,6 +224,8 @@ export function createProvider(cfg: {
   const connectMs = cfg.connectTimeoutMs ?? idleMs; // max wait for the response headers (slow prefill)
   const drainMs = idleMs > 0 ? Math.min(DRAIN_MS, idleMs) : DRAIN_MS;
   return async function* (messages, tools, signal) {
+    // A session may start without a model: it is chosen with /model, and a request before that must say so, not send "".
+    if (!cfg.model.trim()) throw new Error("No model selected. Run /model to choose one.");
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
     // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the

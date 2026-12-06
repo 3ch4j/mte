@@ -597,8 +597,6 @@ describe("L4 real-world edges", () => {
     proc.stdin.write("http://localhost:9/v1\n");
     await wait("OPENAI_API_KEY (leave empty for a local router): ");
     proc.stdin.write("\n");
-    await wait("MODEL (model name on the router): ");
-    proc.stdin.write("fake-model\n");
     await wait("TAVILY_API_KEY (Tavily Search key");
     proc.stdin.write("\n");
     proc.stdin.end();
