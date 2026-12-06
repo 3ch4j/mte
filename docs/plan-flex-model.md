@@ -72,6 +72,10 @@ export async function listModels(
   aliases (`last_id` → `last_id`, `after_id`, `after`; `next_cursor` → `next_cursor`, `cursor`;
   `next_page` → `next_page`, `page`). The aliases of every cursor family are removed before the new family is
   set, so pages carry one cursor family. The original query string stays.
+  - **Same origin only**: a URL-like cursor must resolve to an `http:`/`https:` URL whose origin equals the
+    origin of `modelsUrl(cfg.baseUrl)`. A different host, port or scheme is refused with
+    `pagination URL points to a different origin` before any request is sent, so the `Authorization: Bearer`
+    key can never travel to a host the user did not configure. A relative URL on the same origin still works.
 - **Loop protection**: a page URL already fetched is an error (`pagination looped at <url>`), not a loop.
   `has_more: true` with no cursor is also an error (`has_more is true but there is no cursor ...`).
 - **Deduplication**: by `id`, first occurrence wins and the router's order is kept.
@@ -80,8 +84,9 @@ export async function listModels(
 - **Abort**: the caller's `AbortSignal` cancels the fetch and the body read. An already-aborted signal is
   `aborted`.
 - **Errors**: one line, prefixed with the operation: `HTTP <status>: <body>`, `invalid JSON: ...`,
-  `response has no model list ...`, `timed out after ...`, `aborted`, `pagination looped ...`. The `apiKey`
-  is replaced with `[redacted]` in every error string. The URL never carries the key.
+  `response has no model list ...`, `timed out after ...`, `aborted`, `pagination looped ...`,
+  `pagination URL points to a different origin ...`. The `apiKey` is replaced with `[redacted]` in every error
+  string. The URL never carries the key.
 - **Malformed JSON** is an error, not an empty list. A response with `data: []` is a valid empty list.
 
 ### 3.3 `createProvider` without a model (`src/provider.ts`)
@@ -109,8 +114,11 @@ valid and `/model` can fill it in later.
   - Every other line keeps its exact bytes and its CRLF/LF ending. A new line uses the file's ending style.
   - The value uses the first quote style (plain, `"`, `'`, `` ` ``) that makes the **whole file** parse with
     `parseEnv` to the requested model and the same other keys. If no style works, nothing is written.
-  - The write is atomic: remove `${envFile}.tmp`, write it with `mode: 0o600` (`chmodSync` again on POSIX),
-    `renameSync` over the config. On any error the `.tmp` is removed.
+  - The write is atomic: write a unique temp file `<file>.<pid>.<random>.tmp` with `mode: 0o600`
+    (`chmodSync` again on POSIX), then `renameSync` over the config. On any error the temp file is removed.
+    Saves to the same resolved config path are serialized through one promise chain, so a Ctrl+S save and an
+    immediately following Enter save run in call order and the last call is the last write. Different config
+    paths do not block each other. No two writes share a temp file name.
   - A read-only config or an IO error returns one warning line
     (`could not save MODEL to <file>: ...`); it never throws, so the chat session continues.
   - Model values with a newline are refused the same way.
@@ -121,10 +129,13 @@ valid and `/model` can fill it in later.
   A broken ("late") paste ends on Ctrl+S like on the other control keys.
 - `PickRequest` gains:
   - `searchable?: boolean` — typed characters append to a case-insensitive filter; Backspace removes the last
-    character. The filter is split on spaces and every word must occur in the label or value. The title is
+    grapheme cluster (an emoji, a flag or a letter with a combining mark is one step, never half of it). The
+    filter is split on spaces and every word must occur in the label or value. The title is
     `Select model (N) · type to filter` when the filter is empty and
     `Select model (k/N) · filter: <query>` otherwise. No item is capped: the list window stays at `room - 2`
-    rows (title + items + hint), so a 500–2,000+ item list renders in `rows - 2` lines.
+    rows (title + items + hint), so a 500–2,000+ item list renders in `rows - 2` lines. When the filter matches
+    nothing, Enter is ignored (there is nothing to select); Backspace edits the query, and only Esc/Ctrl+C
+    close the picker.
   - `onSave?: (value: string) => Promise<string | void> | string | void` — Ctrl+S calls it on the
     highlighted **visible** item. While it runs the hint row says `saving...`; on success the item gets the
     `(default)` suffix and the returned string (or `saved as default`) is shown in the hint row; on failure
@@ -163,7 +174,9 @@ All user-visible strings are English.
     - Esc/Ctrl+C: close and keep `cfg.model`.
   - Line mode: print `model: <current or (none)>`, then every model as `1. <id>` … `N. <id>`, then
     `use /model <name> to select`. Nothing is truncated.
-  - API error / empty list: one clear line with the manual hint, keep `cfg.model`.
+  - API error / empty list: one clear line with the manual hint, keep `cfg.model`. When an API error leaves a
+    non-empty `cfg.model` in place, the line also names it as `(current: <model>)`, so the user can see which
+    model the session still uses.
   - Startup cancel: print the no-model line once.
 
 ## 4. Config, Security, Edge Cases
@@ -171,8 +184,11 @@ All user-visible strings are English.
 - The models request uses the same config source as chat: mte's own file only, never the project `.env` or
   `process.env`.
 - The API key travels only in the `Authorization` header. Error text redacts it. No warning, list row or
-  picker label prints it.
-- `MODEL` is written to mte's config with `0o600`; the atomic rename never leaves a half file or a `.tmp`.
+  picker label prints it. Pagination never follows a URL-like cursor to another origin: a different host,
+  port or scheme is refused before the request, so the key cannot leak through a router-supplied page URL.
+- `MODEL` is written to mte's config with `0o600`; the atomic rename never leaves a half file or a unique
+  temp file. Saves to one config path run in call order (Ctrl+S then Enter cannot interleave), and a failed
+  write removes its own temp file.
 - A read-only config is a warning, not a crash: the session model still changes for this run.
 - Models are arbitrary router data: every id printed in the picker or the line list goes through `clean()`
   (picker labels also through `flat()`), so an ANSI sequence cannot control the terminal.
@@ -229,15 +245,21 @@ All network tests use a local `Bun.serve` fake; no real router is called.
 - **L3 errors and recovery**
   - HTTP 401/404/500, invalid JSON, missing `data`, timeout, abort.
   - Endless pagination and `has_more` without a cursor.
+  - A URL-like cursor to another origin (absolute and scheme-relative) is refused before a second request;
+    a local second origin receives no `Authorization`; a same-origin URL cursor still follows its page.
   - Read-only `.env`: warning, file unchanged, session still works.
   - A prompt without a model sends no chat request.
   - `createProvider` refuses an empty model before any fetch.
 - **L4 real-world edges**
+  - Three concurrent `saveModelToEnv` calls: no error, the last call wins, every other line is intact and no
+    temp file is left.
   - TUI startup without `MODEL`: picker opens, filters, Enter selects and saves, the chat uses the model.
   - TUI startup: Esc keeps the CLI alive; `/model <name>` is the manual path.
+  - TUI searchable picker: Enter with no matches keeps it open, Backspace restores the list; Backspace
+    removes a whole emoji, flag or combining-mark cluster.
   - Ctrl+S saves `(default)` without changing the session model.
   - ANSI in a model id is escaped in both the picker and the line-mode list.
-  - A failing `/models`: one line, the manual hint, the current model kept.
+  - A failing `/models`: one line naming the current model, the manual hint, and the current model kept.
   - Line mode lists every model with `use /model <name> to select`.
 - **Existing suites**: all current tests stay green; `repl.test.ts` and `pr10-e2e.test.ts` are updated only
   where the 3-question wizard and the saving `/model` changed their contract.

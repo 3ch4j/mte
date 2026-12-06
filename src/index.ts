@@ -3,7 +3,7 @@
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { accessSync, chmodSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
@@ -210,7 +210,23 @@ async function setup(envFile: string, ask: Ask) {
 // multi-line quoted value); only the MODEL= line is replaced, or one is appended. The file is verified with parseEnv
 // before the atomic write, so a quoting accident is refused instead of saving a value that reads back differently.
 // A write failure is returned as a one-line warning: a read-only config must not end the chat session.
+// Ctrl+S and Enter can start two saves while the first is still running. Writes to one config file are chained by its
+// resolved path, so they run in call order and the last call is the last write; different files do not block each other.
+const saveQueues = new Map<string, Promise<unknown>>();
+
 export async function saveModelToEnv(envFile: string, model: string): Promise<string | undefined> {
+  const key = resolve(envFile);
+  const prev = saveQueues.get(key);
+  const run = (prev ? prev.catch(() => {}) : Promise.resolve()).then(() => saveModelToEnvNow(envFile, model));
+  saveQueues.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (saveQueues.get(key) === run) saveQueues.delete(key);
+  }
+}
+
+async function saveModelToEnvNow(envFile: string, model: string): Promise<string | undefined> {
   const fail = (why: string) => `could not save MODEL to ${envFile}: ${why}`;
   if (!model || /[\r\n]/.test(model)) return fail("the model name cannot be written to a .env file");
   const MODEL_LINE = /^\s*(export\s+)?MODEL\s*=/;
@@ -263,12 +279,8 @@ export async function saveModelToEnv(envFile: string, model: string): Promise<st
     if (parsed.MODEL !== model) continue;
     if (others.some((k) => parsed[k] !== before[k])) continue;
     if (Object.keys(parsed).some((k) => k !== "MODEL" && !(k in before))) continue;
-    const tmp = `${envFile}.tmp`;
-    try {
-      rmSync(tmp, { force: true }); // never reuse a stale temp file (or a link) from an old crash
-    } catch (e) {
-      return fail(clean(errText(e))); // a directory or a locked file in the way is a warning, not a crash
-    }
+    // A unique temp file per write: two saves never share a path, even when a caller bypasses the queue.
+    const tmp = `${envFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
       await Bun.write(tmp, next, { mode: 0o600 });
       if (process.platform !== "win32") chmodSync(tmp, 0o600);
@@ -582,7 +594,7 @@ async function main() {
       models = await listModels(cfg, ctl.signal);
     } catch (e) {
       if (ctl.signal.aborted) print("model list cancelled\n");
-      else print(`model list failed: ${clean(errText(e))}\nuse /model <name> to set one manually\n`);
+      else print(`model list failed: ${clean(errText(e))}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`);
       return;
     } finally {
       cmdAbort = undefined;

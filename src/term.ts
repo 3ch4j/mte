@@ -1064,9 +1064,21 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       if (k.kind === "ctrlS") { void savePicked(); return; }
       if (k.kind === "up" && n) { p.selected = (p.selected - 1 + n) % n; draw(); return; }
       if ((k.kind === "down" || k.kind === "ctrlT") && n) { p.selected = (p.selected + 1) % n; draw(); return; }
-      if (k.kind === "enter") { resolvePicker(shown[p.selected]?.value); return; }
+      if (k.kind === "enter") {
+        // A searchable picker with no matches has nothing to select: Enter must not close it and cancel the command.
+        // Backspace edits the query, and only Esc/Ctrl+C leave the picker.
+        if (p.searchable && n === 0) return;
+        resolvePicker(shown[p.selected]?.value);
+        return;
+      }
       if (k.kind === "backspace" && p.searchable) {
-        if (p.filter) { p.filter = p.filter.slice(0, -1); p.selected = 0; p.status = undefined; draw(); }
+        if (p.filter) {
+          const b = at(p.filter, p.filter.length, true); // one grapheme, not one UTF-16 unit
+          p.filter = b ? p.filter.slice(0, b.start) : "";
+          p.selected = 0;
+          p.status = undefined;
+          draw();
+        }
         return;
       }
       if (k.kind === "text") {

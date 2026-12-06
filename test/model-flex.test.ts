@@ -2,7 +2,7 @@
 // Levels (CLAUDE.md): L1 contract → L2 format/framing → L3 errors → L4 real-world edges.
 // Every network test uses a local `Bun.serve` fake; no real router is called.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
@@ -347,6 +347,53 @@ describe("L3 errors and recovery", () => {
     await expect(listModels({ baseUrl: url })).rejects.toThrow(/no cursor/);
   });
 
+  for (const [label, cursor] of [
+    ["an absolute URL on another origin", "https://evil.example/models"],
+    ["a scheme-relative URL on another origin", "//evil.example/models"],
+  ] as const) {
+    test(`pagination to ${label} is refused before a second request`, async () => {
+      let hits = 0;
+      const url = serve(() => {
+        hits++;
+        return Response.json({ data: [{ id: "first" }], has_more: true, next_page: cursor });
+      });
+      const err = await listModels({ baseUrl: url, apiKey: "sk-pagination-secret" }).catch((e) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toMatch(/pagination URL points to a different origin/);
+      expect(hits).toBe(1);
+      expect((err as Error).message).not.toContain("sk-pagination-secret");
+    });
+  }
+
+  test("pagination to another local origin never sends Authorization there", async () => {
+    let evilHits = 0;
+    let evilAuth: string | null = "unset";
+    const evil = serve((req) => {
+      evilHits++;
+      evilAuth = req.headers.get("authorization");
+      return Response.json({ data: [{ id: "stolen" }] });
+    });
+    let baseHits = 0;
+    const base = serve(() => {
+      baseHits++;
+      return Response.json({ data: [{ id: "first" }], has_more: true, next_page: evil });
+    });
+    const err = await listModels({ baseUrl: base, apiKey: "sk-must-not-leak" }).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/pagination URL points to a different origin/);
+    expect(baseHits).toBe(1);
+    expect(evilHits).toBe(0);
+    expect(evilAuth).toBe("unset");
+  });
+
+  test("pagination to a same-origin URL still follows every page", async () => {
+    const url = serve((req) => {
+      if (new URL(req.url).searchParams.get("page") === "2") return Response.json({ data: [{ id: "second" }], has_more: false });
+      return Response.json({ data: [{ id: "first" }], has_more: true, next_page: "/v1/models?page=2" });
+    });
+    expect((await listModels({ baseUrl: url })).map((m) => m.id)).toEqual(["first", "second"]);
+  });
+
   test.skipIf(!POSIX || isRoot)("a read-only config: /model warns and leaves the file alone, the session keeps running", async () => {
     const r = router([{ id: "fake-model" }]);
     const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "old-model" });
@@ -386,6 +433,38 @@ describe("L3 errors and recovery", () => {
 
 // =====================================================================================================================
 describe("L4 real-world edges", () => {
+  test("saveModelToEnv serializes concurrent saves: the last call wins and leaves no temp file", async () => {
+    const file = join(cfgDir, "race.env");
+    writeFileSync(file, "# keep\nA=1\nMODEL=old\nB=2\n");
+    // Hold the m1 write long enough for the old code's m2/m3 writes to land first. A serialized queue makes m1 finish
+    // before m2 starts, so the delay cannot reorder the calls.
+    const realWrite = Bun.write;
+    let delayed = false;
+    (Bun as any).write = async (dest: any, data: any, opts?: any) => {
+      if (!delayed && typeof data === "string" && data.includes("MODEL=m1")) {
+        delayed = true;
+        await Bun.sleep(60);
+      }
+      return realWrite(dest, data, opts);
+    };
+    try {
+      expect(await Promise.all([
+        saveModelToEnv(file, "m1"),
+        saveModelToEnv(file, "m2"),
+        saveModelToEnv(file, "m3"),
+      ])).toEqual([undefined, undefined, undefined]);
+    } finally {
+      (Bun as any).write = realWrite;
+    }
+    expect(delayed).toBe(true);
+    const text = readFileSync(file, "utf8");
+    expect(text).toStartWith("# keep\nA=1\n");
+    expect(text).toEndWith("\nB=2\n");
+    expect(parseEnv(text)).toEqual({ A: "1", MODEL: "m3", B: "2" });
+    expect(readdirSync(cfgDir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    if (POSIX) expect(statSync(file).mode & 0o777).toBe(0o600);
+  });
+
   test("TUI with no MODEL: the picker opens at startup, filters, Enter selects and saves, then chat uses it", async () => {
     const r = router([{ id: "alpha-model" }, { id: "beta-model" }, { id: "gamma-model" }], { text: "chat-ok" });
     const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "" });
@@ -401,6 +480,46 @@ describe("L4 real-world edges", () => {
     await s.type("hello\r");
     await s.wait(/chat-ok/);
     expect(r.calls[0].model).toBe("gamma-model");
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("TUI: Enter with no matches keeps the searchable picker open; Backspace restores the list", async () => {
+    const r = router([{ id: "alpha-model" }, { id: "beta-model" }]);
+    const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "" });
+    const s = tty(file);
+    await s.wait(/Select model \(2\) · type to filter/);
+    await s.type("zzz");
+    await s.wait(/Select model \(0\/2\) · filter: zzz/);
+    await s.wait(/no matches/);
+    const before = s.raw().length;
+    await s.type("\r");
+    await Bun.sleep(200);
+    expect(plain(s.raw().slice(before))).not.toContain("No model selected");
+    expect(s.proc.exitCode).toBeNull();
+    // The picker still owns the keys: the backspaces edit its filter, not a closed bar.
+    for (let i = 0; i < 3; i++) await s.type("\x7f");
+    await s.type("bet");
+    await s.wait(/Select model \(1\/2\) · filter: bet/);
+    await s.type("\r");
+    await s.wait(/model: beta-model/);
+    expect(parseEnv(readFileSync(file, "utf8")).MODEL).toBe("beta-model");
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("TUI: Backspace removes one grapheme cluster from the filter, never half an emoji or a combining mark", async () => {
+    const r = router([{ id: "alpha-model" }, { id: "beta-model" }, { id: "gamma-model" }]);
+    const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "" });
+    const s = tty(file);
+    await s.wait(/Select model \(3\) · type to filter/);
+    // Three clusters: one emoji, one flag, one letter + combining mark.
+    await s.type("🚀🇻🇳e\u0301");
+    await s.wait(/Select model \(0\/3\)/);
+    for (let i = 0; i < 3; i++) await s.type("\x7f");
+    await s.type("gam"); // only a fully emptied filter gives the (1/3) title
+    await s.wait(/Select model \(1\/3\) · filter: gam/);
+    await s.type("\r");
+    await s.wait(/model: gamma-model/);
+    expect(parseEnv(readFileSync(file, "utf8")).MODEL).toBe("gamma-model");
     expect(await s.exit()).toBe(0);
   }, 30_000);
 
@@ -473,6 +592,7 @@ describe("L4 real-world edges", () => {
     await s.waitFor(/mte · /);
     s.send("/model");
     await s.waitFor(/model list failed: HTTP 500/);
+    await s.waitFor(/\(current: keep-me\)/);
     await s.waitFor(/use \/model <name> to set one manually/);
     expect(models).toBe(1);
     expect(parseEnv(readFileSync(file, "utf8")).MODEL).toBe("keep-me");

@@ -169,7 +169,9 @@ export async function listModels(
     const models: ModelInfo[] = [];
     const seenIds = new Set<string>();
     const seenUrls = new Set<string>();
-    let url = modelsUrl(cfg.baseUrl);
+    const startUrl = modelsUrl(cfg.baseUrl);
+    const baseOrigin = new URL(startUrl).origin;
+    let url = startUrl;
     for (;;) {
       if (seenUrls.has(url)) throw new Error(`pagination looped at ${url}`);
       seenUrls.add(url);
@@ -192,7 +194,13 @@ export async function listModels(
       const cursor = String(page[field]);
       let next: string;
       if (urlLike(cursor)) {
-        next = new URL(cursor, url).toString();
+        const nextUrl = new URL(cursor, url);
+        // The Authorization header belongs to the configured router only: a cursor may not move the next page, and the
+        // key with it, to another host, port or scheme.
+        if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") || nextUrl.origin !== baseOrigin) {
+          throw new Error(`pagination URL points to a different origin: ${nextUrl.toString()}`);
+        }
+        next = nextUrl.toString();
       } else {
         const u = new URL(url);
         // A page carries ONE cursor family: the aliases of every family go first, or an old next_cursor would compete
