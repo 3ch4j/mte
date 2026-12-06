@@ -66,9 +66,9 @@ const PASTE_LATE = "paste not closed: Enter adds a line · Esc to leave"; // the
 
 export type Key =
   | { kind: "text" | "paste"; text: string }
-  | { kind: "enter" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "ctrlC" | "ctrlD" | "ctrlT" };
+  | { kind: "enter" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "ctrlC" | "ctrlD" | "ctrlT" | "ctrlS" };
 // Keys a paste cannot contain: one of them ends a late paste and acts as itself. A printable char or Enter is text (Enter a line).
-const ENDS = new Set<Key["kind"]>(["ctrlC", "ctrlD", "left", "right", "up", "down", "home", "end", "delete"]);
+const ENDS = new Set<Key["kind"]>(["ctrlC", "ctrlD", "ctrlS", "left", "right", "up", "down", "home", "end", "delete"]);
 
 export type Editor = { text: string; cursor: number; history: string[] };
 
@@ -90,7 +90,7 @@ export function initEditor(): Editor {
 // (or a paste) that is still incomplete is returned in `rest` and prepended to the next chunk.
 const SIMPLE: Record<string, Key["kind"]> = {
   "\r": "enter", "\n": "enter", "\x7f": "backspace", "\b": "backspace",
-  "\x01": "home", "\x05": "end", "\x03": "ctrlC", "\x04": "ctrlD", "\x14": "ctrlT",
+  "\x01": "home", "\x05": "end", "\x03": "ctrlC", "\x04": "ctrlD", "\x14": "ctrlT", "\x13": "ctrlS",
 };
 const CSI: Record<string, Key["kind"]> = { A: "up", B: "down", C: "right", D: "left", H: "home", F: "end" };
 const TILDE: Record<string, Key["kind"]> = { "1": "home", "3": "delete", "4": "end", "7": "home", "8": "end" }; // 7/8: rxvt
@@ -344,6 +344,7 @@ export function edit(s: Editor, k: Key): { state: Editor; submit?: string } {
     case "ctrlC":
     case "ctrlD":
     case "ctrlT":
+    case "ctrlS":
       return { state: s }; // the caller acts on these; the editor does not change
   }
 }
@@ -403,7 +404,7 @@ function statusLine(o: {
     return theme.shimmer(clip(label, room), o.frame, o.color) + theme.dim(sep + m, o.color);
   }
   const segs: { text: string; accent?: boolean; tone?: "warn" | "error" }[] = [];
-  if (cols >= 20 && model) segs.push({ text: model });
+  if (cols >= 20) segs.push(model ? { text: model } : { text: "(no model)", tone: "warn" });
   if (cols >= 30 && o.effort && o.effort !== "default") {
     const e = flat(clean(o.effort));
     if (e) segs.push({ text: e, accent: true });
@@ -591,23 +592,61 @@ function buildRow(text: string, g: Layout, i: number, head: string) {
 }
 
 // Generic inline picker (e.g. /thinking effort selector): windowed around `selected` so it always fits `room` rows.
-export type PickRequest = { title: string; items: { value: string; label: string }[]; selected: number; hint?: string };
+// `searchable` adds a case-insensitive filter: every space-separated word must occur in the label or the value. The
+// controller owns the typed query; the renderer only mirrors it. `onSave` (Ctrl+S) is handled by createTerm.
+export type PickRequest = {
+  title: string;
+  items: { value: string; label: string }[];
+  selected: number;
+  hint?: string;
+  searchable?: boolean;
+  onSave?: (value: string) => Promise<string | void> | string | void;
+  filter?: string; // searchable: the current query, shown in the title
+  saved?: string; // searchable: the value that carries the (default) label
+  status?: string; // one short line under the list, e.g. "saved as default"
+};
+const pickMatches = (p: { items: PickRequest["items"]; searchable?: boolean; filter?: string }) => {
+  if (!p.searchable) return p.items;
+  const terms = (p.filter ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return p.items;
+  return p.items.filter((i) => {
+    const hay = `${i.label}\n${i.value}`.toLowerCase();
+    return terms.every((t) => hay.includes(t));
+  });
+};
+const pickLabel = (p: PickRequest, item: PickRequest["items"][number]) => {
+  if (p.saved === undefined) return item.label; // an old caller may mark its own default; leave it as written
+  if (item.value !== p.saved) return item.label;
+  return `${item.label.replace(/ \(default\)$/, "")} (default)`;
+};
 function pickerRows(p: PickRequest, cols: number, room: number, color: boolean): string[] {
   const w = Math.max(1, cols);
-  const title = clip(flat(clean(p.title)), w); // one row per entry: clean keeps \n and \t, flat makes them spaces
+  const shown = pickMatches(p);
+  const q = p.filter ?? "";
+  const titleText = p.searchable
+    ? `${p.title} (${q ? `${shown.length}/${p.items.length}` : `${p.items.length}`})${q ? ` · filter: ${q}` : " · type to filter"}`
+    : p.title;
+  const title = clip(flat(clean(titleText)), w); // one row per entry: clean keeps \n and \t, flat makes them spaces
   if (!p.items.length) return [theme.bright(title, color)];
-  const sel = Math.max(0, Math.min(p.items.length - 1, p.selected));
+  const hint = clip(flat(clean([p.status, p.hint ?? "↑/↓ move · Enter select · Esc cancel"].filter(Boolean).join(" · "))), w);
+  if (!shown.length) {
+    const none = theme.dim(clip("no matches", w), color);
+    if (room <= 1) return [none];
+    if (room === 2) return [theme.bright(title, color), none];
+    return [theme.bright(title, color), none, theme.dim(hint, color)];
+  }
+  const sel = Math.max(0, Math.min(shown.length - 1, p.selected));
   const rowOf = (i: number) => {
-    const raw = clip(`${i === sel ? "▸" : " "} ${flat(clean(p.items[i]!.label))}`, w);
+    const raw = clip(`${i === sel ? "▸" : " "} ${flat(clean(pickLabel(p, shown[i]!)))}`, w);
     return i === sel ? theme.accent(raw, color) : raw;
   };
   if (room <= 1) return [rowOf(sel)];
   if (room === 2) return [theme.bright(title, color), rowOf(sel)];
-  const maxItems = Math.min(p.items.length, room - 2);
-  const start = Math.max(0, Math.min(sel - Math.floor(maxItems / 2), p.items.length - maxItems));
+  const maxItems = Math.min(shown.length, room - 2);
+  const start = Math.max(0, Math.min(sel - Math.floor(maxItems / 2), shown.length - maxItems));
   const rows: string[] = [theme.bright(title, color)];
   for (let i = start; i < start + maxItems; i++) rows.push(rowOf(i));
-  rows.push(theme.dim(clip(flat(clean(p.hint ?? "↑/↓ move · Enter select · Esc cancel")), w), color));
+  rows.push(theme.dim(hint, color));
   return rows;
 }
 
@@ -711,7 +750,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     resolve: (a: Approval) => void; signal: AbortSignal; onAbort: () => void;
   } | undefined;
   // Active inline picker (e.g. /thinking effort selector): stashes draft, hides cursor, resolves to chosen value or undefined.
-  let picker: (PickRequest & { id: number; resolve: (v: string | undefined) => void }) | undefined;
+  // The controller owns the typed filter and the saved-default value; the renderer gets only a view of them.
+  let picker: (PickRequest & { id: number; resolve: (v: string | undefined) => void; filter: string; saving?: boolean }) | undefined;
   let pickerId = 0; // distinguishes two pickers that otherwise show the same title/selection/length in the bar memo
   const home = homedir(); // §7c: the status row shows the user's home as ~
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -763,12 +803,15 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       ? { question: choice.question, tool: choice.tool, alwaysable: choice.alwaysable, selected: choice.selected }
       : undefined;
     const pickView = !approval && picker
-      ? { title: picker.title, items: picker.items, selected: picker.selected, hint: picker.hint }
+      ? {
+          title: picker.title, items: picker.items, selected: picker.selected, hint: picker.hint,
+          searchable: picker.searchable, filter: picker.filter, saved: picker.saved, status: picker.status,
+        }
       : undefined;
     const approvalKey = approval
       ? `a\u0000${approval.question}\u0000${approval.tool}\u0000${approval.alwaysable}\u0000${approval.selected}`
       : pickView
-        ? `p\u0000${picker!.id}\u0000${pickView.selected}` // the id owns title/labels/hint: same-looking pickers still redraw
+        ? `p\u0000${picker!.id}\u0000${pickView.selected}\u0000${picker!.filter}\u0000${picker!.saved ?? ""}\u0000${picker!.status ?? ""}` // the id owns title/hint; the filter and saved default are state
         : "";
     // The bar is rendered only when something it shows changed: a shimmer frame alone rewrites its one row (drawStatus), so a
     // 1 MB draft is not re-laid out ten times a second. The layout memo inside is still reused.
@@ -970,6 +1013,30 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     draw();
   };
 
+  // Ctrl+S: save the highlighted item as the default through the caller's hook, and show its answer in place. The
+  // picker stays open and the highlighted item stays where it was; a failed save keeps the old (default) label.
+  const savePicked = async () => {
+    const p = picker;
+    if (!p || !p.onSave || p.saving) return;
+    const item = pickMatches(p)[p.selected];
+    if (!item) return;
+    p.saving = true;
+    p.status = "saving...";
+    draw();
+    let status: string;
+    try {
+      const r = await p.onSave(item.value);
+      status = typeof r === "string" && r ? r : "saved as default";
+      p.saved = item.value;
+    } catch (e) {
+      status = `save failed: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    p.saving = false;
+    if (picker !== p) return; // the picker closed while the save ran
+    p.status = clean(status);
+    draw();
+  };
+
   // One key, applied to the editor. Ctrl+C and Ctrl+D are the caller's: they never change the bar. While the approval
   // selector is up every key belongs to it; unknown keys are ignored, so a stray paste or a draft key can never approve.
   const press = (k: Key) => {
@@ -991,15 +1058,46 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     }
     if (picker) {
       const p = picker;
-      const n = p.items.length;
+      const shown = pickMatches(p);
+      const n = shown.length;
       if (k.kind === "ctrlC") { resolvePicker(undefined); return; }
+      if (k.kind === "ctrlS") { void savePicked(); return; }
       if (k.kind === "up" && n) { p.selected = (p.selected - 1 + n) % n; draw(); return; }
       if ((k.kind === "down" || k.kind === "ctrlT") && n) { p.selected = (p.selected + 1) % n; draw(); return; }
-      if (k.kind === "enter") { resolvePicker(p.items[p.selected]?.value); return; }
-      if (k.kind === "text" && n) {
-        const was = p.selected;
-        for (const ch of k.text) if (ch === "\t") p.selected = (p.selected + 1) % n;
-        if (p.selected !== was) draw();
+      if (k.kind === "enter") {
+        // A searchable picker with no matches has nothing to select: Enter must not close it and cancel the command.
+        // Backspace edits the query, and only Esc/Ctrl+C leave the picker.
+        if (p.searchable && n === 0) return;
+        resolvePicker(shown[p.selected]?.value);
+        return;
+      }
+      if (k.kind === "backspace" && p.searchable) {
+        if (p.filter) {
+          const b = at(p.filter, p.filter.length, true); // one grapheme, not one UTF-16 unit
+          p.filter = b ? p.filter.slice(0, b.start) : "";
+          p.selected = 0;
+          p.status = undefined;
+          draw();
+        }
+        return;
+      }
+      if (k.kind === "text") {
+        if (p.searchable) {
+          let typed = "";
+          let moved = false;
+          for (const ch of k.text) {
+            if (ch === "\t") { if (n) { p.selected = (p.selected + 1) % n; moved = true; } }
+            else typed += ch;
+          }
+          if (typed) { p.filter += typed; p.selected = 0; p.status = undefined; }
+          if (typed || moved) draw();
+          return;
+        }
+        if (n) {
+          const was = p.selected;
+          for (const ch of k.text) if (ch === "\t") p.selected = (p.selected + 1) % n;
+          if (p.selected !== was) draw();
+        }
       }
       return;
     }
@@ -1167,7 +1265,11 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
         let stop: { kind: "marker" | "key" | "hold"; at: number; key?: Key; len?: number; hold?: string } | undefined;
         for (let i = 0; i < text.length; ) {
           const ch = text[i]!;
-          if (ch === "\x03" || ch === "\x04") { stop = { kind: "key", at: i, key: { kind: ch === "\x03" ? "ctrlC" : "ctrlD" }, len: 1 }; break; }
+          if (ch === "\x03" || ch === "\x04" || ch === "\x13") {
+            const kind = ch === "\x03" ? "ctrlC" : ch === "\x04" ? "ctrlD" : "ctrlS";
+            stop = { kind: "key", at: i, key: { kind }, len: 1 };
+            break;
+          }
           if (ch !== "\x1b") { run += ch; i++; continue; }
           if (text.startsWith(CLOSE, i)) { stop = { kind: "marker", at: i, len: CLOSE.length }; break; }
           const e = escape(text, i);
@@ -1380,8 +1482,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       if (picker) resolvePicker(undefined);
       stash = ed;
       ed = state("", 0, ed.history);
-      const selected = Math.max(0, Math.min(Math.max(0, req.items.length - 1), req.selected));
-      picker = { id: ++pickerId, title: req.title, items: req.items, selected, hint: req.hint, resolve };
+      const filter = req.filter ?? "";
+      const shown = pickMatches({ items: req.items, searchable: req.searchable, filter });
+      const selected = Math.max(0, Math.min(Math.max(0, shown.length - 1), req.selected));
+      // An old caller may already mark its default in the label; a new one passes `saved` explicitly.
+      const saved = req.saved ?? req.items.find((i) => / \(default\)$/.test(i.label))?.value;
+      picker = { ...req, id: ++pickerId, selected, filter, saved, resolve };
       raw(`${ESC}?25l`);
       draw();
     });
