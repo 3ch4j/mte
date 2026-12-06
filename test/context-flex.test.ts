@@ -449,7 +449,10 @@ describe("L4 real-world edges", () => {
     expect(await s.exit()).toBe(0);
   }, 25_000);
 
-  test.skipIf(!POSIX)("a startup /models answer that lands during /model's save still applies the router limit", async () => {
+  // Linux only: Bun's macOS reader never sees EOF after the last FIFO writer closes (oven-sh/bun#30520, #37823), so
+  // the blocked-save handshake below hangs there. The race itself is platform-independent; this test proves it where the
+  // FIFO timing can be pinned exactly.
+  test.skipIf(process.platform !== "linux")("a startup /models answer that lands during /model's save still applies the router limit", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let models = 0;
