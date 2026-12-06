@@ -109,7 +109,8 @@ function line(cfgFile: string, extraEnv: Record<string, string> = {}) {
 
 // ---------- a real PTY: the status row redraws on its own ----------
 function tty(cfgFile: string, o: { cols?: number; rows?: number; env?: Record<string, string> } = {}) {
-  const cols = o.cols ?? 100, rows = o.rows ?? 24;
+  // Wide enough for the cwd on every platform (macOS tmpdir paths are long): a clipped status row would cut the meter.
+  const cols = o.cols ?? 160, rows = o.rows ?? 24;
   let raw = "";
   const dec = new TextDecoder();
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfgFile], {
