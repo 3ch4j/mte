@@ -4,7 +4,7 @@
 
 ```
 src/
-├── index.ts        # CLI: config, --setup wizard, REPL, git check, sessions/context wiring, /model /thinking /resume /clear /undo /compact /remember /memory /exit
+├── index.ts        # CLI: config, --setup wizard, REPL, git check, sessions/context wiring, /model /thinking /resume /clear /undo /compact /remember /memory /providers /exit, `mte providers` CLI
 ├── agent.ts        # agent loop, tool execution, steering, follow-up, abort, persistence/context hooks
 ├── provider.ts     # streaming OpenAI-compatible /v1/chat/completions, GET /models list; `usage` on done
 ├── context.ts      # token estimation/usage tracking, selective pruning, structured & chunked distillation
@@ -12,6 +12,7 @@ src/
 ├── memory.ts       # sharded project memory (~/.mte/memory/<encoded-cwd>/) + index.md
 ├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md + memory index
 ├── system.md       # fixed system prompt
+├── providers.ts    # provider profiles: the ~/.mte/providers.json store, presets, validation, auth-header builder, masking, pure mutations
 ├── ui.ts           # functions for the UI (input routing, formatting, clean()); pure except write/edit target resolution (reads the file system)
 ├── md.ts           # pure line-buffered streaming Markdown renderer for assistant replies
 ├── theme.ts        # monochrome fx-dark 256-color palette and activity shimmer helper (NO_COLOR aware)
@@ -57,8 +58,9 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 - `modelsUrl(baseUrl)` is pure: trim trailing `/` from the pathname, drop one trailing `/chat/completions`, append
   `/models` unless already there, and keep the query string. `http://h/v1/chat/completions?x=1` becomes
   `http://h/v1/models?x=1`; `http://h` becomes `http://h/models`.
-- `listModels(cfg, signal?)` calls `GET modelsUrl(cfg.baseUrl)` with `Accept: application/json` and
-  `Authorization: Bearer` when a key is set. It accepts `{ data: [{ id, owned_by? }] }` and a plain array, skips
+- `listModels(cfg, signal?)` calls `GET modelsUrl(cfg.baseUrl)` with the headers `buildAuthHeaders(cfg, { Accept: "application/json" })`
+  returns: `Accept`, the profile's extra headers (case-insensitively replacing the default) and the auth header (`Authorization:
+  Bearer` when a key is set, or wherever the profile points it). It accepts `{ data: [{ id, owned_by? }] }` and a plain array, skips
   an item without a non-empty string `id`, copies a non-empty `owned_by` to `ownedBy`, and attaches
   `contextWindow` when the item carries a valid context window (see the next bullet; the field is omitted otherwise).
 - **`extractContextWindow(item)`** (pure, exported) reads the model's context window from the `/models` metadata by the
@@ -96,7 +98,16 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
 
 **Supported**
 
-- Header `Authorization: Bearer <OPENAI_API_KEY>`
+- Header `Authorization: Bearer <OPENAI_API_KEY>` by default. A **provider profile** (plan `docs/plan-providers.md`) can place the
+  key elsewhere: `authHeader` (any RFC 9110 token, e.g. `x-api-key`, `api-key`) and `authScheme` (`""` sends the raw key with no
+  `Bearer ` prefix; the default is `Bearer` for `authorization` and `""` for any other header, see `effectiveScheme`). Profile
+  `headers` add gateway headers and replace a default of the same name **ignoring case**, so `Content-Type` and `Accept` stay
+  single-valued (`Headers` would otherwise join `application/json` and `text/plain`). `buildAuthHeaders(cfg, defaults)` does the
+  case-insensitive merge; both `createProvider` and `listModels` call it, and both read the fields from `cfg` on **every** request,
+  so a live `/providers use` takes effect on the next one.
+- Request URL: `completionsUrl(baseUrl)` — trim trailing `/`, drop one trailing `/chat/completions`, append
+  `/chat/completions`, keep the query string (`http://h/provider/v1` → `…/provider/v1/chat/completions`;
+  `http://h/openai/v1?api-version=…` → `…/openai/v1/chat/completions?api-version=…`). mte never adds `/v1`.
 - Body: `model`, `messages`, `tools`, `stream: true`, `stream_options: { include_usage: true }`
 - Read SSE: `data:` lines, ending at `[DONE]`
 - `delta.content` → emit a `text` event immediately
@@ -495,6 +506,23 @@ Replaces the input rows between the dividers while it is open (no fill), stashes
 - The **model picker** labels each item `<id> (<fmtTokens(contextWindow)>)` when the router reported a context window, and the plain `<id>` when it did not; the value stays the model id. The `(default)` suffix is appended after the badge.
 - Without `searchable`/`onSave` (the `/thinking` and `/resume` pickers) the behavior and label format are unchanged.
 
+### Inline prompt (`term.prompt`)
+
+Plan: `docs/plan-providers.md` §3.8. The single-line text field used by the `/providers` add/edit forms (a name, a URL, an
+API key). It replaces the input rows between the dividers like the picker, stashes the draft, and renders three rows: the title,
+`› <value>`, and a hint row (`Enter confirm · Esc cancel`).
+
+- `promptEdit(state, key)` is pure: `Enter` submits the text, `Esc`/`Ctrl+C`/`Ctrl+D` cancel, a `paste` loses its line breaks
+  (the field is one line), cursor moves and deletes go by grapheme cluster. ↑/↓, Ctrl+T and Ctrl+S do nothing (no history here).
+- `promptRows(req, state, cols, color)` is pure: it draws `•` per grapheme for `mask: true` (an API key is never echoed), fills
+  the row with the `placeholder` while the value is empty, scrolls a long value so the cursor keeps a column of room, and returns
+  `cursor.row` **relative to its own three rows**.
+- `renderBar` adds the rows already pushed above the block (the activity row) to that `cursor.row`, so the cursor lands on the
+  input row rather than on the title. The prompt **keeps the cursor visible**: unlike the picker and the approval selector, it is
+  a text field the user types into, and a masked value shows no other position marker.
+- The value is handed to the caller only: it never enters the editor history and never reaches the scroll region. `Esc`, `Ctrl+C`,
+  EOF and `close()` resolve `undefined`; an approval question takes precedence (a prompt is closed first).
+
 ### Approval
 
 - **Scrollback details**: `formatApprovalDetails` prints 2-space indented details with no grey background (`shell`: `$ <wrapped command>` up to 20 lines; `write`: `write <real target>` + green `+` lines; `edit`: `edit <real target>` + `(N same lines)` + red `-` / green `+` lines).
@@ -551,6 +579,25 @@ Every string the program prints is English (the design docs are in English too).
 | context: auto | `context: <fmtTokens(limit)> (<source>)` |
 | context: auto while busy | `context: 128k (default; model metadata unavailable while busy)` |
 | model selected | `model: <id> (context: <fmtTokens> <source>)` |
+| prompt hint | `Enter confirm · Esc cancel` |
+| provider startup / switch | `provider: <name> (<host>)` / `provider: <name> (<host>) · model: <id> (context: <fmtTokens> <source>)` |
+| providers list: no profiles | `no saved providers` |
+| providers list: no active profile | `no active provider: using the .env config` (with the router, `… (using the .env config (<host>))` in the in-session list) |
+| providers list row | `▸ <name> · <host> · key <mask> · <format>[ · <model>]` (`▸` marks the active one) |
+| providers mask | `(none)` (empty key), `••••` (8 characters or fewer), `<first 4>…<last 4>` |
+| providers store warning | `providers file is readable by other users; chmod 600 <file>` |
+| providers saved | `saved provider "<name>" (<host> · key <mask>)` |
+| providers active (CLI) | `provider "<name>" is active: mte now uses <host>[ · model <id>]` |
+| providers removed (CLI) | `removed provider "<name>"` / `active provider: <name>` (use) |
+| providers cancelled | `cancelled` |
+| providers menu | `Providers`, `+ Add provider...`, `✎ Edit provider...`, `✕ Remove provider...` |
+| providers remove confirm | `Remove provider <name>?` → `No, keep it` / `Yes, remove it and its key` |
+| providers: busy | `cannot run /providers while a turn is in progress (press Ctrl+C to stop first)` |
+| providers: bad name | `invalid provider name "<name>" (lowercase letters, digits, dot, dash, underscore; max 48)` |
+| providers: bad URL | `invalid baseUrl "<url>" (must be an http:// or https:// URL)` |
+| providers: bad format | `invalid format "<f>" (use openai, deepseek, openrouter)` |
+| providers: unknown name | `no provider "<name>" (see /providers list)` / `no provider "<name>" (see `mte providers list`)` |
+| providers: key needed | `the <preset> preset needs an API key` |
 
 Strings that were already English (`model: …`, `Error: …`, `stdin closed: the running turn was aborted`, `↳ steer: …`) stay as they are.
 
@@ -583,10 +630,45 @@ Strings that were already English (`model: …`, `Error: …`, `stdin closed: th
 - **`/model <name>`** changes the model for the rest of the session, keeps history, and **saves it as the new default** with `saveModelToEnv`. `createProvider(cfg)` reads `cfg.model` on every request, so `/model` only assigns `cfg.model` (agent and history stay as they are); a new provider that caches `model` at creation would break `/model`. It works while a run is in progress. Every selection also resolves the context window (next bullet) and prints `model: <clean(id)> (context: <fmtTokens> <source>)`. With no argument, `/model` loads the router's list: in the TUI it opens the searchable picker (all models, each labelled `<id> (<fmtTokens>)` when the router reported a context window and `<id>` when it did not, pre-selected at the current one, the `.env` model marked `(default)`, hint `↑/↓ move · Enter select · Ctrl+S save default · Esc cancel`, `Loading models` activity, Ctrl+C aborts); Enter selects, resolves the limit from the list it just loaded, and saves; Ctrl+S saves the highlighted one as the default without changing the session model, Esc/Ctrl+C keeps the current model. In line mode it prints `model: <current or (none)>`, every model as `1. <id>` (plus ` (<fmtTokens>)` when known) … `N. <id>`, and `use /model <name> to select`. A load error or an empty list prints one clear line with the manual hint and keeps `cfg.model`; when a load error leaves a non-empty `cfg.model`, the line also says `(current: <model>)`. While a turn runs in the TUI, `/model` with no argument prints the busy refusal. A `/model <name>` for a model the cache has never seen fires a silent background `/models` in auto mode, so its limit arrives without a second command. A command is the whole line and nothing else (`routeInput`): exactly `/exit`, `/clear` or `/undo` (they take no argument), exactly `/model`, `/thinking`, `/resume` or `/context`, or one of those four plus exactly one whitespace-free token (`/model org/model:tag`, `/thinking high`, `/resume abc123`, `/context 1m`), plus the `/compact`/`/remember`/`/memory` forms listed below. Every other line starting with `/` (such as `/tmp is full`, `/model is returning 404, why?`, `/exit right now`, `/context is full`, or `/help` when it does not exist yet) is a normal prompt (or a steer while running) sent to the model: a sentence never changes the model name, the context limit or the session. These four commands also work while a run is in progress (they are checked before the steer step): `/exit` mid-run stops the run and then exits with code 0; `/model` takes effect from the next request. An empty line while idle just redraws `› `. **Pasting several lines**: lines arriving in the same turn (same chunk, before the event loop goes idle — gathered with `setImmediate`) are joined with `
 ` into ONE batch (`routeBlock`), and only then classified: a prompt while idle, a steer while running. A multi-line batch is never a command, even when the first line is `/exit` or `/model`: the whole block is text sent to the model. The pending read is kept when the batch ends (no line is lost).
 - **`/thinking [level]`** is the third session-only command, with the same strict rule as `/model`: the whole line, and **no** token or exactly **one** whitespace-free token (`routeInput`), so `/thinking about it` or `/thinking high now` is a prompt sent to the model. With no argument it prints `thinking: <format> · <level>` (or `· default (no field sent)`; under `REASONING_FORMAT=deepseek`, `· default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)`, see the last sentence of this bullet) followed by `levels: <allowlist> (the route may accept fewer)`; the allowlist is `default|none|minimal|low|medium|high|xhigh|max`. `default` removes the field for later requests; an allowlisted level assigns `cfg.reasoningEffort`, effective from the next request (the provider reads cfg per request, the same mechanism as `/model`); an unknown value prints `thinking: unknown level "<x>" (use default|none|minimal|low|medium|high|xhigh|max)` and **keeps the old level**. The command does not change history (old reasoning is still echoed), does not change `REASONING_FORMAT`, does not write the file; `/model` does not clear the level. The level is sent to every model, with no model allowlist: if the gateway does not accept it, it returns 400 and the error shows as usual, with the hint above naming the level and/or the inserted placeholder. It works while a run is in progress too. With `REASONING_FORMAT=deepseek` and a request that has `tools`, the tool-call turn still carries the placeholder `reasoning_content: " "` at every level except `none`, including `default`/unset.
-- **Context window (flex context)** — `feat/flex-context`, plan `docs/plan-flex-context.md`. `loadConfig` returns `contextWindowOverride` (`int("CONTEXT_WINDOW", 1)`, `undefined` when unset) and `contextWindow` (`contextWindowOverride ?? DEFAULT_CONTEXT_WINDOW`); the session's `ContextSource` starts at `env` when the key is set and `default` otherwise. Precedence is `manual` (`/context <value>`) > `env` > `router` > `default`: `applyContext(limit, source)` is the only writer (cfg, tracker, meter). **Startup**: with a configured model and no `CONTEXT_WINDOW` (`contextSource !== "env"`), `index.ts` fires a non-blocking `listModels` after the agent exists: it never delays the header, the first prompt or the picker; it fills the in-memory `modelCache` (`Map<string, ModelInfo>`), and it applies the router's limit only while a monotonic `contextGen` counter is unchanged, `cfg.model` is still the model it started for, and the session is in auto mode. Any failure (network, HTTP, invalid JSON, timeout, abort) is swallowed silently and keeps `128_000` (`default`). The request uses the same `cfg` (mte's own `.env`, same-origin pagination guard) as `/model`, and a single shared `AbortController` is aborted by `shutdown()`, so a hanging `/models` never delays the exit. `contextGen` is bumped by every explicit decision (`/model` selection or `/model <name>`, `/context <value>`, `/context auto`), so a slow answer from startup or from an earlier `/model <name>` can never clobber a later one; cache population still happens. In `env` mode no `/models` request is made at startup or by `/model`.
+- **Context window (flex context)** — `feat/flex-context`, plan `docs/plan-flex-context.md`. `loadConfig` returns `contextWindowOverride` (`int("CONTEXT_WINDOW", 1)`, `undefined` when unset) and `contextWindow` (`contextWindowOverride ?? DEFAULT_CONTEXT_WINDOW`); the session's `ContextSource` starts at `env` when the key is set and `default` otherwise. Precedence is `manual` (`/context <value>`) > `env` > `router` > `default`: `applyContext(limit, source)` is the only writer (cfg, tracker, meter). **Startup**: with a configured model and no `CONTEXT_WINDOW` (`contextSource !== "env"`), `index.ts` fires a non-blocking `listModels` after the agent exists: it never delays the header, the first prompt or the picker; it fills the in-memory `modelCache` (`Map<string, ModelInfo>`), and it applies the router's limit only while a monotonic `contextGen` counter is unchanged, `cfg.model` is still the model it started for, and the session is in auto mode. Any failure (network, HTTP, invalid JSON, timeout, abort) is swallowed silently and keeps `128_000` (`default`). The request uses the same `cfg` (mte's own `.env`, same-origin pagination guard) as `/model`, and a single shared `AbortController` is aborted by `shutdown()`, so a hanging `/models` never delays the exit. `contextGen` is bumped by every explicit decision (`/model` selection or `/model <name>`, `/context <value>`, `/context auto`) and `routerGen` by a `providers` switch, so a slow answer from startup, from an earlier `/model <name>`, or from the previous router can never clobber a later one; a same-router answer still fills the cache, while an answer from the previous router is discarded before the cache is touched. In `env` mode no `/models` request is made at startup or by `/model`.
 - **`/context [value|auto]`** (session-only, never writes `.env`; works while a turn runs): with no argument it prints `context: <fmtTokens(used)>/<fmtTokens(limit)> (<percent>%) · limit: <limit> (<source>)` from `tracker.status` and the active source. With a value, `parseContextWindow` accepts a plain integer or a k/m shorthand; a valid one calls `applyContext(n, "manual")` and prints `context: <fmtTokens(n)> (manual)`, and it stays pinned across `/model` switches. An invalid one keeps the current limit and source and prints `context: invalid limit "<clean(arg)>" (use a positive integer, e.g. 128000, 128k, 1m, or "auto")`. `auto` clears the `manual`/`env` override: an empty model applies `128k (default)`; a model already in the cache applies `router` or `default`; with a cold cache it loads `/models` exactly like `/model` (spinner `Loading models`, Ctrl+C aborts) and prints `context: <fmtTokens(limit)> (<source>)` after a one-line warning when the fetch failed or was cancelled — except while a turn runs, where no request is made and it prints `context: 128k (default; model metadata unavailable while busy)`.
+- **Provider profiles** — plan `docs/plan-providers.md`; store and logic in `src/providers.ts`. Named profiles live in mte's own
+  `~/.mte/providers.json` (`0600`, parent `0700`, atomic unique-temp write, serialized per path) as
+  `{ version: 1, active: string | null, providers: ProviderProfile[] }`, where a profile is `name` (lowercase, `[a-z0-9][a-z0-9._-]{0,47}`),
+  `baseUrl` (http/https), `apiKey` (opaque, `""` = a local router), optional `authHeader`, optional `authScheme` (an explicit `""` is a
+  raw key and is persisted as such — never turned back into `"Bearer"`), optional `headers`, `reasoningFormat` and optional `model`.
+  **Config resolution** (`resolveConfig`): an explicit `--config` keeps its priority and `providers.json` is not consulted at all; with
+  no flag an **active** profile supplies the router, key, auth fields, extra headers, reasoning format and model, and the `.env` (when
+  it exists — a missing one is normal, not an error) only adds `TAVILY_API_KEY`, the timeouts, `CONTEXT_WINDOW` and
+  `REASONING_EFFORT`; with no active profile the `.env` drives the session and the saved profiles still travel in memory, so
+  `/providers list|use|edit|remove` never replace the store with an empty one. The store's mode warning
+  (`providers file is readable by other users; chmod 600 <file>`) belongs to the file and is printed whether or not a profile is active.
+  Errors are one line naming the file (`cannot read`, `invalid JSON`, `invalid schema: …`), and a corrupt file is **never** rewritten.
+- **`mte providers …`** (own command, no session): `list` (default), `presets`, `show [name]`, `use <name>`, `add`, `edit`, `remove`
+  (`rm`), `--url/--key/--auth-header/--auth-scheme/--header/--format/--model/--use/--yes/--help`. A preset fills the URL and the format;
+  the first profile is activated automatically. Without flags `add`/`edit` ask every field on stdin (the key is read in raw mode, one
+  `•` per grapheme, and the wizard's readline is closed first so two readers never share the stream). Every mutating command prints a
+  mask only (`saved provider "<name>" (<host> · key <mask>)`), never the key.
+- **`/providers [list|presets|show [name]|use <name>|add [name]|edit [name]|remove [name]]`**: `routeInput` accepts the bare command and
+  exactly these subcommands; a sentence such as `/providers are broken today` stays text for the model. A bare `/providers` opens the TUI
+  menu (the profiles plus `+ Add provider…`, `✎ Edit provider…`, `✕ Remove provider…`) or prints the list in line mode. The TUI forms
+  use `term.pick` for the fixed choices and `term.prompt` for the free text (masked for the key); `remove` with no name opens a picker
+  over the saved profiles (`no saved providers` when empty) and a confirm that defaults to "No, keep it". Line mode prints a usage line or
+  the CLI command instead of a form. `/providers` while a turn runs prints the busy refusal, exactly like `/clear`.
+- **The live switch** (`applyProviderSwitch`): the active profile rewrites the live `cfg` in place (`baseUrl`, `apiKey`, `authHeader`,
+  `authScheme`, `extraHeaders`, `reasoningFormat`, `model`), clears `modelCache`, bumps `routerGen` and `contextGen` (an answer from the
+  previous router is discarded whole — it applies no limit and never refills the cache, even when both profiles name the same model id),
+  scrubs the new key from
+  `process.env` (8+ characters only), calls `resolveModelContext()` (auto mode drops to `128k default`; `env`/`manual` stays pinned) and
+  asks `/models` **only in auto mode**. The choice is saved with `setActiveProvider` (`⚠ could not save …` keeps the session alive).
+  History is untouched. A profile without a model sets `cfg.model = ""`: the TUI opens the `/model` picker, line mode prints
+  `No model selected. Run /model to choose one, or /model <name> to set manually.`. With a model it prints
+  `provider: <name> (<host>) · model: <id> (context: <fmtTokens> <source>)`; at startup the same line is printed under the banner. `/model`
+  saves into the profile (`setProviderModel`) in provider mode and into the `.env` `MODEL=` line in env mode.
+- **protected paths**: both the real `.env` and the real `providers.json` (each resolved through `realOrResolve`, so a missing file
+  does not throw) go into the agent's `protectedPaths`, and every file tool refuses them through links too.
 - **Sessions, memory and context wiring**: after the system prompt is built, `index.ts` creates a session (`~/.mte/sessions/<encoded-cwd>/`; a failure warns once and runs without persistence), a `ContextTracker`, and passes `beforeModelCall`/`onUsage`/`onMessage` to the agent. `beforeModelCall` prunes at ≥ 60% and distils at ≥ 80% (automatic compaction passes `allowFallback`), persists a `compaction` entry naming the first kept session entry, runs `distillMemoryFromSummary` best-effort, resets the tracker and emits a `context` event; `onUsage` records SSE usage and returns the status carried by the `usage` event to the TUI meter; `onMessage` appends every committed message to the session. At each prompt the turn's git state is captured, and its `checkpoint` (turn number + `captureGitSnapshot`) is appended with the turn's first persisted message, so a run that persists nothing (aborted or failed before a reply) leaves no checkpoint behind and `/undo` always returns to the pre-turn history and files. A retracted run also makes `/undo` print `nothing to undo`, so it never steps over an older turn.
-- **Command parsing**: `routeInput` accepts `/exit`, `/clear`, `/undo` only as the exact whole line; `/model`, `/thinking`, `/resume`, `/context` with no token or exactly one whitespace-free token; `/compact [focus…]`, `/remember [topic:] <note…>`, `/memory`, `/memory list`, `/memory read <topic>`. Anything else starting with `/` (including `/undo that`, `/resume the work`, `/context is full`) is a prompt/steer, and a multi-line block is never a command. `/clear`, `/undo`, `/resume` and `/compact` print `cannot run /<cmd> while a turn is in progress (press Ctrl+C to stop first)` while a run is active; `/remember` and `/memory` are safe at any time.
+- **Command parsing**: `routeInput` accepts `/exit`, `/clear`, `/undo` only as the exact whole line; `/model`, `/thinking`, `/resume`, `/context` with no token or exactly one whitespace-free token; `/compact [focus…]`, `/remember [topic:] <note…>`, `/memory`, `/memory list`, `/memory read <topic>`; and `/providers` with no argument or one of `list`, `presets`, `show [name]`, `use [name]`, `add [name]`, `edit [name]`, `remove [name]` (`rm` is an alias). Anything else starting with `/` (including `/undo that`, `/resume the work`, `/context is full`, `/providers are broken today`) is a prompt/steer, and a multi-line block is never a command. `/clear`, `/undo`, `/resume`, `/compact` and `/providers` print `cannot run /<cmd> while a turn is in progress (press Ctrl+C to stop first)` while a run is active; `/remember` and `/memory` are safe at any time.
 - **`/clear`** replaces history with `[]`, starts a fresh session (`cleared: started new session <id>`), resets the tracker and clears the TUI meter.
 - **`/undo`** uses the last checkpoint: `moveHead(parentBeforeTurn, "undo")`, rebuilds the context, then restores the git snapshot (`undid last turn (restored N files, removed M files)`; when HEAD moved or the folder is not a repo: `undid last turn in chat; files not restored: <reason>`). With no checkpoint it prints `nothing to undo`.
 - **`/resume [id]`** lists sessions (TUI picker, or a numbered table plus `resume with /resume <id>` in line mode), accepts an exact id or unique prefix (`no session matches "<id>"` / `session id "<id>" is ambiguous (N matches)`), replaces history, resets the tracker and prints `resumed session <id> (<N> messages)`. Git drift prints `⚠ Repo state changed since session was saved (saved: <branch>@<shortHead>, now: <branch>@<shortHead>). /undo will not overwrite newer commits.`

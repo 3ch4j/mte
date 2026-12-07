@@ -28,6 +28,14 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `provider.ts`: fragment per request, accumulate reasoning + `extra_content`, echo back in history
 - [x] `/thinking` + `REASONING_FORMAT`/`REASONING_EFFORT`
 
+## Step 2d: Provider profiles (`feat/providers`)
+
+- [x] `providers.ts`: the `~/.mte/providers.json` store (`0600`, atomic write, corrupt file never rewritten), presets (incl. `commandcode`), validation, the case-insensitive auth-header builder, key masking, pure mutations
+- [x] `mte providers list | presets | show | use | add | edit | remove` (wizard when run on a terminal; the key typed in raw mode)
+- [x] `/providers …` in the session: the TUI menu and add/edit forms (`term.pick` + `term.prompt`), the live switch, `provider:` line under the banner
+- [x] an active profile drives the session (`.env` only adds the optional settings); `--config` and env-only setups unchanged; `providers.json` protected like the `.env`
+- [x] `completionsUrl` and per-profile `authHeader`/`authScheme`/`headers`; `authScheme: ""` (a raw key) round-trips
+
 ## Step 3: Sessions (`feat/memory-context`)
 
 - [x] `session.ts`: append-only tree JSONL (`id`/`parentId`/`head`) under `~/.mte/sessions/<encoded-cwd>/`, `0o600` files
