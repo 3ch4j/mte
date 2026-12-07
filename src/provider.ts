@@ -1,4 +1,5 @@
 // Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
+import { buildAuthHeaders } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
@@ -115,6 +116,18 @@ export function modelsUrl(baseUrl: string): string {
 
 export type ModelInfo = { id: string; ownedBy?: string; contextWindow?: number };
 
+// The chat endpoint that goes with one base URL. Like modelsUrl: trim trailing `/`, drop ONE trailing `/chat/completions`, append
+// `/chat/completions`, and keep the query string (`?api-version=...`), so a base URL that already names an endpoint or a path
+// under `/provider/v1` gets the URL the router really serves.
+export function completionsUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  let path = u.pathname.replace(/\/+$/, "");
+  if (path.endsWith("/chat/completions")) path = path.slice(0, -"/chat/completions".length).replace(/\/+$/, "");
+  if (!path.endsWith("/chat/completions")) path += "/chat/completions";
+  u.pathname = path.startsWith("/") ? path : `/${path}`;
+  return u.toString();
+}
+
 // One item of GET /models, read by the field names the family of routers each uses, in ONE fixed priority order (the first
 // valid value wins). The output-limit fields (`max_tokens`, `max_output_tokens`, `max_completion_tokens`,
 // `output_token_limit`) are never read: they cap the answer, not the context.
@@ -186,13 +199,15 @@ async function modelsPage(url: string, headers: Record<string, string>, signal: 
 // returns 2,000. Pagination follows `has_more: true` with `last_id`, `next_cursor` or `next_page` until the router says
 // there is no more; a repeated URL/cursor is an error instead of a loop. Duplicates across pages keep their first place.
 export async function listModels(
-  cfg: { baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number },
+  cfg: {
+    baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number;
+    authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string>;
+  },
   signal?: AbortSignal,
 ): Promise<ModelInfo[]> {
   const timeoutMs = cfg.connectTimeoutMs ?? cfg.idleTimeoutMs ?? 30_000;
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-  const redact = (s: string) => (cfg.apiKey ? s.split(cfg.apiKey).join("[redacted]") : s);
+  const headers: Record<string, string> = buildAuthHeaders(cfg, { Accept: "application/json" });
+  const redact = (s: string) => (cfg.apiKey ? s.split(cfg.apiKey).join("[redacted]") : s); // whatever header carried it
   try {
     const models: ModelInfo[] = [];
     const seenIds = new Set<string>();
@@ -260,6 +275,9 @@ export function createProvider(cfg: {
   connectTimeoutMs?: number;
   reasoningFormat?: Format; // shape of the body; env-only, so a session cannot switch it by accident
   reasoningEffort?: Effort; // live: /thinking writes this on cfg and the NEXT request reads it (never cached here)
+  authHeader?: string; // where the key travels (default Authorization); live: /providers writes it on cfg
+  authScheme?: string; // default Bearer for Authorization, "" for any other header
+  extraHeaders?: Record<string, string>; // extra HTTP headers (a gateway key, an org id); live too
 }): Provider {
   const idleMs = cfg.idleTimeoutMs ?? 120_000; // max silence mid-stream
   const connectMs = cfg.connectTimeoutMs ?? idleMs; // max wait for the response headers (slow prefill)
@@ -267,8 +285,10 @@ export function createProvider(cfg: {
   return async function* (messages, tools, signal) {
     // A session may start without a model: it is chosen with /model, and a request before that must say so, not send "".
     if (!cfg.model.trim()) throw new Error("No model selected. Run /model to choose one.");
-    const headers: Record<string, string> = { "Content-Type": "application/json" };
-    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    // Read on EVERY request: /providers switches the key, its header and the extra headers on the live cfg, and the next
+    // request must carry them. A profile with no key sends no auth header at all (a local router). `Content-Type` is a default,
+    // so an extra header of the same name replaces it whatever its case (two case-variant keys would reach the wire joined).
+    const headers: Record<string, string> = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
     // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
     // format. Anything bodyFor returns stays out of the body when the level is unset.
     const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
@@ -290,7 +310,7 @@ export function createProvider(cfg: {
     const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
     const watch = (ms: number) => arm(ms, () => idle.abort());
     const connect = watch(connectMs);
-    const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+    const res = await fetch(completionsUrl(cfg.baseUrl), {
       method: "POST",
       headers,
       body: JSON.stringify(body),

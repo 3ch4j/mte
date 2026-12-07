@@ -1,0 +1,279 @@
+// Provider profiles: the on-disk store, the built-in presets, validation and the auth-header builder.
+// See docs/plan-providers.md and docs/architecture.md §1/§8. Pure except the two file functions at the bottom.
+import { chmodSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { isFormat, type Format } from "./reasoning.ts";
+
+export type ProviderProfile = {
+  name: string; // /^[a-z0-9][a-z0-9._-]{0,47}$/
+  baseUrl: string; // http(s) URL, subpaths and query strings preserved
+  apiKey: string; // opaque: "" for a local router; no prefix assumption (sk-, cmd_, a JWT, base64 with +/= ...)
+  authHeader?: string; // default "Authorization" (e.g. x-api-key, api-key)
+  authScheme?: string; // default "Bearer" when authHeader is Authorization, "" otherwise
+  headers?: Record<string, string>; // extra HTTP headers (gateway/version/referer headers)
+  reasoningFormat: Format;
+  model?: string; // optional per-provider default model
+};
+
+export type ProvidersStore = { version: 1; active: string | null; providers: ProviderProfile[] };
+
+export type Preset = { name: string; baseUrl: string; reasoningFormat: Format; requiresKey: boolean };
+
+// The routers mte knows by name. `requiresKey: false` is a local router: an empty key is normal, not a mistake.
+export const PROVIDER_PRESETS: readonly Preset[] = [
+  { name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1", reasoningFormat: "openai", requiresKey: true },
+  { name: "openai", baseUrl: "https://api.openai.com/v1", reasoningFormat: "openai", requiresKey: true },
+  { name: "openrouter", baseUrl: "https://openrouter.ai/api/v1", reasoningFormat: "openrouter", requiresKey: true },
+  { name: "deepseek", baseUrl: "https://api.deepseek.com/v1", reasoningFormat: "deepseek", requiresKey: true },
+  { name: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", reasoningFormat: "openai", requiresKey: true },
+  { name: "groq", baseUrl: "https://api.groq.com/openai/v1", reasoningFormat: "openai", requiresKey: true },
+  { name: "ollama", baseUrl: "http://localhost:11434/v1", reasoningFormat: "openai", requiresKey: false },
+  { name: "lmstudio", baseUrl: "http://localhost:1234/v1", reasoningFormat: "openai", requiresKey: false },
+];
+
+export const presetByName = (name: string): Preset | undefined => PROVIDER_PRESETS.find((p) => p.name === name);
+
+export const emptyStore = (): ProvidersStore => ({ version: 1, active: null, providers: [] });
+
+export function providersPath(home = homedir()): string {
+  return join(home, ".mte", "providers.json");
+}
+
+const NAME = /^[a-z0-9][a-z0-9._-]{0,47}$/;
+export const isValidProviderName = (name: string): boolean => NAME.test(name);
+
+// A key or a header value that Bun's Headers can transmit: printable ASCII plus tab. CR and LF are refused (header injection),
+// and so is anything else (a non-ASCII key a router would receive mangled). Nothing about the key's PREFIX is assumed.
+const TRANSMITTABLE = /^[\x09\x20-\x7e]*$/;
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // RFC 9110 token
+const FORBIDDEN_HEADERS = new Set(["content-length", "transfer-encoding"]); // Bun's fetch owns these; setting them breaks the request
+const isHeaderName = (s: string) => HEADER_NAME.test(s) && !FORBIDDEN_HEADERS.has(s.toLowerCase());
+
+const httpUrl = (s: string) => {
+  const u = URL.parse(s);
+  return u !== null && (u.protocol === "http:" || u.protocol === "https:");
+};
+
+// One line naming the first bad field, or undefined when the profile is usable. Never includes the apiKey in the message.
+export function validateProfile(p: ProviderProfile): string | undefined {
+  if (typeof p?.name !== "string" || !isValidProviderName(p.name)) return `invalid provider name "${String(p?.name ?? "")}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
+  if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl)) return `invalid baseUrl "${String(p.baseUrl ?? "")}" (must be an http:// or https:// URL)`;
+  if (typeof p.apiKey !== "string") return "invalid apiKey (must be a string)";
+  if (!TRANSMITTABLE.test(p.apiKey)) return "invalid apiKey (contains CR, LF or a non-ASCII character; a header cannot carry it)";
+  if (p.authHeader !== undefined && (typeof p.authHeader !== "string" || !isHeaderName(p.authHeader))) {
+    return `invalid authHeader "${String(p.authHeader)}" (must be a valid HTTP header name, not Content-Length or Transfer-Encoding)`;
+  }
+  if (p.authScheme !== undefined && (typeof p.authScheme !== "string" || !TRANSMITTABLE.test(p.authScheme))) {
+    return "invalid authScheme (must be plain ASCII without CR or LF)";
+  }
+  if (p.headers !== undefined) {
+    if (typeof p.headers !== "object" || p.headers === null || Array.isArray(p.headers)) return "invalid headers (must be an object of header names to values)";
+    const seen = new Set<string>();
+    for (const [k, v] of Object.entries(p.headers)) {
+      if (!isHeaderName(k)) return `invalid header name "${k}" (not Content-Length or Transfer-Encoding)`;
+      const lower = k.toLowerCase();
+      if (seen.has(lower)) return `duplicate header "${k}" (header names are case-insensitive)`;
+      seen.add(lower);
+      if (typeof v !== "string" || !TRANSMITTABLE.test(v)) return `invalid value for header "${k}" (must be plain ASCII without CR or LF)`;
+    }
+  }
+  if (typeof p.reasoningFormat !== "string" || !isFormat(p.reasoningFormat)) return `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;
+  if (p.model !== undefined && (typeof p.model !== "string" || /[\r\n]/.test(p.model))) return "invalid model (must be one line)";
+  return undefined;
+}
+
+// The scheme the profile really sends: an explicit authScheme wins; otherwise only the default Authorization header is a
+// bearer token. `x-api-key` with an implicit "Bearer " would send the wrong thing to every Anthropic-style gateway.
+export const effectiveScheme = (header: string, scheme?: string) =>
+  scheme !== undefined ? scheme : header.toLowerCase() === "authorization" ? "Bearer" : "";
+
+export type AuthCfg = {
+  apiKey?: string;
+  authHeader?: string;
+  authScheme?: string;
+  headers?: Record<string, string>; // the profile's extra headers
+  extraHeaders?: Record<string, string>; // cfg-level extras (they win over the profile's)
+};
+
+// Case-insensitive set: an extra header replaces one of the same name, and the auth header replaces any extra of its name, so
+// the key always travels where the profile says it does. `defaults` (the request's own `Content-Type`/`Accept`) go in first, so an
+// extra header replaces one of them whatever its case: two keys that differ only by case would reach the wire joined. Neither
+// input object is mutated.
+export function buildAuthHeaders(cfg: AuthCfg, defaults?: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const put = (name: string, value: string) => {
+    const lower = name.toLowerCase();
+    for (const k of Object.keys(out)) if (k.toLowerCase() === lower) delete out[k];
+    out[name] = value;
+  };
+  for (const [k, v] of Object.entries(defaults ?? {})) put(k, v);
+  for (const [k, v] of Object.entries(cfg.headers ?? {})) put(k, v);
+  for (const [k, v] of Object.entries(cfg.extraHeaders ?? {})) put(k, v);
+  const key = cfg.apiKey ?? "";
+  if (key) {
+    const header = cfg.authHeader?.trim() || "Authorization";
+    const scheme = effectiveScheme(header, cfg.authScheme);
+    put(header, scheme ? `${scheme} ${key}` : key);
+  }
+  return out;
+}
+
+// What the UI may show of a key. The full key is never printed anywhere: the first and last 4 characters only.
+export function maskApiKey(key: string): string {
+  if (!key) return "(none)";
+  if (key.length <= 8) return "••••";
+  return `${key.slice(0, 4)}…${key.slice(-4)}`;
+}
+
+// The host a profile talks to: one line, never the path or a query string that could carry a secret.
+export function hostOf(baseUrl: string): string {
+  return URL.parse(baseUrl)?.host ?? baseUrl;
+}
+
+export type LoadedProviders = { store: ProvidersStore; exists: boolean; warning?: string };
+
+// A missing file is an empty store, not an error (first run). A corrupt or invalid file is ONE line naming the path: it is never
+// silently replaced, or a typo in a hand-made file would delete every profile.
+export async function loadProviders(filePath: string): Promise<LoadedProviders> {
+  const fail = (why: string) => new Error(`${filePath}: ${why}`);
+  const file = Bun.file(filePath);
+  let text: string;
+  try {
+    text = await file.text();
+  } catch (e: any) {
+    if (e?.code === "ENOENT") return { store: emptyStore(), exists: false };
+    throw fail(`cannot read: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  let raw: any;
+  try {
+    raw = JSON.parse(text);
+  } catch (e) {
+    // The parser's own message is NOT echoed: V8 and JSC quote the offending token, and in a store that token may be a key
+    // (`"apiKey":AKIA...`), which no error line may print (§4.6). Position only, which is enough to find the typo.
+    const msg = e instanceof Error ? e.message : String(e);
+    // V8 says "position N" and JSC "at position N": one pattern covers both, since the longer form contains the shorter one.
+    const at = msg.match(/position (\d+)/i);
+    throw fail(`invalid JSON${at ? ` near character ${at[1]}` : ""} (the file is not valid JSON; fix or delete it)`);
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw fail("invalid schema: expected an object");
+  if (raw.version !== 1) throw fail(`invalid schema: unsupported version ${JSON.stringify(raw.version)} (expected 1)`);
+  if (!Array.isArray(raw.providers)) throw fail("invalid schema: providers must be an array");
+  const seen = new Set<string>();
+  const providers: ProviderProfile[] = [];
+  for (const item of raw.providers) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) throw fail("invalid schema: a provider is not an object");
+    const err = validateProfile(item as ProviderProfile);
+    if (err) throw fail(`invalid schema: ${err}`);
+    const p = item as ProviderProfile;
+    if (seen.has(p.name)) throw fail(`invalid schema: duplicate provider "${p.name}"`);
+    seen.add(p.name);
+    providers.push(cleanProfile(p));
+  }
+  if (raw.active !== null && typeof raw.active !== "string") throw fail("invalid schema: active must be a name or null");
+  if (typeof raw.active === "string" && !seen.has(raw.active)) throw fail(`invalid schema: active names an unknown provider "${raw.active}"`);
+  const warning = process.platform !== "win32" && ((fileStatMode(filePath) ?? 0) & 0o044)
+    ? `providers file is readable by other users; chmod 600 ${filePath}`
+    : undefined;
+  return { store: { version: 1, active: raw.active, providers }, exists: true, warning };
+}
+
+const fileStatMode = (p: string): number | undefined => {
+  try {
+    return statSync(p).mode;
+  } catch {
+    return undefined;
+  }
+};
+
+// Persist only the fields that carry information: an empty authHeader/headers/model is the default, not a value. `authScheme` is
+// the exception: `""` is a real value (a raw key, no `Bearer ` prefix), so it round-trips whenever it is set at all.
+function cleanProfile(p: ProviderProfile): ProviderProfile {
+  return {
+    name: p.name,
+    baseUrl: p.baseUrl,
+    apiKey: p.apiKey,
+    ...(p.authHeader ? { authHeader: p.authHeader } : {}),
+    ...(p.authScheme !== undefined ? { authScheme: p.authScheme } : {}),
+    ...(p.headers && Object.keys(p.headers).length ? { headers: { ...p.headers } } : {}),
+    reasoningFormat: p.reasoningFormat,
+    ...(p.model ? { model: p.model } : {}),
+  };
+}
+
+// Same serialization as saveModelToEnv: calls for one resolved path run in call order (the last call is the last write), and
+// different paths never block each other.
+const saveQueues = new Map<string, Promise<unknown>>();
+
+export async function saveProviders(filePath: string, store: ProvidersStore): Promise<void> {
+  const key = resolve(filePath);
+  const prev = saveQueues.get(key);
+  const run = (prev ? prev.catch(() => {}) : Promise.resolve()).then(() => saveProvidersNow(filePath, store));
+  saveQueues.set(key, run);
+  try {
+    await run;
+  } finally {
+    if (saveQueues.get(key) === run) saveQueues.delete(key);
+  }
+}
+
+async function saveProvidersNow(filePath: string, store: ProvidersStore): Promise<void> {
+  if (store.version !== 1) throw new Error(`unsupported providers store version ${String(store.version)}`);
+  if (store.active !== null && !store.providers.some((p) => p.name === store.active)) throw new Error(`active names an unknown provider "${store.active}"`);
+  const names = new Set<string>();
+  for (const p of store.providers) {
+    const err = validateProfile(p);
+    if (err) throw new Error(err);
+    if (names.has(p.name)) throw new Error(`duplicate provider "${p.name}"`);
+    names.add(p.name);
+  }
+  const data = `${JSON.stringify({ version: 1, active: store.active, providers: store.providers.map(cleanProfile) }, null, 2)}\n`;
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  // A unique temp file per write, 0o600 while it holds the keys, renamed into place: a failed write never leaves half a store.
+  const tmp = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+  try {
+    await Bun.write(tmp, data, { mode: 0o600 });
+    if (process.platform !== "win32") chmodSync(tmp, 0o600);
+    renameSync(tmp, filePath);
+  } catch (e) {
+    try { rmSync(tmp, { force: true }); } catch { /* the write/rename failure is the one to report */ }
+    throw e;
+  }
+}
+
+// ---- Pure mutations: each returns a NEW store and leaves its input alone. ----
+
+export function upsertProvider(store: ProvidersStore, profile: ProviderProfile, setActive = false): ProvidersStore {
+  const i = store.providers.findIndex((p) => p.name === profile.name);
+  const providers = i < 0 ? [...store.providers, profile] : store.providers.map((p, j) => (j === i ? profile : p));
+  return { version: 1, active: setActive ? profile.name : store.active, providers };
+}
+
+export function removeProvider(store: ProvidersStore, name: string): ProvidersStore {
+  if (!store.providers.some((p) => p.name === name)) throw new Error(`no such provider: ${name}`);
+  return {
+    version: 1,
+    active: store.active === name ? null : store.active,
+    providers: store.providers.filter((p) => p.name !== name),
+  };
+}
+
+export function setActiveProvider(store: ProvidersStore, name: string): ProvidersStore {
+  if (!store.providers.some((p) => p.name === name)) throw new Error(`no such provider: ${name}`);
+  return { ...store, active: name };
+}
+
+// An empty model clears the per-provider default (the store keeps no `model: ""`).
+export function setProviderModel(store: ProvidersStore, name: string, model: string): ProvidersStore {
+  const p = store.providers.find((x) => x.name === name);
+  if (!p) throw new Error(`no such provider: ${name}`);
+  const next: ProviderProfile = { ...p };
+  if (model) next.model = model;
+  else delete next.model;
+  return { ...store, providers: store.providers.map((x) => (x.name === name ? next : x)) };
+}
+
+export function getActiveProvider(store: ProvidersStore): ProviderProfile | undefined {
+  if (!store.active) return undefined;
+  return store.providers.find((p) => p.name === store.active);
+}

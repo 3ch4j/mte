@@ -27,6 +27,31 @@ TAVILY_API_KEY=
 
 See [`.env.example`](.env.example) for a template.
 
+## Provider profiles
+
+A `.env` holds one router. mte can instead keep any number of named **provider profiles** (URL, key, where the key travels,
+extra headers, reasoning format, default model) in its own `~/.mte/providers.json`, and switch between them without losing the
+conversation:
+
+```sh
+mte providers list            # the saved profiles; the active one is marked
+mte providers add openrouter  # a preset fills the URL and the format
+mte providers add my-gw --url https://gw.example.com/v1 --key sk-... --header X-Org:acme --use
+mte providers show my-gw      # every field, with the key masked
+mte providers use ollama      # switch the saved choice
+mte providers remove my-gw --yes
+```
+
+In a session, `/providers` opens the menu (switch, add, edit, remove), and `/providers use <name>` switches at once: the next
+request goes to the new router with its own key, headers and reasoning format. A profile without a key is normal for a local
+router. The key may travel in a custom header (`--auth-header x-api-key`, `--auth-scheme ""` for a raw key), and adding
+the first profile activates it automatically.
+
+An **active profile drives the session** and the `.env` then only supplies the optional settings above (`TAVILY_API_KEY`,
+the timeouts, `CONTEXT_WINDOW`, `REASONING_EFFORT`); a `.env` is not needed at all in that case. An explicit
+`mte --config <file>` and an env-only setup work exactly as before. The store is written `0600`, `providers.json` is
+protected from the file tools like the `.env`, and no command prints a whole key.
+
 ## Context window
 
 The endpoint reports each model's context window in its `GET /models` metadata, and mte uses that number for pruning (60%), compaction (80%), the chunked summary budget and the status-bar meter. Leaving `CONTEXT_WINDOW` unset enables this auto-detection; the fallback is 128000 for a model the endpoint does not describe. Setting `CONTEXT_WINDOW` pins one ceiling for every model instead.
