@@ -8,6 +8,7 @@ import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
+import { maskApiKey, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
 import { EFFORTS } from "./reasoning.ts";
 import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
@@ -17,7 +18,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model" | "thinking" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -30,9 +31,12 @@ export function parseApproval(s: string): Approval | null {
 }
 
 // A command is the WHOLE line and nothing else: `/exit`, `/clear`, `/undo` (no argument at all), `/model`/`/thinking`/`/resume`/
-// `/context` (no token or exactly one whitespace-free token), `/compact [focus…]`, `/remember [note…]`, `/memory [list | read <topic>]`.
-// Anything else that starts with a slash ("/tmp is full", "/undo that", "/resume the work", "/context is full") is text for
-// the model: a sentence must never undo a turn or quit the session.
+// `/context` (no token or exactly one whitespace-free token), `/compact [focus…]`, `/remember [note…]`, `/memory [list | read <topic>]`,
+// and the `/providers` forms below. Anything else that starts with a slash ("/tmp is full", "/undo that", "/resume the work",
+// "/context is full", "/providers are broken today") is text for the model: a sentence must never undo a turn, quit the session
+// or switch the router.
+const PROVIDERS_ARGS = /^(?:list|presets|show(?: \S+)?|use(?: \S+)?|add(?: \S+)?|edit(?: \S+)?|remove(?: \S+)?)$/;
+
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
@@ -40,6 +44,12 @@ export function routeInput(line: string, running: boolean): Input | null {
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
   const cmd = t.match(/^\/(model|thinking|resume|context)(?:\s+(\S+))?$/);
   if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "resume" | "context", args: cmd[2] ?? "" };
+  // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove`; the name is the argument.
+  if (t === "/providers") return { kind: "command", name: "providers", args: "" };
+  if (t.startsWith("/providers ")) {
+    const args = t.slice("/providers ".length).trim().replace(/^rm(\s+)/, "remove ");
+    if (PROVIDERS_ARGS.test(args)) return { kind: "command", name: "providers", args };
+  }
   const compact = t.match(/^\/compact(?:\s+(.+))?$/);
   if (compact) return { kind: "command", name: "compact", args: (compact[1] ?? "").trim() };
   const remember = t.match(/^\/remember(?:\s+(.+))?$/);
@@ -511,4 +521,56 @@ export function formatApprovalDetails(call: ToolCall, cwd = process.cwd(), color
     return [...head, ...rows].join("\n");
   }
   return `  ${short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500)}`;
+}
+
+// `/providers list`: one row per saved profile, the active one marked, the key always masked (maskApiKey never returns the whole
+// key). Every name, host and model is config text, so it goes through clean() and then the palette. `fallback` is the
+// `--config`/`.env` router when no profile drives the session, so the list says which one is really in use.
+export function formatProviderList(store: ProvidersStore, fallback?: string, color = true): string {
+  const rows: string[] = [];
+  const active = store.providers.find((p) => p.name === store.active);
+  if (!store.providers.length) rows.push(theme.dim("no saved providers", color));
+  for (const p of store.providers) {
+    const mark = p.name === store.active ? theme.accent("▸", color) : " ";
+    const name = clean(p.name);
+    const detail = theme.dim(
+      ` · ${clean(hostOf(p.baseUrl))} · key ${maskApiKey(p.apiKey)} · ${clean(p.reasoningFormat)}${p.model ? ` · ${clean(p.model)}` : ""}`,
+      color,
+    );
+    rows.push(`${mark} ${name}${detail}`);
+  }
+  if (!active) {
+    rows.push(
+      theme.dim(
+        fallback
+          ? `no active provider: using the .env config (${clean(hostOf(fallback))})`
+          : "no active provider: using the .env config",
+        color,
+      ),
+    );
+  }
+  return rows.join("\n");
+}
+
+// `/providers presets`: the routers mte knows by name, with whether they need a key.
+export function formatPresetList(color = true): string {
+  return PROVIDER_PRESETS.map(
+    (p) => `  ${clean(p.name)}${theme.dim(` · ${clean(p.baseUrl)} · ${clean(p.reasoningFormat)}${p.requiresKey ? "" : " · no key needed"}`, color)}`,
+  ).join("\n");
+}
+
+// `/providers show`: every field of one profile. The key is masked here too: no code path prints a full key.
+export function formatProviderDetail(p: ProviderProfile, color = true): string {
+  const rows = [
+    `name: ${clean(p.name)}`,
+    `baseUrl: ${clean(p.baseUrl)}`,
+    `apiKey: ${maskApiKey(p.apiKey)}`,
+    `authHeader: ${clean(p.authHeader ?? "Authorization")}`,
+    `authScheme: ${clean(effectiveScheme(p.authHeader ?? "Authorization", p.authScheme)) || "(none)"}`,
+    `reasoningFormat: ${clean(p.reasoningFormat)}`,
+    `model: ${p.model ? clean(p.model) : "(none)"}`,
+  ];
+  const headers = Object.entries(p.headers ?? {});
+  if (headers.length) rows.push(`headers: ${headers.map(([k, v]) => `${clean(k)}: ${clean(v)}`).join(", ")}`);
+  return rows.map((r) => (color ? theme.dim(r, color) : r)).join("\n");
 }

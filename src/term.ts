@@ -619,6 +619,83 @@ const pickLabel = (p: PickRequest, item: PickRequest["items"][number]) => {
   if (item.value !== p.saved) return item.label;
   return `${item.label.replace(/ \(default\)$/, "")} (default)`;
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Inline single-line prompt (a provider name, a URL, an API key). It replaces the input rows between the dividers, like the
+// picker, and its value is NEVER put in the editor history and never written to the scroll region: term.prompt resolves it
+// to the caller only, and a masked value is drawn as one `•` per grapheme. createTerm owns the screen; promptEdit and
+// promptRows are pure, so the editing and the mask are testable without a PTY.
+export type PromptRequest = {
+  title: string;
+  initial?: string;
+  placeholder?: string;
+  mask?: boolean; // renders `•` per grapheme; the value is never echoed as text
+  hint?: string;
+};
+export const PROMPT_HINT = "Enter confirm · Esc cancel";
+
+export type PromptState = { text: string; cursor: number };
+
+// One key on a single-line value. Enter submits the text, Esc and Ctrl+C/Ctrl+D cancel, and every kind of paste loses its line
+// breaks (the field is one line). Cursor moves and deletes go by grapheme, exactly like the bar. ↑/↓, Ctrl+T and Ctrl+S are not
+// an edit: this field has no history and nothing to save.
+export function promptEdit(s: PromptState, k: Key): { state: PromptState; submit?: string; cancel?: boolean } {
+  if (k.kind === "enter") return { state: s, submit: s.text };
+  if (k.kind === "ctrlC" || k.kind === "ctrlD") return { state: s, cancel: true };
+  if (k.kind === "text" || k.kind === "paste") {
+    const text = k.text.replace(/[\r\n]+/g, "");
+    if (!text) return { state: s };
+    const e = edit({ text: s.text, cursor: s.cursor, history: [] }, { kind: "text", text }).state;
+    return { state: { text: e.text, cursor: e.cursor } };
+  }
+  if (k.kind === "up" || k.kind === "down" || k.kind === "ctrlT" || k.kind === "ctrlS") return { state: s };
+  const e = edit({ text: s.text, cursor: s.cursor, history: [] }, k).state;
+  return { state: { text: e.text, cursor: e.cursor } };
+}
+
+// The three rows of the prompt and where the cursor sits. `cursor.row` is 0-2 inside this block (the caller adds its offset) and
+// `cursor.col` is a display column. A value wider than the row scrolls with the cursor, so the cursor is always visible and always
+// at the position after the graphemes before it; a masked value counts one column per grapheme.
+export function promptRows(
+  req: PromptRequest, s: PromptState, cols: number, color = true,
+): { lines: string[]; cursor: { row: number; col: number } } {
+  const w = Math.max(4, cols);
+  const room = Math.max(1, w - 2); // `› ` takes two columns
+  const prefix = "› ";
+  const value = req.mask ? "•".repeat(graphemes(s.text).length) : s.text;
+  // One entry per grapheme of the drawn value: its display text, its width, and the text offset it starts at.
+  const cells: { s: string; w: number; at: number }[] = [];
+  let at = 0;
+  for (const g of graphemes(value)) {
+    cells.push({ s: g.segment, w: width(g.segment), at });
+    at += g.segment.length;
+  }
+  // How many drawn graphemes the cursor follows: one bullet per grapheme before it when masked, else its own cell boundary.
+  const curCell = req.mask
+    ? graphemes(s.text.slice(0, s.cursor)).length
+    : cells.filter((c) => c.at < s.cursor).length;
+  // The window starts as far left as the cursor still needs: the cursor keeps at least one column of room at the right edge.
+  let curWidth = cells.slice(0, curCell).reduce((n, c) => n + c.w, 0);
+  let first = 0;
+  while (first < curCell && curWidth > room - 1) { curWidth -= cells[first]!.w; first++; }
+  let body = "";
+  let used = 0;
+  for (let i = first; i < cells.length; i++) {
+    if (used + cells[i]!.w > room) break;
+    body += cells[i]!.s;
+    used += cells[i]!.w;
+  }
+  const empty = !body;
+  if (empty) body = clip(flat(clean(req.placeholder ?? "")), room);
+  const lines = [
+    theme.bright(clip(flat(clean(req.title)), w), color),
+    `${theme.bright(prefix, color)}${body}`,
+    theme.dim(clip(flat(clean(req.hint ?? PROMPT_HINT)), w), color),
+  ];
+  // An empty field puts the cursor right after `› `; a scrolled value puts it at its real column, which is inside the row.
+  const cursor = { row: 1, col: Math.min(w - 1, 2 + (empty ? 0 : curWidth)) };
+  return { lines, cursor };
+}
 function pickerRows(p: PickRequest, cols: number, room: number, color: boolean): string[] {
   const w = Math.max(1, cols);
   const shown = pickMatches(p);
@@ -660,13 +737,14 @@ export function renderBar(
     context?: { used: number; limit: number };
     approval?: { question: string; tool: string; alwaysable: boolean; selected: number };
     picker?: PickRequest;
+    prompt?: { req: PromptRequest; state: PromptState };
   },
   memo?: BarMemo,
 ) {
   const cols = Math.max(4, o.cols);
   const rows = Math.max(4, o.rows); // below four rows a bar and output cannot both fit: not supported
   const color = o.color ?? colorOn();
-  const modal = Boolean(o.approval || o.picker);
+  const modal = Boolean(o.approval || o.picker || o.prompt);
   const gap = rows >= 5; // one blank row between input and status (dropped at rows === 4 to stay within rows - 2)
   const activityRow = Boolean(o.busy && o.activity && !modal && rows >= 6);
   const activityInStatus = Boolean(o.busy && o.activity && !activityRow && !modal);
@@ -687,6 +765,13 @@ export function renderBar(
   } else if (o.picker) {
     lines.push(...pickerRows(o.picker, cols, room, color));
     cursor = { row: 0, col: 0 };
+  } else if (o.prompt) {
+    // Between the dividers: title, the single input row, the hint row (the room clamp keeps a tiny screen sane). No row is pushed
+    // above the block: a modal suppresses the activity row, so the block starts at row 0 and `promptRows`' cursor row is the bar's
+    // cursor row as it is. The clamp keeps it inside the rows that really fit (a tiny screen drops the hint row).
+    const pr = promptRows(o.prompt.req, o.prompt.state, cols, color);
+    lines.push(...pr.lines.slice(0, room));
+    cursor = { row: Math.min(pr.cursor.row, lines.length - 1), col: pr.cursor.col };
   } else {
     // one pass: every row, where the cursor lands and how many rows the draft takes; then the window that shows the cursor
     const p = place(s.text, { cols, prefix, pad, cursor: s.cursor }, memo);
@@ -723,6 +808,7 @@ export type Term = {
   ask(q: string | undefined): void;
   askChoice(req: ChoiceRequest, signal: AbortSignal): Promise<Approval>;
   pick(req: PickRequest): Promise<string | undefined>;
+  prompt(req: PromptRequest): Promise<string | undefined>; // Enter resolves the text; Esc, Ctrl+C, EOF and close() resolve undefined
   close(): void;
 };
 
@@ -752,6 +838,10 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // Active inline picker (e.g. /thinking effort selector): stashes draft, hides cursor, resolves to chosen value or undefined.
   // The controller owns the typed filter and the saved-default value; the renderer gets only a view of them.
   let picker: (PickRequest & { id: number; resolve: (v: string | undefined) => void; filter: string; saving?: boolean }) | undefined;
+  // Active inline prompt (a provider name, a URL, an API key): its value is kept here only, never in ed.history and never in
+  // the scroll region. `stash` holds the draft, exactly as the picker and the selector do.
+  let prompt: { req: PromptRequest; state: PromptState; resolve: (v: string | undefined) => void } | undefined;
+  let promptId = 0; // distinguishes two prompts with the same title in the bar memo
   let pickerId = 0; // distinguishes two pickers that otherwise show the same title/selection/length in the bar memo
   const home = homedir(); // §7c: the status row shows the user's home as ~
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -808,20 +898,23 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
           searchable: picker.searchable, filter: picker.filter, saved: picker.saved, status: picker.status,
         }
       : undefined;
+    const promptView = !approval && !pickView && prompt ? { req: prompt.req, state: prompt.state } : undefined;
     const approvalKey = approval
       ? `a\u0000${approval.question}\u0000${approval.tool}\u0000${approval.alwaysable}\u0000${approval.selected}`
       : pickView
         ? `p\u0000${picker!.id}\u0000${pickView.selected}\u0000${picker!.filter}\u0000${picker!.saved ?? ""}\u0000${picker!.status ?? ""}` // the id owns title/hint; the filter and saved default are state
-        : "";
+        : promptView
+          ? `t\u0000${promptId}\u0000${promptView.state.text}\u0000${promptView.state.cursor}`
+          : "";
     // The bar is rendered only when something it shows changed: a shimmer frame alone rewrites its one row (drawStatus), so a
     // 1 MB draft is not re-laid out ten times a second. The layout memo inside is still reused.
     const contextKey = context ? `${context.used}/${context.limit}` : "";
     if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame && memo.activity === activity && memo.effort === effort && memo.branch === branch && memo.context === contextKey && memo.approval === approvalKey)) {
-      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home, activity, effort, branch, context, approval, picker: pickView }, memo?.bar);
+      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home, activity, effort, branch, context, approval, picker: pickView, prompt: promptView }, memo?.bar);
       memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, activity, effort, branch, context: contextKey, approval: approvalKey, lines: out.lines, at: out.cursor, bar: out.memo };
     }
     const m = memo!;
-    const activityInStatus = Boolean(busy && activity && !approval && !pickView && rows < 6);
+    const activityInStatus = Boolean(busy && activity && !approval && !pickView && !promptView && rows < 6);
     const lines = [...m.lines.slice(0, -1), statusLine({
       cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
       activity, activityInStatus, color, context,
@@ -877,7 +970,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // A shimmer frame rewrites ONLY the activity row (or the status row when the activity lives there): the input rows are the
   // same, and rewriting the whole bar ten times a second flickers on a big draft and repaints every row over SSH.
   function drawStatus() {
-    if (closed || !drawnRows || resizeTimer || choice || picker || !busy || !activity) return;
+    if (closed || !drawnRows || resizeTimer || choice || picker || prompt || !busy || !activity) return;
     const { cols, rows } = size();
     const color = colorOn();
     const target = rows >= 6 ? 0 : drawnRows - 1;
@@ -1013,6 +1106,18 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     draw();
   };
 
+  // Close the inline prompt: the cursor comes back, the draft returns, and the caller gets the value (or undefined). The value is
+  // handed to the caller only; it is never queued as a submission and never entered into any history.
+  const resolvePrompt = (v: string | undefined) => {
+    const p = prompt;
+    if (!p) return;
+    prompt = undefined;
+    raw(`${ESC}?25h`);
+    if (stash) { ed = stash; stash = undefined; }
+    p.resolve(v);
+    draw();
+  };
+
   // Ctrl+S: save the highlighted item as the default through the caller's hook, and show its answer in place. The
   // picker stays open and the highlighted item stays where it was; a failed save keeps the old (default) label.
   const savePicked = async () => {
@@ -1101,6 +1206,14 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       }
       return;
     }
+    if (prompt) {
+      const r = promptEdit(prompt.state, k);
+      prompt.state = r.state;
+      if (r.cancel) { resolvePrompt(undefined); return; }
+      if (r.submit !== undefined) { resolvePrompt(r.submit); return; }
+      draw();
+      return;
+    }
     if (k.kind === "ctrlC") { o.onCtrlC(); return; }
     if (k.kind === "ctrlT") { o.onCtrlT?.(); return; }
     if (k.kind === "ctrlD") { // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
@@ -1163,6 +1276,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       buf = "";
       if (choice) resolveChoice("no"); // a lone Esc while the selector is up denies the call
       else if (picker) resolvePicker(undefined); // a lone Esc cancels the picker
+      else if (prompt) resolvePrompt(undefined); // ...and a lone Esc cancels the inline prompt
       waitEnter();
       return;
     }
@@ -1354,7 +1468,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       // thing the stream has held for 15 ms (an unfinished escape waits for its own resolution first). Either way the bar is
       // asked for a whole block, and the line break comes before whatever followed it.
       if (k.kind === "enter") {
-        if (choice || picker) { // the selector's Enter confirms now; it is never a line break in a hidden draft
+        if (choice || picker || prompt) { // the selector's/prompt's Enter confirms now; it is never a line break in a hidden draft
           press(k);
           answered = true;
           return;
@@ -1381,6 +1495,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // An Enter typed just before stdin ended is a send: the draft it was written on is submitted, not lost.
     flushEnter();
     if (picker) resolvePicker(undefined); // EOF must settle an open picker, or the caller waits forever
+    if (prompt) resolvePrompt(undefined); // ...and an open prompt: nothing more can be typed into it
     if (choice) resolveChoice("no"); // ...and an open approval selector: fail closed, never leave the caller waiting
     pasteTimer = stop(pasteTimer);
     quietTimer = stop(quietTimer);
@@ -1431,6 +1546,12 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       raw(`${ESC}?25h`);
       p.resolve(undefined);
     }
+    if (prompt) {
+      const p = prompt;
+      prompt = undefined;
+      raw(`${ESC}?25h`);
+      p.resolve(undefined);
+    }
     closed = true;
     if (timer) clearInterval(timer);
     timer = undefined;
@@ -1461,6 +1582,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       if (closed || eof) { resolve("no"); return; }
       flushEnter(); // a pending Enter is the user's own send: a steer, never an answer
       if (closed || eof) { resolve("no"); return; }
+      if (prompt) resolvePrompt(undefined); // approval takes precedence over a prompt
       if (picker) resolvePicker(undefined); // approval takes precedence over a picker
       if (choice) resolveChoice("no"); // never two selectors at once
       stash = ed;
@@ -1476,9 +1598,9 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   const pick = (req: PickRequest): Promise<string | undefined> =>
     new Promise((resolve) => {
       // EOF or a legacy ask() owns the input: there is nothing to open, and stashing the draft then would clobber it.
-      if (closed || choice || eof || askText !== undefined) { resolve(undefined); return; }
+      if (closed || choice || eof || askText !== undefined || prompt) { resolve(undefined); return; }
       flushEnter();
-      if (closed || choice || eof || askText !== undefined) { resolve(undefined); return; }
+      if (closed || choice || eof || askText !== undefined || prompt) { resolve(undefined); return; }
       if (picker) resolvePicker(undefined);
       stash = ed;
       ed = state("", 0, ed.history);
@@ -1489,6 +1611,25 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       const saved = req.saved ?? req.items.find((i) => / \(default\)$/.test(i.label))?.value;
       picker = { ...req, id: ++pickerId, selected, filter, saved, resolve };
       raw(`${ESC}?25l`);
+      draw();
+    });
+  // Inline single-line prompt. It takes precedence over a picker, and never over an approval question (a closed bar or
+  // EOF settles it at once, so a caller is never left waiting). `ed` is stashed for its whole life: the entered value is the
+  // caller's answer, not a draft, so it never enters ed.history. The cursor STAYS VISIBLE: this is a text field the user types
+  // into, and a hidden cursor gives no idea where the next character lands (a masked value shows nothing else either).
+  const promptLine = (req: PromptRequest): Promise<string | undefined> =>
+    new Promise((resolve) => {
+      if (closed || eof || choice || askText !== undefined) { resolve(undefined); return; }
+      flushEnter();
+      if (closed || eof || choice || askText !== undefined) { resolve(undefined); return; }
+      if (prompt) resolvePrompt(undefined);
+      if (picker) resolvePicker(undefined);
+      stash = ed;
+      ed = state("", 0, ed.history);
+      const initial = req.initial ?? "";
+      prompt = { req, state: { text: initial, cursor: initial.length }, resolve };
+      promptId++;
+      raw(`${ESC}?25h`);
       draw();
     });
   const setBusy = (b: boolean) => {
@@ -1522,6 +1663,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     setContext: (c?: { used: number; limit: number }) => { context = c; draw(); },
     askChoice,
     pick,
+    prompt: promptLine,
     // A question takes over the input row, and the draft being typed is set aside (never answered as if it were `y`). A pending
     // Enter is the user's own send: it is applied first, so a steer never turns into an empty "no" for the question.
     ask: (q: string | undefined) => {
