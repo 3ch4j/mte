@@ -417,14 +417,34 @@ export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: A
     if (st && !st.isFile()) throw new Error("config path is not a file"); // not even --setup can write there
     // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
     if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; use --setup to create it");
-    // --config is explicit: the .env keeps its priority, exactly as before, and providers.json is not consulted at all.
-    if (flags.config !== undefined) {
-      if (st && flags.setup && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
-      if (flags.setup || !st) {
-        ensureWritable(envFile);
-        await setup(envFile, ask);
+    // `--setup` always runs the wizard and writes the .env (architecture §8), whatever the store says: it is the command for
+    // "let me type my router and key again", so an active profile must not silently skip it. The wizard writes the .env; the
+    // profile store is left alone, and the resolved mode is decided afterwards (`--config` keeps its own priority).
+    if (flags.setup) {
+      if (st && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
+      ensureWritable(envFile);
+      await setup(envFile, ask);
+      if (flags.config !== undefined) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: undefined, mode: "env" as const };
+      // No --config with --setup: the .env the user just wrote is the session's router. A saved profile is kept but does not
+      // win, or the answers would have no effect. A corrupt store is ONE line, exactly like the normal startup path below, and
+      // the session goes on with the empty store it has instead of swallowing the error.
+      const ppNow = providersPath();
+      let saved: { store: ProvidersStore; exists: boolean; warning?: string } | undefined;
+      try {
+        saved = await loadProviders(ppNow);
+      } catch (e) {
+        out(`⚠ ${clean(errText(e))}\n`);
       }
-      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: undefined };
+      if (saved?.warning) out(`⚠ ${saved.warning}\n`);
+      return {
+        cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile,
+        providers: { path: ppNow, store: saved?.store ?? emptyStore() }, mode: "env" as const,
+      };
+    }
+    // --config is explicit: the .env keeps its priority, exactly as before, and providers.json is not consulted at all. The file
+    // exists here: a missing explicit --config was refused above, and --setup already returned.
+    if (flags.config !== undefined) {
+      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: undefined, mode: "env" as const };
     }
     // No --config: an active provider profile drives the session. Its file is mte's own; a missing .env is then not an error (the
     // optional settings fall back to their defaults), but a present one still supplies TAVILY_API_KEY, the timeouts and so on.
@@ -445,21 +465,16 @@ export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: A
     const active = getActiveProvider(store.store);
     if (active) {
       const env = st ? parseEnv(await Bun.file(envFile).text()) : {};
-      return { cfg: loadProfileConfig(env, active), envFile, providers: { path: pp, store: store.store } };
-    }
-    if (st && flags.setup) {
-      if (parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0);
-      ensureWritable(envFile);
-      await setup(envFile, ask);
-      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store } };
+      return { cfg: loadProfileConfig(env, active), envFile, providers: { path: pp, store: store.store }, mode: "profile" as const };
     }
     // The saved profiles travel even with no active one: `/providers list`, a later `use` and the edit/remove paths all start from
-    // the store on disk, and replacing it with an empty one would hide every profile the user saved.
-    if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store } };
+    // the store on disk, and replacing it with an empty one would hide every profile the user saved. The session itself is driven
+    // by the .env (`mode: "env"`): the store is only there to be listed and switched to later.
+    if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
     // Neither an active profile nor a .env: the first-run wizard writes the .env, and a profile added later takes precedence.
     ensureWritable(envFile);
     await setup(envFile, ask);
-    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store } };
+    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
   } catch (e) {
     return die(e, ` (${envFile})`);
   }
@@ -532,7 +547,10 @@ async function main() {
     return r.value.trim();
   };
 
-  const { cfg: loaded, envFile, providers } = await resolveConfig(flags, ask);
+  const { cfg: loaded, envFile, providers, mode: resolvedMode } = await resolveConfig(flags, ask);
+  // The mode that decides where `/model` is saved: `profile` writes the profile's own default, `env` writes the .env `MODEL=` line.
+  // It is the resolver's answer, not "a store exists", and a live `/providers use` flips it to `profile`.
+  let mode: "profile" | "env" = resolvedMode;
   const cfg: Config = loaded; // `/providers` writes the auth fields here; the provider reads it on every request
   // In a terminal, Ctrl+D ends stdin for good: a bar started on it gets no keys and cannot even be quit with Ctrl+C.
   // The config is saved, so stop here; an ended pipe has nothing left to send either.
@@ -832,10 +850,17 @@ async function main() {
   const NO_MODEL = "No model selected. Run /model to choose one, or /model <name> to set manually.";
 
   // ---- Provider profiles, live (`/providers`). The store is re-read before every change so a hand edit or a second mte
-  // window is never overwritten with a stale copy; `activeProvider` is the profile driving this session, once one is picked. ----
+  // window is never overwritten with a stale copy; `activeProvider` is the profile driving this session, set only when the
+  // resolver says a profile drives it (`mode: "profile"`). A `--setup` or `.env` session must not inherit the saved active row:
+  // its banner, `/providers remove` and `/providers edit` would all claim the .env the user just wrote is not the live router. ----
   const storePath = providers?.path ?? providersPath();
   let store: ProvidersStore = providers?.store ?? emptyStore();
-  let activeProvider: ProviderProfile | undefined = getActiveProvider(store);
+  let activeProvider: ProviderProfile | undefined = resolvedMode === "profile" ? getActiveProvider(store) : undefined;
+  // `--config` is explicit: that .env is the router, and providers.json must not drive the session (plan §3.4). The store is still
+  // listed and edited from `/providers` (so a profile can be prepared before a later run without the flag), but a switch only
+  // records the saved active row and prints that it will apply next time: rewriting the live cfg here would silently replace the
+  // router the user named on the command line.
+  const configOnly = Boolean(flags.config !== undefined);
   const providerFileReal = () => realOrResolve(storePath);
   const scrubEnv = (key: string) => {
     if (key.length < 8) return; // a short placeholder (true, ollama) would wipe unrelated variables
@@ -859,13 +884,13 @@ async function main() {
   };
 
   // Persist a chosen model: in .env-only mode the MODEL line of the file, in provider mode the profile's own default.
-  // The mode is decided by `providers` (the resolver's answer), not by `activeProvider`: a session that removed its active profile
+  // The mode is decided by `mode` (the resolver's answer), not by `activeProvider`: a session that removed its active profile
   // keeps serving it, and must keep saving into the store rather than write a MODEL line into a `.env` that still has no router
   // (a MODEL-only `.env` would then fail the next startup with `OPENAI_BASE_URL is not set`).
   const saveModel = async (model: string): Promise<string | undefined> => {
-    if (!providers) return saveModelToEnv(envFile, model);
+    if (mode === "env") return saveModelToEnv(envFile, model);
     const name = activeProvider?.name;
-    if (!name) return `the active provider was removed; use /providers use <name> to pick one`;
+    if (!name) return `no active provider; use /providers use <name> first`;
     try {
       const next = setProviderModel(await reloadStore(), name, model);
       await saveStore(next);
@@ -876,13 +901,24 @@ async function main() {
     }
   };
   const savedModel = async (): Promise<string> => {
-    if (providers) return activeProvider?.model ?? ""; // profile mode: an unset default is "", never a stale `.env` MODEL
+    if (mode === "profile") return activeProvider?.model ?? ""; // an unset default is "", never a stale `.env` MODEL
     try { return parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { return cfg.model; }
   };
 
   // The one live switch: cfg is mutated in place (the provider reads it on every request), the profile is activated on disk, the
   // model cache and the background generation are cleared, the new key is scrubbed, and the history is left alone.
   const applyProviderSwitch = async (profile: ProviderProfile) => {
+    if (configOnly) {
+      // Explicit --config: save the choice, but keep this session on the .env the user named. Saying so is the point: a silent
+      // no-op would look like a switch that failed.
+      try {
+        await saveStore(setActiveProvider(await reloadStore(), profile.name));
+      } catch (e) {
+        print(`${warnSave(e)}\n`);
+      }
+      print(`saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(envFile)} (start mte without --config to use it)\n`);
+      return;
+    }
     cfg.baseUrl = profile.baseUrl;
     cfg.apiKey = profile.apiKey;
     if (profile.authHeader) cfg.authHeader = profile.authHeader; else delete cfg.authHeader;
@@ -890,6 +926,7 @@ async function main() {
     if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers }; else delete cfg.extraHeaders;
     cfg.reasoningFormat = profile.reasoningFormat;
     activeProvider = profile;
+    mode = "profile"; // from now on `/model` saves into the profile, even in a session that started from the .env
     // The session's model belongs to the profile that supplied it: a profile default moves the session to it, and a profile
     // without one asks for a model again instead of sending the previous router's id to a router that never heard of it.
     cfg.model = profile.model?.trim() ?? "";
@@ -948,15 +985,22 @@ async function main() {
     const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
     if (header === undefined) return undefined;
     if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
+    // An empty Enter KEEPS the saved scheme, and that includes an explicit `""` (a raw key): the field cannot show the
+    // difference between unset and `""`, so it must not turn one into the other. `default` clears it back to unset, and `none`
+    // stores `""` (a raw key, which is what §3.1 means by a real value).
     const scheme = await term.prompt({
-      title: `Auth scheme (Enter for ${draft.authHeader ? "none" : "Bearer"}; "none" clears it)`,
-      initial: draft.authScheme ?? "",
+      title: `Auth scheme (Enter keeps ${draft.authScheme === undefined ? "unset" : draft.authScheme === "" ? "none (raw key)" : draft.authScheme}; "none" = raw key, "default" = unset)`,
+      initial: draft.authScheme === undefined ? "" : draft.authScheme === "" ? "none" : draft.authScheme,
+      // The placeholder is the effective default when the scheme is unset: `Bearer` for the default Authorization header, and
+      // no prefix at all for any other header (effectiveScheme's rule), so it must follow the saved header, not the scheme.
       placeholder: draft.authHeader ? "(none)" : "Bearer",
     });
     if (scheme === undefined) return undefined;
-    if (scheme.trim().toLowerCase() === "none") draft.authScheme = "";
-    else if (scheme.trim()) draft.authScheme = scheme.trim();
-    else delete draft.authScheme;
+    const sw = scheme.trim();
+    if (!sw) { /* Enter: keep the saved value exactly */ }
+    else if (sw.toLowerCase() === "default") delete draft.authScheme;
+    else if (sw.toLowerCase() === "none") draft.authScheme = "";
+    else draft.authScheme = sw;
     const fmt = await term.pick({
       title: "Reasoning format",
       items: FORMATS.map((f) => ({ value: f, label: f })),
@@ -1009,16 +1053,25 @@ async function main() {
     if (!profile) return;
     if (preset?.requiresKey && !profile.apiKey) { print(`the ${preset.name} preset needs an API key\n`); return; }
     // The FIRST profile is activated automatically, the way the CLI does it: a store with rows and `active: null` keeps the user's
-    // choice not to have one (the .env still drives the session), and `/providers use` activates it when they want it.
-    const first = store.providers.length === 0;
+    // choice not to have one (the .env still drives the session), and `/providers use` activates it when they want it. "First" is
+    // read from the store that is actually written (`reloadStore`, not the copy this session started with): another window, or a
+    // `--config` session (whose in-memory store is empty on purpose), must not activate a profile against the file on disk.
+    let next: ProvidersStore;
+    let first: boolean;
     try {
-      await saveStore(upsertProvider(await reloadStore(), profile, first));
+      const onDisk = await reloadStore();
+      first = onDisk.providers.length === 0;
+      next = upsertProvider(onDisk, profile, first);
+      await saveStore(next);
     } catch (e) {
       print(`${warnSave(e)}\n`);
       return;
     }
     print(`${profileSaved(profile)}\n`);
-    if (first) await applyProviderSwitch(profile);
+    // `--config` keeps its .env live, so a first profile must not switch the session: the row is saved and that is all (a second
+    // save of the same row would only reload the file). Otherwise the new profile drives the session from here.
+    if (first && configOnly) print(`saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(envFile)} (start mte without --config to use it)\n`);
+    else if (first) await applyProviderSwitch(profile);
   };
 
   // `/providers edit [name]`: the TUI form starts from the saved profile; in line mode a flag-less edit has nothing to ask.
@@ -1054,7 +1107,9 @@ async function main() {
       return;
     }
     print(`${profileSaved(profile)}\n`);
-    if (store.active === profile.name) await applyProviderSwitch(profile);
+    // Only the profile that is actually driving the session is switched in. In `env` mode (a `--setup` or `.env` session) the
+    // saved active row is not live, and re-applying it would silently replace the .env router the user is running.
+    if (mode === "profile" && activeProvider?.name === profile.name) await applyProviderSwitch(profile);
   };
 
   // `/providers remove [name]`: always confirmed (the key is deleted with the profile); the running session keeps serving the

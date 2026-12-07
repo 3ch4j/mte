@@ -149,7 +149,12 @@ export async function loadProviders(filePath: string): Promise<LoadedProviders> 
   try {
     raw = JSON.parse(text);
   } catch (e) {
-    throw fail(`invalid JSON: ${e instanceof Error ? e.message : String(e)}`);
+    // The parser's own message is NOT echoed: V8 and JSC quote the offending token, and in a store that token may be a key
+    // (`"apiKey":AKIA...`), which no error line may print (§4.6). Position only, which is enough to find the typo.
+    const msg = e instanceof Error ? e.message : String(e);
+    // V8 says "position N" and JSC "at position N": one pattern covers both, since the longer form contains the shorter one.
+    const at = msg.match(/position (\d+)/i);
+    throw fail(`invalid JSON${at ? ` near character ${at[1]}` : ""} (the file is not valid JSON; fix or delete it)`);
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw fail("invalid schema: expected an object");
   if (raw.version !== 1) throw fail(`invalid schema: unsupported version ${JSON.stringify(raw.version)} (expected 1)`);

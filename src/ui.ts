@@ -45,10 +45,12 @@ export function routeInput(line: string, running: boolean): Input | null {
   const cmd = t.match(/^\/(model|thinking|resume|context)(?:\s+(\S+))?$/);
   if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "resume" | "context", args: cmd[2] ?? "" };
   // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove` (also alone); the name is the argument.
+  // The alias is rewritten by the SAME single-space rule `remove` obeys (PROVIDERS_ARGS), never a looser `\s+`: `/providers rm\nalpha`
+  // or `rm\talpha` must stay text exactly like `/providers remove\nalpha`, or the alias would be a second, laxer command grammar.
   if (t === "/providers") return { kind: "command", name: "providers", args: "" };
   if (t.startsWith("/providers ")) {
     const rest = t.slice("/providers ".length).trim();
-    const args = rest === "rm" ? "remove" : rest.replace(/^rm(\s+)/, "remove ");
+    const args = rest === "rm" ? "remove" : rest.startsWith("rm ") ? `remove${rest.slice(2)}` : rest;
     if (PROVIDERS_ARGS.test(args)) return { kind: "command", name: "providers", args };
   }
   const compact = t.match(/^\/compact(?:\s+(.+))?$/);

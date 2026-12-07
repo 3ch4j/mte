@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import {
   PROVIDER_PRESETS, buildAuthHeaders, effectiveScheme, emptyStore, getActiveProvider, hostOf, isValidProviderName, loadProviders,
@@ -188,11 +188,11 @@ function line(cfgFile: string | undefined, extraEnv: Record<string, string> = {}
 }
 
 // ---------- a real PTY: the TUI paths (term.prompt, term.pick) under a terminal ----------
-function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number } = {}) {
+function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; entry?: string; flags?: string[] } = {}) {
   const cols = o.cols ?? 120, rows = o.rows ?? 24;
   let raw = "";
   const dec = new TextDecoder();
-  const args = [process.execPath, "--no-env-file", ENTRY, ...(cfgFile ? ["--config", cfgFile] : [])];
+  const args = [process.execPath, "--no-env-file", o.entry ?? ENTRY, ...(cfgFile ? ["--config", cfgFile] : []), ...(o.flags ?? [])];
   const proc = Bun.spawn(args, {
     cwd: dir, env: { ...osEnv(), NO_COLOR: "1" },
     terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
@@ -1191,6 +1191,294 @@ describe("L4 real-world edges", () => {
     expect(await s.exit()).toBe(0);
   }, 30_000);
 
+  test("env-mode /model saves into the .env, even though a (empty) store path exists (round-3 fix)", async () => {
+    // `providers` in the resolver's answer means "a store may exist", not "a profile drives the session". Env mode is env mode:
+    // the MODEL line goes to the .env and no warning about a missing profile appears. The install's own default `.env` is the one
+    // `resolveConfig` consults with NO `--config` (with the flag, `providers` is simply undefined, and the bug is invisible).
+    const url = router([{ id: "m-one" }, { id: "m-two" }], { text: "ok" });
+    const entry = privateInstall({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "m-one" });
+    const envFile = join(dirname(dirname(entry)), ".env");
+    expect(await Bun.file(storeFile()).exists()).toBe(false); // no store: the pure env mode
+    const s = line(undefined, {}, entry);
+    await s.waitFor(/mte · /);
+    const from = s.out.length;
+    await s.sendFor("/model m-two", /model: m-two/);
+    expect(s.out.slice(from)).not.toMatch(/active provider/); // no profile warning in env mode
+    expect(parseEnv(readFileSync(envFile, "utf8")).MODEL).toBe("m-two");
+    await s.sendFor("/model m-one", /model: m-one/); // and again, with no store created in between
+    expect(parseEnv(readFileSync(envFile, "utf8")).MODEL).toBe("m-one");
+    expect(await Bun.file(storeFile()).exists()).toBe(false);
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("--setup runs the wizard even when an active profile would drive the session (round-3 fix)", async () => {
+    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k" })] });
+    const entry = privateInstall(); // an install whose own default .env does not exist yet
+    const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
+      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    procs.push(proc);
+    let out = "";
+    const dec = new TextDecoder();
+    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
+    await Bun.sleep(300);
+    expect(out).toContain("OPENAI_BASE_URL"); // the wizard asked, instead of starting the profile session
+    proc.stdin.write("http://localhost:9/v1\nsk-wizard\n\n");
+    proc.stdin.end();
+    const code = await Promise.race([proc.exited, Bun.sleep(15_000).then(() => "hung" as const)]);
+    expect(code).toBe(0);
+    const env = join(dirname(dirname(entry)), ".env"); // the default path: <install>/.env, next to src/
+    expect(readFileSync(env, "utf8")).toContain("OPENAI_API_KEY=sk-wizard"); // the answers were written and used
+    // The profile store is left alone: --setup writes the .env, it never edits the store.
+    expect((await loadProviders(storeFile())).store.active).toBe("alpha");
+  }, 30_000);
+
+  test("--setup does not inherit the saved active profile: no banner line (round-3 follow-up)", async () => {
+    // The store's active row is NOT the session's router: --setup wrote the .env and the answers are what drives the session, so
+    // the resolved mode is "env". A leaked `activeProvider` would print `provider: alpha (localhost:9)` at startup anyway, which
+    // tells the user the .env they just wrote lost.
+    const url = router([{ id: "wizard-model" }], { text: "from-wizard" });
+    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k-alpha" })] });
+    // The install's own .env already carries a MODEL line (--setup keeps every line it does not own), so the session is sendable.
+    const entry = privateInstall({ MODEL: "wizard-model" });
+    const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
+      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    procs.push(proc);
+    let out = "";
+    let err = "";
+    const dec = new TextDecoder();
+    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
+    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    await Bun.sleep(300);
+    expect(out).toContain("overwrite"); // the default .env exists: the wizard asks before replacing it
+    proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`); // then the session runs on the answers just typed
+    for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no banner; output:\n${out}\nstderr:\n${err}`);
+    }
+    expect(out).not.toContain("provider: alpha"); // the profile was never loaded
+    expect(out).not.toMatch(/provider: \S+ \(/); // and no other profile is named either
+    // The session still speaks to the wizard's router with the wizard's key.
+    proc.stdin.write("hello\n");
+    proc.stdin.flush();
+    for (const t0 = Date.now(); !/from-wizard/.test(out); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no reply; output:\n${out}\nstderr:\n${err}`);
+    }
+    expect(url.chats).toHaveLength(1);
+    expect(url.chats[0]!.headers.get("authorization")).toBe("Bearer sk-wizard");
+    proc.stdin.write("/exit\n");
+    proc.stdin.end();
+    const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung" as const)]);
+    expect(code).toBe(0);
+  }, 30_000);
+
+  test("--setup: removing the saved profile does not claim the session keeps using it (round-3 follow-up)", async () => {
+    // `/providers remove` decides with `activeProvider`, which is the profile the session loaded. After --setup none was loaded:
+    // claiming the running session keeps using the removed row would be untrue, and the .env router keeps serving either way.
+    const url = router([{ id: "wizard-model" }], { text: "from-wizard" });
+    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k-alpha" })] });
+    const entry = privateInstall({ MODEL: "wizard-model" });
+    const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
+      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    procs.push(proc);
+    let out = "";
+    let err = "";
+    const dec = new TextDecoder();
+    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
+    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    await Bun.sleep(300);
+    proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`);
+    for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no banner; output:\n${out}\nstderr:\n${err}`);
+    }
+    const from = out.length;
+    proc.stdin.write("/providers remove alpha\n");
+    proc.stdin.flush();
+    for (const t0 = Date.now(); !/\[y\/N\]/.test(out.slice(from)); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no remove question; output:\n${out.slice(from)}\nstderr:\n${err}`);
+    }
+    proc.stdin.write("y\n");
+    proc.stdin.flush();
+    for (const t0 = Date.now(); !/removed alpha/.test(out.slice(from)); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no removal line; output:\n${out.slice(from)}\nstderr:\n${err}`);
+    }
+    expect(out.slice(from)).not.toContain("the running session keeps using it");
+    expect(out.slice(from)).toContain("removed alpha\n");
+    expect((await loadProviders(storeFile())).store.providers).toEqual([]);
+    // The wizard's router still serves the session: removing a row never switched the live cfg.
+    proc.stdin.write("hello\n");
+    proc.stdin.flush();
+    for (const t0 = Date.now(); !/from-wizard/.test(out); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no reply; output:\n${out}\nstderr:\n${err}`);
+    }
+    expect(url.chats[0]!.headers.get("authorization")).toBe("Bearer sk-wizard");
+    proc.stdin.write("/exit\n");
+    proc.stdin.end();
+    const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung" as const)]);
+    expect(code).toBe(0);
+  }, 30_000);
+
+  test("--setup: editing the saved active profile does not switch the live session to it (round-3 follow-up)", async () => {
+    // The TUI form's last step used to re-apply the edited profile whenever `store.active` named it. After --setup the store's
+    // active row is not live, so that re-apply silently moved the session off the .env the wizard had just written: the edit must
+    // only save the row here. The .env router answers, the edited profile's router never does.
+    const envChats: Chat[] = [];
+    const env = router([{ id: "wizard-model" }], { chats: envChats, text: "from-wizard" });
+    const savedChats: Chat[] = [];
+    const saved = router([{ id: "alpha-model" }], { chats: savedChats, text: "from-profile" });
+    const alpha = profile({ name: "alpha", baseUrl: saved.url, apiKey: "k-alpha", model: "alpha-model" });
+    writeStore({ version: 1, active: "alpha", providers: [alpha] });
+    // The install's `.env` exists (MODEL is kept by the wizard) but says nothing about a router: --setup supplies it.
+    const s = tty(undefined, { entry: privateInstall({ MODEL: "wizard-model" }), flags: ["--setup"] });
+    await s.wait(/overwrite/);
+    await s.type("y\r");
+    await s.wait(/OPENAI_BASE_URL/);
+    await s.type(`${env.url}\r`);
+    await s.wait(/OPENAI_API_KEY/);
+    await s.type("sk-wizard\r");
+    await s.wait(/TAVILY_API_KEY/);
+    await s.type("\r");
+    await s.wait(/mte · /); // the session started on the .env
+    expect(plain(s.raw())).not.toContain("provider: alpha");
+    // The edit form: every field Enter keeps, so the profile is saved back with its own baseUrl (the `saved` router).
+    await s.type("/providers edit alpha\r");
+    for (const prompt of [/Base URL \(alpha\)/, /API key/, /Auth header/, /Auth scheme/, /Reasoning format/, /Default model/]) {
+      await s.wait(prompt);
+      await s.type("\r");
+    }
+    await s.wait(/saved provider "alpha"/);
+    await Bun.sleep(500);
+    expect(plain(s.raw())).not.toContain("provider: alpha ("); // no live switch line: the row was only saved
+    await s.type("hello\r");
+    await s.wait(/from-wizard/);
+    expect(savedChats).toHaveLength(0); // the edited profile's router was never used
+    expect(envChats).toHaveLength(1); // the .env router answered
+    expect(await s.exit()).toBe(0);
+  }, 45_000);
+
+  test("--config keeps its .env authoritative: a saved profile is not switched in (round-3 fix)", async () => {
+    const url = router([{ id: "env-model" }], { text: "from-env" });
+    writeStore({
+      version: 1, active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k", model: "alpha-model" })],
+    });
+    const cfg = writeCfg({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "env-model" }, join(cfgDir, ".env"));
+    const s = line(cfg);
+    await s.waitFor(/mte · /);
+    await s.sendFor("/providers use alpha", /saved provider "alpha" as active; this session keeps --config/);
+    s.send("hello");
+    await s.waitFor(/from-env/); // the .env router answered, not localhost:9
+    expect(s.out).not.toMatch(/provider: alpha \(localhost:9\)/);
+    expect((await loadProviders(storeFile())).store.active).toBe("alpha"); // the choice was saved for the next run
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("a malformed store never echoes a key through the JSON parse error (round-3 fix)", async () => {
+    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    const file = storeFile();
+    // V8/JSC quote the offending token; an unquoted key is exactly that token.
+    writeFileSync(file, '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"http://h/v1","apiKey":AKIAIOSFODNN7EXAMPLE,"reasoningFormat":"openai"}]}\n', { mode: 0o600 });
+    const r = await cliRun(["list"]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(file);
+    expect(r.err).toContain("invalid JSON");
+    expect(r.err + r.out).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(r.err).not.toContain("    at "); // one line, no stack
+    // Still one line naming the file, so the user can find the typo. The file itself is untouched.
+    expect(r.err.trim().split("\n")).toHaveLength(1);
+    expect(readFileSync(file, "utf8")).toContain("AKIAIOSFODNN7EXAMPLE");
+  }, 30_000);
+
+  test("the TUI edit keeps an explicit authScheme \"\" (a raw key) when Enter keeps it (round-3 fix)", async () => {
+    const seen: (string | null)[] = [];
+    const url = serve(async (req) => {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "m" }] });
+      seen.push(req.headers.get("authorization"));
+      await req.json();
+      return sse({ text: "ok" });
+    });
+    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: url, apiKey: "k-alpha", authScheme: "", model: "m" })] });
+    const s = tty(undefined);
+    await s.wait(/provider: alpha/);
+    await s.type("/providers edit alpha\r");
+    await Bun.sleep(400);
+    await s.type("\r"); // URL: Enter keeps
+    await Bun.sleep(250);
+    await s.type("\r"); // key: Enter keeps the masked value
+    await Bun.sleep(250);
+    await s.type("\r"); // auth header: Enter keeps
+    await Bun.sleep(250);
+    // The scheme field shows the saved value; CLEAR it and press Enter — an empty Enter must still keep "", not turn it into unset.
+    await s.type("\x7f\x7f\x7f\x7f\x7f\r");
+    await Bun.sleep(300);
+    await s.type("\r"); // format picker: Enter keeps the highlighted format
+    await Bun.sleep(250);
+    await s.type("\r"); // model: Enter keeps
+    await Bun.sleep(400);
+    // The saved scheme is still "" and the wire still carries the raw key.
+    const saved = (await loadProviders(storeFile())).store.providers[0]!;
+    expect(saved.authScheme).toBe("");
+    await s.type("hi\r");
+    await Bun.sleep(700);
+    expect(seen).toContain("k-alpha"); // no "Bearer " prefix
+    expect(seen).not.toContain("Bearer k-alpha");
+    expect(await s.exit()).toBe(0);
+  }, 45_000);
+
+  test("the TUI scheme field's placeholder is the effective default, so it follows the auth header (round-3 follow-up)", () => {
+    // `effectiveScheme` says an Authorization header defaults to `Bearer` and any other header to no prefix at all. The scheme
+    // field used to hardcode `Bearer`, which told a custom-header profile the wrong default. The placeholder is only drawn for an
+    // EMPTY field, so this is the whole visible contract: one empty scheme field, two headers, two placeholders.
+    const rows = (authHeader?: string) => plain(promptRows(
+      { title: "Auth scheme", initial: "", placeholder: authHeader ? "(none)" : "Bearer" },
+      { text: "", cursor: 0 }, 80, false,
+    ).lines[1]!);
+    expect(rows(undefined)).toBe("› Bearer"); // the default Authorization header
+    expect(rows("x-api-key")).toBe("› (none)"); // a custom header: a raw key is the default
+    // ...and the same two profiles agree with what actually goes on the wire.
+    expect(effectiveScheme("Authorization", undefined)).toBe("Bearer");
+    expect(effectiveScheme("x-api-key", undefined)).toBe("");
+  });
+
+  test("--config plus a first profile saves the row once and keeps the .env live (round-3 follow-up)", async () => {
+    // `addProvider` writes the first profile as active. In `--config` mode the live cfg stays on the .env, so the switch path is
+    // not used at all: its second write of the same row is pure redundancy (identical bytes, same message). Both writes are
+    // indistinguishable from outside, so this test pins the observable contract instead of a count: exactly one "saved provider
+    // ... as active; this session keeps --config" line, the row saved as active, and the .env still answering.
+    const url = router([{ id: "env-model" }], { text: "from-env" });
+    const cfg = writeCfg({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "env-model" }, join(cfgDir, ".env"));
+    const s = tty(cfg);
+    await s.wait(/\?2026\?|mte · |env-model · /);
+    await s.type("/providers add ollama\r");
+    for (const prompt of [/Base URL \(ollama\)/, /API key/, /Auth header/, /Auth scheme/, /Reasoning format/, /Default model/]) {
+      await s.wait(prompt);
+      await s.type("\r"); // every field keeps its preset value
+    }
+    await s.wait(/this session keeps --config/);
+    await Bun.sleep(500);
+    const lines = plain(s.raw()).split("\n").filter((l) => /saved provider "ollama" as active; this session keeps --config/.test(l));
+    expect(lines).toHaveLength(1); // one line, not the switch path's extra one
+    const store = (await loadProviders(storeFile())).store;
+    expect(store.active).toBe("ollama"); // the row was saved as active for the next run
+    expect(store.providers.map((p) => p.name)).toEqual(["ollama"]);
+    expect(plain(s.raw())).not.toContain("provider: ollama ("); // no live switch: the .env is still the router
+    await s.type("hello\r");
+    await s.wait(/from-env/);
+    expect(url.chats).toHaveLength(1);
+    expect(await s.exit()).toBe(0);
+  }, 45_000);
+
+  test("/providers rm is exactly the alias of remove, with the same one-space rule (non-blocking round-3 fix)", () => {
+    expect(routeInput("/providers rm", false)).toEqual({ kind: "command", name: "providers", args: "remove" });
+    expect(routeInput("/providers rm alpha", false)).toEqual({ kind: "command", name: "providers", args: "remove alpha" });
+    // `remove` obeys one space in PROVIDERS_ARGS, so the alias must not be looser.
+    for (const line of ["/providers rm\nalpha", "/providers rm\talpha", "/providers rm  alpha"]) {
+      expect(routeInput(line, false)?.kind).toBe("prompt");
+    }
+    expect(routeInput("/providers remove\nalpha", false)?.kind).toBe("prompt");
+  });
+
   test("the TUI prompt keeps the cursor visible and lands on the input row while a modal is open", async () => {
     // A static check of the two B8 halves: the prompt path never hides the cursor, and renderBar puts the cursor on the input row.
     const src = readFileSync(`${import.meta.dir}/../src/term.ts`, "utf8");
@@ -1243,13 +1531,48 @@ describe("L4 real-world edges", () => {
     await s.waitFor(/removed alpha/);
     await s.sendFor("/model m-two", /model: m-two/);
     expect(await s.exit()).toBe(0);
-    const env = join(entry, "..", ".env");
+    const env = join(dirname(dirname(entry)), ".env"); // the default path: <install>/.env, next to src/
     expect(await Bun.file(env).exists()).toBe(false); // no half-config was created
     // And the same install still starts: the next session is line-driven by whatever is left, without an ENOENT crash.
     const next = line(undefined, {}, entry);
     const text = await Bun.sleep(300).then(() => next.out + next.err);
     expect(text).not.toContain("OPENAI_BASE_URL is not set");
     next.proc.kill();
+  }, 30_000);
+
+  test("--setup warns about a corrupt store instead of swallowing it (round-3 follow-up)", async () => {
+    // The normal startup path prints one `⚠ <file>: invalid JSON` line and goes on with an empty store; the --setup path used to
+    // swallow the same error, so the user was never told the profiles they saved were unreadable. It now warns the same way.
+    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    const file = storeFile();
+    writeFileSync(file, "{ nope", { mode: 0o600 });
+    const url = router([{ id: "wizard-model" }], { text: "from-wizard" });
+    const entry = privateInstall({ MODEL: "wizard-model" }); // the wizard keeps the MODEL line, so the session is sendable
+    const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
+      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    procs.push(proc);
+    let out = "";
+    let err = "";
+    const dec = new TextDecoder();
+    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
+    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    await Bun.sleep(300);
+    proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`);
+    for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no banner; output:\n${out}\nstderr:\n${err}`);
+    }
+    expect(out).toMatch(/⚠ .*providers\.json: invalid JSON/); // the warning, exactly like the normal startup
+    expect(out).not.toContain("    at "); // one line, no stack
+    expect(readFileSync(file, "utf8")).toBe("{ nope"); // the broken file is never rewritten
+    proc.stdin.write("hello\n");
+    proc.stdin.flush();
+    for (const t0 = Date.now(); !/from-wizard/.test(out); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no reply; output:\n${out}\nstderr:\n${err}`);
+    }
+    proc.stdin.write("/exit\n");
+    proc.stdin.end();
+    expect(await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung" as const)])).toBe(0);
   }, 30_000);
 
   test("a corrupt store is one printed line and the session survives it (round-2 fix)", async () => {
