@@ -11,7 +11,6 @@ OPENAI_BASE_URL=http://localhost:20128/v1
 OPENAI_API_KEY=sk-...
 MODEL=your-model-name
 TAVILY_API_KEY=
-# CONTEXT_WINDOW=128000
 ```
 
 | Variable | Meaning |
