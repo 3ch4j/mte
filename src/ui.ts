@@ -44,10 +44,11 @@ export function routeInput(line: string, running: boolean): Input | null {
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
   const cmd = t.match(/^\/(model|thinking|resume|context)(?:\s+(\S+))?$/);
   if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "resume" | "context", args: cmd[2] ?? "" };
-  // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove`; the name is the argument.
+  // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove` (also alone); the name is the argument.
   if (t === "/providers") return { kind: "command", name: "providers", args: "" };
   if (t.startsWith("/providers ")) {
-    const args = t.slice("/providers ".length).trim().replace(/^rm(\s+)/, "remove ");
+    const rest = t.slice("/providers ".length).trim();
+    const args = rest === "rm" ? "remove" : rest.replace(/^rm(\s+)/, "remove ");
     if (PROVIDERS_ARGS.test(args)) return { kind: "command", name: "providers", args };
   }
   const compact = t.match(/^\/compact(?:\s+(.+))?$/);

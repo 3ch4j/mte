@@ -522,6 +522,8 @@ API key). It replaces the input rows between the dividers like the picker, stash
   a text field the user types into, and a masked value shows no other position marker.
 - The value is handed to the caller only: it never enters the editor history and never reaches the scroll region. `Esc`, `Ctrl+C`,
   EOF and `close()` resolve `undefined`; an approval question takes precedence (a prompt is closed first).
+- Every grapheme drawn in the field goes through `clean()` (a tab becomes a space), so a value that came from a saved profile or a
+  hand-edited store cannot send an escape to the terminal; the cursor still maps through the raw text.
 
 ### Approval
 
@@ -591,7 +593,7 @@ Every string the program prints is English (the design docs are in English too).
 | providers removed (CLI) | `removed provider "<name>"` / `active provider: <name>` (use) |
 | providers cancelled | `cancelled` |
 | providers menu | `Providers`, `+ Add provider...`, `✎ Edit provider...`, `✕ Remove provider...` |
-| providers remove confirm | `Remove provider <name>?` → `No, keep it` / `Yes, remove it and its key` |
+| providers remove confirm | `Remove provider <name>?` → `No, keep it` / `Yes, remove it and its key` (TUI); `<name>` + `and its key? [y/N]` (line mode) |
 | providers: busy | `cannot run /providers while a turn is in progress (press Ctrl+C to stop first)` |
 | providers: bad name | `invalid provider name "<name>" (lowercase letters, digits, dot, dash, underscore; max 48)` |
 | providers: bad URL | `invalid baseUrl "<url>" (must be an http:// or https:// URL)` |
@@ -643,10 +645,13 @@ Strings that were already English (`model: …`, `Error: …`, `stdin closed: th
   `REASONING_EFFORT`; with no active profile the `.env` drives the session and the saved profiles still travel in memory, so
   `/providers list|use|edit|remove` never replace the store with an empty one. The store's mode warning
   (`providers file is readable by other users; chmod 600 <file>`) belongs to the file and is printed whether or not a profile is active.
-  Errors are one line naming the file (`cannot read`, `invalid JSON`, `invalid schema: …`), and a corrupt file is **never** rewritten.
+  Errors are one line naming the file (`cannot read`, `invalid JSON`, `invalid schema: …`), and a corrupt file is **never** rewritten: the
+  REPL prints that line as `⚠ …` and continues with an empty in-memory store (every mutation re-reads the file, so the broken file is
+  never written over and `/providers list` still works), while the CLI exits 1.
 - **`mte providers …`** (own command, no session): `list` (default), `presets`, `show [name]`, `use <name>`, `add`, `edit`, `remove`
   (`rm`), `--url/--key/--auth-header/--auth-scheme/--header/--format/--model/--use/--yes/--help`. A preset fills the URL and the format;
-  the first profile is activated automatically. Without flags `add`/`edit` ask every field on stdin (the key is read in raw mode, one
+  the first profile — the one added to an empty store — is activated automatically (a store with rows and `active: null` keeps that
+  choice; `--use` activates any profile). Without flags `add`/`edit` ask every field on stdin (the key is read in raw mode, one
   `•` per grapheme, and the wizard's readline is closed first so two readers never share the stream). Every mutating command prints a
   mask only (`saved provider "<name>" (<host> · key <mask>)`), never the key.
 - **`/providers [list|presets|show [name]|use <name>|add [name]|edit [name]|remove [name]]`**: `routeInput` accepts the bare command and
@@ -654,7 +659,9 @@ Strings that were already English (`model: …`, `Error: …`, `stdin closed: th
   menu (the profiles plus `+ Add provider…`, `✎ Edit provider…`, `✕ Remove provider…`) or prints the list in line mode. The TUI forms
   use `term.pick` for the fixed choices and `term.prompt` for the free text (masked for the key); `remove` with no name opens a picker
   over the saved profiles (`no saved providers` when empty) and a confirm that defaults to "No, keep it". Line mode prints a usage line or
-  the CLI command instead of a form. `/providers` while a turn runs prints the busy refusal, exactly like `/clear`.
+  the CLI command instead of a form; a line-mode `remove <name>` asks the same `[y/N]` the CLI asks, and `n`, anything but yes, or EOF
+  keeps the profile. A bare `rm` is the alias of `remove` in both modes. `/providers` while a turn runs prints the busy refusal,
+  exactly like `/clear`.
 - **The live switch** (`applyProviderSwitch`): the active profile rewrites the live `cfg` in place (`baseUrl`, `apiKey`, `authHeader`,
   `authScheme`, `extraHeaders`, `reasoningFormat`, `model`), clears `modelCache`, bumps `routerGen` and `contextGen` (an answer from the
   previous router is discarded whole — it applies no limit and never refills the cache, even when both profiles name the same model id),
@@ -662,9 +669,12 @@ Strings that were already English (`model: …`, `Error: …`, `stdin closed: th
   `process.env` (8+ characters only), calls `resolveModelContext()` (auto mode drops to `128k default`; `env`/`manual` stays pinned) and
   asks `/models` **only in auto mode**. The choice is saved with `setActiveProvider` (`⚠ could not save …` keeps the session alive).
   History is untouched. A profile without a model sets `cfg.model = ""`: the TUI opens the `/model` picker, line mode prints
-  `No model selected. Run /model to choose one, or /model <name> to set manually.`. With a model it prints
+  `No model selected. Run /model to choose one, or /model <name> to set manually.`; `resolveModelContext()` has already run before that
+  branch, so the previous router's limit is gone either way. With a model it prints
   `provider: <name> (<host>) · model: <id> (context: <fmtTokens> <source>)`; at startup the same line is printed under the banner. `/model`
-  saves into the profile (`setProviderModel`) in provider mode and into the `.env` `MODEL=` line in env mode.
+  saves into the profile (`setProviderModel`) in provider mode and into the `.env` `MODEL=` line in env mode: the mode comes from the
+  resolver, not from the live profile, so a session that removed its own active profile keeps saving into the store (and says the
+  profile is gone) instead of creating a `MODEL`-only `.env` that would fail the next startup with `OPENAI_BASE_URL is not set`.
 - **protected paths**: both the real `.env` and the real `providers.json` (each resolved through `realOrResolve`, so a missing file
   does not throw) go into the agent's `protectedPaths`, and every file tool refuses them through links too.
 - **Sessions, memory and context wiring**: after the system prompt is built, `index.ts` creates a session (`~/.mte/sessions/<encoded-cwd>/`; a failure warns once and runs without persistence), a `ContextTracker`, and passes `beforeModelCall`/`onUsage`/`onMessage` to the agent. `beforeModelCall` prunes at ≥ 60% and distils at ≥ 80% (automatic compaction passes `allowFallback`), persists a `compaction` entry naming the first kept session entry, runs `distillMemoryFromSummary` best-effort, resets the tracker and emits a `context` event; `onUsage` records SSE usage and returns the status carried by the `usage` event to the TUI meter; `onMessage` appends every committed message to the session. At each prompt the turn's git state is captured, and its `checkpoint` (turn number + `captureGitSnapshot`) is appended with the turn's first persisted message, so a run that persists nothing (aborted or failed before a reply) leaves no checkpoint behind and `/undo` always returns to the pre-turn history and files. A retracted run also makes `/undo` print `nothing to undo`, so it never steps over an older turn.

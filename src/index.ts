@@ -429,7 +429,16 @@ export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: A
     // No --config: an active provider profile drives the session. Its file is mte's own; a missing .env is then not an error (the
     // optional settings fall back to their defaults), but a present one still supplies TAVILY_API_KEY, the timeouts and so on.
     const pp = providersPath();
-    const store = await loadProviders(pp).catch((e) => die(e));
+    // A corrupt store is ONE line, printed here, and the session goes on with the store it has (an empty one): it is never silently
+    // replaced, and every mutation re-reads the file (so a broken file can never be written over). Ending the session instead would
+    // lock the user out of the very command that shows what is wrong.
+    let store: { store: ProvidersStore; exists: boolean; warning?: string };
+    try {
+      store = await loadProviders(pp);
+    } catch (e) {
+      out(`⚠ ${clean(errText(e))}\n`);
+      store = { store: emptyStore(), exists: true };
+    }
     // The mode warning belongs to the file, not to the session's router: a store readable by other users is reported whether or not
     // a profile is active, or a saved key would sit unannounced in a world-readable file.
     if (store.warning) out(`⚠ ${store.warning}\n`);
@@ -850,10 +859,15 @@ async function main() {
   };
 
   // Persist a chosen model: in .env-only mode the MODEL line of the file, in provider mode the profile's own default.
+  // The mode is decided by `providers` (the resolver's answer), not by `activeProvider`: a session that removed its active profile
+  // keeps serving it, and must keep saving into the store rather than write a MODEL line into a `.env` that still has no router
+  // (a MODEL-only `.env` would then fail the next startup with `OPENAI_BASE_URL is not set`).
   const saveModel = async (model: string): Promise<string | undefined> => {
-    if (!activeProvider) return saveModelToEnv(envFile, model);
+    if (!providers) return saveModelToEnv(envFile, model);
+    const name = activeProvider?.name;
+    if (!name) return `the active provider was removed; use /providers use <name> to pick one`;
     try {
-      const next = setProviderModel(await reloadStore(), activeProvider.name, model);
+      const next = setProviderModel(await reloadStore(), name, model);
       await saveStore(next);
       activeProvider = getActiveProvider(next);
       return undefined;
@@ -862,7 +876,7 @@ async function main() {
     }
   };
   const savedModel = async (): Promise<string> => {
-    if (activeProvider) return activeProvider.model ?? "";
+    if (providers) return activeProvider?.model ?? ""; // profile mode: an unset default is "", never a stale `.env` MODEL
     try { return parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { return cfg.model; }
   };
 
@@ -889,6 +903,10 @@ async function main() {
     } catch (e) {
       print(`${warnSave(e)}\n`);
     }
+    // The old router's limit is gone with its cache: in auto mode the 128k default applies until the new router answers, and in
+    // `env`/`manual` mode the pinned limit must stay untouched (resolveModelContext returns at once there). This runs BEFORE the
+    // no-model branch: a profile without a model must not leave the previous router's limit on the status row.
+    resolveModelContext();
     const head = `provider: ${clean(profile.name)} (${clean(hostOf(profile.baseUrl))})`;
     if (!cfg.model) {
       print(`${head}\n`);
@@ -896,10 +914,8 @@ async function main() {
       else print(`${NO_MODEL}\n`);
       return;
     }
-    // The old router's limit is gone with its cache: in auto mode the 128k default applies until the new router answers, and in
-    // `env`/`manual` mode the pinned limit must stay untouched (resolveModelContext returns at once there). `/models` is only
-    // asked for in auto mode: a pinned limit never needed it, and a router that cannot list its models must not be poked.
-    resolveModelContext();
+    // `/models` is only asked for in auto mode: a pinned limit never needed it, and a router that cannot list its models must not
+    // be poked. A model-less profile has nothing to look up (the default is the honest limit until /model picks one).
     if (autoMode()) loadContextInBackground(cfg.model); // fixes the limit when the router answers (silently, as at startup)
     print(`${head} · model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
   };
@@ -992,15 +1008,17 @@ async function main() {
     const profile = await promptProfile(base, "add");
     if (!profile) return;
     if (preset?.requiresKey && !profile.apiKey) { print(`the ${preset.name} preset needs an API key\n`); return; }
+    // The FIRST profile is activated automatically, the way the CLI does it: a store with rows and `active: null` keeps the user's
+    // choice not to have one (the .env still drives the session), and `/providers use` activates it when they want it.
+    const first = store.providers.length === 0;
     try {
-      await saveStore(upsertProvider(await reloadStore(), profile, store.active === null));
+      await saveStore(upsertProvider(await reloadStore(), profile, first));
     } catch (e) {
       print(`${warnSave(e)}\n`);
       return;
     }
     print(`${profileSaved(profile)}\n`);
-    if (store.active === profile.name) await applyProviderSwitch(profile);
-    else if (!store.active) print(`provider: ${clean(profile.name)} (${clean(hostOf(profile.baseUrl))})\n`);
+    if (first) await applyProviderSwitch(profile);
   };
 
   // `/providers edit [name]`: the TUI form starts from the saved profile; in line mode a flag-less edit has nothing to ask.
@@ -1039,8 +1057,10 @@ async function main() {
     if (store.active === profile.name) await applyProviderSwitch(profile);
   };
 
-  // `/providers remove [name]`: always confirmed (the key is deleted with the profile), never the busy session's own provider.
-  // With no name the TUI opens a picker over the saved profiles; line mode can only print the usage line (there is nothing to pick).
+  // `/providers remove [name]`: always confirmed (the key is deleted with the profile); the running session keeps serving the
+  // profile it removed until the next switch. The TUI confirms with a picker that defaults to "No, keep it"; line mode asks the
+  // same `[y/N]` question the CLI asks, so a key is never deleted by a command alone. With no name the TUI opens a picker over the
+  // saved profiles; line mode can only print the usage line (there is nothing to pick).
   const removeProviderCmd = async (arg: string) => {
     if (!arg && !term) { print("usage: /providers remove <name>\n"); return; }
     let s: ProvidersStore;
@@ -1071,6 +1091,11 @@ async function main() {
         selected: 0,
       });
       if (ok !== "yes") { print("cancelled\n"); return; }
+    } else {
+      // Line mode has no picker: the same `[y/N]` question the CLI asks, answered on the next line. Anything but yes keeps it.
+      const answer = await askLine(`remove provider "${clean(victim.name)}" (${clean(hostOf(victim.baseUrl))}) and its key? [y/N] `);
+      if (answer === undefined) { print("cancelled\n"); return; }
+      if (parseApproval(answer) !== "yes") { print("cancelled\n"); return; }
     }
     try {
       await saveStore(removeProvider(await reloadStore(), victim.name));
@@ -1079,8 +1104,9 @@ async function main() {
       return;
     }
     if (activeProvider?.name === victim.name) {
-      // Keep serving: the live cfg stays as it is, and only the saved preference is gone.
-      activeProvider = undefined;
+      // Keep serving: the live cfg stays as it is, and the profile keeps driving the session (only its saved row is gone).
+      // `activeProvider` is NOT cleared: the session's mode is still "profile", so a later `/model` saves to the profile (and says
+      // it cannot, now that the row is gone) instead of writing a MODEL line into a `.env` that may not even exist.
       print(`removed ${clean(victim.name)} (the running session keeps using it until you switch)\n`);
       return;
     }
@@ -1463,6 +1489,15 @@ async function main() {
       return v === undefined ? { done: true, value: undefined } : { done: false, value: v };
     }
     return take();
+  };
+  // A line-mode question a command asks itself (the `/providers remove` confirmation): the next submission is the answer, never a
+  // prompt for the model and never a steer. In the TUI a command asks with `term.pick` instead; if EOF ends stdin, the answer is
+  // undefined, so the command cancels rather than keeping or deleting the profile by accident.
+  const askLine = async (q: string): Promise<string | undefined> => {
+    if (term) return undefined; // the TUI path never reaches here (removeProviderCmd uses term.pick)
+    print(q);
+    const r = await take();
+    return r.done || r.value === undefined ? undefined : r.value.text.trim();
   };
   const PAUSE = Symbol("pause");
   // Lines typed or pasted together arrive before the event loop goes idle (and a pipe delivers them in one chunk): gather
@@ -2101,8 +2136,9 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
     const err = validateProfile(profile);
     if (err) throw new Error(err);
   }
-  // The first profile is always activated; `--use` activates any profile.
-  const first = store.active === null;
+  // The first profile is always activated; `--use` activates any profile. "First" means the store held no profile: with an
+  // `active: null` and saved rows, a new profile is only added (the user's choice not to activate one is respected) unless --use.
+  const first = store.providers.length === 0;
   const next = upsertProvider(store, profile, first || Boolean(f.use));
   await saveProviders(file, next);
   out(`${profileSaved(profile)}\n`);

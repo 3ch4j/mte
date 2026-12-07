@@ -1,8 +1,8 @@
 # Plan: Provider Profiles (`feat/providers`)
 
-> **Status:** the owner directed this work in the review round on `feat/providers` (the 9 blocking bugs below, the
-> `L1`–`L4` suite and this plan); the code and tests on this branch implement it. The `docs/architecture.md` and `docs/roadmap.md`
-> edits in §8 belong to this feature.
+> **Status:** the owner directed this work in the review round on `feat/providers` (the 9 blocking bugs in §6b, the seven in
+> §6c, the `L1`–`L4` suite and this plan); the code and tests on this branch implement it. The `docs/architecture.md` and
+> `docs/roadmap.md` edits in §8 belong to this feature.
 > **Branch:** `feat/providers`.
 > **Read first:** `CLAUDE.md`, `docs/architecture.md` §1, §7b, §7c, §8, `docs/plan-provider-flex.md`,
 > `src/providers.ts`, `src/provider.ts`, `src/index.ts`, `src/term.ts`, `src/ui.ts`.
@@ -131,8 +131,9 @@ usage: mte providers [list | presets | show [name] | use <name>]
 
 - No subcommand is `list`. `rm` is an alias of `remove`. `--help`/`help` prints the usage.
 - `add`: with `--url`, `--key` or a preset it is fully non-interactive; `--key ""` is an explicit "no key". Otherwise it asks
-  every field (preset or name, name, URL, key, auth header, auth scheme, format, default model). The **first** profile is
-  activated automatically; `--use` activates any profile.
+  every field (preset or name, name, URL, key, auth header, auth scheme, format, default model). The **first** profile — the one
+  added to an empty store — is activated automatically; a store that already holds rows and `active: null` keeps that choice (the
+  `.env` still drives the session), and `--use` activates any profile. `/providers add` follows the same rule.
 - `edit`: with flags it changes only the given fields (`--auth-scheme ""` stores a raw key; `--model ""` clears the default).
   Without flags it asks every field and an empty Enter keeps the value shown; the typed `format` is validated and applied.
 - `remove` asks `[y/N]` unless `--yes`; a "no" prints `cancelled` and exits 0.
@@ -142,7 +143,8 @@ usage: mte providers [list | presets | show [name] | use <name>]
 
 ### 3.6 `/providers` in the session
 
-`routeInput` accepts `/providers` and `/providers <sub>` where `<sub>` is exactly one of the forms above (`rm` aliased). A
+`routeInput` accepts `/providers` and `/providers <sub>` where `<sub>` is exactly one of the forms above (`rm` aliased, also
+alone: `/providers rm` is `remove`). A
 sentence such as `/providers are broken today` or `/providers use a b` stays text for the model. `/providers` runs while a turn
 is in progress only to refuse (like `/clear`), so a switch never races a streaming request.
 
@@ -153,7 +155,7 @@ is in progress only to refuse (like `/clear`), so a switch never races a streami
 | `use <name>` | switches live | switches live |
 | `add [name]` | preset picker, then the form | a one-line hint naming the CLI command |
 | `edit [name]` | a picker when no name, then the form | a one-line hint naming the CLI command |
-| `remove [name]` | a picker when no name, then a confirm | the usage line when no name, then a confirm |
+| `remove [name]` | a picker when no name, then a confirm (`No, keep it` is the default) | the usage line when no name, then the same `[y/N]` the CLI asks (`n`, anything not yes, and EOF all cancel) |
 
 - `add` (TUI) asks URL → key (masked) → auth header → auth scheme → format (picker) → default model. `edit` starts from the
   saved profile; an empty Enter keeps the value, a masked key keeps the old one on Enter.
@@ -171,7 +173,8 @@ Setting the profile active mutates the live `cfg` in place (the provider reads i
    from it is discarded whole (it applies no limit and never refills the cache — two profiles may name the same model id).
    The provider key is scrubbed from
    `process.env` (only keys of 8+ characters, so a placeholder cannot wipe unrelated variables).
-4. `resolveModelContext()`: in auto mode the limit drops to the 128k default until the new router answers; in `env`/`manual` mode
+4. `resolveModelContext()`, **before** the no-model branch: in auto mode the limit drops to the 128k default until the new router
+   answers (a profile without a model must not leave the previous router's limit on the status row either); in `env`/`manual` mode
    the pinned limit is left untouched.
 5. `loadContextInBackground(cfg.model)` **only in auto mode**: a pinned limit needs no `/models`, and a router that cannot list
    its models must not be poked.
@@ -184,7 +187,9 @@ With a model, the line printed is `provider: <name> (<host>) · model: <id> (con
 ### 3.8 Startup
 
 - An active profile prints `provider: <name> (<host>)` right under the banner, so the user knows which router won.
-- `MODEL` saving follows the mode: profile mode writes the profile's `model` field, env mode writes the `.env` `MODEL=` line.
+- `MODEL` saving follows the resolved mode, not the live profile: profile mode writes the profile's `model` field (also after
+  its own row was removed — then it prints that the profile is gone instead of writing a `.env`), env mode writes the `.env`
+  `MODEL=` line. A `.env` is never created for a MODEL line alone.
 - `protectedPaths` = the real `.env` and the real `providers.json` (each resolved, and resolved-lexically when missing), so
   `read`/`write`/`edit`/`search` refuse both, also through links and also when the `.env` does not exist.
 
@@ -223,14 +228,18 @@ protected-path list resolves it lexically instead of throwing `ENOENT`.
 
 ### 4.5 Corrupt store
 
-`loadProviders` throws one line naming the path; the REPL prints it and continues with the store it has, the CLI exits 1, and
-neither writes the file. A hand-edited file therefore never loses its profiles to a typo.
+`loadProviders` throws one line naming the path; the REPL prints it as `⚠ <line>` and continues with an empty in-memory store
+(every mutation re-reads the file, so a broken file is never written over), the CLI exits 1, and neither writes the file. A
+hand-edited file therefore never loses its profiles to a typo, and the session stays usable for the command that shows what is wrong.
 
 ### 4.6 Keys
 
 `maskApiKey`: `(none)` for `""`, `••••` for 8 characters or fewer, `<first 4>…<last 4>` otherwise. No other code path prints a
 key: not `list`, `show`, `presets`, `edit`, `remove`, the wizard prompts, an error message or the validation text. A key that
 equals a `process.env` value of 8+ characters is deleted from the environment (so `shell` children cannot see it).
+
+A value the inline prompt shows may come from elsewhere (a saved profile's model id, a hand-edited store), so the field cleans it
+exactly like a title: an ESC is drawn as `\x1b`, never sent to the terminal.
 
 ### 4.7 The masked prompt (`readMasked`)
 
@@ -298,17 +307,29 @@ the profile config → the live `/providers` command and the switch → the TUI 
 Two smaller repairs found while fixing them, with tests where they change behavior:
 
 - `loadContextInBackground` read `contextGen` before the request, so a switch's own lookup could be fenced out by a generation
-  it never saw. It now reads the generation after the answer is cached; an older answer is still rejected by
-  `cfg.model !== startModel` (the model id belongs to the router that knows it).
+  it never saw. It now snapshots both generations (router and context) at call time, after the caller's own bump.
 - `/providers use` and `/providers remove` with no name are commands now (`use`, `remove` without a token), so line mode prints
   the usage line instead of sending the text to the model.
+
+### 6c. Review round 2: the seven blocking bugs
+
+| # | Defect | Root cause | Fix | Test |
+|---|---|---|---|---|
+| R1 | line-mode `/providers remove <name>` deleted a profile and its key with no question | the confirm lived only inside `if (term)` | line mode asks the same `[y/N]` the CLI asks (`askLine`); `n`, anything but yes and EOF cancel | L4 "a line-mode remove asks [y/N]" |
+| R2 | removing the active profile, then `/model`, wrote a `MODEL`-only `.env` and the next startup failed with `OPENAI_BASE_URL is not set` | `activeProvider = undefined` switched the session to env mode, and `saveModelToEnv` creates a missing file | the session keeps `activeProvider` (the running session still uses that router) and `saveModel` follows the resolved `providers` mode; with the row gone it prints that instead of writing a `.env` | L4 "never leaves a MODEL-only .env behind" |
+| R3 | a corrupt `providers.json` ended the REPL with exit 1 | `resolveConfig` used `.catch((e) => die(e))` | the one line is printed as `⚠ …` and the session continues with an empty store; every mutation still re-reads the file | L4 "a corrupt store is one printed line and the session survives it" |
+| R4 | `add` activated any profile whenever `active` was null | `first = store.active === null` in both the CLI and the TUI | `first = store.providers.length === 0`: only the profile added to an empty store is activated; `--use` and `/providers use` still activate | L4 "does not activate it" |
+| R5 | the inline prompt sent a raw ESC from the value it showed (a saved model id, a hand-edited store) | only title/placeholder/hint went through `clean()` | every drawn grapheme is cleaned unless it is already plain (a tab becomes a space); the cursor still maps through the raw text | L4 "a control byte in a prompt value is drawn as an escape" |
+| R6 | a switch to a model-less profile kept the old router's limit on the status row | `resolveModelContext()` sat after the early return for `cfg.model === ""` | the limit is resolved before the no-model branch | L4 "a model-less profile drops the previous router's limit at once" |
+| R7 | a bare `/providers rm` was sent to the model | the alias rewrite matched only `rm` followed by whitespace | `rm` alone maps to `remove` | L4 "/providers rm (bare) is the alias of remove" |
 
 ## 7. Verification
 
 `bun run typecheck` and `bun test` (three consecutive runs) must pass, with no key printed in any test output. The mutation
 check: a store that never warns, a switch that keeps the old cache, an auth builder that merges by exact case, a `cleanProfile`
 that drops `authScheme: ""`, an edit that ignores the typed format, a `readMasked` without raw mode, a prompt cursor without the
-offset, a `resolveConfig` that empties the store, and a `remove` that prints usage in the TUI — each must fail a test.
+offset, a `resolveConfig` that empties the store, a `remove` that prints usage in the TUI, a stale answer from the previous
+router, and each of R1–R7 — every non-equivalent mutant must fail a test.
 
 ## 8. Doc changes
 

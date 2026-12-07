@@ -663,11 +663,14 @@ export function promptRows(
   const room = Math.max(1, w - 2); // `› ` takes two columns
   const prefix = "› ";
   const value = req.mask ? "•".repeat(graphemes(s.text).length) : s.text;
-  // One entry per grapheme of the drawn value: its display text, its width, and the text offset it starts at.
+  // One entry per grapheme of the drawn value: its RAW text offset (the cursor maps through it), what is really drawn, and its
+  // width. A value this field shows may come from somewhere else (a saved profile's model id, or a paste), so every grapheme goes
+  // through clean(): an ESC in it must be shown as \x1b, never sent to the terminal. The field is one line, so a tab is a space.
   const cells: { s: string; w: number; at: number }[] = [];
   let at = 0;
   for (const g of graphemes(value)) {
-    cells.push({ s: g.segment, w: width(g.segment), at });
+    const drawn = req.mask || !(DIRTY.test(g.segment) || /[\t\n]/.test(g.segment)) ? g.segment : flat(clean(g.segment));
+    cells.push({ s: drawn, w: width(drawn), at });
     at += g.segment.length;
   }
   // How many drawn graphemes the cursor follows: one bullet per grapheme before it when masked, else its own cell boundary.

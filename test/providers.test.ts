@@ -1203,6 +1203,119 @@ describe("L4 real-world edges", () => {
     expect(plain(withActivity.lines[withActivity.cursor.row]!)).toBe("› abc");
   });
 
+  test("a line-mode remove asks [y/N]: a key is never deleted by a command alone (round-2 fix)", async () => {
+    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: "k-alpha" })] });
+    const s = line(undefined);
+    await s.waitFor(/provider: alpha/);
+    // "n" (and anything else that is not y/yes) cancels and keeps the profile and its key.
+    await s.sendFor("/providers remove alpha", /remove provider "alpha" \(h\) and its key\? \[y\/N\]/);
+    s.send("n");
+    await s.waitFor(/cancelled/);
+    expect((await loadProviders(storeFile())).store.providers.map((p) => p.name)).toEqual(["alpha"]);
+    // EOF at the question cancels too: it never falls through to deleting.
+    const s2 = line(undefined);
+    await s2.waitFor(/provider: alpha/);
+    await s2.sendFor("/providers remove alpha", /\[y\/N\]/);
+    s2.proc.stdin.end();
+    await Bun.sleep(500);
+    expect((await loadProviders(storeFile())).store.providers.map((p) => p.name)).toEqual(["alpha"]);
+    // A real "y" is the only answer that deletes.
+    const s3 = line(undefined);
+    await s3.waitFor(/provider: alpha/);
+    await s3.sendFor("/providers remove alpha", /\[y\/N\]/);
+    s3.send("y");
+    await s3.waitFor(/removed alpha/);
+    expect((await loadProviders(storeFile())).store.providers).toEqual([]);
+    expect(await s3.exit()).toBe(0);
+  }, 30_000);
+
+  test("removing the active profile and then saving a model never leaves a MODEL-only .env behind (round-2 fix)", async () => {
+    // A profile-only install: there is no .env at all, so `OPENAI_BASE_URL` could only come from the profile. A MODEL line written
+    // into a new .env would then break the NEXT startup (`OPENAI_BASE_URL is not set`), and the model belongs to a router that
+    // only the store knows.
+    const url = router([{ id: "m-one" }, { id: "m-two" }], { text: "ok" });
+    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: url.url, apiKey: "k", model: "m-one" })] });
+    const entry = privateInstall();
+    const s = line(undefined, {}, entry);
+    await s.waitFor(/provider: alpha/);
+    await s.sendFor("/providers remove alpha", /\[y\/N\]/);
+    s.send("y");
+    await s.waitFor(/removed alpha/);
+    await s.sendFor("/model m-two", /model: m-two/);
+    expect(await s.exit()).toBe(0);
+    const env = join(entry, "..", ".env");
+    expect(await Bun.file(env).exists()).toBe(false); // no half-config was created
+    // And the same install still starts: the next session is line-driven by whatever is left, without an ENOENT crash.
+    const next = line(undefined, {}, entry);
+    const text = await Bun.sleep(300).then(() => next.out + next.err);
+    expect(text).not.toContain("OPENAI_BASE_URL is not set");
+    next.proc.kill();
+  }, 30_000);
+
+  test("a corrupt store is one printed line and the session survives it (round-2 fix)", async () => {
+    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    const file = storeFile();
+    writeFileSync(file, "{ nope", { mode: 0o600 });
+    const url = router([{ id: "m" }], { text: "still-works" });
+    // The install carries its own .env: the corrupt store alone must not fall back to the first-run wizard (a CI checkout has no .env).
+    const entry = privateInstall({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "m" });
+    const s = line(undefined, {}, entry);
+    await s.waitFor(/⚠ .*providers\.json: invalid JSON/);
+    await s.waitFor(/mte · /); // the session is up, not dead
+    s.send("hello");
+    await s.waitFor(/still-works/);
+    expect(readFileSync(file, "utf8")).toBe("{ nope"); // and the file was never rewritten
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("adding a profile to a store with rows and active:null does not activate it (round-2 fix)", async () => {
+    const url = router([{ id: "m" }]);
+    writeStore({ version: 1, active: null, providers: [profile({ name: "alpha", baseUrl: url.url })] });
+    // The CLI: only the FIRST profile is activated automatically; `--use` is how a later one is.
+    const added = await cliRun(["add", "beta", "--url", url.url, "--key", "k-beta"]);
+    expect(added.code).toBe(0);
+    expect(added.out).not.toContain("is active");
+    expect((await loadProviders(storeFile())).store.active).toBeNull();
+    const used = await cliRun(["add", "gamma", "--url", url.url, "--key", "k-gamma", "--use"]);
+    expect(used.code).toBe(0);
+    expect((await loadProviders(storeFile())).store.active).toBe("gamma"); // --use still activates
+  }, 30_000);
+
+  test("a control byte in a prompt value is drawn as an escape, never sent to the terminal (round-2 fix)", () => {
+    // A model id saved by /model can carry an ESC (a hostile router, or a hand-edited store), and /providers edit renders it as the
+    // field's initial value. The field must clean it, exactly like a title or a placeholder.
+    for (const text of ["\x1b[2Jevil", "a\x1b]0;title\x07b", "x\u202ey", "tab\there", "nl\nhere"]) {
+      const rows = promptRows({ title: "Model" }, { text, cursor: text.length }, 80, false);
+      expect(rows.lines[1]).not.toMatch(/[\x1b\u202e\x07\n\t]/);
+      expect(rows.lines[1]).toStartWith("› ");
+    }
+    // A normal value is untouched (no escape creeping into a plain model id or URL).
+    expect(promptRows({ title: "Model" }, { text: "gpt-4o-mini", cursor: 11 }, 80, false).lines[1]).toBe("› gpt-4o-mini");
+  });
+
+  test("a model-less profile drops the previous router's limit at once (round-2 fix)", async () => {
+    const a = router([{ id: "shared", context_length: 200_000 }]);
+    const b = router([{ id: "shared", context_length: 64_000 }]);
+    writeStore({
+      version: 1, active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: a.url, apiKey: "k", model: "shared" }), profile({ name: "beta", baseUrl: b.url, apiKey: "kb" })],
+    });
+    const s = line(undefined);
+    await s.waitFor(/provider: alpha/);
+    await s.pollContext(/limit: 200000 \(router\)/);
+    await s.sendFor("/providers use beta", /No model selected/);
+    // The old router's limit is gone: the session is in auto mode with no model, so the default is the honest ceiling.
+    await s.sendFor("/context", /limit: 128000 \(default\)/);
+    expect(s.out.slice(s.out.indexOf("provider: beta"))).not.toContain("200000"); // nothing after the switch reports the old limit
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("/providers rm (bare) is the alias of remove (round-2 fix)", () => {
+    expect(routeInput("/providers rm", false)).toEqual({ kind: "command", name: "providers", args: "remove" });
+    expect(routeInput("/providers rm alpha", false)).toEqual({ kind: "command", name: "providers", args: "remove alpha" });
+    expect(routeInput("/providers rm the router please", false)).toEqual({ kind: "prompt", text: "/providers rm the router please" });
+  });
+
   test("an answer from the previous router is discarded whole, even when both profiles name the same model id", async () => {
     // The same id in two routers is the trap: `cfg.model !== startModel` alone cannot tell the answers apart, so only the
     // router generation (and the context generation) may. The old answer must not apply a limit AND must not enter modelCache:
