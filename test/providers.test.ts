@@ -865,16 +865,16 @@ describe("L3 errors and recovery", () => {
 
   test("resolveConfig keeps the saved profiles and warns about a world-readable store when active is null (B9)", async () => {
     writeStore({ version: 1, active: null, providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: SECRET })] }, 0o644);
-    // No --config: the store and the default .env path are what resolveConfig consults (an explicit --config skips the store).
-    const file = join(isoHome, ".env");
-    writeCfg({ OPENAI_BASE_URL: "http://localhost:9/v1", OPENAI_API_KEY: "sk-env", MODEL: "env-model" }, file);
+    // No --config: the install's own default `.env` path is what resolveConfig consults (an explicit --config skips the store).
+    // The path is the install's, never the runner's checkout: a CI checkout has no `.env`, and the wizard would then wait on stdin.
+    const entry = privateInstall({ OPENAI_BASE_URL: "http://localhost:9/v1", OPENAI_API_KEY: "sk-env", MODEL: "env-model" });
     // The sibling list on disk proves the shell and mte agree on the HOME the store lives in: a store the process failed to
     // find would make "the profiles were kept" trivially true (an empty store lists nothing and `use` fails).
     const probe = await cliRun(["list"]);
     expect(probe.code).toBe(0);
     expect(probe.err).toBe("");
     expect(probe.out).toContain("alpha · localhost:9 · key sk-B…6789");
-    const s = line(undefined, { PROV_DEBUG: "1" });
+    const s = line(undefined, {}, entry);
     await s.waitFor(/mte · /);
     if (POSIX && !isRoot) await s.waitFor(/providers file is readable by other users; chmod 600/);
     // The profile is still there: the list and `use` work, so the store was not replaced with an empty one.
