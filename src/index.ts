@@ -15,7 +15,12 @@ import {
 import { appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard } from "./memory.ts";
 import { createMarkdownStream } from "./md.ts";
 import { createProvider, listModels, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
-import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
+import {
+  PROVIDER_PRESETS, emptyStore, getActiveProvider, hostOf, isValidProviderName, loadProviders, maskApiKey, presetByName,
+  providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider, validateProfile,
+  type Preset, type ProviderProfile, type ProvidersStore,
+} from "./providers.ts";
+import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Format } from "./reasoning.ts";
 import { buildSystem } from "./prompt.ts";
 import {
   buildSessionContext, captureGitSnapshot, createSession, listSessions, loadSession, restoreGitSnapshot,
@@ -25,10 +30,10 @@ import * as theme from "./theme.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, spawnTool, type Tool } from "./tools/guard.ts";
 import {
-  clean, formatApprovalDetails, formatAsk, formatHeader, formatThinking, formatToolActivity, formatToolGroup,
-  formatUserCard, parseApproval, routeBlock, routeInput, type ToolRecord,
+  clean, formatApprovalDetails, formatAsk, formatHeader, formatPresetList, formatProviderDetail, formatProviderList, formatThinking,
+  formatToolActivity, formatToolGroup, formatUserCard, parseApproval, routeBlock, routeInput, type ToolRecord,
 } from "./ui.ts";
-import { createTerm, isTui, type Submission, type Term } from "./term.ts";
+import { createTerm, isTui, parseKeys, promptEdit, type PromptRequest, type PromptState, type Submission, type Term } from "./term.ts";
 
 type Env = Record<string, string | undefined>;
 // Where the active context limit came from: the config file (`env`), `/context <value>` (`manual`), the router's `/models`
@@ -61,15 +66,27 @@ export function loadConfig(env: Env) {
   };
   const baseUrl = need("OPENAI_BASE_URL");
   if (!isHttpUrl(baseUrl)) throw new Error("OPENAI_BASE_URL must be an http:// or https:// URL");
+  // REASONING_FORMAT picks the SHAPE of the body (env-only in .env mode: a session cannot switch it by accident).
+  const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
+  if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
+  return {
+    baseUrl,
+    apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
+    model: env.MODEL?.trim() ?? "", // optional: /model, or the startup picker, chooses one
+    reasoningFormat,
+    ...settingsOf(env),
+  };
+}
+
+// Everything that is NOT part of a provider profile. A provider profile supplies the router, the key and the reasoning format;
+// these settings still come from mte's own .env, or their defaults when the file does not exist (a profile alone is enough).
+function settingsOf(env: Env) {
   const int = (name: string, min: number) => {
     const v = env[name]?.trim();
     if (!v) return undefined;
     if (!/^\d+$/.test(v) || +v < min) throw new Error(`${name} must be an integer >= ${min} (got "${v}")`);
     return +v;
   };
-  // REASONING_FORMAT picks the SHAPE of the body (env-only: a session cannot switch it by accident).
-  const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
-  if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
   // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
   const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
   if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
@@ -77,17 +94,40 @@ export function loadConfig(env: Env) {
   // a set value pins one ceiling for every model, exactly as before.
   const contextWindowOverride = int("CONTEXT_WINDOW", 1);
   return {
-    baseUrl,
-    apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
-    model: env.MODEL?.trim() ?? "", // optional: /model, or the startup picker, chooses one
     contextWindowOverride,
     contextWindow: contextWindowOverride ?? DEFAULT_CONTEXT_WINDOW,
     idleTimeoutMs: int("IDLE_TIMEOUT_MS", 0), // 0 = no timer
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
-    reasoningFormat,
     reasoningEffort,
     tavilyApiKey: env.TAVILY_API_KEY?.trim() ?? "", // optional: without it only url mode works
   };
+}
+
+// The live config the provider reads on every request. `/providers` rewrites the auth fields and the format in place, exactly
+// as `/model` and `/thinking` rewrite `model` and `reasoningEffort`, so a running agent needs no rebuilt provider.
+export type Config = ReturnType<typeof loadConfig> & { authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string> };
+
+// A session driven by an active provider profile: the profile supplies everything router-specific, and .env (when it exists)
+// only adds the optional settings above. The profile was validated when the store was loaded.
+export function loadProfileConfig(env: Env, profile: ProviderProfile): Config {
+  const err = validateProfile(profile);
+  if (err) throw new Error(`provider "${profile.name}": ${err}`);
+  return {
+    baseUrl: profile.baseUrl,
+    apiKey: profile.apiKey, // never trimmed: a key is opaque
+    model: profile.model?.trim() ?? "",
+    reasoningFormat: profile.reasoningFormat,
+    ...(profile.authHeader && { authHeader: profile.authHeader }),
+    ...(profile.authScheme !== undefined && { authScheme: profile.authScheme }),
+    ...(profile.headers && Object.keys(profile.headers).length && { extraHeaders: { ...profile.headers } }),
+    ...settingsOf(env),
+  };
+}
+
+// A file that may not exist yet (a first run, or a session driven by a provider profile with no `.env`): realpath when it does,
+// else the resolved path. Used for the protected-path list and the mode warning, so neither can throw ENOENT at startup.
+function realOrResolve(p: string): string {
+  try { return realpathSync.native(p); } catch { return resolve(p); }
 }
 
 // "not a repo" gets the `git init` hint; any other failure (safe.directory, git missing, inside .git/) shows what git itself said.
@@ -313,9 +353,63 @@ function parseFlags() {
   }
 }
 
+// `mte providers <sub> …`: every flag takes one value. The subcommand itself is read from argv before this, so `mte providers`
+// with no subcommand is `list`, not an unknown flag.
+function parseProviderArgs(argv: string[]) {
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      strict: true,
+      options: {
+        url: { type: "string" },
+        key: { type: "string" },
+        "auth-header": { type: "string" },
+        "auth-scheme": { type: "string" },
+        header: { type: "string", multiple: true },
+        format: { type: "string" },
+        model: { type: "string" },
+        use: { type: "boolean" },
+        yes: { type: "boolean", short: "y" },
+        help: { type: "boolean", short: "h" },
+      },
+    });
+    return { values, positionals };
+  } catch (e) {
+    return die(e);
+  }
+}
+
+const PROVIDERS_USAGE = [
+  "usage: mte providers [list | presets | show [name] | use <name>]",
+  "       mte providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]",
+  "                                  [--header <k:v>] [--format <openai|deepseek|openrouter>] [--model <m>] [--use]",
+  "       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--format …] [--model …]",
+  "       mte providers remove <name> [--yes]",
+].join("\n");
+
+// `--header k:v` pairs, merged left to right; a repeated name (any case) is the last one, exactly as buildAuthHeaders behaves.
+function headerFlags(list: string[] | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const raw of list ?? []) {
+    const i = raw.indexOf(":");
+    if (i <= 0) throw new Error(`invalid --header "${raw}" (use name:value)`);
+    const name = raw.slice(0, i).trim();
+    const value = raw.slice(i + 1).trim();
+    if (!name) throw new Error(`invalid --header "${raw}" (the name is empty)`);
+    const lower = name.toLowerCase();
+    for (const k of Object.keys(out)) if (k.toLowerCase() === lower) delete out[k];
+    out[name] = value;
+  }
+  return out;
+}
+
+// The masked, header-free line every mutating CLI command ends with. The key is NEVER printed: maskApiKey shows 4+4 characters.
+const profileSaved = (p: ProviderProfile) => `saved provider "${clean(p.name)}" (${clean(hostOf(p.baseUrl))} · key ${maskApiKey(p.apiKey)})`;
+
 // Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
-async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: Ask) {
+export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: Ask) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
   try {
     // only ENOENT means "no file yet"; EACCES, ENOTDIR, ELOOP... are the real error and go to die() as they are
@@ -323,18 +417,91 @@ async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: Ask) {
     if (st && !st.isFile()) throw new Error("config path is not a file"); // not even --setup can write there
     // a typo in an explicit --config must not silently start a wizard (or create a file there); the default path may
     if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; use --setup to create it");
-    if (st && flags.setup && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
-    if (flags.setup || !st) {
+    // --config is explicit: the .env keeps its priority, exactly as before, and providers.json is not consulted at all.
+    if (flags.config !== undefined) {
+      if (st && flags.setup && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0); // anything but y keeps the file
+      if (flags.setup || !st) {
+        ensureWritable(envFile);
+        await setup(envFile, ask);
+      }
+      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: undefined };
+    }
+    // No --config: an active provider profile drives the session. Its file is mte's own; a missing .env is then not an error (the
+    // optional settings fall back to their defaults), but a present one still supplies TAVILY_API_KEY, the timeouts and so on.
+    const pp = providersPath();
+    const store = await loadProviders(pp).catch((e) => die(e));
+    // The mode warning belongs to the file, not to the session's router: a store readable by other users is reported whether or not
+    // a profile is active, or a saved key would sit unannounced in a world-readable file.
+    if (store.warning) out(`⚠ ${store.warning}\n`);
+    const active = getActiveProvider(store.store);
+    if (active) {
+      const env = st ? parseEnv(await Bun.file(envFile).text()) : {};
+      return { cfg: loadProfileConfig(env, active), envFile, providers: { path: pp, store: store.store } };
+    }
+    if (st && flags.setup) {
+      if (parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0);
       ensureWritable(envFile);
       await setup(envFile, ask);
+      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store } };
     }
-    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile };
+    // The saved profiles travel even with no active one: `/providers list`, a later `use` and the edit/remove paths all start from
+    // the store on disk, and replacing it with an empty one would hide every profile the user saved.
+    if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store } };
+    // Neither an active profile nor a .env: the first-run wizard writes the .env, and a profile added later takes precedence.
+    ensureWritable(envFile);
+    await setup(envFile, ask);
+    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store } };
   } catch (e) {
     return die(e, ` (${envFile})`);
   }
 }
 
+// ---- Provider profiles: the pure CLI side (no terminal), shared by `mte providers` and `settings.provider*` below. ----
+
+// The key and the scheme of a new profile: a preset needs a key (and points at its own router); a bare custom name takes the
+// URL from the caller and defaults to `openai`. Returns one line on bad input instead of throwing, so a wizard can re-ask.
+function profileFrom(
+  o: { name: string; preset?: Preset; baseUrl?: string; apiKey?: string; format?: Format },
+): ProviderProfile | string {
+  const preset = o.preset;
+  if (!isValidProviderName(o.name)) return `invalid provider name "${o.name}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
+  if (preset && o.name !== preset.name) return `preset "${preset.name}" cannot be saved under the name "${o.name}"`;
+  const baseUrl = o.baseUrl?.trim() || preset?.baseUrl;
+  if (!baseUrl) return "a base URL is required (--url <url>)";
+  const apiKey = o.apiKey ?? "";
+  if (preset?.requiresKey && !apiKey) return `the ${preset.name} preset needs an API key (--key <key>)`;
+  const profile: ProviderProfile = { name: o.name, baseUrl, apiKey, reasoningFormat: o.format ?? preset?.reasoningFormat ?? DEFAULT_FORMAT };
+  const err = validateProfile(profile);
+  return err ?? profile;
+}
+
+// A profile with one field changed. An empty value CLEARS an optional field (authHeader, model), which is the only way to get back
+// to the default; the API key is only replaced when `apiKey` is given at all, and `authScheme` is stored whenever it is given
+// (`""` means a raw key with no `Bearer ` prefix, so it must not be turned back into `undefined`).
+function withFields(
+  p: ProviderProfile,
+  f: { baseUrl?: string; apiKey?: string; authHeader?: string; authScheme?: string; headers?: Record<string, string>; format?: Format; model?: string },
+): ProviderProfile | string {
+  const next: ProviderProfile = { ...p };
+  if (f.baseUrl !== undefined) next.baseUrl = f.baseUrl;
+  if (f.apiKey !== undefined) next.apiKey = f.apiKey;
+  if (f.authHeader !== undefined) { if (f.authHeader) next.authHeader = f.authHeader; else delete next.authHeader; }
+  if (f.authScheme !== undefined) next.authScheme = f.authScheme;
+  if (f.headers !== undefined) { if (Object.keys(f.headers).length) next.headers = f.headers; else delete next.headers; }
+  if (f.format !== undefined) next.reasoningFormat = f.format;
+  if (f.model !== undefined) { if (f.model) next.model = f.model; else delete next.model; }
+  const err = validateProfile(next);
+  return err ?? next;
+}
+
+const isHttp = (s: string) => {
+  const u = URL.parse(s);
+  return u !== null && (u.protocol === "http:" || u.protocol === "https:");
+};
+
 async function main() {
+  // `mte providers …` is its own command: it manages the store and exits, and never starts a session.
+  if (process.argv[2] === "providers") process.exit(await providersCli(process.argv.slice(3)));
   const flags = parseFlags();
   const cwd = process.cwd(); // the one working directory: the agent's tools, the write approval and the banner all use it
   const gitCheck = checkGit(cwd); // runs while config loads; raced against 2 s before the first prompt (a slow git must not hold it up)
@@ -356,7 +523,8 @@ async function main() {
     return r.value.trim();
   };
 
-  const { cfg, envFile } = await resolveConfig(flags, ask);
+  const { cfg: loaded, envFile, providers } = await resolveConfig(flags, ask);
+  const cfg: Config = loaded; // `/providers` writes the auth fields here; the provider reads it on every request
   // In a terminal, Ctrl+D ends stdin for good: a bar started on it gets no keys and cannot even be quit with Ctrl+C.
   // The config is saved, so stop here; an ended pipe has nothing left to send either.
   if (ended) {
@@ -371,7 +539,9 @@ async function main() {
   // reach a child command through childEnv(). loadConfig reads the file only, so this delete is the whole env path.
   delete process.env.TAVILY_API_KEY;
   // POSIX: setup writes 0600; an old or hand-made file that group or other can read is only warned about, never silently chmod-ed.
-  if (process.platform !== "win32" && ((await Bun.file(envFile).stat()).mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
+  // A missing `.env` is normal once a provider profile drives the session: there is then no file to check, and no ENOENT crash.
+  const envFileStat = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
+  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o044)) out(`config file is readable by other users; chmod 600 ${envFile}\n`);
 
   // The keys must not reach commands the model runs: Bun.spawn gets a copy of process.env (childEnv in guard.ts), and a key
   // can sit there under any name (a project .env, an export under another name).
@@ -548,6 +718,7 @@ async function main() {
   let contextSource: ContextSource = cfg.contextWindowOverride === undefined ? "default" : "env";
   const modelCache = new Map<string, ModelInfo>(); // every id the router listed -> its metadata (the context window lives here)
   let contextGen = 0; // bumped by every explicit context decision: a background /models applies only at its own gen
+  let routerGen = 0; // bumped by a provider switch: an answer from the previous router is discarded whole (cache included)
   const bg = new AbortController(); // background /models calls; shutdown aborts them so a hanging list cannot delay the exit
   const autoMode = () => contextSource === "default" || contextSource === "router";
   // The one place a limit takes effect: cfg (prune/compact thresholds), the tracker (the percentage) and the status row.
@@ -570,10 +741,15 @@ async function main() {
   // A silent list lookup: it fills the cache, and applies the router's limit only while it is still the newest decision, the
   // user is still on the model it started for, and nothing pinned the limit meanwhile. A failure of any kind (network, HTTP,
   // invalid JSON, timeout, abort) is swallowed: a router that cannot list its models must not change or delay the session.
+  // Both guards are snapshotted at call time, after the caller's own bump, so a switch's own lookup is never fenced out: the gen
+  // keeps an older answer from applying, and the router gen keeps an answer from the PREVIOUS router out of the cache too (a
+  // profile may name the same model id, so the model id alone cannot tell the two routers apart).
   const loadContextInBackground = (startModel: string) => {
     const gen = contextGen;
+    const router = routerGen;
     void listModels(cfg, bg.signal)
       .then((models) => {
+        if (router !== routerGen) return; // the router changed: none of this belongs to the live session
         modelCache.clear();
         for (const m of models) modelCache.set(m.id, m);
         if (gen !== contextGen || !autoMode() || cfg.model !== startModel) return;
@@ -645,6 +821,359 @@ async function main() {
   const refuseBusy = (cmd: string) => print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
   const gitLabel = (g: { head: string; branch?: string }) => `${g.branch ?? "detached"}@${g.head ? g.head.slice(0, 7) : "unborn"}`;
   const NO_MODEL = "No model selected. Run /model to choose one, or /model <name> to set manually.";
+
+  // ---- Provider profiles, live (`/providers`). The store is re-read before every change so a hand edit or a second mte
+  // window is never overwritten with a stale copy; `activeProvider` is the profile driving this session, once one is picked. ----
+  const storePath = providers?.path ?? providersPath();
+  let store: ProvidersStore = providers?.store ?? emptyStore();
+  let activeProvider: ProviderProfile | undefined = getActiveProvider(store);
+  const providerFileReal = () => realOrResolve(storePath);
+  const scrubEnv = (key: string) => {
+    if (key.length < 8) return; // a short placeholder (true, ollama) would wipe unrelated variables
+    for (const [k, v] of Object.entries(process.env)) if (v === key) delete process.env[k];
+  };
+  const reloadStore = async (): Promise<ProvidersStore> => {
+    const loaded = await loadProviders(storePath);
+    store = loaded.store;
+    return store;
+  };
+  const saveStore = async (next: ProvidersStore) => {
+    store = next;
+    await saveProviders(storePath, next);
+  };
+  // A one-line warning instead of a thrown error: a profile that cannot be written must not end the chat session.
+  const warnSave = (e: unknown) => `⚠ could not save ${storePath}: ${clean(errText(e))}`;
+  const findProvider = (s: ProvidersStore, name: string) => {
+    const p = s.providers.find((x) => x.name === name);
+    if (!p) throw new Error(`no provider "${clean(name)}" (see /providers list)`);
+    return p;
+  };
+
+  // Persist a chosen model: in .env-only mode the MODEL line of the file, in provider mode the profile's own default.
+  const saveModel = async (model: string): Promise<string | undefined> => {
+    if (!activeProvider) return saveModelToEnv(envFile, model);
+    try {
+      const next = setProviderModel(await reloadStore(), activeProvider.name, model);
+      await saveStore(next);
+      activeProvider = getActiveProvider(next);
+      return undefined;
+    } catch (e) {
+      return `could not save model to ${storePath}: ${clean(errText(e))}`;
+    }
+  };
+  const savedModel = async (): Promise<string> => {
+    if (activeProvider) return activeProvider.model ?? "";
+    try { return parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { return cfg.model; }
+  };
+
+  // The one live switch: cfg is mutated in place (the provider reads it on every request), the profile is activated on disk, the
+  // model cache and the background generation are cleared, the new key is scrubbed, and the history is left alone.
+  const applyProviderSwitch = async (profile: ProviderProfile) => {
+    cfg.baseUrl = profile.baseUrl;
+    cfg.apiKey = profile.apiKey;
+    if (profile.authHeader) cfg.authHeader = profile.authHeader; else delete cfg.authHeader;
+    if (profile.authScheme !== undefined) cfg.authScheme = profile.authScheme; else delete cfg.authScheme;
+    if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers }; else delete cfg.extraHeaders;
+    cfg.reasoningFormat = profile.reasoningFormat;
+    activeProvider = profile;
+    // The session's model belongs to the profile that supplied it: a profile default moves the session to it, and a profile
+    // without one asks for a model again instead of sending the previous router's id to a router that never heard of it.
+    cfg.model = profile.model?.trim() ?? "";
+    term?.setModel(cfg.model);
+    modelCache.clear(); // nothing from the old router may answer for this one (the same id means a different window)
+    routerGen++; // ...and an answer already in flight is discarded whole, not just kept from applying
+    contextGen++; // a background /models from the OLD router must never land on the new one
+    scrubEnv(profile.apiKey);
+    try {
+      await saveStore(setActiveProvider(await reloadStore(), profile.name));
+    } catch (e) {
+      print(`${warnSave(e)}\n`);
+    }
+    const head = `provider: ${clean(profile.name)} (${clean(hostOf(profile.baseUrl))})`;
+    if (!cfg.model) {
+      print(`${head}\n`);
+      if (term) await chooseModel();
+      else print(`${NO_MODEL}\n`);
+      return;
+    }
+    // The old router's limit is gone with its cache: in auto mode the 128k default applies until the new router answers, and in
+    // `env`/`manual` mode the pinned limit must stay untouched (resolveModelContext returns at once there). `/models` is only
+    // asked for in auto mode: a pinned limit never needed it, and a router that cannot list its models must not be poked.
+    resolveModelContext();
+    if (autoMode()) loadContextInBackground(cfg.model); // fixes the limit when the router answers (silently, as at startup)
+    print(`${head} · model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
+  };
+
+  // The TUI add/edit form: `term.pick` for the fixed choices and `term.prompt` for the free text (masked for the key). Returns the
+  // profile to save, or undefined when the user cancelled any step. Validation failures are shown and the step is asked again.
+  const promptProfile = async (base: ProviderProfile, mode: "add" | "edit"): Promise<ProviderProfile | undefined> => {
+    if (!term) return undefined;
+    const draft: ProviderProfile = { ...base };
+    const ask = async (req: PromptRequest, check: (v: string) => string | undefined): Promise<string | undefined> => {
+      const v = await term!.prompt(req);
+      if (v === undefined) return undefined;
+      const err = check(v);
+      if (err) { print(`${err}\n`); return undefined; }
+      return v;
+    };
+    const url = await ask(
+      { title: `Base URL (${base.name})`, initial: draft.baseUrl, placeholder: "https://api.example.com/v1" },
+      (v) => (isHttp(v) ? undefined : `invalid URL "${clean(v)}" (must be an http:// or https:// URL)`),
+    );
+    if (url === undefined) return undefined;
+    draft.baseUrl = url.trim();
+    const key = await term.prompt({
+      title: mode === "edit" && draft.apiKey ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)` : "API key (Enter for none)",
+      mask: true,
+      placeholder: "paste the key",
+    });
+    if (key === undefined) return undefined;
+    if (key || mode === "add") draft.apiKey = key;
+    const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
+    if (header === undefined) return undefined;
+    if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
+    const scheme = await term.prompt({
+      title: `Auth scheme (Enter for ${draft.authHeader ? "none" : "Bearer"}; "none" clears it)`,
+      initial: draft.authScheme ?? "",
+      placeholder: draft.authHeader ? "(none)" : "Bearer",
+    });
+    if (scheme === undefined) return undefined;
+    if (scheme.trim().toLowerCase() === "none") draft.authScheme = "";
+    else if (scheme.trim()) draft.authScheme = scheme.trim();
+    else delete draft.authScheme;
+    const fmt = await term.pick({
+      title: "Reasoning format",
+      items: FORMATS.map((f) => ({ value: f, label: f })),
+      selected: Math.max(0, FORMATS.indexOf(draft.reasoningFormat)),
+    });
+    if (!fmt || !isFormat(fmt)) return undefined;
+    draft.reasoningFormat = fmt;
+    const model = await term.prompt({ title: "Default model (Enter for none)", initial: draft.model ?? "", placeholder: "e.g. gpt-4o-mini" });
+    if (model === undefined) return undefined;
+    if (model.trim()) draft.model = model.trim(); else delete draft.model;
+    const err = validateProfile(draft);
+    if (err) { print(`${clean(err)}\n`); return undefined; }
+    return draft;
+  };
+
+  // `/providers add [preset-or-name]`: a preset fills the URL and the format, a custom name needs a URL.
+  const addProvider = async (arg: string) => {
+    const preset = presetByName(arg);
+    const name = preset?.name ?? arg;
+    if (name && !isValidProviderName(name)) { print(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`); return; }
+    if (!name) {
+      if (!term) { print("usage: /providers add <preset-or-name>\n"); return; }
+      const picked = await term.pick({
+        title: "Add provider",
+        items: [
+          ...PROVIDER_PRESETS.map((p) => ({ value: p.name, label: `${p.name}${p.requiresKey ? "" : " (no key)"} · ${p.baseUrl}` })),
+          { value: "custom", label: "custom ..." },
+        ],
+        selected: 0,
+        searchable: true,
+      });
+      if (!picked) return;
+      if (picked !== "custom") { await addProvider(picked); return; }
+      const custom = await term.prompt({ title: "Provider name", placeholder: "my-router" });
+      if (custom === undefined) return;
+      await addProvider(custom.trim());
+      return;
+    }
+    const base: ProviderProfile = {
+      name,
+      baseUrl: preset?.baseUrl ?? "",
+      apiKey: "",
+      reasoningFormat: preset?.reasoningFormat ?? DEFAULT_FORMAT,
+    };
+    if (!term) {
+      print(`add ${name}: the URL is required (set it in the TUI, or use the CLI: mte providers add ${name} --url <url> --key <key>)\n`);
+      return;
+    }
+    const profile = await promptProfile(base, "add");
+    if (!profile) return;
+    if (preset?.requiresKey && !profile.apiKey) { print(`the ${preset.name} preset needs an API key\n`); return; }
+    try {
+      await saveStore(upsertProvider(await reloadStore(), profile, store.active === null));
+    } catch (e) {
+      print(`${warnSave(e)}\n`);
+      return;
+    }
+    print(`${profileSaved(profile)}\n`);
+    if (store.active === profile.name) await applyProviderSwitch(profile);
+    else if (!store.active) print(`provider: ${clean(profile.name)} (${clean(hostOf(profile.baseUrl))})\n`);
+  };
+
+  // `/providers edit [name]`: the TUI form starts from the saved profile; in line mode a flag-less edit has nothing to ask.
+  const editProvider = async (arg: string) => {
+    let s: ProvidersStore;
+    try {
+      s = await reloadStore();
+    } catch (e) {
+      print(`${clean(errText(e))}\n`);
+      return;
+    }
+    let name = arg || s.active || "";
+    if (!name && term) {
+      const picked = await term.pick({ title: "Edit provider", items: s.providers.map((p) => ({ value: p.name, label: p.name })), selected: 0 });
+      if (!picked) return;
+      name = picked;
+    }
+    if (!name) { print("usage: /providers edit <name>\n"); return; }
+    let base: ProviderProfile;
+    try {
+      base = findProvider(s, name);
+    } catch (e) {
+      print(`${clean(errText(e))}\n`);
+      return;
+    }
+    if (!term) { print(`edit ${clean(name)}: use the TUI form or the CLI (mte providers edit ${clean(name)} --url <url> …)\n`); return; }
+    const profile = await promptProfile(base, "edit");
+    if (!profile) return;
+    try {
+      await saveStore(upsertProvider(await reloadStore(), profile));
+    } catch (e) {
+      print(`${warnSave(e)}\n`);
+      return;
+    }
+    print(`${profileSaved(profile)}\n`);
+    if (store.active === profile.name) await applyProviderSwitch(profile);
+  };
+
+  // `/providers remove [name]`: always confirmed (the key is deleted with the profile), never the busy session's own provider.
+  // With no name the TUI opens a picker over the saved profiles; line mode can only print the usage line (there is nothing to pick).
+  const removeProviderCmd = async (arg: string) => {
+    if (!arg && !term) { print("usage: /providers remove <name>\n"); return; }
+    let s: ProvidersStore;
+    try {
+      s = await reloadStore();
+    } catch (e) {
+      print(`${clean(errText(e))}\n`);
+      return;
+    }
+    if (!s.providers.length && !arg) { print("no saved providers\n"); return; }
+    let name = arg;
+    if (!s.providers.some((p) => p.name === name) && term) {
+      const picked = await term.pick({ title: "Remove provider", items: s.providers.map((p) => ({ value: p.name, label: p.name })), selected: 0 });
+      if (!picked) return;
+      name = picked;
+    }
+    let victim: ProviderProfile;
+    try {
+      victim = findProvider(s, name);
+    } catch (e) {
+      print(`${clean(errText(e))}\n`);
+      return;
+    }
+    if (term) {
+      const ok = await term.pick({
+        title: `Remove provider ${clean(victim.name)}?`,
+        items: [{ value: "no", label: "No, keep it" }, { value: "yes", label: "Yes, remove it and its key" }],
+        selected: 0,
+      });
+      if (ok !== "yes") { print("cancelled\n"); return; }
+    }
+    try {
+      await saveStore(removeProvider(await reloadStore(), victim.name));
+    } catch (e) {
+      print(`${warnSave(e)}\n`);
+      return;
+    }
+    if (activeProvider?.name === victim.name) {
+      // Keep serving: the live cfg stays as it is, and only the saved preference is gone.
+      activeProvider = undefined;
+      print(`removed ${clean(victim.name)} (the running session keeps using it until you switch)\n`);
+      return;
+    }
+    print(`removed ${clean(victim.name)}\n`);
+  };
+
+  const providerUser = async (name: string) => {
+    try {
+      const saved = findProvider(await reloadStore(), name);
+      await applyProviderSwitch(saved);
+    } catch (e) {
+      print(`${clean(errText(e))}\n`);
+    }
+  };
+
+  // `/providers` with no argument: the interactive menu (TUI) or the same list line mode prints.
+  const providerMenu = async () => {
+    let s: ProvidersStore;
+    try {
+      s = await reloadStore();
+    } catch (e) {
+      print(`${clean(errText(e))}\n`);
+      return;
+    }
+    if (!term) {
+      print(`${formatProviderList(s, cfg.baseUrl, color)}\n`);
+      return;
+    }
+    const items = [
+      ...s.providers.map((p) => ({
+        value: `use:${p.name}`,
+        label: `${clean(p.name)}${p.name === s.active ? " (active)" : ""} · ${clean(hostOf(p.baseUrl))}${p.model ? ` · ${clean(p.model)}` : ""}`,
+      })),
+      { value: "add", label: "+ Add provider..." },
+      { value: "edit", label: "✎ Edit provider..." },
+      { value: "remove", label: "✕ Remove provider..." },
+    ];
+    const picked = await term.pick({ title: "Providers", items, selected: Math.max(0, s.providers.findIndex((p) => p.name === s.active)), hint: "↑/↓ move · Enter select · Esc cancel" });
+    if (!picked) return;
+    if (picked === "add") { await addProvider(""); return; }
+    if (picked === "edit") { await editProvider(""); return; }
+    if (picked === "remove") { await removeProviderCmd(""); return; }
+    await providerUser(picked.slice("use:".length));
+  };
+
+  const providerCommand = async (args: string) => {
+    const [sub = "", ...rest] = args.split(/\s+/).filter(Boolean);
+    const arg = rest.join(" ");
+    switch (sub) {
+      case "":
+        await providerMenu();
+        return;
+      case "list": {
+        try {
+          print(`${formatProviderList(await reloadStore(), cfg.baseUrl, color)}\n`);
+        } catch (e) {
+          print(`${clean(errText(e))}\n`);
+        }
+        return;
+      }
+      case "presets":
+        print(`${formatPresetList(color)}\n`);
+        return;
+      case "show": {
+        let s: ProvidersStore;
+        try {
+          s = await reloadStore();
+          const name = arg || s.active || "";
+          if (!name) { print(s.providers.length ? "usage: /providers show <name>\n" : "no saved providers\n"); return; }
+          print(`${formatProviderDetail(findProvider(s, name), color)}\n`);
+        } catch (e) {
+          print(`${clean(errText(e))}\n`);
+        }
+        return;
+      }
+      case "use":
+        if (!arg) { print("usage: /providers use <name>\n"); return; }
+        await providerUser(arg);
+        return;
+      case "add":
+        await addProvider(arg);
+        return;
+      case "edit":
+        await editProvider(arg);
+        return;
+      case "remove":
+        await removeProviderCmd(arg);
+        return;
+      default:
+        print(`unknown /providers subcommand "${clean(sub)}" (use list, presets, show, use, add, edit or remove)\n`);
+    }
+  };
+
   // /model with no argument: load every model the router lists and let the user choose. In line mode the same list is
   // printed with the manual command. `startup` only changes what happens when the picker closes without a model: the
   // session then says why, and stays usable for /model <name>.
@@ -672,7 +1201,7 @@ async function main() {
     }
     // The default is the MODEL line in the config, not the session's current model: Ctrl+S can save one without selecting it.
     let saved = cfg.model;
-    try { saved = parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { /* the config warned at startup already */ }
+    saved = await savedModel();
     const picked = await term.pick({
       title: "Select model",
       items: models.map((m) => ({ value: m.id, label: `${clean(m.id)}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}` })),
@@ -681,7 +1210,7 @@ async function main() {
       saved,
       hint: "↑/↓ move · Enter select · Ctrl+S save default · Esc cancel",
       onSave: async (v: string) => {
-        const warning = await saveModelToEnv(envFile, v);
+        const warning = await saveModel(v);
         if (warning) throw new Error(warning); // the picker keeps the old (default) label and shows the warning
         return "saved as default";
       },
@@ -694,7 +1223,7 @@ async function main() {
     term.setModel(picked);
     contextGen++; // an explicit model choice: an older background lookup must not land on it
     resolveModelContext(); // the list is in the cache, so the router's limit is applied right away
-    const warning = await saveModelToEnv(envFile, picked);
+    const warning = await saveModel(picked);
     print(`model: ${clean(picked)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
     if (warning) print(`⚠ ${clean(warning)}\n`);
   };
@@ -789,7 +1318,7 @@ async function main() {
     cwd,
     system,
     env: { TAVILY_API_KEY: cfg.tavilyApiKey },
-    protectedPaths: [realpathSync.native(envFile)],
+    protectedPaths: [realOrResolve(envFile), providerFileReal()],
     beforeModelCall,
     onUsage,
     onMessage,
@@ -891,6 +1420,9 @@ async function main() {
     setMeter(); // the fixed system prompt already occupies part of the window
   }
   out(`${formatHeader(cfg.model, cwd, { home: homedir(), branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
+  // Which router this session talks to. A profile drives it when one is active: the banner alone would leave the user guessing
+  // whether the .env or the saved profile won. `hostOf` is a host, never a path or a query that could carry a secret.
+  if (activeProvider) out(`provider: ${clean(activeProvider.name)} (${clean(hostOf(cfg.baseUrl))})\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
   if (!term) {
     if (!cfg.model.trim()) out(`${NO_MODEL}\n`);
@@ -1004,7 +1536,7 @@ async function main() {
             term?.setModel(cfg.model);
             contextGen++; // an explicit model choice: an older background lookup must not land on it
             resolveModelContext(); // a warm cache applies the router's limit now; a cold one stays on the default
-            const warning = await saveModelToEnv(envFile, cfg.model);
+            const warning = await saveModel(cfg.model);
             // The save awaits file I/O. A startup (or earlier) background /models may have finished during it: its stale
             // contextGen kept it from applying, but it filled modelCache. Re-read the cache now, or start the lookup when
             // the model is still unknown, so a warm cache is never mistaken for "already resolved" and the limit cannot
@@ -1321,6 +1853,16 @@ async function main() {
           }
           break;
         }
+        case "providers": {
+          if (busy) {
+            refuseBusy("providers");
+            break;
+          }
+          flushText();
+          flushTools();
+          await providerCommand(m.args);
+          break;
+        }
         default: {
           const _: never = m.name; // a new command in routeInput needs its own branch here, or this fails to compile
         }
@@ -1329,6 +1871,297 @@ async function main() {
     }
   }
   await stop("stdin closed"); // EOF during a turn is a failure; EOF while idle is a normal end
+}
+
+// ---- `mte providers …`: the CLI side of the store (no session, no bar). Declared after `main` so the REPL code reads first. ----
+
+// Read one line from a pipe or a terminal, for the `mte providers` wizard. A closed stdin ends the wizard (undefined).
+async function readLine(prefix: string): Promise<string | undefined> {
+  const rl = wizardRl();
+  out(prefix);
+  const r = await rl.next();
+  if (r.done) { out("\n"); return undefined; }
+  return r.value;
+}
+
+// ONE readline for the whole wizard: creating a second one on the same stdin drops a line the first one already buffered (a pipe
+// delivers the whole answer at once), so the questions would go out of step.
+let wizardLines: AsyncIterator<string> | undefined;
+let wizardIf: ReturnType<typeof createInterface> | undefined;
+const wizardRl = () => (wizardLines ??= (wizardIf = createInterface({ input: process.stdin }))[Symbol.asyncIterator]());
+
+// Detach the wizard's readline before another reader takes the stream. readline keeps the stream flowing and echoes nothing back to
+// it, so a raw-mode read started while it lives would interleave its bytes with readline's own buffer (and its line discipline).
+// Closing it is the only state change readline's `question()` allows before it is written to, and the next `readLine()` builds a
+// fresh one, so the remaining answers still arrive in order.
+function closeWizard(): void {
+  const rl = wizardIf;
+  wizardIf = undefined;
+  wizardLines = undefined;
+  try { rl?.close(); } catch { /* already closed by EOF */ }
+}
+
+// A masked line for an API key: raw mode (no echo), keys read one event at a time, `•` per grapheme drawn after the prompt. A
+// terminal that refuses raw mode falls back to the plain reader (the key is then visible while typing, but the wizard still works).
+async function readMasked(prefix: string): Promise<string | undefined> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY || typeof stdin.setRawMode !== "function") return readLine(prefix);
+  closeWizard();
+  out(prefix);
+  let state: PromptState = { text: "", cursor: 0 };
+  const bullets = (s: string) => [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(s)].length;
+  const draw = () => out(`\r${prefix}${"•".repeat(bullets(state.text))}\x1b[K`);
+  // A key can split a multi-byte character or an escape sequence across two reads: the pending bytes wait for the next chunk.
+  const decoder = new TextDecoder();
+  let pending = "";
+  return await new Promise<string | undefined>((resolve) => {
+    let settled = false;
+    let escTimer: ReturnType<typeof setTimeout> | undefined;
+    // `rest` is an unfinished escape sequence: after this long it is a lone Esc, and a lone Esc cancels (a real sequence
+    // arrives whole, or its next chunk follows at once).
+    const flushPending = () => {
+      pending = "";
+      if (escTimer) { clearTimeout(escTimer); escTimer = undefined; }
+    };
+    // The reader set belongs to this ONE read: readline is gone, so no byte is read twice.
+    const finish = (v: string | undefined): void => {
+      if (settled) return;
+      settled = true;
+      flushPending();
+      stdin.off("data", onData);
+      stdin.off("end", onEnd);
+      stdin.off("close", onEnd);
+      process.off("SIGINT", onSigint);
+      try { stdin.setRawMode(false); } catch { /* the tty is already gone */ }
+      stdin.pause(); // it was flowing only for this read: a later readline resumes it
+      out("\n");
+      resolve(v);
+    };
+    const feed = (): void => {
+      const par = parseKeys(pending);
+      pending = par.rest;
+      for (const k of par.events) {
+        const r = promptEdit(state, k);
+        state = r.state;
+        if (r.cancel) { finish(undefined); return; }
+        if (r.submit !== undefined) { finish(r.submit); return; }
+        draw();
+      }
+      if (pending) {
+        if (escTimer) clearTimeout(escTimer);
+        escTimer = setTimeout(() => { const p = pending; flushPending(); if (p === "\x1b") finish(undefined); }, 50);
+      }
+    };
+    function onData(chunk: Buffer): void {
+      pending += decoder.decode(chunk, { stream: true });
+      feed();
+    }
+    const onEnd = () => finish(undefined);
+    const onSigint = () => finish(undefined); // Ctrl+C is a signal in raw mode, not a key
+    stdin.setRawMode(true); // WITHOUT this the terminal echoes every byte of the key
+    stdin.on("data", onData);
+    stdin.on("end", onEnd);
+    stdin.on("close", onEnd);
+    process.on("SIGINT", onSigint);
+    stdin.resume();
+    draw();
+  });
+}
+
+// `mte providers …`: manage the store without starting the session. Every command prints its own result and returns an exit code;
+// `die()` handles a thrown error (one line, no stack).
+async function providersCli(argv: string[]): Promise<number> {
+  const { values, positionals } = parseProviderArgs(argv);
+  const [sub = "list", ...rest] = positionals;
+  const file = providersPath();
+  try {
+    if (values.help || sub === "help") {
+      out(`${PROVIDERS_USAGE}\n`);
+      return 0;
+    }
+    // Every command reads the store first: the active row and the profile being edited must be the ones on disk now.
+    const loaded = await loadProviders(file);
+    if (loaded.warning) out(`⚠ ${loaded.warning}\n`);
+    const store = loaded.store;
+    switch (sub) {
+      case "list":
+        out(`${formatProviderList(store, undefined, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
+        return 0;
+      case "presets":
+        out(`${formatPresetList(Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
+        return 0;
+      case "show": {
+        const name = rest[0] ?? store.active;
+        if (!name) throw new Error(store.providers.length ? "usage: mte providers show <name>" : "no saved providers; add one with `mte providers add`");
+        const p = store.providers.find((x) => x.name === name);
+        if (!p) throw new Error(`no provider "${name}" (see \`mte providers list\`)`);
+        out(`${formatProviderDetail(p, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
+        return 0;
+      }
+      case "use": {
+        const name = rest[0];
+        if (!name) throw new Error("usage: mte providers use <name>");
+        const next = setActiveProvider(store, name);
+        await saveProviders(file, next);
+        out(`active provider: ${clean(name)}\n`);
+        return 0;
+      }
+      case "remove":
+      case "rm": {
+        const name = rest[0];
+        if (!name) throw new Error("usage: mte providers remove <name> [--yes]");
+        const victim = store.providers.find((x) => x.name === name);
+        if (!victim) throw new Error(`no provider "${name}" (see \`mte providers list\`)`);
+        if (!values.yes) {
+          const answer = await readLine(`remove provider "${clean(victim.name)}" (${clean(hostOf(victim.baseUrl))}) and its key? [y/N] `);
+          if (parseApproval(answer ?? "") !== "yes") { out("cancelled\n"); return 0; }
+        }
+        await saveProviders(file, removeProvider(store, victim.name));
+        out(`removed provider "${clean(victim.name)}"\n`);
+        return 0;
+      }
+      case "add":
+      case "edit":
+        return sub === "add" ? await providersAdd(file, store, rest[0], values) : await providersEdit(file, store, rest[0], values);
+      default:
+        throw new Error(`unknown command "${clean(sub)}"\n${PROVIDERS_USAGE}`);
+    }
+  } catch (e) {
+    return die(e, ` (${file})`);
+  }
+}
+
+// A first line of "how do I run mte now": the profile is usable, and the API key is never printed.
+const wired = (p: ProviderProfile) => `provider "${clean(p.name)}" is active: mte now uses ${clean(hostOf(p.baseUrl))}${p.model ? ` · model ${clean(p.model)}` : ""}`;
+
+async function providersAdd(file: string, store: ProvidersStore, arg: string | undefined, f: ReturnType<typeof parseProviderArgs>["values"]): Promise<number> {
+  if (f.format !== undefined && !isFormat(f.format)) throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
+  const preset = arg === undefined ? undefined : presetByName(arg);
+  const name = preset?.name ?? arg ?? "";
+  if (name && !isValidProviderName(name)) throw new Error(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)`);
+  // The flags that make an add fully non-interactive. `--key ""` is the explicit "no key" (a local router) and is not a prompt.
+  const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined);
+  let profile: ProviderProfile;
+  if (flagged) {
+    const made = profileFrom({ name, preset, baseUrl: f.url, apiKey: f.key, format: f.format });
+    if (typeof made === "string") throw new Error(made);
+    profile = made;
+    if (f["auth-header"] !== undefined) profile.authHeader = f["auth-header"];
+    if (f["auth-scheme"] !== undefined) profile.authScheme = f["auth-scheme"];
+    const headers = headerFlags(f.header);
+    if (Object.keys(headers).length) profile.headers = headers;
+    if (f.model !== undefined) profile.model = f.model;
+    if (profile.authHeader === "") delete profile.authHeader;
+    if (profile.headers && !Object.keys(profile.headers).length) delete profile.headers;
+    const err = validateProfile(profile);
+    if (err) throw new Error(err);
+  } else {
+    // The wizard: name, URL, key, auth header, auth scheme, format, model. Enter keeps the value shown, EOF stops before saving.
+    out(`Adding a provider (Enter keeps the value shown, Ctrl+C stops)\n`);
+    let pick = arg;
+    if (!pick) {
+      out(`presets: ${PROVIDER_PRESETS.map((p) => p.name).join(", ")}\n`);
+      const answer = await readLine("preset or name [custom]: ");
+      if (answer === undefined) return 0;
+      pick = answer.trim() || "custom";
+    }
+    const chosen = presetByName(pick);
+    let pname = chosen?.name ?? (pick === "custom" ? "" : pick);
+    if (!pname) {
+      const answer = await readLine("name: ");
+      if (answer === undefined) return 0;
+      pname = answer.trim();
+    }
+    if (!isValidProviderName(pname)) throw new Error(`invalid provider name "${clean(pname)}" (lowercase letters, digits, dot, dash, underscore; max 48)`);
+    const url = await readLine(`base URL [${chosen?.baseUrl ?? ""}]: `);
+    if (url === undefined) return 0;
+    const baseUrl = url.trim() || chosen?.baseUrl;
+    if (!baseUrl) throw new Error("a base URL is required");
+    const key = await readMasked("API key (hidden, Enter for none): ");
+    if (key === undefined) return 0;
+    if (chosen?.requiresKey && !key) throw new Error(`the ${chosen.name} preset needs an API key`);
+    profile = { name: pname, baseUrl, apiKey: key, reasoningFormat: chosen?.reasoningFormat ?? DEFAULT_FORMAT };
+    const header = await readLine('auth header [Authorization]: ');
+    if (header === undefined) return 0;
+    if (header.trim() && header.trim().toLowerCase() !== "authorization") profile.authHeader = header.trim();
+    const scheme = await readLine(`auth scheme [${profile.authHeader ? "(none)" : "Bearer"}]: `);
+    if (scheme === undefined) return 0;
+    if (scheme.trim().toLowerCase() === "none") profile.authScheme = "";
+    else if (scheme.trim()) profile.authScheme = scheme.trim();
+    const format = await readLine(`format [${profile.reasoningFormat}]: `);
+    if (format === undefined) return 0;
+    const fmt = format.trim();
+    if (fmt) {
+      if (!isFormat(fmt)) throw new Error(`invalid format "${clean(fmt)}" (use ${FORMATS.join(", ")})`);
+      profile.reasoningFormat = fmt;
+    }
+    const model = await readLine("default model [none]: ");
+    if (model === undefined) return 0;
+    if (model.trim()) profile.model = model.trim();
+    const err = validateProfile(profile);
+    if (err) throw new Error(err);
+  }
+  // The first profile is always activated; `--use` activates any profile.
+  const first = store.active === null;
+  const next = upsertProvider(store, profile, first || Boolean(f.use));
+  await saveProviders(file, next);
+  out(`${profileSaved(profile)}\n`);
+  if (next.active === profile.name) out(`${wired(profile)}\n`);
+  return 0;
+}
+
+async function providersEdit(file: string, store: ProvidersStore, name: string | undefined, f: ReturnType<typeof parseProviderArgs>["values"]): Promise<number> {
+  if (f.format !== undefined && !isFormat(f.format)) throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
+  const target = name ?? store.active;
+  if (!target) throw new Error("usage: mte providers edit <name>");
+  const base = store.providers.find((x) => x.name === target);
+  if (!base) throw new Error(`no provider "${target}" (see \`mte providers list\`)`);
+  const headers = f.header === undefined ? undefined : headerFlags(f.header);
+  const flagMode = f.url !== undefined || f.key !== undefined || f["auth-header"] !== undefined || f["auth-scheme"] !== undefined || headers !== undefined || f.format !== undefined || f.model !== undefined;
+  let profile: ProviderProfile;
+  if (flagMode) {
+    const next = withFields(base, {
+      ...(f.url !== undefined && { baseUrl: f.url }),
+      ...(f.key !== undefined && { apiKey: f.key }),
+      ...(f["auth-header"] !== undefined && { authHeader: f["auth-header"] }),
+      ...(f["auth-scheme"] !== undefined && { authScheme: f["auth-scheme"] }),
+      ...(headers !== undefined && { headers }),
+      ...(f.format !== undefined && { format: f.format }),
+      ...(f.model !== undefined && { model: f.model }),
+    });
+    if (typeof next === "string") throw new Error(next);
+    profile = next;
+  } else {
+    // Interactive: every field shows its current value; an empty Enter keeps it. The key is masked, and Enter keeps it.
+    out(`Editing provider "${clean(base.name)}" (Enter keeps the value shown)\n`);
+    const url = await readLine(`base URL [${base.baseUrl}]: `);
+    if (url === undefined) return 0;
+    const key = await readMasked(`API key [${maskApiKey(base.apiKey)}]: `);
+    if (key === undefined) return 0;
+    const header = await readLine(`auth header [${base.authHeader ?? "Authorization"}]: `);
+    if (header === undefined) return 0;
+    const scheme = await readLine(`auth scheme [${base.authScheme ?? "(default)"}]: `);
+    if (scheme === undefined) return 0;
+    const format = await readLine(`format [${base.reasoningFormat}]: `);
+    if (format === undefined) return 0;
+    const fmt = format.trim();
+    if (fmt && !isFormat(fmt)) throw new Error(`invalid format "${clean(fmt)}" (use ${FORMATS.join(", ")})`);
+    const model = await readLine(`default model [${base.model ?? "none"}]: `);
+    if (model === undefined) return 0;
+    const next = withFields(base, {
+      ...(url.trim() && { baseUrl: url.trim() }),
+      ...(key && { apiKey: key }),
+      ...(header.trim() && { authHeader: header.trim() }),
+      ...(scheme.trim() && { authScheme: scheme.trim().toLowerCase() === "none" ? "" : scheme.trim() }),
+      ...(fmt && { format: fmt as Format }),
+      ...(model.trim() && { model: model.trim() }),
+    });
+    if (typeof next === "string") throw new Error(next);
+    profile = next;
+  }
+  await saveProviders(file, upsertProvider(store, profile));
+  out(`${profileSaved(profile)}\n`);
+  return 0;
 }
 
 if (import.meta.main) await main();
