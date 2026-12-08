@@ -141,6 +141,10 @@ const CONTEXT_WINDOW_FIELDS: ((item: Record<string, unknown>) => unknown)[] = [
   (i) => (isObj(i.top_provider) ? i.top_provider.context_length : undefined), // OpenRouter nested fallback
   (i) => (isObj(i.limits) ? i.limits.context : undefined), // aggregator gateways
   (i) => (isObj(i.meta) ? i.meta.n_ctx_train : undefined), // llama.cpp /v1/models
+  (i) => i.max_context_tokens, // Command Code and other OpenAI-compatible routers
+  (i) => i.context_size, // gateway catalogs that call the window a size
+  (i) => i.n_ctx, // llama.cpp server, raw llama-family metadata
+  (i) => (isObj(i.limits) ? i.limits.max_context_tokens : undefined), // nested cap under `limits`
 ];
 
 // A context window is a positive safe integer; `0`, a negative number, a float, `NaN`, `Infinity`, a string, a boolean,
@@ -154,6 +158,23 @@ export function extractContextWindow(item: unknown): number | undefined {
     if (isContextWindow(v)) return v;
   }
   return undefined;
+}
+
+// Whether a GET /models item can be used with the OpenAI-compatible `POST /chat/completions` endpoint mte speaks. A router
+// that sends no `supported_endpoints` (most of them), a non-array value, or an empty array restricts nothing, so the item is
+// compatible. A router that lists its endpoints is compatible only when one of them is `/chat/completions`: Command Code
+// advertises `["/messages"]` for Claude and `["/chat/completions", "/responses"]` for its chat models, and offering a
+// `/messages`-only model in `/model` would only produce an HTTP 400. Each entry is compared trimmed, lowercased, without its
+// query/fragment and without its trailing `/`s, so `"/v1/chat/completions/"`, `"/v1/chat/completions?api-version=1"` and
+// `" /CHAT/COMPLETIONS "` all match. An array with no string entry (e.g. `[{ path: "/chat/completions" }]`) is a schema this
+// filter cannot read, so it restricts nothing: dropping every model of such a router would empty the whole list.
+export function supportsChatCompletions(item: unknown): boolean {
+  if (!isObj(item)) return false;
+  const list = item.supported_endpoints;
+  if (!Array.isArray(list) || list.length === 0) return true;
+  const paths = list.filter((e): e is string => typeof e === "string");
+  if (paths.length === 0) return true;
+  return paths.some((p) => p.trim().toLowerCase().split(/[?#]/, 1)[0]?.replace(/\/+$/, "").endsWith("/chat/completions"));
 }
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -195,9 +216,11 @@ async function modelsPage(url: string, headers: Record<string, string>, signal: 
   }
 }
 
-// Every model the router lists, in the router's order. No page or item count is capped: a router with 2,000 models
-// returns 2,000. Pagination follows `has_more: true` with `last_id`, `next_cursor` or `next_page` until the router says
-// there is no more; a repeated URL/cursor is an error instead of a loop. Duplicates across pages keep their first place.
+// Every model the router lists that this route can chat with, in the router's order. No page or item count is capped: a router
+// with 2,000 models returns 2,000. An item whose `supported_endpoints` excludes `/chat/completions` is skipped (see
+// `supportsChatCompletions`): `/model` never offers a model that would answer 400. Pagination follows `has_more: true` with
+// `last_id`, `next_cursor` or `next_page` until the router says there is no more; a repeated URL/cursor is an error instead of
+// a loop. Duplicates across pages keep their first place.
 export async function listModels(
   cfg: {
     baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number;
@@ -224,6 +247,8 @@ export async function listModels(
       for (const item of data) {
         const id = typeof item?.id === "string" ? item.id.trim() : "";
         if (!id || seenIds.has(id)) continue;
+        // Filtered BEFORE the id is marked seen: a `/messages`-only entry never hides a chat-capable one of the same id later.
+        if (!supportsChatCompletions(item)) continue;
         seenIds.add(id);
         const ownedBy = typeof item?.owned_by === "string" && item.owned_by ? item.owned_by : undefined;
         const contextWindow = extractContextWindow(item);

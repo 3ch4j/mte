@@ -22,7 +22,7 @@ export type Preset = { name: string; baseUrl: string; reasoningFormat: Format; r
 
 // The routers mte knows by name. `requiresKey: false` is a local router: an empty key is normal, not a mistake.
 export const PROVIDER_PRESETS: readonly Preset[] = [
-  { name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1", reasoningFormat: "openai", requiresKey: true },
+  { name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions", reasoningFormat: "openai", requiresKey: true },
   { name: "openai", baseUrl: "https://api.openai.com/v1", reasoningFormat: "openai", requiresKey: true },
   { name: "openrouter", baseUrl: "https://openrouter.ai/api/v1", reasoningFormat: "openrouter", requiresKey: true },
   { name: "deepseek", baseUrl: "https://api.deepseek.com/v1", reasoningFormat: "deepseek", requiresKey: true },

@@ -107,6 +107,35 @@ function settingsOf(env: Env) {
 // as `/model` and `/thinking` rewrite `model` and `reasoningEffort`, so a running agent needs no rebuilt provider.
 export type Config = ReturnType<typeof loadConfig> & { authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string> };
 
+// One model id, resolved against the router's list. A cache key is usually the exact id, but a router may list
+// `deepseek/deepseek-v4.1-flash` while the user typed (or a profile saved) `deepseek-v4.1-flash`: the id's own suffix after `/`
+// names the same model. Three steps, in order: exact key, case-insensitive id, and a unique `/`-suffix match. The last one is
+// only accepted when exactly one cached id ends with `/<lower>` — with two (or more) candidates the answer would be a guess, so
+// it is treated as unknown and the caller falls back to the default window instead of picking a router's window at random.
+// The query is trimmed first: a saved profile default, a pasted `/model` id or a test fixture may carry a stray blank, and the
+// cache keys are always router ids (trimmed when listed). Without this, `" deepseek-v4.1-flash "` silently fell back to 128k.
+export function findCachedModel(cache: ReadonlyMap<string, ModelInfo>, model: string): ModelInfo | undefined {
+  const q = model.trim(); // a saved or pasted id may carry a stray blank; the cache keys never do
+  if (!q) return undefined;
+  const exact = cache.get(q);
+  if (exact) return exact;
+  const lower = q.toLowerCase();
+  let ci: ModelInfo | undefined;
+  let suffix: ModelInfo | undefined;
+  let suffixMatches = 0;
+  for (const m of cache.values()) {
+    const id = m.id.toLowerCase();
+    if (id === lower) ci ??= m;
+    // The separator is required: `xflash` must not match `deepseek/x-flash`-style ids that merely share a tail.
+    if (id.endsWith(`/${lower}`)) {
+      suffixMatches++;
+      suffix ??= m;
+    }
+  }
+  if (ci) return ci;
+  return suffixMatches === 1 ? suffix : undefined;
+}
+
 // A session driven by an active provider profile: the profile supplies everything router-specific, and .env (when it exists)
 // only adds the optional settings above. The profile was validated when the store was loaded.
 export function loadProfileConfig(env: Env, profile: ProviderProfile): Config {
@@ -757,7 +786,7 @@ async function main() {
   };
   // Auto mode for one model: the router's value when the cache has it, the default when the router omitted it.
   const autoContextFor = (model: string): { limit: number; source: "router" | "default" } => {
-    const w = modelCache.get(model)?.contextWindow;
+    const w = findCachedModel(modelCache, model)?.contextWindow;
     return w === undefined ? { limit: DEFAULT_CONTEXT_WINDOW, source: "default" } : { limit: w, source: "router" };
   };
   const resolveModelContext = () => {
@@ -765,12 +794,19 @@ async function main() {
     const next = autoContextFor(cfg.model);
     applyContext(next.limit, next.source);
   };
-  // A silent list lookup: it fills the cache, and applies the router's limit only while it is still the newest decision, the
-  // user is still on the model it started for, and nothing pinned the limit meanwhile. A failure of any kind (network, HTTP,
-  // invalid JSON, timeout, abort) is swallowed: a router that cannot list its models must not change or delay the session.
-  // Both guards are snapshotted at call time, after the caller's own bump, so a switch's own lookup is never fenced out: the gen
-  // keeps an older answer from applying, and the router gen keeps an answer from the PREVIOUS router out of the cache too (a
-  // profile may name the same model id, so the model id alone cannot tell the two routers apart).
+  // One shared rule for both list lookups: a 401/403 means this router's key or auth header is wrong, and silence there would
+  // look like a router that simply lists no metadata. Only the status code travels — never the key, never the response body —
+  // and only while the answer still belongs to the live router. Every other failure (404/405/500, network, invalid JSON,
+  // timeout, abort) stays silent, exactly as before, and the 128k default remains the honest ceiling.
+  const warnIfModelListRefused = (e: unknown, router: number) => {
+    const status = /^HTTP (401|403)\b/.exec(errText(e))?.[1];
+    if (status && router === routerGen) print(`⚠ model list refused (HTTP ${status}): check this provider's key and auth header\n`);
+  };
+  // A list lookup: it fills the cache, and applies the router's limit only while it is still the newest decision, the user is
+  // still on the model it started for, and nothing pinned the limit meanwhile. Both guards are snapshotted at call time, after
+  // the caller's own bump, so a switch's own lookup is never fenced out: the gen keeps an older answer from applying, and the
+  // router gen keeps an answer from the PREVIOUS router out of the cache too (a profile may name the same model id, so the model
+  // id alone cannot tell the two routers apart). A refused key is reported; every other failure stays silent.
   const loadContextInBackground = (startModel: string) => {
     const gen = contextGen;
     const router = routerGen;
@@ -783,7 +819,40 @@ async function main() {
         const next = autoContextFor(cfg.model);
         applyContext(next.limit, next.source);
       })
-      .catch(() => {});
+      .catch((e) => warnIfModelListRefused(e, router));
+  };
+  // The switch's own list lookup: AWAITED, so the switch line that follows can print the new router's window instead of the
+  // cleared default. Same guards as the background path — the cache is only filled for the router that is still live, and the
+  // limit only applies while the user is still on the model the lookup started for — plus a bound: a router that never answers
+  // may not hold the switch line. Like `/model`'s list, it is cancellable: cmdAbort, busy and the bar's spinner follow
+  // `loadModels`, so Ctrl+C (SIGINT, or the bar's onCtrlC) cancels the fetch alone instead of reaching shutdown. A refusal
+  // (401/403) is reported through the shared helper; a cancellation, the 5s bound and every other failure stay silent, and the
+  // 128k default remains the honest ceiling.
+  const loadContextForSwitch = async (startModel: string) => {
+    const gen = contextGen;
+    const router = routerGen;
+    const ctl = new AbortController();
+    cmdAbort = ctl;
+    busy = true;
+    term?.setBusy(true);
+    term?.setActivity("Loading models");
+    const timer = setTimeout(() => ctl.abort(), 5_000);
+    try {
+      const models = await listModels(cfg, AbortSignal.any([bg.signal, ctl.signal]));
+      if (router !== routerGen) return; // a later switch owns the cache and the limit
+      modelCache.clear();
+      for (const m of models) modelCache.set(m.id, m);
+      if (gen !== contextGen || !autoMode() || cfg.model !== startModel) return;
+      resolveModelContext(); // the cache is warm now: cfg, the tracker and the bar take the router's own limit
+    } catch (e) {
+      if (!ctl.signal.aborted) warnIfModelListRefused(e, router);
+    } finally {
+      clearTimeout(timer);
+      cmdAbort = undefined;
+      busy = false;
+      term?.setActivity(undefined);
+      term?.setBusy(false);
+    }
   };
   // The router's list with the TUI spinner and Ctrl+C, exactly as /model has always done it: the one loading path.
   const loadModels = async (): Promise<ModelInfo[] | undefined> => {
@@ -952,8 +1021,10 @@ async function main() {
       return;
     }
     // `/models` is only asked for in auto mode: a pinned limit never needed it, and a router that cannot list its models must not
-    // be poked. A model-less profile has nothing to look up (the default is the honest limit until /model picks one).
-    if (autoMode()) loadContextInBackground(cfg.model); // fixes the limit when the router answers (silently, as at startup)
+    // be poked. A model-less profile has nothing to look up (the default is the honest limit until /model picks one). The lookup
+    // is awaited so the line below and the status bar already carry the new router's own window; a router that cannot answer
+    // leaves the default in place (and a 401/403 says the key or header is wrong instead of staying silent).
+    if (autoMode()) await loadContextForSwitch(cfg.model);
     print(`${head} · model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
   };
 
@@ -981,7 +1052,9 @@ async function main() {
       placeholder: "paste the key",
     });
     if (key === undefined) return undefined;
-    if (key || mode === "add") draft.apiKey = key;
+    // A pasted key often carries the space or newline that came with the copy: trim it at the input boundary. The store keeps a
+    // key opaque (loadProfileConfig and validateProfile never touch it), so this is the only place a stray blank is removed.
+    if (key.trim() || mode === "add") draft.apiKey = key.trim();
     const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
     if (header === undefined) return undefined;
     if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
@@ -1632,7 +1705,7 @@ async function main() {
             // the model is still unknown, so a warm cache is never mistaken for "already resolved" and the limit cannot
             // stay stuck on the default for the rest of the session.
             if (autoMode()) {
-              if (modelCache.has(cfg.model)) resolveModelContext();
+              if (findCachedModel(modelCache, cfg.model)) resolveModelContext();
               else loadContextInBackground(cfg.model);
             }
             print(`model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
@@ -1653,7 +1726,7 @@ async function main() {
               print(`context: ${fmtTokens(cfg.contextWindow)} (${contextSource})\n`);
               break;
             }
-            if (!modelCache.has(cfg.model)) {
+            if (!findCachedModel(modelCache, cfg.model)) {
               if (busy) {
                 // No list while a turn runs: the default is the honest ceiling to report.
                 applyContext(DEFAULT_CONTEXT_WINDOW, "default");
@@ -1733,7 +1806,9 @@ async function main() {
           session = await startSession();
           entryId = new WeakMap();
           tracker.reset();
-          term?.setContext(undefined);
+          // The meter stays: the limit still applies to the fresh history, so the row shows `0/<limit> (0%)` instead of
+          // dropping the context badge until the next usage event.
+          setMeter();
           print(session ? `cleared: started new session ${session.id.slice(0, 8)}\n` : "cleared: history reset (sessions unavailable)\n");
           break;
         }
@@ -2133,7 +2208,9 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
   const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined);
   let profile: ProviderProfile;
   if (flagged) {
-    const made = profileFrom({ name, preset, baseUrl: f.url, apiKey: f.key, format: f.format });
+    // `--key` is user input like a pasted answer: a copy that carried a space must not become an Authorization header the
+    // router rejects. The trim happens here, at the boundary; a saved key is never altered on READ (it is opaque on disk).
+    const made = profileFrom({ name, preset, baseUrl: f.url, apiKey: f.key?.trim(), format: f.format });
     if (typeof made === "string") throw new Error(made);
     profile = made;
     if (f["auth-header"] !== undefined) profile.authHeader = f["auth-header"];
@@ -2169,8 +2246,10 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
     if (!baseUrl) throw new Error("a base URL is required");
     const key = await readMasked("API key (hidden, Enter for none): ");
     if (key === undefined) return 0;
-    if (chosen?.requiresKey && !key) throw new Error(`the ${chosen.name} preset needs an API key`);
-    profile = { name: pname, baseUrl, apiKey: key, reasoningFormat: chosen?.reasoningFormat ?? DEFAULT_FORMAT };
+    // A pasted key often carries the copy's trailing space: trim at the input boundary only (the store keeps a key opaque).
+    const apiKey = key.trim();
+    if (chosen?.requiresKey && !apiKey) throw new Error(`the ${chosen.name} preset needs an API key`);
+    profile = { name: pname, baseUrl, apiKey, reasoningFormat: chosen?.reasoningFormat ?? DEFAULT_FORMAT };
     const header = await readLine('auth header [Authorization]: ');
     if (header === undefined) return 0;
     if (header.trim() && header.trim().toLowerCase() !== "authorization") profile.authHeader = header.trim();
@@ -2213,7 +2292,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
   if (flagMode) {
     const next = withFields(base, {
       ...(f.url !== undefined && { baseUrl: f.url }),
-      ...(f.key !== undefined && { apiKey: f.key }),
+      ...(f.key !== undefined && { apiKey: f.key.trim() }),
       ...(f["auth-header"] !== undefined && { authHeader: f["auth-header"] }),
       ...(f["auth-scheme"] !== undefined && { authScheme: f["auth-scheme"] }),
       ...(headers !== undefined && { headers }),
@@ -2229,6 +2308,8 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     if (url === undefined) return 0;
     const key = await readMasked(`API key [${maskApiKey(base.apiKey)}]: `);
     if (key === undefined) return 0;
+    // Same rule as add: a pasted key loses its stray leading/trailing blanks here, never on disk.
+    const trimmedKey = key.trim();
     const header = await readLine(`auth header [${base.authHeader ?? "Authorization"}]: `);
     if (header === undefined) return 0;
     const scheme = await readLine(`auth scheme [${base.authScheme ?? "(default)"}]: `);
@@ -2241,7 +2322,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     if (model === undefined) return 0;
     const next = withFields(base, {
       ...(url.trim() && { baseUrl: url.trim() }),
-      ...(key && { apiKey: key }),
+      ...(trimmedKey && { apiKey: trimmedKey }),
       ...(header.trim() && { authHeader: header.trim() }),
       ...(scheme.trim() && { authScheme: scheme.trim().toLowerCase() === "none" ? "" : scheme.trim() }),
       ...(fmt && { format: fmt as Format }),

@@ -2,13 +2,13 @@
 // Levels (CLAUDE.md): L1 contract → L2 format/framing → L3 errors → L4 real-world edges.
 // Every network test uses a local `Bun.serve` fake; no real router is called.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, closeSync, constants, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, constants, cpSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { DEFAULT_CONTEXT_WINDOW, createContextTracker, fmtTokens, parseContextWindow } from "../src/context.ts";
-import { loadConfig } from "../src/index.ts";
-import { extractContextWindow, listModels } from "../src/provider.ts";
+import { findCachedModel, loadConfig } from "../src/index.ts";
+import { extractContextWindow, listModels, type ModelInfo } from "../src/provider.ts";
 import { initEditor, renderBar } from "../src/term.ts";
 import { routeInput } from "../src/ui.ts";
 
@@ -21,6 +21,7 @@ let cfgDir: string;
 let isoHome: string;
 const procs: { kill(): void; exited: Promise<number> }[] = [];
 const servers: { stop(force?: boolean): void }[] = [];
+const installs: string[] = [];
 
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "flexctx-")));
@@ -32,12 +33,28 @@ afterEach(() => {
   for (const p of procs.splice(0)) { try { p.kill(); } catch {} }
   for (const s of servers.splice(0)) { try { s.stop(true); } catch {} }
   for (const d of [dir, cfgDir, isoHome]) { try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} }
+  for (const d of installs.splice(0)) { try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} }
 });
 
 const osEnv = () => {
   const env: Record<string, string> = { TERM: "xterm-256color", HOME: isoHome, USERPROFILE: isoHome };
   for (const k of ["PATH", "TMPDIR", "TEMP", "TMP", "SystemRoot"]) if (process.env[k]) env[k] = process.env[k]!;
   return env;
+};
+// A private copy of the install: a profile session needs no `.env`, and the repo's own default file stays out of the test.
+function privateInstall(withEnv?: Record<string, string>) {
+  const install = realpathSync(mkdtempSync(join(tmpdir(), "flexctx-install-")));
+  installs.push(install);
+  cpSync(`${import.meta.dir}/../src`, join(install, "src"), { recursive: true });
+  if (withEnv) writeCfg(withEnv, join(install, ".env"));
+  return join(install, "src", "index.ts");
+}
+// The provider store of the isolated HOME (`~/.mte/providers.json`), the same file the CLI and the session read.
+const writeStore = (providers: { name: string; baseUrl: string; apiKey: string; model?: string }[], active = providers[0]?.name ?? null) => {
+  mkdirSync(join(isoHome, ".mte"), { recursive: true, mode: 0o700 });
+  const file = join(isoHome, ".mte", "providers.json");
+  writeFileSync(file, `${JSON.stringify({ version: 1, active, providers: providers.map((p) => ({ reasoningFormat: "openai", ...p })) }, null, 2)}\n`, { mode: 0o600 });
+  return file;
 };
 const writeCfg = (vars: Record<string, string>, file = join(cfgDir, ".env")) => {
   writeFileSync(file, Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
@@ -63,8 +80,9 @@ const sse = (o: { text?: string; tool?: { name: string; args: object }; usage?: 
 };
 
 // ---------- line mode: stdin/stdout pipes, the real entry point ----------
-function line(cfgFile: string, extraEnv: Record<string, string> = {}) {
-  const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfgFile], {
+function line(cfgFile: string | undefined, extraEnv: Record<string, string> = {}, entry = ENTRY) {
+  const args = [process.execPath, "--no-env-file", entry, ...(cfgFile ? ["--config", cfgFile] : [])];
+  const proc = Bun.spawn(args, {
     cwd: dir, env: { ...osEnv(), NO_COLOR: "1", ...extraEnv }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   procs.push(proc);
@@ -108,12 +126,13 @@ function line(cfgFile: string, extraEnv: Record<string, string> = {}) {
 }
 
 // ---------- a real PTY: the status row redraws on its own ----------
-function tty(cfgFile: string, o: { cols?: number; rows?: number; env?: Record<string, string> } = {}) {
+function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; env?: Record<string, string>; entry?: string } = {}) {
   // Wide enough for the cwd on every platform (macOS tmpdir paths are long): a clipped status row would cut the meter.
   const cols = o.cols ?? 160, rows = o.rows ?? 24;
   let raw = "";
   const dec = new TextDecoder();
-  const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfgFile], {
+  const args = [process.execPath, "--no-env-file", o.entry ?? ENTRY, ...(cfgFile ? ["--config", cfgFile] : [])];
+  const proc = Bun.spawn(args, {
     cwd: dir, env: { ...osEnv(), NO_COLOR: "1", ...(o.env ?? {}) },
     terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
   } as any);
@@ -124,6 +143,28 @@ function tty(cfgFile: string, o: { cols?: number; rows?: number; env?: Record<st
     for (const t0 = Date.now(); !re.test(raw); await Bun.sleep(25)) if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; raw:\n${plain(raw)}`);
   };
   return { proc, type, wait, raw: () => raw, exit: async () => { await type("/exit\r"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); } };
+}
+
+// ---------- `mte providers add/edit` under a real terminal: the masked key prompt runs in raw mode ----------
+function ttyCli(args: string[] = ["add"]) {
+  let raw = "";
+  const dec = new TextDecoder();
+  const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "providers", ...args], {
+    cwd: dir, env: { ...osEnv(), NO_COLOR: "1" },
+    terminal: { cols: 120, rows: 30, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
+  } as any);
+  procs.push(proc);
+  const t = (proc as any).terminal as { write(s: string): void };
+  return {
+    raw: () => raw,
+    type: async (s: string) => { t.write(s); await Bun.sleep(90); },
+    wait: async (re: RegExp, ms = 15_000) => {
+      for (const t0 = Date.now(); !re.test(raw); await Bun.sleep(40)) {
+        if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; raw:\n${plain(raw)}`);
+      }
+    },
+    done: async () => Promise.race([proc.exited, Bun.sleep(15_000).then(() => "hung" as const)]),
+  };
 }
 
 // =====================================================================================================================
@@ -236,6 +277,41 @@ describe("L1 contract basics", () => {
     expect(pinned.contextWindow).toBe(64_000);
     expect(loadConfig({ ...base, CONTEXT_WINDOW: "   " }).contextWindowOverride).toBeUndefined(); // blank = unset
   });
+
+  test("findCachedModel: exact id, then case-insensitive id, then a UNIQUE `/` suffix", () => {
+    const cache = new Map<string, ModelInfo>([
+      ["deepseek/deepseek-v4.1-flash", { id: "deepseek/deepseek-v4.1-flash", contextWindow: 1_000_000 }],
+      ["Qwen/Qwen3-Coder", { id: "Qwen/Qwen3-Coder", contextWindow: 262_144 }],
+      ["plain", { id: "plain", contextWindow: 32_000 }],
+      ["a/one", { id: "a/one", contextWindow: 64_000 }],
+      ["b/one", { id: "b/one", contextWindow: 8_000 }],
+      ["a/one-extra", { id: "a/one-extra", contextWindow: 4_000 }],
+    ]);
+    // 1. Exact key.
+    expect(findCachedModel(cache, "plain")?.contextWindow).toBe(32_000);
+    // 2. Case-insensitive id (any casing on either side).
+    expect(findCachedModel(cache, "qwen/qwen3-coder")?.contextWindow).toBe(262_144);
+    expect(findCachedModel(cache, "QWEN/QWEN3-CODER")?.contextWindow).toBe(262_144);
+    // 3. A unique suffix after `/` matches: a profile that saved the short id resolves the router's prefixed entry.
+    expect(findCachedModel(cache, "deepseek-v4.1-flash")?.contextWindow).toBe(1_000_000);
+    expect(findCachedModel(cache, "DeepSeek-V4.1-Flash")?.contextWindow).toBe(1_000_000);
+    // Ambiguous (two ids end with `/one`): a guess would pick the wrong window, so it is unknown.
+    expect(findCachedModel(cache, "one")).toBeUndefined();
+    // No false suffix: `one-extra` is not a path suffix of `one`, and a bare tail must not match across the separator.
+    expect(findCachedModel(cache, "extra")).toBeUndefined();
+    expect(findCachedModel(cache, "")).toBeUndefined();
+    expect(findCachedModel(new Map(), "plain")).toBeUndefined();
+    // The exact key still wins over any suffix candidate.
+    const shadowed = new Map<string, ModelInfo>([["one", { id: "one", contextWindow: 16_000 }], ["x/one", { id: "x/one", contextWindow: 64_000 }]]);
+    expect(findCachedModel(shadowed, "one")?.contextWindow).toBe(16_000);
+    // A saved or pasted id may carry stray blanks: the query is trimmed before all three steps, so it still resolves and
+    // never silently falls back to the 128k default. A blank-only query stays "unknown".
+    expect(findCachedModel(cache, " deepseek-v4.1-flash ")?.contextWindow).toBe(1_000_000);
+    expect(findCachedModel(cache, "\tDeepSeek-V4.1-Flash\n")?.contextWindow).toBe(1_000_000);
+    expect(findCachedModel(cache, "  plain  ")?.contextWindow).toBe(32_000);
+    expect(findCachedModel(cache, " QWEN/QWEN3-CODER ")?.contextWindow).toBe(262_144);
+    expect(findCachedModel(cache, "  ")).toBeUndefined();
+  });
 });
 
 // =====================================================================================================================
@@ -313,6 +389,63 @@ describe("L2 format and framing", () => {
 });
 
 // =====================================================================================================================
+describe("L2 provider switch keeps the live context", () => {
+  test("a switch in auto mode prints the NEW router's window at once, not the 128k default", async () => {
+    const entry = privateInstall();
+    const a = serve((req) => {
+      if (req.method === "GET") return new Response("nope", { status: 500 }); // router A cannot list: the session starts on the default
+      return sse({ text: "alpha" });
+    });
+    const b = serve((req) => {
+      if (req.method === "GET") return Response.json({ data: [{ id: "deepseek/deepseek-v4.1-flash", context_length: 1_000_000 }] });
+      return sse({ text: "beta" });
+    });
+    writeStore([
+      { name: "alpha", baseUrl: a, apiKey: "k-alpha", model: "model-a" },
+      // The profile saved the SHORT id the user pasted; the router lists it with its vendor prefix. The suffix match makes
+      // the switch line carry the router's 1M without a hardcoded model table.
+      { name: "beta", baseUrl: b, apiKey: "k-beta", model: "deepseek-v4.1-flash" },
+    ]);
+    const s = line(undefined, {}, entry);
+    await s.waitFor(/provider: alpha/);
+    await s.sendFor("/providers use beta", /provider: beta \(localhost:\d+\) · model: deepseek-v4\.1-flash \(context: 1M router\)/);
+    // The line and the status snapshot agree, and the switch never printed the placeholder ceiling.
+    await s.sendFor("/context", /limit: 1000000 \(router\)/);
+    expect(s.out).not.toMatch(/provider: beta[^\n]*128k/);
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("a pinned limit still asks no /models on a switch: env and manual both survive", async () => {
+    let modelsBeta = 0;
+    const a = serve((req) => {
+      if (req.method === "GET") return Response.json({ data: [{ id: "model-a", context_length: 200_000 }] });
+      return sse({ text: "alpha" });
+    });
+    const b = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) { modelsBeta++; return Response.json({ data: [{ id: "model-b", context_length: 64_000 }] }); }
+      return sse({ text: "beta" });
+    });
+    writeStore([
+      { name: "alpha", baseUrl: a, apiKey: "k-alpha", model: "model-a" },
+      { name: "beta", baseUrl: b, apiKey: "k-beta", model: "model-b" },
+    ]);
+    const s = line(undefined, {}, privateInstall({ CONTEXT_WINDOW: "32000" }));
+    await s.waitFor(/provider: alpha/);
+    await s.sendFor("/context", /limit: 32000 \(env\)/);
+    await s.sendFor("/providers use beta", /provider: beta[^\n]*\(context: 32k env\)/);
+    await Bun.sleep(400); // a wrong implementation would fire the lookup here
+    expect(modelsBeta).toBe(0);
+    await s.sendFor("/context", /limit: 32000 \(env\)/);
+    // A manual pin behaves the same: no list for the new router, and the ceiling does not move.
+    await s.sendFor("/context 24k", /context: 24k \(manual\)/);
+    await s.sendFor("/providers use alpha", /provider: alpha[^\n]*\(context: 24k manual\)/);
+    await Bun.sleep(400);
+    await s.sendFor("/context", /limit: 24000 \(manual\)/);
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+});
+
+// =====================================================================================================================
 describe("L3 errors and recovery", () => {
   test("extractContextWindow skips every invalid value and falls through to the next field", () => {
     const invalid: unknown[] = [0, -1, 128.5, Number.NaN, Number.POSITIVE_INFINITY, "128000", true, null, {}, [], Number.MAX_SAFE_INTEGER + 1];
@@ -385,6 +518,51 @@ describe("L3 errors and recovery", () => {
     expect(s.out.slice(from)).toContain("context: 128k (default)");
     expect(await s.exit()).toBe(0);
   }, 25_000);
+
+  for (const status of [401, 403] as const) {
+    test(`a switch whose /models is refused with HTTP ${status} warns once, keeps 128k, and never leaks the key`, async () => {
+      const key = "sk-SECRET-SWITCH-0123456789";
+      const entry = privateInstall();
+      const a = serve((req) => req.method === "GET" ? Response.json({ data: [{ id: "model-a", context_length: 200_000 }] }) : sse({ text: "alpha" }));
+      const b = serve((req) => req.method === "GET"
+        ? new Response("bad key", { status }) // the body must not reach the warning either
+        : sse({ text: "beta" }));
+      writeStore([{ name: "alpha", baseUrl: a, apiKey: "k-alpha", model: "model-a" }, { name: "beta", baseUrl: b, apiKey: key, model: "model-b" }]);
+      const s = line(undefined, {}, entry);
+      await s.waitFor(/provider: alpha/);
+      const from = s.out.length;
+      const warning = new RegExp(`⚠ model list refused \\(HTTP ${status}\\): check this provider's key and auth header`);
+      await s.sendFor("/providers use beta", warning);
+      // One line, then the switch line on the honest default (the router's window is unknown).
+      await s.waitFor(/provider: beta[^\n]*\(context: 128k default\)/);
+      expect(s.out.slice(from).match(/model list refused/g)).toHaveLength(1);
+      expect(s.out).not.toContain(key);
+      expect(s.out).not.toContain("bad key"); // the HTTP body is never echoed
+      expect(s.err).not.toContain(key);
+      await s.sendFor("/context", /limit: 128000 \(default\)/);
+      expect(await s.exit()).toBe(0);
+    }, 30_000);
+  }
+  // Startup goes through loadContextInBackground, not the switch path: a refused key must still be named there (the same
+  // shared helper), while every OTHER failure of the startup lookup keeps its silence — a router that answers 500 or invalid
+  // JSON says nothing on the header's row.
+  for (const status of [401, 403, 500] as const) {
+    test(`a startup /models answered HTTP ${status} warns only for a refusal, keeps 128k, and never leaks the key`, async () => {
+      const key = "sk-SECRET-STARTUP-0123456789";
+      const url = serve((req) => req.method === "GET" ? new Response("bad key: secret body", { status }) : sse({ text: "ok" }));
+      const s = line(writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: key, MODEL: "m" }));
+      await s.waitFor(/mte · /);
+      const refused = status === 401 || status === 403;
+      if (refused) await s.waitFor(new RegExp(`⚠ model list refused \\(HTTP ${status}\\): check this provider's key and auth header`));
+      else await Bun.sleep(400); // give a wrong implementation the time to print
+      expect(s.out.match(/model list refused/g) ?? []).toHaveLength(refused ? 1 : 0);
+      expect(s.out).not.toContain(key); // only the status code travels, never the key or the response body
+      expect(s.out).not.toContain("bad key: secret body");
+      expect(s.err).not.toContain(key);
+      await s.sendFor("/context", /limit: 128000 \(default\)/); // the session lives, on the honest default
+      expect(await s.exit()).toBe(0);
+    }, 30_000);
+  }
 });
 
 // =====================================================================================================================
@@ -630,4 +808,118 @@ describe("L4 real-world edges", () => {
     await s.wait(/finished/);
     expect(await s.exit()).toBe(0);
   }, 30_000);
+
+  test("/clear keeps the context meter on the current limit instead of dropping the badge", async () => {
+    const url = serve((req) => {
+      if (req.method === "GET") return Response.json({ data: [{ id: "big-1m", context_length: 1_000_000 }] });
+      return sse({ text: "ok" });
+    });
+    const s = tty(writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "big-1m" }));
+    await s.wait(/\/1M \(\d+%\)/); // the router's window is live on the bar
+    await s.type("hello\r");
+    await s.wait(/ok/);
+    await s.type("/clear\r");
+    await s.wait(/cleared: started new session/);
+    // The badge stays on the router's ceiling after the history is gone (the fixed system prompt is still counted, so this is
+    // a small used count, never the missing badge the old `setContext(undefined)` left behind).
+    const after = plain(s.raw()).slice(plain(s.raw()).lastIndexOf("cleared: started new session"));
+    await s.wait(new RegExp(`${after.includes("/1M (") ? "" : "(?!x)x"}`)); // the slice already proves the redraw raced nothing
+    expect(after).toMatch(/\/1M \(\d+%\)/);
+    await s.type("/context\r");
+    await s.wait(/context: [\d.]+k\/1M \(\d+%\) · limit: 1000000 \(router\)/);
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("Ctrl+C while a switch waits on a slow /models cancels that fetch alone: 128k default, and the session lives on", async () => {
+    let bModels = 0;
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>();
+    let bAborted = false;
+    const entry = privateInstall();
+    const a = serve((req) => req.method === "GET" ? Response.json({ data: [{ id: "model-a", context_length: 200_000 }] }) : sse({ text: "alpha" }));
+    const b = serve((req) => {
+      if (req.method !== "GET") return sse({ text: "beta" });
+      bModels++;
+      // The hanging list is what Ctrl+C must cancel: when the fetch is aborted the request's own signal fires.
+      req.signal.addEventListener("abort", () => { bAborted = true; release(); });
+      return gate.then(() => Response.json({ data: [{ id: "model-b", context_length: 64_000 }] }));
+    });
+    writeStore([{ name: "alpha", baseUrl: a, apiKey: "k-alpha", model: "model-a" }, { name: "beta", baseUrl: b, apiKey: "k-beta", model: "model-b" }]);
+    const s = tty(undefined, { entry });
+    await s.wait(/model-a · /); // the status row: alpha is live
+    await s.type("/providers use beta\r");
+    for (const t0 = Date.now(); bModels === 0; await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error(`beta never asked for its models; raw:\n${plain(s.raw())}`);
+    await s.type("\x03"); // Ctrl+C is a raw byte in the bar: it must cancel the /models fetch, never call shutdown
+    await s.wait(/provider: beta[^\n]*\(context: 128k default\)/); // the switch line, on the honest default
+    const afterSwitch = s.raw().length; // the spinner is expected BEFORE this point (the lookup was in flight)
+    for (const t0 = Date.now(); !bAborted; await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error(`the /models fetch was never cancelled; raw:\n${plain(s.raw())}`);
+    expect(s.proc.exitCode).toBeNull(); // the session is alive: Ctrl+C did not shut it down
+    // ...and it still answers commands, still on the default ceiling (the aborted list filled no cache entry).
+    await s.type("/context\r");
+    await s.wait(/context: [\d.]+k\/128k \(\d+%\) · limit: 128000 \(default\)/);
+    // The bar is idle again: the spinner row and the switch's busy flag were restored in the finally, so a command that
+    // refuses while busy (/providers) runs, and no "Loading models" activity row is redrawn after the cancellation.
+    await s.type("/providers list\r");
+    await s.wait(/▸ beta · /);
+    expect(plain(s.raw().slice(afterSwitch))).not.toContain("Loading models");
+    await s.type("/exit\r");
+    expect(await Promise.race([s.proc.exited, Bun.sleep(10_000).then(() => "hung" as const)])).toBe(0);
+    expect(bModels).toBe(1); // one lookup, cancelled: nothing retried behind the user's back
+    expect(plain(s.raw())).not.toContain("model list failed");
+  }, 45_000);
+});
+
+// =====================================================================================================================
+describe("L2/L4 key input hygiene", () => {
+  // The `mte providers add` CLI, run against the isolated HOME so the store it writes is the test's own.
+  const runCli = async (args: string[], input = "") => {
+    const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "providers", ...args], {
+      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    procs.push(proc);
+    let out = "";
+    let err = "";
+    const dec = new TextDecoder();
+    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
+    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    if (input) { proc.stdin.write(input); proc.stdin.flush(); }
+    proc.stdin.end();
+    const code = await Promise.race([proc.exited, Bun.sleep(15_000).then(() => "hung" as const)]);
+    if (code === "hung") throw new Error(`mte providers ${args.join(" ")} hung; stdout:\n${out}\nstderr:\n${err}`);
+    return { code, out, err };
+  };
+
+  test("a pasted key loses its stray blanks at the wizard, and the wire carries the trimmed value", async () => {
+    // The wizard's masked prompt under a PTY: type the key with a leading and a trailing space, exactly like a paste.
+    const c = ttyCli();
+    await c.wait(/preset or name/);
+    await c.type("custom\r");
+    await c.wait(/name:/);
+    await c.type("pasted\r");
+    await c.wait(/base URL/);
+    await c.type("https://api.example.com/v1\r");
+    await c.wait(/API key \(hidden/);
+    await c.type("  sk-PASTED-KEY-123  ");
+    await c.type("\r");
+    await c.wait(/auth header \[Authorization\]/);
+    await c.type("\r");
+    await c.wait(/auth scheme/);
+    await c.type("\r");
+    await c.wait(/format \[openai\]/);
+    await c.type("\r");
+    await c.wait(/default model/);
+    await c.type("\r");
+    expect(await c.done()).toBe(0);
+    expect(readFileSync(join(isoHome, ".mte", "providers.json"), "utf8")).toContain('"apiKey": "sk-PASTED-KEY-123"');
+  }, 60_000);
+
+  test("`--key` is trimmed at the boundary too, and a blank one means no key", async () => {
+    const added = await runCli(["add", "flaggy", "--url", "https://api.example.com/v1", "--key", "  sk-FLAG-KEY-456  "]);
+    expect(added.code).toBe(0);
+    const stored = JSON.parse(readFileSync(join(isoHome, ".mte", "providers.json"), "utf8"));
+    expect(stored.providers[0]).toMatchObject({ name: "flaggy", apiKey: "sk-FLAG-KEY-456" });
+    // A key that is nothing but blanks is the "no key" case, not a header of spaces.
+    const edited = await runCli(["edit", "flaggy", "--key", "   "]);
+    expect(edited.code).toBe(0);
+    expect(JSON.parse(readFileSync(join(isoHome, ".mte", "providers.json"), "utf8")).providers[0].apiKey).toBe("");
+  }, 60_000);
 });
