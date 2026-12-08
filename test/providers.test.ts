@@ -12,7 +12,7 @@ import {
   maskApiKey, presetByName, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
   validateProfile, type ProviderProfile, type ProvidersStore,
 } from "../src/providers.ts";
-import { completionsUrl, createProvider, type Message } from "../src/provider.ts";
+import { completionsUrl, createProvider, modelsUrl, type Message } from "../src/provider.ts";
 import { checkGit } from "../src/index.ts";
 import { initEditor, promptEdit, promptRows, renderBar, type PromptState } from "../src/term.ts";
 import { clean, formatPresetList, formatProviderDetail, formatProviderList, routeInput } from "../src/ui.ts";
@@ -306,7 +306,7 @@ describe("L1 contract basics", () => {
 
   test("PROVIDER_PRESETS names the routers mte knows, commandcode first, and the local ones need no key", () => {
     expect(PROVIDER_PRESETS[0]).toEqual({
-      name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1", reasoningFormat: "openai", requiresKey: true,
+      name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions", reasoningFormat: "openai", requiresKey: true,
     });
     const byName = Object.fromEntries(PROVIDER_PRESETS.map((p) => [p.name, p]));
     expect(Object.keys(byName)).toEqual(["commandcode", "openai", "openrouter", "deepseek", "gemini", "groq", "ollama", "lmstudio"]);
@@ -393,7 +393,7 @@ describe("L1 contract basics", () => {
 
     const presets = await cliRun(["presets"]);
     expect(presets.code).toBe(0);
-    expect(presets.out).toContain("commandcode · https://api.commandcode.ai/provider/v1 · openai");
+    expect(presets.out).toContain("commandcode · https://api.commandcode.ai/provider/v1/chat/completions · openai");
     expect(presets.out).toContain("ollama · http://localhost:11434/v1 · openai · no key needed");
 
     // An edit keeps the name and every field that was not given.
@@ -496,6 +496,17 @@ describe("L2 format and framing", () => {
       ["http://h/", "http://h/chat/completions"],
     ];
     for (const [input, expected] of cases) expect(completionsUrl(input)).toBe(expected);
+  });
+
+  test("the commandcode preset names the chat endpoint itself, and completionsUrl/modelsUrl keep it single", () => {
+    // Command Code serves chat at `/provider/v1/chat/completions`; the preset stores that endpoint, so neither builder may
+    // double it (`…/chat/completions/chat/completions`) or hide the `/models` list under it.
+    expect(presetByName("commandcode")!.baseUrl).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
+    expect(completionsUrl(presetByName("commandcode")!.baseUrl)).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
+    expect(modelsUrl(presetByName("commandcode")!.baseUrl)).toBe("https://api.commandcode.ai/provider/v1/models");
+    // A trailing slash on the stored endpoint changes nothing either.
+    expect(completionsUrl("https://api.commandcode.ai/provider/v1/chat/completions/")).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
+    expect(modelsUrl("https://api.commandcode.ai/provider/v1/chat/completions/")).toBe("https://api.commandcode.ai/provider/v1/models");
   });
 
   test("the request goes to completionsUrl on the wire (a base URL with a subpath and a query string)", async () => {
@@ -659,7 +670,7 @@ describe("L2 format and framing", () => {
 
     const presets = plain(formatPresetList(false));
     expect(presets.split("\n")).toHaveLength(PROVIDER_PRESETS.length);
-    expect(presets).toContain("  commandcode · https://api.commandcode.ai/provider/v1 · openai");
+    expect(presets).toContain("  commandcode · https://api.commandcode.ai/provider/v1/chat/completions · openai");
 
     // A hand-edited store can carry control bytes: the list and the detail show them escaped, never raw (clean()'s rule).
     const evil = profile({ name: "evil", baseUrl: "https://h.example/v1", model: "m\u202e\u001b[2K" });
@@ -1019,7 +1030,7 @@ describe("L4 real-world edges", () => {
       const u = new URL(req.url);
       traceB.push(`${req.method} ${u.pathname}`);
       if (req.method === "GET" && u.pathname.endsWith("/models")) {
-        await Bun.sleep(300); // slow: the switch line is printed before this answer arrives
+        await Bun.sleep(300); // slow: the switch AWAITS this answer before it prints
         return Response.json({ data: [{ id: "shared-model", context_length: 64_000 }] });
       }
       return sse({ text: "beta-reply" });
@@ -1041,12 +1052,15 @@ describe("L4 real-world edges", () => {
       if (Date.now() - t0 > 15_000) throw new Error(`no switch line; output:\n${s.out.slice(before)}`);
     }
     await Bun.sleep(200);
-    // A stale cache would have answered 200k for the shared id: the switch prints the cleared default instead.
+    // A stale cache would have answered 200k for the shared id. The switch awaits router B's own list, so its line carries
+    // B's 64k — never A's window, and never a cleared default that would hide a stale read.
     expect(s.out.slice(before)).toContain("provider: beta");
-    expect(s.out.slice(before)).toContain("128k default");
+    expect(s.out.slice(before)).toContain("64k router");
     expect(s.out.slice(before)).not.toContain("200k");
-    // Then router B's own answer lands: 64k, not router A's 200k. `pollContext` races the line-mode gather here (a busy poll
-    // can put two lines in one block, and a block is never a command), so each round pauses before it asks.
+    expect(s.out.slice(before)).not.toContain("128k default");
+    // The switch asked B exactly once, and its answer was applied in the switch itself; the polls below only prove the cache
+    // stayed on B's entry (a late answer from A must never refill it). `pollContext` races the line-mode gather here (a busy
+    // poll can put two lines in one block, and a block is never a command), so each round pauses before it asks.
     for (const t0 = Date.now(); ; ) {
       await Bun.sleep(300);
       const from = s.out.length;

@@ -2,7 +2,7 @@
 // Implementer: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 framing → L3 errors → L4 real-world edges.
 import { afterEach, describe, expect, test } from "bun:test";
-import { createProvider, type Message } from "../src/provider.ts";
+import { completionsUrl, createProvider, extractContextWindow, listModels, modelsUrl, supportsChatCompletions, type Message } from "../src/provider.ts";
 
 type Captured = { method: string; path: string; headers: Headers; body: any };
 let server: ReturnType<typeof Bun.serve> | undefined;
@@ -752,5 +752,249 @@ describe("L4 usage real-world edges", () => {
     const { usage, content } = await runUsage(url);
     expect(content).toBe("plain");
     expect(usage).toBeUndefined();
+  });
+});
+
+// =====================================================================================================================
+// GET /models: the item filter (`supported_endpoints`) and the context-window metadata.
+let listServer: ReturnType<typeof Bun.serve> | undefined;
+afterEach(() => {
+  listServer?.stop(true);
+  listServer = undefined;
+});
+
+// Serves one /models page and records the request path, so the test sees the same URL `createProvider` would chat to.
+function serveModels(page: unknown) {
+  let path = "";
+  listServer = Bun.serve({
+    port: 0,
+    fetch(req) {
+      path = new URL(req.url).pathname;
+      return Response.json(page);
+    },
+  });
+  return { url: `http://localhost:${listServer.port}/v1`, path: () => path };
+}
+
+describe("L1 model filtering: supportsChatCompletions", () => {
+  test("an item without supported_endpoints, with a non-array value, or with [] is chat-compatible", () => {
+    // Routers that never send the field restrict nothing: the model stays, exactly as before this filter existed.
+    for (const item of [{ id: "m" }, { id: "m", supported_endpoints: null }, { id: "m", supported_endpoints: undefined },
+      { id: "m", supported_endpoints: "chat" }, { id: "m", supported_endpoints: {} }, { id: "m", supported_endpoints: [] }]) {
+      expect(supportsChatCompletions(item)).toBe(true);
+    }
+  });
+
+  test("supported_endpoints decides by whether one entry names /chat/completions", () => {
+    expect(supportsChatCompletions({ supported_endpoints: ["/chat/completions"] })).toBe(true);
+    expect(supportsChatCompletions({ supported_endpoints: ["/chat/completions", "/responses"] })).toBe(true);
+    expect(supportsChatCompletions({ supported_endpoints: ["/responses", "/chat/completions"] })).toBe(true);
+    expect(supportsChatCompletions({ supported_endpoints: ["/messages"] })).toBe(false); // Command Code's Claude route
+    expect(supportsChatCompletions({ supported_endpoints: ["/messages", "/responses"] })).toBe(false);
+    expect(supportsChatCompletions({ supported_endpoints: [] })).toBe(true); // empty: no restriction
+  });
+
+  test("a query string or fragment on an endpoint does not hide the path", () => {
+    // Azure-style routes append `?api-version=...` to the endpoint they advertise.
+    expect(supportsChatCompletions({ supported_endpoints: ["/v1/chat/completions?api-version=2024-10-21"] })).toBe(true);
+    expect(supportsChatCompletions({ supported_endpoints: ["https://h/openai/v1/chat/completions?api-version=1"] })).toBe(true);
+    expect(supportsChatCompletions({ supported_endpoints: ["/chat/completions#frag"] })).toBe(true);
+    expect(supportsChatCompletions({ supported_endpoints: ["/v1/chat/completions/?api-version=1"] })).toBe(true); // query before trailing slash
+    expect(supportsChatCompletions({ supported_endpoints: ["/messages?api-version=2024-10-21"] })).toBe(false);
+    expect(supportsChatCompletions({ supported_endpoints: ["/v1/messages?api-version=2024-10-21", "/responses"] })).toBe(false);
+  });
+
+  test("an endpoint array with no string entry is an unreadable schema, so it restricts nothing", () => {
+    // Dropping the whole list of such a router would leave `/model` empty: unknown shape never means "incompatible".
+    for (const list of [[{ path: "/chat/completions" }], [null, 123], [null], [42, null, true], [{}], [["/messages"]]]) {
+      expect(supportsChatCompletions({ supported_endpoints: list })).toBe(true);
+    }
+    // One string entry makes the schema readable again, and it decides on its own.
+    expect(supportsChatCompletions({ supported_endpoints: [42, "/messages"] })).toBe(false);
+    expect(supportsChatCompletions({ supported_endpoints: [{ path: "x" }, "/chat/completions"] })).toBe(true);
+  });
+
+  test("a non-object item is not chat-compatible", () => {
+    for (const item of [null, undefined, 7, "model", true, ["/chat/completions"]]) expect(supportsChatCompletions(item)).toBe(false);
+  });
+});
+
+describe("L2 model filtering: listModels drops /messages-only models", () => {
+  test("listModels keeps /chat/completions entries, drops /messages-only ones, and keeps items with no field", async () => {
+    const s = serveModels({ data: [
+      { id: "claude-code", supported_endpoints: ["/messages"] },
+      { id: "chat", supported_endpoints: ["/chat/completions", "/responses"], context_window: 200_000 },
+      { id: "plain", owned_by: "acme" },
+      { id: "responses-only", supported_endpoints: ["/responses"] },
+      { id: "empty-endpoints", supported_endpoints: [] },
+    ] });
+    expect(await listModels({ baseUrl: s.url })).toEqual([
+      { id: "chat", contextWindow: 200_000 },
+      { id: "plain", ownedBy: "acme" },
+      { id: "empty-endpoints" },
+    ]);
+    expect(s.path()).toBe("/v1/models");
+  });
+
+  test("endpoint entries are matched trimmed, case-insensitively, with a trailing slash or a version prefix", async () => {
+    const s = serveModels({ data: [
+      { id: "a", supported_endpoints: [" /CHAT/COMPLETIONS "] },
+      { id: "b", supported_endpoints: ["/v1/chat/completions/"] },
+      { id: "c", supported_endpoints: ["chat/completions"] }, // no leading slash: not the documented form, so it does not match
+      { id: "d", supported_endpoints: ["/chat/completions//"] },
+      { id: "e", supported_endpoints: ["/chat/completions-extra"] }, // a suffix, not the path itself
+    ] });
+    expect((await listModels({ baseUrl: s.url })).map((m) => m.id)).toEqual(["a", "b", "d"]);
+  });
+
+  test("a filtered item does not hide a later chat-capable item with the same id", async () => {
+    const s = serveModels({ data: [
+      { id: "same", supported_endpoints: ["/messages"] },
+      { id: "same", supported_endpoints: ["/chat/completions"], context_length: 32_000 },
+    ] });
+    expect(await listModels({ baseUrl: s.url })).toEqual([{ id: "same", contextWindow: 32_000 }]);
+  });
+
+  test("the Command Code endpoint lists models from `/models` beside it, and the filter is applied there", async () => {
+    // The preset stores the full chat endpoint; the list must still come from the sibling /models, not from it plus /models.
+    expect(modelsUrl("https://api.commandcode.ai/provider/v1/chat/completions")).toBe("https://api.commandcode.ai/provider/v1/models");
+    expect(completionsUrl("https://api.commandcode.ai/provider/v1/chat/completions")).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
+    const s = serveModels({ data: [
+      { id: "claude-sonnet", supported_endpoints: ["/messages"] },
+      { id: "command-chat", supported_endpoints: ["/chat/completions", "/responses"] },
+    ] });
+    expect((await listModels({ baseUrl: s.url + "/chat/completions" })).map((m) => m.id)).toEqual(["command-chat"]);
+    expect(s.path()).toBe("/v1/models");
+  });
+});
+
+describe("L3 model filtering: hostile metadata does not throw", () => {
+  test("an unusable supported_endpoints never throws: a non-array or a string-less array keeps the item, a string array without a match drops it", async () => {
+    const s = serveModels({ data: [
+      { id: "a", supported_endpoints: [{ path: "/chat/completions" }] }, // an array of objects: unreadable, no restriction
+      { id: "b", supported_endpoints: [42, null, true] }, // no string entry: unreadable, no restriction
+      { id: "c", supported_endpoints: 7 }, // not an array: no restriction
+      { id: "d", supported_endpoints: [""] }, // one string entry, no match
+      { id: "e", supported_endpoints: { 0: "/chat/completions" } }, // an object, not an array
+    ] });
+    expect((await listModels({ baseUrl: s.url })).map((m) => m.id)).toEqual(["a", "b", "c", "e"]);
+  });
+
+  test("a router that sends only a query-suffixed chat endpoint is not filtered out", async () => {
+    const s = serveModels({ data: [
+      { id: "azure-chat", supported_endpoints: ["/v1/chat/completions?api-version=2024-10-21"] },
+      { id: "azure-messages", supported_endpoints: ["/messages?api-version=2024-10-21"] },
+    ] });
+    expect((await listModels({ baseUrl: s.url })).map((m) => m.id)).toEqual(["azure-chat"]);
+  });
+
+  test("a null or non-object item in the list is still handled like before", async () => {
+    const s = serveModels({ data: [null, 7, "m", { id: "ok" }] });
+    expect(await listModels({ baseUrl: s.url })).toEqual([{ id: "ok" }]);
+  });
+});
+
+describe("L4 model filtering: real-world lists", () => {
+  test("the whole list is filtered, and pagination still follows after a page whose items all dropped", async () => {
+    let page = 0;
+    listServer = Bun.serve({
+      port: 0,
+      fetch(req) {
+        page = Number(new URL(req.url).searchParams.get("page") ?? "1");
+        return Response.json(page === 1
+          ? { data: [{ id: "claude", supported_endpoints: ["/messages"] }], has_more: true, next_page: 2 }
+          : { data: [{ id: "chat", supported_endpoints: ["/chat/completions"] }], has_more: false });
+      },
+    });
+    expect((await listModels({ baseUrl: `http://localhost:${listServer.port}/v1` })).map((m) => m.id)).toEqual(["chat"]);
+  });
+
+  test("the context window is read from the same item the filter keeps", async () => {
+    const s = serveModels({ data: [
+      { id: "big", supported_endpoints: ["/chat/completions"], max_context_tokens: 1_000_000 },
+      { id: "small", supported_endpoints: ["/chat/completions"], limits: { max_context_tokens: 16_384 } },
+      { id: "claude", supported_endpoints: ["/messages"], max_context_tokens: 200_000 },
+    ] });
+    expect(await listModels({ baseUrl: s.url })).toEqual([
+      { id: "big", contextWindow: 1_000_000 },
+      { id: "small", contextWindow: 16_384 },
+    ]);
+  });
+});
+
+// =====================================================================================================================
+describe("L1 context metadata: the extra runtime field names", () => {
+  test("extractContextWindow reads max_context_tokens, context_size, n_ctx and limits.max_context_tokens", () => {
+    expect(extractContextWindow({ max_context_tokens: 200_000 })).toBe(200_000);
+    expect(extractContextWindow({ context_size: 131_072 })).toBe(131_072);
+    expect(extractContextWindow({ n_ctx: 8_192 })).toBe(8_192);
+    expect(extractContextWindow({ limits: { max_context_tokens: 65_536 } })).toBe(65_536);
+    expect(extractContextWindow({})).toBeUndefined();
+  });
+
+  test("the new fields come after the nine documented ones, in the documented order", () => {
+    // Each earlier field still wins over every field added after it.
+    expect(extractContextWindow({ max_context_tokens: 1, meta: { n_ctx_train: 9 } })).toBe(9);
+    expect(extractContextWindow({ context_size: 1, max_context_tokens: 2 })).toBe(2);
+    expect(extractContextWindow({ n_ctx: 1, context_size: 2 })).toBe(2);
+    expect(extractContextWindow({ limits: { max_context_tokens: 1 }, n_ctx: 2 })).toBe(2);
+    expect(extractContextWindow({ max_context_tokens: 1, context_size: 2, n_ctx: 3, limits: { max_context_tokens: 4 } })).toBe(1);
+    // The nested `limits.context` (field 8) still wins over the nested `limits.max_context_tokens` (the last field).
+    expect(extractContextWindow({ limits: { context: 1, max_context_tokens: 2 } })).toBe(1);
+  });
+});
+
+describe("L2 context metadata: framing and validation of the extra fields", () => {
+  test("string values are not parsed: the contract still takes a number only", () => {
+    for (const v of ["200000", "200k", "", null, true, {}, [], 0, -1, 1.5, NaN, Infinity]) {
+      for (const field of ["max_context_tokens", "context_size", "n_ctx"]) {
+        expect(extractContextWindow({ [field]: v })).toBeUndefined();
+        expect(extractContextWindow({ limits: { max_context_tokens: v } })).toBeUndefined();
+      }
+    }
+  });
+
+  test("an invalid new field falls through to the next one instead", () => {
+    expect(extractContextWindow({ max_context_tokens: 0, context_size: 4_096 })).toBe(4_096);
+    expect(extractContextWindow({ context_size: -5, n_ctx: 2_048 })).toBe(2_048);
+    expect(extractContextWindow({ max_context_tokens: 1.5, limits: { max_context_tokens: 512 } })).toBe(512);
+    expect(extractContextWindow({ n_ctx: "8192", max_context_length: 32_768 })).toBe(32_768);
+  });
+
+  test("a non-object limits value is skipped, never a crash", () => {
+    for (const limits of [7, "x", null, [], true]) expect(extractContextWindow({ limits, n_ctx: 4_096 })).toBe(4_096);
+  });
+});
+
+describe("L3 context metadata: the output limits stay out", () => {
+  test("max_tokens, max_output_tokens, max_completion_tokens and output_token_limit are never read, at any depth", () => {
+    for (const field of ["max_tokens", "max_output_tokens", "max_completion_tokens", "output_token_limit"]) {
+      expect(extractContextWindow({ [field]: 4_096 })).toBeUndefined();
+      expect(extractContextWindow({ [field]: 4_096, max_context_tokens: 200_000 })).toBe(200_000);
+      expect(extractContextWindow({ limits: { [field]: 4_096 } })).toBeUndefined();
+      expect(extractContextWindow({ meta: { [field]: 4_096 } })).toBeUndefined();
+      expect(extractContextWindow({ top_provider: { [field]: 4_096 } })).toBeUndefined();
+    }
+  });
+});
+
+describe("L4 context metadata: what real routers send", () => {
+  test("a Command Code style item carries both the endpoints and the window", async () => {
+    const s = serveModels({ data: [
+      { id: "chat-1", supported_endpoints: ["/chat/completions", "/responses"], max_context_tokens: 200_000, max_tokens: 8_192 },
+      { id: "claude-1", supported_endpoints: ["/messages"], max_context_tokens: 1_000_000 },
+    ] });
+    expect(await listModels({ baseUrl: s.url })).toEqual([{ id: "chat-1", contextWindow: 200_000 }]);
+  });
+
+  test("n_ctx arrives as a string from some llama.cpp builds and is still ignored, without breaking the item", async () => {
+    const s = serveModels({ data: [
+      { id: "llama", n_ctx: "32768", context_size: 32_768 },
+      { id: "llama-str-only", n_ctx: "8192" },
+    ] });
+    expect(await listModels({ baseUrl: s.url })).toEqual([
+      { id: "llama", contextWindow: 32_768 },
+      { id: "llama-str-only" },
+    ]);
   });
 });
