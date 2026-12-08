@@ -869,7 +869,7 @@ describe("L4 real-world edges", () => {
 });
 
 // =====================================================================================================================
-describe("L2/L4 key input hygiene", () => {
+describe("L4 key input hygiene", () => {
   // The `mte providers add` CLI, run against the isolated HOME so the store it writes is the test's own.
   const runCli = async (args: string[], input = "") => {
     const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "providers", ...args], {
