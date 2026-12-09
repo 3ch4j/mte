@@ -111,22 +111,42 @@ export function createAgent(o: {
   // A user turn is persisted only once the model answers it: a prompt that is aborted or fails before any reply is
   // retracted from `messages`, and the session must not keep a user turn the history no longer has. `pendingUser` is
   // the latest merged object, so a steer joining it is stored once, as the text the provider really received.
-  let pendingUser: Message | undefined;
+  let pendingUser: { role: "user"; content: string } | undefined;
+  // Tool results this run skipped because a steer was queued, since the last user turn the model ANSWERED. Each one cites
+  // that steer ("user sent a new message"); once the steer is retracted, they must stop claiming it exists.
+  let skippedForUser: Message[] = [];
   const flushUser = () => {
     const m = pendingUser;
     pendingUser = undefined;
+    skippedForUser = []; // the turn they cited was answered: its skips stay truthful
     if (m) notify(m);
   };
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
-    const message: Message = last?.role === "user"
+    const message: { role: "user"; content: string } = last?.role === "user"
       ? { role: "user", content: `${last.content}\n\n${text}` }
       : { role: "user", content: text };
     if (last?.role === "user") messages[messages.length - 1] = message;
     else messages.push(message);
     pendingUser = message;
     emit({ type: "user", text, via });
+  };
+
+  // The unanswered user text leaves the history, wherever a run left it (`prompt`'s finally). A compaction hook may have
+  // replaced the whole history with a shorter one since the text was appended, so the index it was appended at — or any
+  // index — cannot locate it; the text the provider really received can. A split-turn compaction fuses that text into the
+  // summary message that opens the kept tail (`[Context summary…]\n\n<text>`), so only the trailing copy is stripped: the
+  // summary block itself stays. Returns whether the text was found and removed.
+  const retractUser = (text: string): boolean => {
+    const suffix = text ? `\n\n${text}` : undefined;
+    const at = messages.findLastIndex((m) => m.role === "user" && (m.content === text || (suffix !== undefined && m.content.endsWith(suffix))));
+    const m = messages[at];
+    if (m?.role !== "user") return false;
+    const rest = m.content === text ? "" : m.content.slice(0, -(text.length + 2));
+    if (rest.trim()) messages[at] = { role: "user", content: rest };
+    else messages.splice(at, 1);
+    return true;
   };
 
   // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
@@ -252,6 +272,7 @@ export function createAgent(o: {
         const content = clip(result, MAX_RESULT, spillPath) || "(no output)";
         const message: Message = { role: "tool", tool_call_id: c.id, content };
         messages.push(message);
+        if (result === SKIPPED) skippedForUser.push(message);
         emit({ type: "tool_end", call: c, result: content, error: isError });
         notify(message);
       }
@@ -277,7 +298,6 @@ export function createAgent(o: {
     async prompt(text: string) {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
-      const mark = messages.length;
       try {
         addUser(text, "prompt");
         await loop(ctl.signal);
@@ -286,20 +306,21 @@ export function createAgent(o: {
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
         // The model never answered this turn: it was never persisted either, and a failed run leaves no trace of it.
+        const unanswered = pendingUser;
         pendingUser = undefined;
         await pendingWrites; // the session file is complete before the UI is told the run ended
         // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
-        // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool
-        // round stay. The `user` events were already emitted, so the UI still shows it.
-        const kept = messages.length;
-        while (messages.length > mark && messages.at(-1)!.role === "user") messages.pop();
-        if (messages.length < kept) {
+        // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. This holds after a
+        // compaction too, when the history is shorter than the prompt's append index (see `retractUser`). The `user`
+        // events were already emitted, so the UI still shows it.
+        if (unanswered && retractUser(unanswered.content)) {
           // A retracted steer must not stay cited by the results it caused: "user sent a new message" now points at nothing.
-          for (let j = Math.max(messages.findLastIndex((m) => m.role === "assistant") + 1, mark); j < messages.length; j++) {
-            const m = messages[j]!;
-            if (m.role === "tool" && m.content === SKIPPED) messages[j] = { ...m, content: SKIPPED_CANCELLED };
+          for (const m of skippedForUser) {
+            const at = messages.indexOf(m);
+            if (at >= 0) messages[at] = { ...m, content: SKIPPED_CANCELLED };
           }
         }
+        skippedForUser = [];
         steers.length = followUps.length = 0;
         running = undefined;
         emit({ type: "end" });

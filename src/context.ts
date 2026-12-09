@@ -731,8 +731,16 @@ function errInfo(err: unknown): ErrInfo {
     }
     if (typeof v !== "object") { parts.push(String(v)); return; }
     const o = v as Record<string, unknown>;
-    if (typeof o.message === "string") parts.push(o.message);
-    if (typeof o.body === "string") parts.push(o.body);
+    const msg = typeof o.message === "string" ? o.message : undefined;
+    // The message may carry the provider's own `HTTP <status>:` line, which is dropped when the raw body replaces it.
+    if (msg !== undefined && status === undefined) {
+      const http = /HTTP\s+(\d{3})\b/i.exec(msg);
+      if (http) status = Number(http[1]);
+    }
+    // A raw router body wins over the message: provider.ts appends mte's own 400 hint to the message, and that hint names
+    // `reasoning`/`thinking` on purpose, so it must never take part in classification.
+    if (typeof o.body === "string" && o.body.trim()) parts.push(o.body);
+    else if (msg !== undefined) parts.push(msg);
     if (typeof o.error === "string") parts.push(o.error);
     else visit(o.error, depth + 1);
     if (code === undefined && typeof o.code === "string") code = o.code;
@@ -766,9 +774,12 @@ export function isContextOverflowError(err: unknown): boolean {
   return CONTEXT_OVERFLOW.test(text);
 }
 
-const REASONING_REJECT = /\breasoning\b|\bencrypted\b|\bthinking\b|\bsignature\b|\bthought\b/i;
+// The vendor data mte echoes is spelled with underscores (`thought_signature`, `reasoning_details`, `thinking_blocks`, …),
+// and `\b` counts `_` as a word character, so `\breasoning\b` never matches `reasoning_details`. The boundaries therefore
+// accept any non-alphanumeric character as a separator: spaces, punctuation and `_` all end a token.
+const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought)(?=$|[^a-z0-9])/i;
 // An effort-validation error names the level mte sent; stripping history cannot fix it, so it must never be retried as a
-// reasoning problem. `reasoning_effort` is spelled out because `_` is a word character (`\beffort\b` does not match inside it).
+// reasoning problem. `reasoning_effort` is spelled out because it contains `reasoning` for REASONING_REJECT.
 const EFFORT_WORDS = /\beffort\b|\breasoning_effort\b/i;
 
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a

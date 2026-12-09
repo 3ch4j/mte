@@ -69,6 +69,16 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
 
 const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
+// An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
+// what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
+// hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
+const httpError = (status: number, body: string, hint: string): Error => {
+  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string };
+  err.status = status;
+  err.body = clip(body, 4_000);
+  return err;
+};
+
 const DRAIN_MS = 2_000; // after the finish_reason, how long to keep reading for the usage chunk / [DONE]
 export const MAX_TOKENS = 64_000; // hard output ceiling (covers reasoning + answer on modern models; raise when models upgrade)
 const MAX_TIMER = 2 ** 31 - 1;
@@ -353,7 +363,7 @@ export function createProvider(cfg: {
       // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE
       // cause; it stays silent when nothing was added (level unset/`default` and no placeholder).
       const hint = res.status === 400 ? reasoningHint(format, level, placeholder, hasTools) : "";
-      throw new Error(`HTTP ${res.status}: ${clip(text)}${hint}`);
+      throw httpError(res.status, text, hint);
     }
     if (!res.body) throw new Error("Stream closed with no data");
 
