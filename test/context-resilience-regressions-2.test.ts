@@ -175,6 +175,73 @@ describe("L3 regression: a retry success persists the prompt text, never the sum
   });
 });
 
+describe("L3 regression: an empty submitted text is retracted like any other", () => {
+  test('prompt("") failing on an empty history leaves no user message behind', async () => {
+    const provider: Provider = async function* () {
+      throw new Error("HTTP 503: overloaded");
+    };
+    const agent = createAgent({ provider, tools: [], cwd: "/tmp", approve: async () => "yes", onEvent: () => {} });
+    await agent.prompt("");
+    expect(agent.messages).toEqual([]); // not `[{ role: "user", content: "" }]`
+  });
+
+  test('prompt("") failing after compaction strips the blank merge and keeps the summary block', async () => {
+    const providers: Message[][] = [];
+    const provider: Provider = async function* (messages) {
+      providers.push(structuredClone(messages));
+      throw new Error("HTTP 503: overloaded");
+    };
+    const agent = createAgent({ provider, tools: [], cwd: "/tmp", approve: async () => "yes", onEvent: () => {}, beforeModelCall: compact() });
+    agent.replaceMessages(seed());
+
+    await agent.prompt("");
+    // The compaction fused the empty prompt onto the summary message; the model really received the trailing blank turn.
+    expect(providers.at(-1)).toEqual([user(`${SUMMARY}\n\n`)]);
+    // The retraction strips only the trailing `\n\n`, never the summary block itself.
+    expect(agent.messages).toEqual([user(SUMMARY)]);
+  });
+
+  test('steer("") failing mid-tool-round removes the empty user turn and cancels the skipped results', async () => {
+    const gate = Promise.withResolvers<void>();
+    let calls = 0;
+    const provider: Provider = async function* () {
+      calls++;
+      if (calls === 1) {
+        yield { type: "text", delta: "" };
+        await gate.promise; // the empty steer lands while this reply is still streaming
+        yield {
+          type: "done",
+          message: {
+            role: "assistant",
+            content: "",
+            tool_calls: [
+              { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+              { id: "c2", type: "function", function: { name: "read", arguments: "{}" } },
+            ],
+          },
+          finishReason: "tool_calls",
+        };
+        return;
+      }
+      throw new Error("HTTP 500: boom");
+    };
+    const agent = createAgent({ provider, tools: [], cwd: "/tmp", approve: async () => "yes", onEvent: () => {} });
+    const run = agent.prompt("do the work");
+    await waitFor(() => calls === 1);
+    agent.steer("");
+    gate.resolve();
+    await run;
+
+    expect(calls).toBe(2); // the steer started a model call, which then failed
+    // The empty steer is not a user turn, and the results it caused no longer cite it.
+    expect(userTexts(agent.messages)).toEqual(["do the work"]);
+    expect(agent.messages.flatMap((m) => (m.role === "tool" ? [m.content] : []))).toEqual([
+      "skipped: the run was cancelled",
+      "skipped: the run was cancelled",
+    ]);
+  });
+});
+
 describe("L3 regression: an empty 400 body must never classify mte's own hint", () => {
   let server: ReturnType<typeof Bun.serve> | undefined;
   afterEach(() => {

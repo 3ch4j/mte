@@ -143,8 +143,8 @@ export function createAgent(o: {
   // summary message that opens the kept tail (`[Context summary…]\n\n<text>`), so only the trailing copy is stripped: the
   // summary block itself stays. Returns whether the text was found and removed.
   const retractUser = (text: string): boolean => {
-    const suffix = text ? `\n\n${text}` : undefined;
-    const at = messages.findLastIndex((m) => m.role === "user" && (m.content === text || (suffix !== undefined && m.content.endsWith(suffix))));
+    const suffix = `\n\n${text}`;
+    const at = messages.findLastIndex((m) => m.role === "user" && (m.content === text || m.content.endsWith(suffix)));
     const m = messages[at];
     if (m?.role !== "user") return false;
     const rest = m.content === text ? "" : m.content.slice(0, -(text.length + 2));
@@ -317,7 +317,7 @@ export function createAgent(o: {
         // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. This holds after a
         // compaction too, when the history is shorter than the prompt's append index (see `retractUser`). The `user`
         // events were already emitted, so the UI still shows it.
-        if (unanswered && retractUser(unanswered)) {
+        if (unanswered !== undefined && retractUser(unanswered)) {
           // A retracted steer must not stay cited by the results it caused: "user sent a new message" now points at nothing.
           for (const m of skippedForUser) {
             const at = messages.indexOf(m);
