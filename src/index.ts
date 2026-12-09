@@ -2105,14 +2105,22 @@ async function main() {
           const ctl = new AbortController();
           cmdAbort = ctl;
           try {
-            const res = await compactMessages(agent.messages, {
+            const compactOpts = {
               provider,
               contextWindow: cfg.contextWindow,
               system,
               previousSummary,
               focus: m.args || undefined,
               signal: ctl.signal,
-            });
+            };
+            let res = await compactMessages(agent.messages, compactOpts);
+            if (res.chunks === 0 && !res.skipped) {
+              // An explicit /compact must not silently do nothing when the protected recent window covers the whole
+              // history: the user asked for a summary, and the durable-memory flush hangs off it too. Summarize the
+              // whole history into one summary message; the sanity guard still decides whether that is a win. A history
+              // long enough to compact already did so on the first pass.
+              res = await compactMessages(agent.messages, { ...compactOpts, wholeHistory: true });
+            }
             if (res.skipped) {
               // The sanity guard rejected the summary: the history was not replaced, so nothing is persisted.
               print(`compact: ${res.warning ?? "compaction summary did not reduce context size; kept original history"}\n`);
@@ -2165,23 +2173,27 @@ async function main() {
             break;
           }
           let scope: MemoryScope = "project";
-          let rest = m.args;
-          if (rest.startsWith("global:")) {
-            scope = "global";
-            rest = rest.slice("global:".length).trimStart();
-          }
           let topic = "decisions";
-          let note = rest;
-          if (scope === "global") {
-            // `global:preferences: note` and `global:preferences note` both name a topic; `global: <note>` keeps decisions.
-            const g = rest.match(/^([a-z0-9][a-z0-9-]{0,47})(?::\s*|\s+)([\s\S]+)$/);
-            if (g && isValidTopic(g[1]!)) {
-              topic = g[1]!;
-              note = g[2]!.trim();
+          let note = m.args;
+          // An explicit `topic: <note>` names the shard in both forms. A bare `topic <note>` names it only in the tight
+          // `global:<topic> <note>` form: a whitespace right after `global:` means the rest is the note, so
+          // `/remember global: always use bun test` stays in the default `decisions` shard instead of naming `always`.
+          const colonTopic = /^([a-z0-9][a-z0-9-]{0,47}):\s+([\s\S]+)$/;
+          const tightTopic = /^([a-z0-9][a-z0-9-]{0,47})(?::\s*|\s+)([\s\S]+)$/;
+          if (m.args.startsWith("global:")) {
+            scope = "global";
+            const tail = m.args.slice("global:".length);
+            const spaced = /^\s/.test(tail);
+            const named = spaced ? tail.trim().match(colonTopic) : tail.match(tightTopic);
+            if (named && isValidTopic(named[1]!)) {
+              topic = named[1]!;
+              note = named[2]!.trim();
+            } else {
+              note = tail.trim();
             }
           } else {
-            // Existing grammar, unchanged: only a `topic:` prefix names the shard.
-            const prefixed = rest.match(/^([a-z0-9][a-z0-9-]{0,47}):\s+(.+)$/s);
+            // Existing project grammar, unchanged: only a `topic:` prefix names the shard.
+            const prefixed = m.args.match(/^([a-z0-9][a-z0-9-]{0,47}):\s+(.+)$/s);
             if (prefixed && isValidTopic(prefixed[1]!)) {
               topic = prefixed[1]!;
               note = prefixed[2]!;

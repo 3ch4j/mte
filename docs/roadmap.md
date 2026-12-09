@@ -78,7 +78,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `tools/memory.ts`: full CRUD + `search`/`recall` + `scope` (`project`/`global`/`all`), still auto-approved (strictly sandboxed outside `cwd`)
 - [x] `prompt.ts` + `context.ts`: combined index injection under `# Project Memory Index`; 6th distillation section `## Durable Memory Updates`
 - [x] `ui.ts` + `index.ts` + `system.md`: `/remember global:` and `/memory list|read|search|recall|delete`, one-line compaction-flush status, static v2 memory guidance
-- [ ] Tests: `L1`–`L4` unit + E2E for every contract above, offline and under a temp `HOME` (coordinator's public + hidden suites)
+- [x] Tests: `L1`–`L4` unit + E2E for every contract above, offline and under a temp `HOME` (coordinator's public + hidden suites)
 
 ## Later (only when really needed)
 

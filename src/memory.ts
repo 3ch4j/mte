@@ -251,8 +251,12 @@ export async function readCombinedMemoryIndex(
   const global = await readMemoryIndex(cwd, { home: opts.home, scope: "global" });
   if (project === undefined && global === undefined) return undefined;
   if (project === undefined) {
-    const out = clipLines(`## Global\n${global ?? ""}`, max);
-    return out || undefined;
+    // The header shares the budget with the rows: a budget that cannot fit the header AND one row yields nothing, never
+    // an orphan "## Global" with no shard under it (same rule as the both-scopes branch below).
+    const header = "## Global\n";
+    const room = max - header.length;
+    const globalText = room > 0 ? clipLines(global ?? "", room) : "";
+    return globalText ? `${header}${globalText}` : undefined;
   }
   const projectText = clipLines(project, max);
   if (global === undefined) return projectText || undefined;
@@ -347,7 +351,8 @@ export async function updateMemoryNote(
 ): Promise<{ topic: string; scope: MemoryScope; updated: boolean }> {
   if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const scope = opts.scope ?? "project";
-  const needle = match.trim();
+  // The shard text is normalized to LF before matching, so a CRLF `match` must be normalized too or it never hits.
+  const needle = norm(match).trim();
   const body = norm(replacement).trim();
   if (!needle) throw new Error("memory match is empty");
   if (!body) throw new Error("memory replacement is empty");
@@ -373,7 +378,8 @@ export async function deleteMemoryNote(
 ): Promise<{ topic: string; scope: MemoryScope; deleted: boolean; shardRemoved?: boolean }> {
   if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const scope = opts.scope ?? "project";
-  const needle = match.trim();
+  // Same normalization as updateMemoryNote: the shard is matched as LF text, so a CRLF `match` is normalized first.
+  const needle = norm(match).trim();
   if (!needle) throw new Error("memory match is empty");
   const text = await readShardForEdit(cwd, topic, scope, opts.home);
   const lines = norm(text).split("\n");
@@ -499,6 +505,8 @@ function contentTokens(text: string): string[] {
   return kept.length ? kept : all;
 }
 
+const isStopWordOnly = (text: string) => rawTokens(text).every((t) => STOP_WORDS.has(t));
+
 type RecallEntry = {
   scope: MemoryScope;
   topic: string;
@@ -526,7 +534,10 @@ export async function recallMemory(
     throw new Error(`invalid memory topic "${opts.topic}" (lowercase letters, digits, dashes; not "index")`);
   }
   const limit = clampInt(opts.limit, 8, 1, 50);
-  const qTokens = [...new Set(contentTokens(q))];
+  // The query and the entries must use the SAME tokenizer: when the query falls back to raw tokens, entry tokens
+  // stripped of stop words could never match a kept stop word, so every score would be 0 (plan-memory-v2 §3.1.7).
+  const tokenize = isStopWordOnly(q) ? rawTokens : contentTokens;
+  const qTokens = [...new Set(tokenize(q))];
 
   const entries: RecallEntry[] = [];
   for (const scope of scopesOf(opts.scope)) {
@@ -537,7 +548,7 @@ export async function recallMemory(
       const topicText = shard.topic.toLowerCase();
       for (const entry of logicalEntries(norm(text).split("\n"))) {
         const { note, date } = recallNoteAndDate(entry);
-        const tokens = new Set(contentTokens(note));
+        const tokens = new Set(tokenize(note));
         if (!tokens.size) continue;
         entries.push({ scope, topic: shard.topic, topicText, ...(date ? { date } : {}), note, tokens });
       }
@@ -574,8 +585,14 @@ export async function recallMemory(
 // ---------------------------------------------------------------------------------------------------------------
 // Compaction flush
 
-const placeholder = (note: string) =>
-  /^(none|n\/?a|nothing|-|—)$/i.test(note.trim()) || /currently (editing|working|on)|in progress|next step/i.test(note);
+// A directive line that says there is nothing durable ("- none", "n/a", ...). Only these no-op markers are judged at
+// the directive level: an ephemeral phrase inside a SUPERSEDE `<old>` must not drop the whole directive.
+const noOpDirective = (line: string) => /^(none|n\/?a|nothing|-|—)$/i.test(line.trim());
+
+// Ephemeral wording disqualifies only the note that would be WRITTEN (a current task state is not durable memory).
+const ephemeral = (note: string) => /currently (editing|working|on)|in progress|next step/i.test(note);
+
+const skipNote = (note: string) => !note || noOpDirective(note) || ephemeral(note);
 
 type Section = { bullets: string[]; text: string[] };
 
@@ -619,18 +636,18 @@ export async function distillMemoryFromSummary(
   if (durable) {
     const directives = durable.bullets.length ? durable.bullets : durable.text;
     // An explicit "- none"/"- n/a" is an intentional no-op: the legacy sections must NOT run then.
-    if (directives.length === 0 || directives.every((d) => placeholder(d))) {
+    if (directives.length === 0 || directives.every((d) => noOpDirective(d))) {
       return result;
     }
     for (const raw of directives) {
       const line = raw.trim();
-      if (!line || placeholder(line)) continue;
+      if (!line || noOpDirective(line)) continue;
       const add = line.match(ADD_DIRECTIVE);
       if (add) {
         const scope = (add[1]?.toLowerCase() as MemoryScope | undefined) ?? "project";
         const topic = add[2]!;
         const note = add[3]!.trim();
-        if (!note || placeholder(note)) continue;
+        if (skipNote(note)) continue;
         try {
           const r = await appendMemoryNote(cwd, topic, note, { home: opts.home, now: opts.now, scope });
           if (r.added) {
@@ -648,7 +665,7 @@ export async function distillMemoryFromSummary(
       const topic = sup[2]!;
       const oldText = sup[3]!.trim();
       const newText = sup[4]!.trim();
-      if (!oldText || !newText || placeholder(newText)) continue;
+      if (!oldText || skipNote(newText)) continue; // `<old>` is an existing note, so it is never judged ephemeral
       try {
         const r = await updateMemoryNote(cwd, topic, oldText, newText, { home: opts.home, now: opts.now, scope });
         if (r.updated) {
@@ -683,7 +700,7 @@ export async function distillMemoryFromSummary(
     if (!text) continue;
     for (const raw of text.split("\n")) {
       const note = raw.trim();
-      if (!note || placeholder(note)) continue;
+      if (skipNote(note)) continue;
       try {
         const res = await appendMemoryNote(cwd, topic, note, opts);
         if (res.added) {
