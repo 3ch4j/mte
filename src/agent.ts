@@ -109,17 +109,21 @@ export function createAgent(o: {
   // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
   // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
   // A user turn is persisted only once the model answers it: a prompt that is aborted or fails before any reply is
-  // retracted from `messages`, and the session must not keep a user turn the history no longer has. `pendingUser` is
-  // the latest merged object, so a steer joining it is stored once, as the text the provider really received.
-  let pendingUser: { role: "user"; content: string } | undefined;
+  // retracted from `messages`, and the session must not keep a user turn the history no longer has.
+  // `pendingUserText` is only the unanswered text this run submitted, joined with `\n\n` in the order the provider
+  // received it, so a steer that joined the turn is stored once. It stays separate from the merged `Message` on
+  // purpose: a compaction may fuse that text into the `[Context summary…]` message that opens the kept tail, and both
+  // the retraction and the persistence must touch the submitted text alone — never the summary block, and never an
+  // older user turn the merge absorbed.
+  let pendingUserText: string | undefined;
   // Tool results this run skipped because a steer was queued, since the last user turn the model ANSWERED. Each one cites
   // that steer ("user sent a new message"); once the steer is retracted, they must stop claiming it exists.
   let skippedForUser: Message[] = [];
   const flushUser = () => {
-    const m = pendingUser;
-    pendingUser = undefined;
+    const text = pendingUserText;
+    pendingUserText = undefined;
     skippedForUser = []; // the turn they cited was answered: its skips stay truthful
-    if (m) notify(m);
+    if (text !== undefined) notify({ role: "user", content: text });
   };
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
@@ -129,7 +133,7 @@ export function createAgent(o: {
       : { role: "user", content: text };
     if (last?.role === "user") messages[messages.length - 1] = message;
     else messages.push(message);
-    pendingUser = message;
+    pendingUserText = pendingUserText === undefined ? text : `${pendingUserText}\n\n${text}`;
     emit({ type: "user", text, via });
   };
 
@@ -306,14 +310,14 @@ export function createAgent(o: {
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
         // The model never answered this turn: it was never persisted either, and a failed run leaves no trace of it.
-        const unanswered = pendingUser;
-        pendingUser = undefined;
+        const unanswered = pendingUserText;
+        pendingUserText = undefined;
         await pendingWrites; // the session file is complete before the UI is told the run ended
         // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
         // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. This holds after a
         // compaction too, when the history is shorter than the prompt's append index (see `retractUser`). The `user`
         // events were already emitted, so the UI still shows it.
-        if (unanswered && retractUser(unanswered.content)) {
+        if (unanswered && retractUser(unanswered)) {
           // A retracted steer must not stay cited by the results it caused: "user sent a new message" now points at nothing.
           for (const m of skippedForUser) {
             const at = messages.indexOf(m);

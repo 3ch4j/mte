@@ -738,8 +738,10 @@ function errInfo(err: unknown): ErrInfo {
       if (http) status = Number(http[1]);
     }
     // A raw router body wins over the message: provider.ts appends mte's own 400 hint to the message, and that hint names
-    // `reasoning`/`thinking` on purpose, so it must never take part in classification.
-    if (typeof o.body === "string" && o.body.trim()) parts.push(o.body);
+    // `reasoning`/`thinking` on purpose, so it must never take part in classification. An empty or whitespace-only body
+    // is still the router's whole answer: the presence of `body` alone decides, so the hint-bearing message is dropped
+    // rather than classified.
+    if (typeof o.body === "string") parts.push(o.body);
     else if (msg !== undefined) parts.push(msg);
     if (typeof o.error === "string") parts.push(o.error);
     else visit(o.error, depth + 1);
