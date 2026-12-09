@@ -433,6 +433,32 @@ export const SPLIT_FORMAT = [
   "## Context Needed to Continue",
 ].join("\n");
 
+// The block a split-turn summary adds for this turn's earlier steps. Its own marker keeps the five prior-turns sections
+// and these steps apart; a repeat split must replace it, never append another one.
+export const SPLIT_HEADER = "## Current Turn (Earlier Steps)";
+
+// A split-turn summary is `<prior-turns summary>\n\n## Current Turn (Earlier Steps)\n<earlier steps>`. When the same turn
+// is compacted again, that whole text is both `previousSummary` and the summary message at `prefix[0]`: carrying it as-is
+// would append a fresh block on every split (and duplicate the prior summary). Split off the prior-turns text; when the
+// summary message is where this summary put it, drop that text from the message and carry the prior part alone.
+function liftPriorSummary(
+  prefix: readonly Message[],
+  previousSummary: string,
+): { messages: readonly Message[]; prior: string } | undefined {
+  const mid = `\n\n${SPLIT_HEADER}\n`;
+  const at = previousSummary.indexOf(mid);
+  const prior = at >= 0
+    ? previousSummary.slice(0, at)
+    : previousSummary.startsWith(`${SPLIT_HEADER}\n`) ? "" : previousSummary;
+  const first = prefix[0];
+  if (first?.role !== "user") return undefined;
+  const head = formatCompactionMessage(prior);
+  // Not the message this summary produced (an edited or reloaded history): the caller keeps the whole previous summary.
+  if (!first.content.startsWith(head)) return undefined;
+  const rest = first.content.slice(head.length).replace(/^\s+/, "");
+  return { messages: rest ? [{ role: "user", content: rest }, ...prefix.slice(1)] : prefix.slice(1), prior };
+}
+
 function splitSystem(focus: string | undefined, merge: boolean): string {
   const parts = [
     "Compress the EARLIER STEPS of one user turn, for another model that must continue that same turn.",
@@ -607,8 +633,10 @@ export async function compactMessages(
     let chunks: number;
     if (point.split) {
       // No history before the turn: nothing to distil. An empty slice would send a blank user message (a 400 on many
-      // routers) and waste a call; the prior summary is carried forward as-is instead. The turn's earlier steps are
-      // still distilled below.
+      // routers) and waste a call; the prior summary is carried forward instead. A leading split summary already holds
+      // this turn's earlier steps: carry its prior-turns part alone and keep the early-steps block in `prefix`, where the
+      // slice below re-distils it with the new steps instead of stacking another `SPLIT_HEADER` block.
+      const lifted = history.length === 0 && opts.previousSummary ? liftPriorSummary(prefix, opts.previousSummary) : undefined;
       const older = history.length
         ? await distillSlice(opts.provider, history, {
           chunkBudget,
@@ -616,14 +644,17 @@ export async function compactMessages(
           systemOf: (merge) => distillSystem(opts.previousSummary, opts.focus, merge),
           mergeSingle: Boolean(opts.previousSummary),
         })
-        : { summary: opts.previousSummary ?? "", chunks: 0 };
-      const early = await distillSlice(opts.provider, prefix, {
-        chunkBudget,
-        signal: opts.signal,
-        systemOf: (merge) => splitSystem(opts.focus, merge),
-        mergeSingle: false,
-      });
-      summary = [older.summary, `## Current Turn (Earlier Steps)\n${early.summary}`].filter(Boolean).join("\n\n");
+        : { summary: lifted ? lifted.prior : opts.previousSummary ?? "", chunks: 0 };
+      const earlySlice = lifted ? lifted.messages : prefix;
+      const early = earlySlice.length
+        ? await distillSlice(opts.provider, earlySlice, {
+          chunkBudget,
+          signal: opts.signal,
+          systemOf: (merge) => splitSystem(opts.focus, merge),
+          mergeSingle: false,
+        })
+        : { summary: "", chunks: 0 }; // the lifted message was the whole prefix: no blank request to the router
+      summary = [older.summary, early.summary ? `${SPLIT_HEADER}\n${early.summary}` : ""].filter(Boolean).join("\n\n");
       chunks = older.chunks + early.chunks;
     } else {
       const all = await distillSlice(opts.provider, history, {

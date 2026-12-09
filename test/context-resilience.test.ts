@@ -3,7 +3,8 @@
 import { describe, expect, test } from "bun:test";
 import { createAgent, type AgentEvent } from "../src/agent.ts";
 import {
-  COMPACT_THRESHOLD, DEFAULT_SOFT_CAP, DEFAULT_CONTEXT_WINDOW, RESERVE_TOKENS, SOFT_CAP_MIN_WINDOW, SPLIT_FORMAT, compactMessages,
+  COMPACT_THRESHOLD, DEFAULT_SOFT_CAP, DEFAULT_CONTEXT_WINDOW, RESERVE_TOKENS, SOFT_CAP_MIN_WINDOW, SPLIT_FORMAT, SPLIT_HEADER,
+  compactMessages,
   createContextTracker, effectiveCompactLimit, estimateMessageTokens, estimateMessagesTokens, findCutIndex, findCutPoint,
   isContextOverflowError, isReasoningRejectError, stripReasoningFields,
 } from "../src/context.ts";
@@ -579,6 +580,42 @@ describe("L4 context-resilience: real-world edges", () => {
     expect((res.messages[0]!.content as string).startsWith("[Context summary from earlier turns]")).toBe(true);
     expect(noOrphans(res.messages)).toBe(true);
     expect(res.tokensAfter).toBeLessThan(res.tokensBefore);
+  });
+
+  test("a repeated split-turn compaction keeps one earlier-steps block and re-distils the first", async () => {
+    // The same long turn is compacted twice: the first split summary becomes message 0 AND the second call's
+    // `previousSummary`. Carried whole, its marker block would stack beside the new one on every split.
+    const calls: Call[] = [];
+    const provider = fake(SUMMARIES, calls);
+    const first = await compactMessages([user("older"), assistant("done"), ...longTurn(8, 900)], {
+      provider,
+      contextWindow: 6_000,
+      keepRecentTokens: 1,
+      signal: new AbortController().signal,
+    });
+    expect(first.split).toBe(true);
+    expect(first.summary.startsWith("## Goal & Invariants")).toBe(true);
+    expect(first.summary.split(SPLIT_HEADER)).toHaveLength(2);
+    const continued: Message[] = [...first.messages];
+    for (let i = 100; i < 106; i++) continued.push(call(`c${i}`), result(`c${i}`, `output ${i} `.repeat(90)), assistant(`step ${i} done`));
+    const second = await compactMessages(continued, {
+      provider,
+      contextWindow: 6_000,
+      keepRecentTokens: 1,
+      previousSummary: first.summary,
+      signal: new AbortController().signal,
+    });
+    expect(second.split).toBe(true);
+    // Exactly one marker block, one copy of the prior-turns five sections, and no verbatim copy of the first early summary.
+    expect(second.summary.split(SPLIT_HEADER)).toHaveLength(2);
+    expect(second.summary.split("## Goal & Invariants")).toHaveLength(2);
+    expect(second.summary).not.toContain("SPLIT-2");
+    expect(second.summary).toContain("SPLIT-3");
+    // The first early block is an input of the new one (call 2 summarized the old block, call 3 replaces it).
+    expect(calls[2]!.messages[1]!.content).toContain("SPLIT-2");
+    expect(noOrphans(second.messages)).toBe(true);
+    expect(noAdjacentUsers(second.messages)).toBe(true);
+    expect(second.tokensAfter).toBeLessThan(second.tokensBefore);
   });
 
   test("an oversized single-turn prefix is map-reduced at safe assistant boundaries", async () => {
