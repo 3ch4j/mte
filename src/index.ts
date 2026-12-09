@@ -2,15 +2,16 @@
 // Entry point: mte config, setup wizard, REPL. See docs/architecture.md §8 (and §7c for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
 import { accessSync, chmodSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
 import {
-  COMPACT_THRESHOLD, DEFAULT_CONTEXT_WINDOW, PRUNE_THRESHOLD, compactMessages, createContextTracker, estimateMessagesTokens,
-  fmtTokens, parseContextWindow, pruneToolResults,
-  type ContextTracker,
+  DEFAULT_CONTEXT_WINDOW, DEFAULT_SOFT_CAP, SOFT_CAP_MIN_WINDOW, compactMessages, createContextTracker, estimateMessagesTokens,
+  fmtTokens, isContextOverflowError, isReasoningRejectError, parseContextWindow, stripReasoningFields, type CompactResult,
+  type ContextTracker, type UsageFingerprint,
 } from "./context.ts";
 import { appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard } from "./memory.ts";
 import { createMarkdownStream } from "./md.ts";
@@ -23,7 +24,7 @@ import {
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Format } from "./reasoning.ts";
 import { buildSystem } from "./prompt.ts";
 import {
-  buildSessionContext, captureGitSnapshot, createSession, listSessions, loadSession, restoreGitSnapshot,
+  buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession, restoreGitSnapshot,
   type GitSnapshot, type SessionStore, type SessionSummary,
 } from "./session.ts";
 import * as theme from "./theme.ts";
@@ -727,7 +728,11 @@ async function main() {
       case "context": {
         flushText();
         flushTools();
-        const kind = e.action === "prune" ? "pruned context" : e.action === "compact" ? "compacted context" : "context fallback";
+        const kind = e.action === "prune" ? "pruned context"
+          : e.action === "compact" ? "compacted context"
+          : e.action === "overflow_retry" ? "context overflow: compacted and retried"
+          : e.action === "reasoning_strip" ? "reasoning data rejected: stripped and retried"
+          : "context fallback";
         const chunks = e.chunks && e.chunks > 1 ? ` (${e.chunks} chunks)` : "";
         const warning = e.warning ? ` — ${clean(e.warning)}` : "";
         section(theme.dim(`${kind}: ${e.before} → ${e.after} tokens${chunks}${warning}`, color));
@@ -765,7 +770,7 @@ async function main() {
   };
   const setMeter = () => {
     if (!term) return;
-    const st = tracker.status(agent.messages);
+    const st = tracker.status(agent.messages, fingerprint());
     term.setContext({ used: st.used, limit: st.limit });
   };
 
@@ -1395,29 +1400,97 @@ async function main() {
     return null;
   };
 
-  const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
-    const before = tracker.status(messages); // the router's own usage when it sent one, otherwise the estimate
-    if (before.used / cfg.contextWindow < PRUNE_THRESHOLD) return;
-    const pruned = pruneToolResults(messages, { contextWindow: cfg.contextWindow, system });
-    const next = pruned.messages;
-    if (pruned.prunedCount) {
-      agent.emit({ type: "context", action: "prune", before: pruned.tokensBefore, after: pruned.tokensAfter });
-      tracker.reset(); // that usage record counted the unpruned prefix: only a fresh estimate describes `next`
+  // ---- Context resilience (plan-context-resilience): the session cap, the usage fingerprint, and the `.live/` artifacts. ----
+  // `/context cap <value|off|auto>`: `undefined` is the default rule (200k above a 250k window, none below), `null` is off,
+  // a positive integer is the session's own cap. It never touches `.env`, exactly like the limit itself.
+  let softCap: number | null | undefined;
+  // What `/context cap` reports: `off` when no cap applies (either because the user turned it off, or because the window is
+  // small enough for the default rule not to cap it).
+  const capLabel = (): string => {
+    if (softCap === null) return "off";
+    if (typeof softCap === "number") return `${fmtTokens(softCap)} (manual)`;
+    return cfg.contextWindow > SOFT_CAP_MIN_WINDOW ? `${fmtTokens(DEFAULT_SOFT_CAP)} (default)` : "off";
+  };
+  // The same thing as a field of the `/context` line, which only names an ACTIVE cap (plan: "the active softCap, if any").
+  const capSuffix = (): string => {
+    if (softCap === null) return " · cap: off";
+    if (typeof softCap === "number") return ` · cap: ${fmtTokens(softCap)} (manual)`;
+    return cfg.contextWindow > SOFT_CAP_MIN_WINDOW ? ` · cap: ${fmtTokens(DEFAULT_SOFT_CAP)} (default)` : "";
+  };
+  const sha256 = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
+  // What a usage record is only valid under: the model, the system prompt and the tool schemas. A /model or /providers switch,
+  // a rebuilt system prompt or a different tool set invalidates the router's count and the tracker falls back to its estimate.
+  let toolsHash = "";
+  let systemHash = "";
+  const fingerprint = (): UsageFingerprint => ({ model: cfg.model, systemHash, toolsHash });
+
+  // Private artifacts of THIS session: `<id>.live/archives/compact-NNN.json` and `<id>.live/outputs/tNNN_cK.txt`. They live
+  // under ~/.mte/sessions/<encoded-cwd>/ (never in cwd), in 0o700 directories, and every file inside is 0o600.
+  const liveRoot = () => (session ? join(homedir(), ".mte", "sessions", encodeProjectPath(cwd), `${session.id}.live`) : undefined);
+  const privateDir = async (dir: string) => {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      await chmod(dir, 0o700).catch(() => {});
+      const parent = dirname(dir); // `.live` itself was just created by the recursive mkdir
+      if (parent.endsWith(".live")) await chmod(parent, 0o700).catch(() => {});
     }
-    // The usage figure is the router's count, not the estimate: whittle it by what pruning just removed so a large
-    // real prompt still compacts even when the local estimate looks small (and vice versa it never under-triggers).
-    const used = Math.max(estimateMessagesTokens(next, system), before.used - (pruned.tokensBefore - pruned.tokensAfter));
-    if (used / cfg.contextWindow < COMPACT_THRESHOLD) return pruned.prunedCount ? next : undefined;
-    const res = await compactMessages(next, {
-      provider,
-      contextWindow: cfg.contextWindow,
-      system,
-      previousSummary,
-      signal,
-      allowFallback: true,
-    });
-    if (res.chunks === 0 && !res.fallback) return pruned.prunedCount ? next : undefined; // "nothing old enough to compact"
-    const firstKept = next[res.firstKeptIndex];
+  };
+  // A whole file or nothing: a temp file next to it, then a rename. A killed process leaves the old file intact.
+  const writePrivate = async (path: string, data: string) => {
+    const tmp = `${path}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    try {
+      await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
+      await rename(tmp, path);
+    } catch (e) {
+      await rm(tmp, { force: true }).catch(() => {});
+      throw e;
+    }
+  };
+  // The pre-compaction snapshot. Best-effort: an unwritable HOME must never stop the compaction it protects.
+  let archiveRoot: string | undefined;
+  let archiveSeq = 0;
+  const archiveMessages = async (messages: readonly Message[]) => {
+    const root = liveRoot();
+    if (!root) return;
+    const dir = join(root, "archives");
+    if (root !== archiveRoot) {
+      archiveRoot = root;
+      // A resumed session keeps its own archives: continue after the highest number already there, never overwrite one.
+      const names = await readdir(dir).catch(() => [] as string[]);
+      archiveSeq = names.reduce((max, n) => Math.max(max, Number(/^compact-(\d+)\.json$/.exec(n)?.[1] ?? 0)), 0);
+    }
+    await privateDir(dir);
+    archiveSeq++;
+    await writePrivate(join(dir, `compact-${String(archiveSeq).padStart(3, "0")}.json`), JSON.stringify(messages, null, 2));
+  };
+  // The full text of a tool result over the clip limit, named by the `clip()` marker. Best-effort, like the archive.
+  const spillOutput = async (_toolName: string, callIndex: number, turn: number, fullOutput: string): Promise<string | undefined> => {
+    const root = liveRoot();
+    if (!root) return undefined;
+    try {
+      const dir = join(root, "outputs");
+      await privateDir(dir);
+      const base = `t${String(turn).padStart(3, "0")}_c${callIndex}`;
+      // The turn counter restarts with every prompt, so a later run can land on the same name. A number the history still
+      // cites must never be overwritten: the first free suffix wins (the documented name is used whenever it is free).
+      let path = join(dir, `${base}.txt`);
+      for (let n = 2; await Bun.file(path).exists(); n++) path = join(dir, `${base}-${n}.txt`);
+      await writePrivate(path, fullOutput);
+      return path;
+    } catch {
+      return undefined; // a full disk or a read-only HOME: the clipped result is still a valid answer
+    }
+  };
+
+  // Persist and publish one completed compaction: the session entry naming the first kept message, the durable-memory
+  // distillation (best-effort), a fresh tracker and the one `context` event the UI prints.
+  const commitCompaction = async (
+    source: readonly Message[],
+    res: CompactResult,
+    action: "compact" | "fallback" | "overflow_retry",
+  ) => {
+    const firstKept = source[res.firstKeptIndex];
     const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
     if (session) {
       await session.appendCompaction({
@@ -1433,17 +1506,81 @@ async function main() {
     tracker.reset();
     agent.emit({
       type: "context",
-      action: res.fallback ? "fallback" : "compact",
+      action,
       before: res.tokensBefore,
       after: res.tokensAfter,
       ...(res.chunks && { chunks: res.chunks }),
       ...(res.warning && { warning: res.warning }),
     });
+  };
+
+  const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
+    // No in-place pruning here: the request prefix stays byte-identical from 0% up to the compaction line, so a router's
+    // prompt cache keeps hitting (plan-context-resilience §1). `pruneToolResults` stays exported for an emergency caller.
+    const before = tracker.status(messages, fingerprint()); // the router's own usage while it still describes this request
+    if (before.used < before.compactLimit) return;
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: cfg.contextWindow,
+      system,
+      previousSummary,
+      signal,
+      allowFallback: true,
+    });
+    if (res.skipped || (res.chunks === 0 && !res.fallback)) {
+      // The sanity guard rejected the summary (or there was nothing old enough): the history stays exactly as it was.
+      if (res.warning) {
+        agent.emit({ type: "context", action: "compact", before: res.tokensBefore, after: res.tokensAfter, warning: res.warning });
+      }
+      return;
+    }
+    await archiveMessages(messages).catch(() => {}); // the pre-compaction history, before it is replaced
+    await commitCompaction(messages, res, res.fallback ? "fallback" : "compact");
     return res.messages;
   };
   const onUsage = (usage: Usage, count: number) => {
-    tracker.recordUsage(usage, count);
-    return tracker.status(agent.messages);
+    // The record is tied to the exact prefix that produced it plus the request metadata: any later edit of that prefix (or a
+    // /model switch) makes `status` fall back to its own estimate instead of the stale router count.
+    tracker.recordUsage(usage, agent.messages.slice(0, count), fingerprint());
+    return tracker.status(agent.messages, fingerprint());
+  };
+  // Reactive recovery (plan-context-resilience §3.4): one compaction on an overflow, one strip on a reasoning rejection.
+  // The agent enforces the at-most-once rule; this hook only decides what the error is.
+  const onModelError = async (
+    err: unknown,
+    messages: Message[],
+    signal: AbortSignal,
+    attempt: { overflowRetried: boolean; reasoningRetried: boolean },
+  ): Promise<{ action: "retry"; messages: Message[]; kind: "overflow" | "reasoning" } | { action: "fail" }> => {
+    if (signal.aborted) return { action: "fail" };
+    if (!attempt.overflowRetried && isContextOverflowError(err)) {
+      const res = await compactMessages(messages, {
+        provider,
+        contextWindow: cfg.contextWindow,
+        system,
+        previousSummary,
+        signal,
+        allowFallback: true,
+      });
+      if (signal.aborted) return { action: "fail" };
+      // Retrying an unchanged prompt would just fail the same way: only a compaction that really changed something retries.
+      if (res.skipped || (res.chunks === 0 && !res.fallback)) return { action: "fail" };
+      await archiveMessages(messages).catch(() => {});
+      await commitCompaction(messages, res, "overflow_retry");
+      return { action: "retry", messages: res.messages, kind: "overflow" };
+    }
+    if (!attempt.reasoningRetried && isReasoningRejectError(err)) {
+      const stripped = stripReasoningFields(messages);
+      if (stripped.strippedCount === 0) return { action: "fail" };
+      agent.emit({
+        type: "context",
+        action: "reasoning_strip",
+        before: estimateMessagesTokens(messages, system),
+        after: estimateMessagesTokens(stripped.messages, system),
+      });
+      return { action: "retry", messages: stripped.messages, kind: "reasoning" };
+    }
+    return { action: "fail" };
   };
   // Awaiting this keeps the session append ordered; the agent swallows failures so a disk error never kills a run.
   const onMessage = (m: Message, usage?: Usage) => {
@@ -1464,6 +1601,8 @@ async function main() {
   };
 
   const system = await buildSystem(cwd).catch((e) => die(e, " (system prompt)"));
+  systemHash = sha256(system);
+  toolsHash = sha256(JSON.stringify(tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
   tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
   session = await startSession();
   agent = createAgent({
@@ -1475,6 +1614,8 @@ async function main() {
     protectedPaths: [realOrResolve(envFile), providerFileReal()],
     beforeModelCall,
     onUsage,
+    onModelError,
+    spillOutput,
     onMessage,
     approve,
     onEvent,
@@ -1719,6 +1860,32 @@ async function main() {
           flushText();
           flushTools();
           const arg = m.args.trim();
+          // `/context cap [<value>|off|auto]` (plan-context-resilience §3.4): the session's own anti-context-rot cap. A bad
+          // value changes nothing, exactly like a bad limit.
+          const capArg = /^cap(?:\s+(\S+))?$/.exec(arg);
+          if (capArg) {
+            const value = capArg[1];
+            if (value === undefined) {
+              print(`context cap: ${capLabel()}\n`);
+              break;
+            }
+            const lower = value.toLowerCase();
+            if (lower === "off" || lower === "auto") {
+              softCap = lower === "off" ? null : undefined;
+              tracker.setSoftCap(softCap);
+              print(`context cap: ${capLabel()}\n`);
+              break;
+            }
+            const cap = parseContextWindow(value);
+            if (cap === null) {
+              print(`context: invalid cap "${clean(value)}" (use a positive integer, e.g. 200k, or "off"/"auto")\n`);
+              break;
+            }
+            softCap = cap;
+            tracker.setSoftCap(cap);
+            print(`context cap: ${capLabel()}\n`);
+            break;
+          }
           if (arg.toLowerCase() === "auto") {
             contextGen++; // an explicit decision: an older background lookup must not land on it
             if (!cfg.model.trim()) {
@@ -1745,8 +1912,9 @@ async function main() {
             break;
           }
           if (!arg) {
-            const st = tracker.status(agent.messages);
-            print(`context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · limit: ${st.limit} (${contextSource})\n`);
+            const st = tracker.status(agent.messages, fingerprint());
+            const cache = st.cacheHitRate !== undefined ? ` · cache: ${Math.round(st.cacheHitRate * 100)}%` : "";
+            print(`context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · limit: ${st.limit} (${contextSource})${capSuffix()}${cache}\n`);
             break;
           }
           const limit = parseContextWindow(arg);
@@ -1934,6 +2102,11 @@ async function main() {
               focus: m.args || undefined,
               signal: ctl.signal,
             });
+            if (res.skipped) {
+              // The sanity guard rejected the summary: the history was not replaced, so nothing is persisted.
+              print(`compact: ${res.warning ?? "compaction summary did not reduce context size; kept original history"}\n`);
+              break;
+            }
             if (res.chunks === 0) {
               print(`compact: ${res.warning ?? "nothing to compact"}\n`);
               break;

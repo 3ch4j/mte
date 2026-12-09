@@ -1,7 +1,7 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { ContextStatus } from "./context.ts";
-import { clip, type Tool } from "./tools/index.ts";
+import { clip, MAX_RESULT, type Tool } from "./tools/index.ts";
 
 export type AgentEvent =
   | { type: "text"; delta: string }
@@ -9,7 +9,7 @@ export type AgentEvent =
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
-  | { type: "context"; action: "prune" | "compact" | "fallback"; before: number; after: number; chunks?: number; warning?: string }
+  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip"; before: number; after: number; chunks?: number; warning?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 
@@ -51,6 +51,17 @@ export function createAgent(o: {
   env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
   beforeModelCall?: (messages: Message[], signal: AbortSignal) => Promise<Message[] | void>; // prune/compact hook, each turn
+  // Reactive recovery (plan-context-resilience §3.3): the router rejected the request. `retry` replaces the history and calls
+  // the provider once more; each kind can be retried at most once per model call, whatever the hook returns.
+  onModelError?: (
+    err: unknown,
+    messages: Message[],
+    signal: AbortSignal,
+    attempt: { overflowRetried: boolean; reasoningRetried: boolean },
+  ) => Promise<{ action: "retry"; messages: Message[]; kind: "overflow" | "reasoning" } | { action: "fail" }>;
+  // Tool spillover (plan-context-resilience §3.3): the full text of a result over MAX_RESULT, and the path the clip marker
+  // must name. Best-effort: a throw or `undefined` leaves the clipped result exactly as it was.
+  spillOutput?: (toolName: string, callIndex: number, turn: number, fullOutput: string) => Promise<string | undefined>;
   onUsage?: (usage: Usage, messageCount: number) => ContextStatus | undefined;
   onMessage?: (message: Message, usage?: Usage) => void | Promise<void>; // persistence hook (session JSONL)
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
@@ -98,24 +109,48 @@ export function createAgent(o: {
   // The one place user turns are created. Strict chat templates (Mistral/Gemma on vLLM, llama.cpp) reject two user
   // turns in a row, so text that follows an unanswered user turn joins it; the UI still gets one event per text.
   // A user turn is persisted only once the model answers it: a prompt that is aborted or fails before any reply is
-  // retracted from `messages`, and the session must not keep a user turn the history no longer has. `pendingUser` is
-  // the latest merged object, so a steer joining it is stored once, as the text the provider really received.
-  let pendingUser: Message | undefined;
+  // retracted from `messages`, and the session must not keep a user turn the history no longer has.
+  // `pendingUserText` is only the unanswered text this run submitted, joined with `\n\n` in the order the provider
+  // received it, so a steer that joined the turn is stored once. It stays separate from the merged `Message` on
+  // purpose: a compaction may fuse that text into the `[Context summary…]` message that opens the kept tail, and both
+  // the retraction and the persistence must touch the submitted text alone — never the summary block, and never an
+  // older user turn the merge absorbed.
+  let pendingUserText: string | undefined;
+  // Tool results this run skipped because a steer was queued, since the last user turn the model ANSWERED. Each one cites
+  // that steer ("user sent a new message"); once the steer is retracted, they must stop claiming it exists.
+  let skippedForUser: Message[] = [];
   const flushUser = () => {
-    const m = pendingUser;
-    pendingUser = undefined;
-    if (m) notify(m);
+    const text = pendingUserText;
+    pendingUserText = undefined;
+    skippedForUser = []; // the turn they cited was answered: its skips stay truthful
+    if (text !== undefined) notify({ role: "user", content: text });
   };
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
-    const message: Message = last?.role === "user"
+    const message: { role: "user"; content: string } = last?.role === "user"
       ? { role: "user", content: `${last.content}\n\n${text}` }
       : { role: "user", content: text };
     if (last?.role === "user") messages[messages.length - 1] = message;
     else messages.push(message);
-    pendingUser = message;
+    pendingUserText = pendingUserText === undefined ? text : `${pendingUserText}\n\n${text}`;
     emit({ type: "user", text, via });
+  };
+
+  // The unanswered user text leaves the history, wherever a run left it (`prompt`'s finally). A compaction hook may have
+  // replaced the whole history with a shorter one since the text was appended, so the index it was appended at — or any
+  // index — cannot locate it; the text the provider really received can. A split-turn compaction fuses that text into the
+  // summary message that opens the kept tail (`[Context summary…]\n\n<text>`), so only the trailing copy is stripped: the
+  // summary block itself stays. Returns whether the text was found and removed.
+  const retractUser = (text: string): boolean => {
+    const suffix = `\n\n${text}`;
+    const at = messages.findLastIndex((m) => m.role === "user" && (m.content === text || m.content.endsWith(suffix)));
+    const m = messages[at];
+    if (m?.role !== "user") return false;
+    const rest = m.content === text ? "" : m.content.slice(0, -(text.length + 2));
+    if (rest.trim()) messages[at] = { role: "user", content: rest };
+    else messages.splice(at, 1);
+    return true;
   };
 
   // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
@@ -173,10 +208,31 @@ export function createAgent(o: {
       let reply: AssistantMessage | undefined;
       let finishReason: string | null = null;
       let usage: Usage | undefined;
-      const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
-      for await (const ev of o.provider(sent, schemas, signal)) {
-        if (ev.type === "text") emit(ev);
-        else ({ message: reply, finishReason, usage } = ev);
+      // One retry per recovery kind (plan-context-resilience §3.3): an overflow can be fixed by compacting and a rejected
+      // reasoning block by stripping it, but each only once — a router that keeps refusing must fail the turn, never loop.
+      let overflowRetried = false;
+      let reasoningRetried = false;
+      for (;;) {
+        reply = undefined;
+        finishReason = null;
+        usage = undefined;
+        const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
+        try {
+          for await (const ev of o.provider(sent, schemas, signal)) {
+            if (ev.type === "text") emit(ev);
+            else ({ message: reply, finishReason, usage } = ev);
+          }
+          break; // the stream ended normally
+        } catch (e) {
+          if (signal.aborted || !o.onModelError) throw e;
+          const next = await o.onModelError(e, messages, signal, { overflowRetried, reasoningRetried });
+          if (signal.aborted) return; // aborted while the hook ran: nothing is retried and nothing partial is kept
+          if (next.action !== "retry") throw e;
+          if (next.kind === "overflow" ? overflowRetried : reasoningRetried) throw e; // already recovered once
+          if (next.kind === "overflow") overflowRetried = true;
+          else reasoningRetried = true;
+          messages.splice(0, messages.length, ...next.messages);
+        }
       }
       if (signal.aborted) return; // nothing partial is kept
       if (!reply) throw new Error("provider ended without a reply");
@@ -202,15 +258,25 @@ export function createAgent(o: {
       }
 
       // Exactly one result per call, in order, before anything else is appended.
-      for (const c of calls) {
+      for (const [callIdx, c] of calls.entries()) {
         let result = "";
         let isError = true;
         if (signal.aborted) result = "aborted";
         else if (steers.length) result = SKIPPED;
         else [result, isError] = await execute(c, signal);
-        const content = clip(result) || "(no output)";
+        // A result over the clip limit is written out in full first, so the model can read the whole thing instead of a marker.
+        let spillPath: string | undefined;
+        if (result.length > MAX_RESULT && o.spillOutput) {
+          try {
+            spillPath = await o.spillOutput(c.function.name, callIdx, turn, result);
+          } catch {
+            spillPath = undefined; // best-effort: a failed spill never breaks the tool call
+          }
+        }
+        const content = clip(result, MAX_RESULT, spillPath) || "(no output)";
         const message: Message = { role: "tool", tool_call_id: c.id, content };
         messages.push(message);
+        if (result === SKIPPED) skippedForUser.push(message);
         emit({ type: "tool_end", call: c, result: content, error: isError });
         notify(message);
       }
@@ -236,7 +302,6 @@ export function createAgent(o: {
     async prompt(text: string) {
       if (running) throw new Error("agent is busy: a run is already in progress");
       const ctl = (running = new AbortController());
-      const mark = messages.length;
       try {
         addUser(text, "prompt");
         await loop(ctl.signal);
@@ -245,20 +310,21 @@ export function createAgent(o: {
         if (!ctl.signal.aborted) error(e); // a user abort is not an error
       } finally {
         // The model never answered this turn: it was never persisted either, and a failed run leaves no trace of it.
-        pendingUser = undefined;
+        const unanswered = pendingUserText;
+        pendingUserText = undefined;
         await pendingWrites; // the session file is complete before the UI is told the run ended
         // Whatever the run ends on, user text the model never answered is retracted (a cancelled prompt, a steer or
-        // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. Replies and the tool
-        // round stay. The `user` events were already emitted, so the UI still shows it.
-        const kept = messages.length;
-        while (messages.length > mark && messages.at(-1)!.role === "user") messages.pop();
-        if (messages.length < kept) {
+        // follow-up whose call failed): a retry is not sent twice and no run ends on a user turn. This holds after a
+        // compaction too, when the history is shorter than the prompt's append index (see `retractUser`). The `user`
+        // events were already emitted, so the UI still shows it.
+        if (unanswered !== undefined && retractUser(unanswered)) {
           // A retracted steer must not stay cited by the results it caused: "user sent a new message" now points at nothing.
-          for (let j = Math.max(messages.findLastIndex((m) => m.role === "assistant") + 1, mark); j < messages.length; j++) {
-            const m = messages[j]!;
-            if (m.role === "tool" && m.content === SKIPPED) messages[j] = { ...m, content: SKIPPED_CANCELLED };
+          for (const m of skippedForUser) {
+            const at = messages.indexOf(m);
+            if (at >= 0) messages[at] = { ...m, content: SKIPPED_CANCELLED };
           }
         }
+        skippedForUser = [];
         steers.length = followUps.length = 0;
         running = undefined;
         emit({ type: "end" });

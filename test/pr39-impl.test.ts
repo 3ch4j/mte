@@ -311,16 +311,16 @@ describe("L4 real-world edges", () => {
     expect(await s.exit()).toBe(0);
   }, 40_000);
 
-  test("B4: the router's own usage drives compaction, and a prune resets it", async () => {
-    // T1: a plain reply reports 3000 prompt tokens. T2: the 16k-char read result is still recent, so only the usage
-    // carries the prompt near the window (7005: 70%, prune-only). T3: the big answer's turn is old enough to prune, and
-    // the real usage minus what pruning removed must stay under the 80% compact line. T4: the tracker must have been
-    // reset by that prune; the stale 6400 figure plus the new turns would otherwise report >80% and compact for nothing.
+  test("B4: the router's own usage drives compaction at the effective limit, and nothing is pruned below it", async () => {
+    // Contract update (plan-context-resilience §1): the 60% in-place prune is gone, so the prefix stays identical for the
+    // router's cache. At 64% of a 10k window nothing is rewritten at all; a later turn that pushes the ROUTER's own count over
+    // 80% (8000, the effective compact limit) compacts exactly once.
     writeFileSync(join(cwd, "big.txt"), "y".repeat(16_000));
     const read: ToolCall = { id: "c1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "big.txt" }) } };
     const r = fakeRouter([
       { calls: [read], usage: { prompt_tokens: 3000, completion_tokens: 10 } },
-      { text: "two", usage: { prompt_tokens: 6400, completion_tokens: 10 } },
+      { text: "two", usage: { prompt_tokens: 6400, completion_tokens: 10 } }, // 64%: below the 80% line
+      { text: "## Goal & Invariants\n- read big.txt" }, // the compaction call
       { text: "three" },
       { text: "four" },
     ]);
@@ -328,14 +328,17 @@ describe("L4 real-world edges", () => {
     s.send("go");
     await s.idle();
     expect(s.out).toContain("two");
+    expect(s.out).not.toContain("pruned context"); // below the compaction line the history is never rewritten
     s.send("X".repeat(9000));
-    await s.idle();
+    await s.idle(20_000);
+    expect(s.out).toMatch(/compacted context: \d+ → \d+ tokens/);
+    expect(s.out).not.toContain("pruned context");
     expect(s.out).toContain("three");
-    expect(s.out).toMatch(/pruned context: \d+ → \d+ tokens/);
     s.send("next");
     await s.idle();
     expect(s.out).toContain("four");
-    expect(s.out).not.toMatch(/compacted context|context fallback/); // nothing was actually over the window
+    expect(s.out).not.toMatch(/context fallback/); // the summary really shrank the prompt
+    expect(JSON.stringify(r.bodies.at(-1))).toContain("[Context summary from earlier turns]");
     expect(await s.exit()).toBe(0);
   }, 40_000);
 

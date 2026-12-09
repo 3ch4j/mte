@@ -257,7 +257,8 @@ describe("L1 contract basics", () => {
     const before = tracker.status(messages);
     expect(before).toMatchObject({ limit: 128_000, source: "usage", percent: 40 });
     tracker.setLimit(1_000_000);
-    expect(tracker.status(messages)).toEqual({ ...before, limit: 1_000_000, percent: 5 }); // same used, same source
+    // The compaction line follows the ceiling: 80% of it, or the default 200k cap above a 250k window (plan-context-resilience).
+    expect(tracker.status(messages)).toEqual({ ...before, limit: 1_000_000, percent: 5, compactLimit: 200_000 }); // same used, same source
     tracker.setLimit(32_000);
     expect(tracker.status(messages)).toMatchObject({ used: before.used, limit: 32_000, percent: 159, source: "usage" });
     // An invalid ceiling is ignored: the previous one stays.
@@ -758,7 +759,10 @@ describe("L4 real-world edges", () => {
     expect(await s.exit()).toBe(0);
   }, 25_000);
 
-  test("the router's window is what beforeModelCall measures: an 8k model prunes, the 128k default would not", async () => {
+  test("the router's window is what beforeModelCall measures: the 8k model compacts at its own line, the 128k default would not", async () => {
+    // Contract update (plan-context-resilience §1): nothing is pruned below the compaction line any more, so the prefix stays
+    // byte-identical for the router's KV cache; the compaction at 80% of the ROUTER's 8k window (6400) is what proves the
+    // active limit is the model's, not the 128k default (which would never reach its own line here).
     writeFileSync(join(dir, "big.txt"), "x".repeat(5_000));
     const bodies: any[] = [];
     let n = 0;
@@ -768,18 +772,22 @@ describe("L4 real-world edges", () => {
       bodies.push(body);
       n++;
       if (n === 1) return sse({ tool: { name: "read", args: { path: "big.txt" } } });
-      if (n === 2) return sse({ text: "done", usage: { prompt_tokens: 5_000, completion_tokens: 10 } }); // 63% of 8k
-      return sse({ text: "ok" });
+      if (n === 2) return sse({ text: "done", usage: { prompt_tokens: 5_000, completion_tokens: 10 } }); // 63% of 8k: below the line
+      if (n === 3) return sse({ text: "## Goal & Invariants\n- read the big file" }); // the compaction call
+      return sse({ text: "after compaction" });
     });
     const s = line(writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "tiny" }));
     await s.waitFor(/mte · /);
     await s.pollContext(/limit: 8000 \(router\)/); // the background lookup landed
     await s.sendFor("run it", /done/);
-    await s.sendFor("a".repeat(7_000), /pruned context:/); // the recent tail, big enough for findCutIndex to leave an older slice
-    const last = bodies.at(-1)!;
-    expect(bodies).toHaveLength(3); // no compaction call: the prune brought it back under 80%
-    expect(last.messages.some((m: any) => m.role === "tool" && String(m.content).startsWith("[pruned: read big.txt"))).toBe(true);
-    await s.sendFor("/context", /\/8k \(\d+%\) · limit: 8000 \(router\)/);
+    expect(s.out).not.toContain("pruned context"); // 63% of the router's window rewrites nothing
+    await s.sendFor("a".repeat(7_000), /compacted context:/); // 5000 + 7000 chars of new text is over 6400
+    expect(s.out).not.toContain("pruned context");
+    // The request after the compaction carries the summary, and the run continues on the compacted history.
+    await s.waitFor(/after compaction/);
+    expect(JSON.stringify(bodies.at(-1))).toContain("[Context summary from earlier turns]");
+    await s.sendFor("/context", /\/8k \(\d+%\) · limit: 8000 \(router\)/); // no cap: the window is below 250k
+    expect(s.out).not.toContain("cap:");
     expect(await s.exit()).toBe(0);
   }, 30_000);
 
