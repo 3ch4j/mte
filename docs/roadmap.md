@@ -91,6 +91,17 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `ui.ts` + `index.ts` + `system.md`: `/remember global:` and `/memory list|read|search|recall|delete`, one-line compaction-flush status, static v2 memory guidance
 - [x] Tests: `L1`–`L4` unit + E2E for every contract above, offline and under a temp `HOME` (coordinator's public + hidden suites)
 
+## Step 5d: Context Eval v2 (`feat/context-eval-v2`)
+
+> Plan: `docs/plan-context-eval-v2.md`.
+
+- [x] `scripts/eval/`: typed eval harness v2 (`schemaVersion: 2`) with `parseEvalArgs`, target/judge resolution, probe scoring, structural invariants
+- [x] Six deterministic synthetic suites (`compaction-basic`, `compaction-split`, `compaction-multiround`, `memory-flush`, `memory-recall`, `cache-stability`) + `session-replay`
+- [x] `--judge` qualitative scoring (summaries + continuity only), baseline diff with hard invariant flips, `--fail-on-regression` / `--min-score` gates
+- [x] Sandboxed temp `HOME`/`cwd` per suite, `--concurrency N` pool, per-suite error isolation, JSON/HTML reports with secret redaction
+- [x] `scripts/eval-context.ts` thin CLI entrypoint (`bun run eval:context`), `--list`
+- [x] Tests: `L1`–`L4` offline under temp `HOME`, never a real router
+
 ## Later (only when really needed)
 
 - Responses API / Anthropic's, Gemini's own API
