@@ -13,7 +13,10 @@ import {
   fmtTokens, isContextOverflowError, isReasoningRejectError, parseContextWindow, stripReasoningFields, type CompactResult,
   type ContextTracker, type UsageFingerprint,
 } from "./context.ts";
-import { appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard } from "./memory.ts";
+import {
+  appendMemoryNote, deleteMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard, recallMemory,
+  searchMemory, type MemoryScope,
+} from "./memory.ts";
 import { createMarkdownStream } from "./md.ts";
 import { createProvider, listModels, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
 import {
@@ -1534,7 +1537,15 @@ async function main() {
       }).catch(warnSession);
     }
     previousSummary = res.summary || undefined;
-    await distillMemoryFromSummary(cwd, res.summary).catch(() => {});
+    const distilled = await distillMemoryFromSummary(cwd, res.summary).catch(() => undefined);
+    if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
+      const counts = [
+        distilled.notesAdded > 0 ? `+${distilled.notesAdded} added` : "",
+        distilled.notesUpdated > 0 ? `~${distilled.notesUpdated} updated` : "",
+      ].filter(Boolean).join(", ");
+      const topics = distilled.updatedTopics.length ? ` (${distilled.updatedTopics.join(", ")})` : "";
+      print(`memory: ${counts}${topics}\n`);
+    }
     tracker.reset();
     agent.emit({
       type: "context",
@@ -2191,14 +2202,15 @@ async function main() {
           const ctl = new AbortController();
           cmdAbort = ctl;
           try {
-            const res = await compactMessages(agent.messages, {
+            const compactOpts = {
               provider,
               contextWindow: cfg.contextWindow,
               system,
               previousSummary,
               focus: m.args || undefined,
               signal: ctl.signal,
-            });
+            };
+            const res = await compactMessages(agent.messages, compactOpts);
             if (res.skipped) {
               // The sanity guard rejected the summary: the history was not replaced, so nothing is persisted.
               print(`compact: ${res.warning ?? "compaction summary did not reduce context size; kept original history"}\n`);
@@ -2220,7 +2232,15 @@ async function main() {
               }).catch(warnSession);
             }
             previousSummary = res.summary || undefined;
-            await distillMemoryFromSummary(cwd, res.summary).catch(() => {});
+            const distilled = await distillMemoryFromSummary(cwd, res.summary).catch(() => undefined);
+            if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
+              const counts = [
+                distilled.notesAdded > 0 ? `+${distilled.notesAdded} added` : "",
+                distilled.notesUpdated > 0 ? `~${distilled.notesUpdated} updated` : "",
+              ].filter(Boolean).join(", ");
+              const topics = distilled.updatedTopics.length ? ` (${distilled.updatedTopics.join(", ")})` : "";
+              print(`memory: ${counts}${topics}\n`);
+            }
             agent.replaceMessages(res.messages);
             tracker.reset();
             await transcriptOut(agent.messages); // the compacted history replaces the live transcript too
@@ -2240,15 +2260,44 @@ async function main() {
           flushText();
           flushTools();
           if (!m.args) {
-            print("usage: /remember [topic:] <note>\n");
+            print("usage: /remember [global:] [topic:] <note>\n");
             break;
           }
-          const prefixed = m.args.match(/^([a-z0-9][a-z0-9-]{0,47}):\s+(.+)$/s);
-          const topic = prefixed && isValidTopic(prefixed[1]!) ? prefixed[1]! : "decisions";
-          const note = prefixed && isValidTopic(prefixed[1]!) ? prefixed[2]! : m.args;
+          let scope: MemoryScope = "project";
+          let topic = "decisions";
+          let note = m.args;
+          // An explicit `topic: <note>` names the shard in both forms. A bare `topic <note>` names it only in the tight
+          // `global:<topic> <note>` form: a whitespace right after `global:` means the rest is the note, so
+          // `/remember global: always use bun test` stays in the default `decisions` shard instead of naming `always`.
+          const colonTopic = /^([a-z0-9][a-z0-9-]{0,47}):\s+([\s\S]+)$/;
+          const tightTopic = /^([a-z0-9][a-z0-9-]{0,47})(?::\s*|\s+)([\s\S]+)$/;
+          if (m.args.startsWith("global:")) {
+            scope = "global";
+            const tail = m.args.slice("global:".length);
+            const spaced = /^\s/.test(tail);
+            const named = spaced ? tail.trim().match(colonTopic) : tail.match(tightTopic);
+            if (named && isValidTopic(named[1]!)) {
+              topic = named[1]!;
+              note = named[2]!.trim();
+            } else {
+              note = tail.trim();
+            }
+          } else {
+            // Existing project grammar, unchanged: only a `topic:` prefix names the shard.
+            const prefixed = m.args.match(/^([a-z0-9][a-z0-9-]{0,47}):\s+(.+)$/s);
+            if (prefixed && isValidTopic(prefixed[1]!)) {
+              topic = prefixed[1]!;
+              note = prefixed[2]!;
+            }
+          }
+          if (!note) {
+            print("usage: /remember [global:] [topic:] <note>\n");
+            break;
+          }
           try {
-            const r = await appendMemoryNote(cwd, topic, note);
-            print(r.added ? `remembered in memory/${topic}.md\n` : `already in memory/${topic}.md\n`);
+            const r = await appendMemoryNote(cwd, topic, note, { scope });
+            const where = scope === "global" ? `memory/_global/${topic}.md` : `memory/${topic}.md`;
+            print(r.added ? `remembered in ${where}\n` : `already in ${where}\n`);
           } catch (e) {
             print(`remember failed: ${clean(errText(e))}\n`);
           }
@@ -2258,12 +2307,25 @@ async function main() {
           flushText();
           flushTools();
           const arg = m.args.trim();
+          const usage = "usage: /memory [list | read [global:]<topic> | search <query> | recall <query> | delete [global:]<topic> <match>]\n";
+          const scopedTopic = (raw: string): { scope: MemoryScope; topic: string } => {
+            const value = raw.trim();
+            return value.startsWith("global:")
+              ? { scope: "global", topic: value.slice("global:".length).trim() }
+              : { scope: "project", topic: value };
+          };
+          const shardLabel = (scope: MemoryScope, topic: string) =>
+            scope === "global" ? `memory/_global/${topic}.md` : `memory/${topic}.md`;
           if (arg === "" || arg === "list") {
             try {
-              const shards = await listShards(cwd);
-              if (!shards.length) print("no memory shards yet\n");
+              const project = await listShards(cwd, { scope: "project" });
+              const global = await listShards(cwd, { scope: "global" });
+              if (!project.length && !global.length) print("no memory shards yet\n");
               else {
-                const rows = shards.map((s) => `memory/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`);
+                const rows = [
+                  ...project.map((s) => `memory/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`),
+                  ...global.map((s) => `memory/_global/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`),
+                ];
                 print(`${rows.join("\n")}\n`);
               }
             } catch (e) {
@@ -2271,22 +2333,71 @@ async function main() {
             }
             break;
           }
-          const topic = arg.startsWith("read ") ? arg.slice(5).trim() : "";
-          if (!topic) {
-            print("usage: /memory list | /memory read <topic>\n");
+          const space = arg.indexOf(" ");
+          const verb = space < 0 ? arg : arg.slice(0, space);
+          const rest = space < 0 ? "" : arg.slice(space + 1).trim();
+          if (verb === "read") {
+            const { scope, topic } = scopedTopic(rest);
+            if (!topic) {
+              print(usage);
+              break;
+            }
+            if (!isValidTopic(topic)) {
+              print(`invalid topic "${clean(topic)}" (lowercase letters, digits, dashes)\n`);
+              break;
+            }
+            try {
+              const text = await readShard(cwd, topic, { scope });
+              if (text === undefined) {
+                print(scope === "global" ? `no global memory shard "${clean(topic)}"\n` : `no memory shard "${clean(topic)}"\n`);
+              } else print(clean(text).replace(/\n?$/, "\n"));
+            } catch (e) {
+              print(`memory failed: ${clean(errText(e))}\n`);
+            }
             break;
           }
-          if (!isValidTopic(topic)) {
-            print(`invalid topic "${clean(topic)}" (lowercase letters, digits, dashes)\n`);
+          if (verb === "search" || verb === "recall") {
+            if (!rest) {
+              print(usage);
+              break;
+            }
+            try {
+              if (verb === "search") {
+                const hits = await searchMemory(cwd, rest, { scope: "all" });
+                if (!hits.length) print(`no memory matches for "${clean(rest)}"\n`);
+                else print(`${hits.map((h) => `[${h.scope}:${h.topic}:${h.line}] ${clean(h.text)}`).join("\n")}\n`);
+              } else {
+                const hits = await recallMemory(cwd, rest, { scope: "all" });
+                if (!hits.length) print(`no relevant memory found for "${clean(rest)}"\n`);
+                else print(`${hits.map((h) => `[${h.scope}:${h.topic}${h.date ? ` ${h.date}` : ""}] ${clean(h.note).replace(/\s*\n+\s*/g, " ")}`).join("\n")}\n`);
+              }
+            } catch (e) {
+              print(`memory failed: ${clean(errText(e))}\n`);
+            }
             break;
           }
-          try {
-            const text = await readShard(cwd, topic);
-            if (text === undefined) print(`no memory shard "${clean(topic)}"\n`);
-            else print(clean(text).replace(/\n?$/, "\n"));
-          } catch (e) {
-            print(`memory failed: ${clean(errText(e))}\n`);
+          if (verb === "delete") {
+            const parts = rest.match(/^(\S+)\s+([\s\S]+)$/);
+            if (!parts) {
+              print(usage);
+              break;
+            }
+            const { scope, topic } = scopedTopic(parts[1]!);
+            if (!isValidTopic(topic)) {
+              print(`invalid topic "${clean(topic)}" (lowercase letters, digits, dashes)\n`);
+              break;
+            }
+            try {
+              const r = await deleteMemoryNote(cwd, topic, parts[2]!, { scope });
+              print(r.shardRemoved
+                ? `deleted note and removed empty shard ${shardLabel(scope, topic)}\n`
+                : `deleted note from ${shardLabel(scope, topic)}\n`);
+            } catch (e) {
+              print(`memory failed: ${clean(errText(e))}\n`);
+            }
+            break;
           }
+          print(usage);
           break;
         }
         case "providers": {

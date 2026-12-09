@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { arch, homedir, platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { errText } from "./agent.ts";
-import { readMemoryIndex } from "./memory.ts";
+import { readCombinedMemoryIndex } from "./memory.ts";
 
 export function isGitRepo(cwd: string): boolean {
   let dir = resolve(cwd);
@@ -42,7 +42,7 @@ export async function buildSystem(cwd: string, opts: { home?: string; now?: Date
   ]);
   // The shard index is read only after AGENTS: when ~/.mte itself is unreadable (a regular file, EACCES), the AGENTS
   // error must surface first with its own path, as it did before memory existed.
-  const memoryIndex = await readMemoryIndex(cwd, { home });
+  const memoryIndex = await readCombinedMemoryIndex(cwd, { home });
   const d = opts.now ?? new Date();
   // Local calendar date, not toISOString(): UTC can be a day off for the user.
   const date = `${String(d.getFullYear()).padStart(4, "0")}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -61,7 +61,7 @@ export async function buildSystem(cwd: string, opts: { home?: string; now?: Date
   if (projectMem) parts.push(`# AGENTS.md (project)\n\n${projectMem}`);
   if (memoryIndex) {
     parts.push(
-      `# Project Memory Index\n\nUse the \`memory\` tool (\`action: "read"\`, \`topic: "<name>"\`) to load a shard on demand, or \`action: "save"\` to record durable project decisions/gotchas.\n\n${memoryIndex}`,
+      `# Project Memory Index\n\nUse the \`memory\` tool (\`action: "read"\`/\`"search"\`/\`"recall"\`) to load a shard or find a note on demand, or \`action: "save"\` to record durable project decisions/gotchas. A \`global\` scope (\`~/.mte/memory/_global/\`) holds cross-project preferences.\n\n${memoryIndex}`,
     );
   }
   return parts.join("\n\n") + "\n";

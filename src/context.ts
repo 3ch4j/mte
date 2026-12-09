@@ -411,16 +411,18 @@ const SECTIONS = [
   "## Files & Symbols",
   "## Verified Facts & Dead Ends",
   "## Active Work & Next Step",
+  "## Durable Memory Updates",
 ].join("\n");
 
 function distillSystem(previousSummary: string | undefined, focus: string | undefined, merge: boolean): string {
   const parts = [
     "Compress a coding session for another model that must continue the work.",
-    `Output EXACTLY these five markdown sections and nothing else:\n${SECTIONS}`,
+    `Output EXACTLY these six markdown sections and nothing else:\n${SECTIONS}`,
     "Be concise and factual: no fluff, no preamble. Preserve exact file paths, symbols, commands, error messages, line ranges and user constraints.",
+    "For ## Durable Memory Updates emit only high-signal durable facts (decisions, gotchas, architecture, preferences) as `- ADD [topic] <note>`, `- ADD [global:topic] <note>`, `- SUPERSEDE [topic] <old> => <new>`, `- SUPERSEDE [global:topic] <old> => <new>`, or `- none` when nothing durable changed.",
   ];
   if (merge) parts.push("Merge the summaries. Keep every still-valid invariant, decision and fact; drop only obsolete duplicates.");
-  if (focus) parts.push(`Focus: prioritize information about "${focus}" while keeping the five sections above.`);
+  if (focus) parts.push(`Focus: prioritize information about "${focus}" while keeping the six sections above.`);
   if (previousSummary) parts.push(`Previous summary (incremental merge: keep still-valid invariants/decisions, drop obsolete items):\n\n${previousSummary}`);
   return parts.join("\n\n");
 }
@@ -559,10 +561,11 @@ function chunkOlder(messages: readonly Message[], budget: number): Message[][] {
 }
 
 function assemble(summary: string, kept: readonly Message[], cut: number, tokensBefore: number, system: string | undefined, chunks: number): CompactResult {
-  const first = kept[0]!;
+  const first = kept[0]!; // findCutPoint cuts at 1..messages.length-1, so the kept tail is never empty
+  const head = { role: "user" as const, content: formatCompactionMessage(summary) };
   const messages: Message[] = first.role === "user"
     ? [{ role: "user", content: `${formatCompactionMessage(summary)}\n\n${first.content}` }, ...kept.slice(1)]
-    : [{ role: "user", content: formatCompactionMessage(summary) }, ...kept];
+    : [head, ...kept];
   return { messages, summary, firstKeptIndex: cut, tokensBefore, tokensAfter: estimateMessagesTokens(messages, system), chunks };
 }
 

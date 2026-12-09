@@ -32,9 +32,9 @@ export function parseApproval(s: string): Approval | null {
 
 // A command is the WHOLE line and nothing else: `/exit`, `/clear`, `/undo` (no argument at all), `/model`/`/thinking`/`/resume`/
 // `/context` (no token or exactly one whitespace-free token), `/context cap [token]`, `/compact [focus…]`, `/remember [note…]`,
-// `/memory [list | read <topic>]`, and the `/providers` forms below. Anything else that starts with a slash ("/tmp is full",
-// "/undo that", "/resume the work", "/context is full", "/context cap 200k now", "/providers are broken today") is text for the
-// model: a sentence must never undo a turn, quit the session or switch the router.
+// `/memory [list | read <topic> | search <query…> | recall <query…> | delete <topic> <match…>]`, and the `/providers` forms
+// below. Anything else that starts with a slash ("/tmp is full", "/memory is broken", "/memory read a b",
+// "/memory delete decisions") is text for the model: a sentence must never change memory or undo a turn.
 const PROVIDERS_ARGS = /^(?:list|presets|show(?: \S+)?|use(?: \S+)?|add(?: \S+)?|edit(?: \S+)?|remove(?: \S+)?)$/;
 
 export function routeInput(line: string, running: boolean): Input | null {
@@ -63,6 +63,14 @@ export function routeInput(line: string, running: boolean): Input | null {
   if (t === "/memory" || t === "/memory list") return { kind: "command", name: "memory", args: t === "/memory" ? "" : "list" };
   const memRead = t.match(/^\/memory read (\S+)$/);
   if (memRead) return { kind: "command", name: "memory", args: `read ${memRead[1]}` };
+  // The query forms take the rest of the line; a bare `/memory search` stays text, exactly like the old `/memory read`.
+  const memSearch = t.match(/^\/memory search (.+)$/s);
+  if (memSearch) return { kind: "command", name: "memory", args: `search ${memSearch[1]!.trim()}` };
+  const memRecall = t.match(/^\/memory recall (.+)$/s);
+  if (memRecall) return { kind: "command", name: "memory", args: `recall ${memRecall[1]!.trim()}` };
+  // delete needs BOTH a topic token and a match: `/memory delete decisions` alone is prose, not a command.
+  const memDelete = t.match(/^\/memory delete (\S+) (.+)$/s);
+  if (memDelete) return { kind: "command", name: "memory", args: `delete ${memDelete[1]} ${memDelete[2]!.trim()}` };
   if (!running) return { kind: "prompt", text: t };
   if (t.startsWith(">>")) {
     const text = t.slice(2).trim();
