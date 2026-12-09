@@ -2113,14 +2113,7 @@ async function main() {
               focus: m.args || undefined,
               signal: ctl.signal,
             };
-            let res = await compactMessages(agent.messages, compactOpts);
-            if (res.chunks === 0 && !res.skipped) {
-              // An explicit /compact must not silently do nothing when the protected recent window covers the whole
-              // history: the user asked for a summary, and the durable-memory flush hangs off it too. Summarize the
-              // whole history into one summary message; the sanity guard still decides whether that is a win. A history
-              // long enough to compact already did so on the first pass.
-              res = await compactMessages(agent.messages, { ...compactOpts, wholeHistory: true });
-            }
+            const res = await compactMessages(agent.messages, compactOpts);
             if (res.skipped) {
               // The sanity guard rejected the summary: the history was not replaced, so nothing is persisted.
               print(`compact: ${res.warning ?? "compaction summary did not reduce context size; kept original history"}\n`);

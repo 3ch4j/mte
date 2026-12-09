@@ -561,13 +561,11 @@ function chunkOlder(messages: readonly Message[], budget: number): Message[][] {
 }
 
 function assemble(summary: string, kept: readonly Message[], cut: number, tokensBefore: number, system: string | undefined, chunks: number): CompactResult {
-  const first = kept[0];
+  const first = kept[0]!; // findCutPoint cuts at 1..messages.length-1, so the kept tail is never empty
   const head = { role: "user" as const, content: formatCompactionMessage(summary) };
-  const messages: Message[] = first === undefined
-    ? [head] // a whole-history compaction keeps no tail: the summary IS the history
-    : first.role === "user"
-      ? [{ role: "user", content: `${formatCompactionMessage(summary)}\n\n${first.content}` }, ...kept.slice(1)]
-      : [head, ...kept];
+  const messages: Message[] = first.role === "user"
+    ? [{ role: "user", content: `${formatCompactionMessage(summary)}\n\n${first.content}` }, ...kept.slice(1)]
+    : [head, ...kept];
   return { messages, summary, firstKeptIndex: cut, tokensBefore, tokensAfter: estimateMessagesTokens(messages, system), chunks };
 }
 
@@ -606,9 +604,6 @@ export async function compactMessages(
     previousSummary?: string;
     focus?: string;
     keepRecentTokens?: number;
-    // An explicit /compact with nothing old enough: summarize the WHOLE history into one summary message. There is no tail
-    // to keep verbatim when the recent window already covers every message, and the sanity guard still judges the result.
-    wholeHistory?: boolean;
     allowFallback?: boolean;
     signal: AbortSignal;
   },
@@ -616,9 +611,7 @@ export async function compactMessages(
   const keepRecent = opts.keepRecentTokens ?? Math.min(KEEP_RECENT_MAX, Math.floor(opts.contextWindow * KEEP_RECENT_RATIO));
   const chunkBudget = Math.max(4_000, Math.floor(opts.contextWindow * CHUNK_BUDGET_RATIO));
   const tokensBefore = estimateMessagesTokens(messages, opts.system);
-  const point: CutPoint = opts.wholeHistory
-    ? { cut: messages.length, turnStart: 0, split: false }
-    : findCutPoint(messages, keepRecent);
+  const point = findCutPoint(messages, keepRecent);
   const cut = point.cut;
   if (cut === 0) {
     return {

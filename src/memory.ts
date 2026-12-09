@@ -249,17 +249,19 @@ export async function readCombinedMemoryIndex(
   const max = opts.maxChars ?? MAX_INDEX_CHARS;
   const project = await readMemoryIndex(cwd, { home: opts.home, scope: "project" });
   const global = await readMemoryIndex(cwd, { home: opts.home, scope: "global" });
-  if (project === undefined && global === undefined) return undefined;
-  if (project === undefined) {
+  // A project index that clips to nothing is the same as no project rows: the global-only branch owns the header, so the
+  // combined text never opens with a stray blank line nor returns "" in place of `undefined`.
+  const projectText = project !== undefined ? clipLines(project, max) : "";
+  if (!projectText) {
     // The header shares the budget with the rows: a budget that cannot fit the header AND one row yields nothing, never
-    // an orphan "## Global" with no shard under it (same rule as the both-scopes branch below).
+    // an orphan "## Global" with no shard under it.
+    if (global === undefined) return undefined;
     const header = "## Global\n";
     const room = max - header.length;
-    const globalText = room > 0 ? clipLines(global ?? "", room) : "";
+    const globalText = room > 0 ? clipLines(global, room) : "";
     return globalText ? `${header}${globalText}` : undefined;
   }
-  const projectText = clipLines(project, max);
-  if (global === undefined) return projectText || undefined;
+  if (global === undefined) return projectText;
   const sep = "\n\n## Global\n";
   const room = max - projectText.length - sep.length;
   if (room <= 0) return projectText;

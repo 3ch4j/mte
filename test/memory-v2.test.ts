@@ -373,6 +373,17 @@ describe("L4 real-world edges", () => {
     expect(combined).not.toContain("## Global");
   });
 
+  test("readCombinedMemoryIndex falls back cleanly to global-only or undefined when first project row exceeds maxChars", async () => {
+    await appendMemoryNote(cwd, "prefs", "Always write thorough tests", { home, now: NOW, scope: "global" });
+    await appendMemoryNote(cwd, "long-project-topic", "A".repeat(100), { home, now: NOW });
+    const gIdx = (await readMemoryIndex(cwd, { home, scope: "global" }))!;
+    const exactGlobal = "## Global\n".length + gIdx.length;
+    const onlyGlobalFit = await readCombinedMemoryIndex(cwd, { home, maxChars: exactGlobal });
+    expect(onlyGlobalFit).toBe(`## Global\n${gIdx}`);
+    expect(await readCombinedMemoryIndex(cwd, { home, maxChars: exactGlobal - 1 })).toBeUndefined();
+    expect(await readCombinedMemoryIndex(cwd, { home, maxChars: 15 })).toBeUndefined();
+  });
+
   test("recallMemory stop-word-only query falls back to raw tokens and matches normal notes", async () => {
     await appendMemoryNote(cwd, "notes", "This is not for the faint of heart", { home, now: NOW });
     const hits = await recallMemory(cwd, "the for not", { home });

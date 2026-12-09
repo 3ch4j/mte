@@ -63,9 +63,9 @@ afterEach(() => {
   try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
 });
 
-async function repl(url: string) {
+async function repl(url: string, extra: Record<string, string> = {}) {
   const cfg = join(root, "mte.env");
-  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
+  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
@@ -94,6 +94,9 @@ async function repl(url: string) {
 describe("L4 E2E Memory v2 REPL & Compaction", () => {
   test("/remember global:, /memory CRUD commands, tool auto-approval, combined prompt index, and /compact ADD/SUPERSEDE flush", async () => {
     // Session 1: /remember global: & project, /memory commands, tool calls, and /compact
+    // Use CONTEXT_WINDOW=10000 + multi-turn history so /compact naturally exceeds the recent window without wholeHistory.
+    const huge1 = "A".repeat(12_000);
+    const huge2 = "B".repeat(12_000);
     const r1 = fakeRouter([
       // Turn 1: model saves & updates via memory tool (must be auto-approved without [y/n])
       {
@@ -107,7 +110,10 @@ describe("L4 E2E Memory v2 REPL & Compaction", () => {
         ],
       },
       { text: "Recorded and verified." },
-      // Turn 2: /compact distillation returning section 6 with ADD + SUPERSEDE
+      // Turn 2 & Turn 3: enough history above keepRecent so /compact summarizes the older turns naturally
+      { text: huge1 },
+      { text: huge2 },
+      // Turn 4: /compact distillation returning section 6 with ADD + SUPERSEDE
       {
         text: [
           "## Goal & Invariants",
@@ -128,7 +134,7 @@ describe("L4 E2E Memory v2 REPL & Compaction", () => {
     ]);
     routers.push(r1);
 
-    const s1 = await repl(r1.url);
+    const s1 = await repl(r1.url, { CONTEXT_WINDOW: "10000" });
     // `/remember global: always use bun test` MUST save to global:decisions (not global:always!)
     const remGlobalDefault = await s1.sendAnd("/remember global: always use bun test", /remembered in memory\/_global\/decisions\.md/);
     expect(remGlobalDefault).toContain("memory/_global/decisions.md");
@@ -149,8 +155,12 @@ describe("L4 E2E Memory v2 REPL & Compaction", () => {
     const turnOut = await s1.sendAnd("Save and recall our transport decision", /Recorded and verified\./);
     expect(turnOut).not.toContain("[y/n]");
 
+    // Add two large turns so /compact has older history above keepRecent
+    await s1.sendAnd("dump one", /A{1000}/, 20_000);
+    await s1.sendAnd("dump two", /B{1000}/, 20_000);
+
     // Trigger /compact -> flushes ADD + SUPERSEDE and prints concise memory status line
-    const compactOut = await s1.sendAnd("/compact", /compacted:/);
+    const compactOut = await s1.sendAnd("/compact", /compacted:/, 15_000);
     expect(compactOut).toMatch(/memory:.*\+1 added.*~1 updated/);
 
     s1.stop();
@@ -172,5 +182,5 @@ describe("L4 E2E Memory v2 REPL & Compaction", () => {
     expect(sysMsg).toContain("`decisions`");
     expect(sysMsg).toContain("## Global");
     expect(sysMsg).toContain("`preferences`");
-  }, 20_000);
+  }, 40_000);
 });
