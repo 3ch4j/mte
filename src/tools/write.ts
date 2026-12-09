@@ -13,10 +13,10 @@ export const write: Tool = {
     },
     required: ["path", "content"],
   },
-  async run(args, { cwd, protectedPaths }) {
+  async run(args, { cwd, protectedPaths, allowedWritePaths }) {
     const path = str(args, "path");
     const content = str(args, "content");
-    const n = await replaceFile(realTargetIn(cwd, path, protectedPaths), content); // temp file + rename; creates parent dirs
+    const n = await replaceFile(realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths }), content); // temp file + rename; creates parent dirs
     return `wrote ${n} bytes to ${path}`;
   },
 };

@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeProjectPath } from "../src/session.ts";
 import { routeInput } from "../src/ui.ts";
+import { lastSent, withoutMeter } from "./meter.ts";
 
 type Body = { messages: { role: string; content: string | null; tool_calls?: unknown[]; reasoning?: string; reasoning_content?: string }[]; tools?: unknown[] };
 type Answer = {
@@ -152,7 +153,7 @@ describe("L3 context-resilience e2e: reactive recovery", () => {
     // The compaction happened before the retry, and the retried request carries the summary instead of the old turns.
     expect(bodies).toHaveLength(6);
     expect(JSON.stringify(bodies[5]!.messages)).toContain("[Context summary from earlier turns]");
-    expect(bodies[5]!.messages.at(-1)).toMatchObject({ role: "user", content: "three" });
+    expect(lastSent(bodies[5]!.messages)).toMatchObject({ role: "user", content: "three" });
     expect(bodies[3]!.tools ?? []).toEqual([]); // the distillation request never carries tools
     expect(bodies[4]!.tools ?? []).toEqual([]);
     // The pre-compaction history is archived privately, outside the project, in the session's own `.live/archives/`.
@@ -252,7 +253,7 @@ describe("L2 context-resilience e2e: spillover files and the cacheable prefix", 
     expect(full.length).toBeGreaterThan(30_000);
     // The model got a clipped result that names exactly that file, never the whole list.
     const toolMessage = bodies[1]!.messages.find((m) => m.role === "tool") as { content: string };
-    expect(toolMessage.content.length).toBeLessThanOrEqual(30_000);
+    expect(withoutMeter(toolMessage.content).length).toBeLessThanOrEqual(30_000); // the clip cap is the result; the meter is ephemeral
     expect(toolMessage.content).toContain(`full output: ${file}`);
     expect(toolMessage.content.startsWith("big.log:1:hit 0\n")).toBe(true);
     expect(await s.exit()).toBe(0);
@@ -289,8 +290,10 @@ describe("L2 context-resilience e2e: spillover files and the cacheable prefix", 
     await s.sendAnd("again", /answer-3/);
     // The second request repeats the first one byte for byte, plus the new user turn: no pruned tool result in between.
     expect(bodies).toHaveLength(3);
-    const first = JSON.stringify(bodies[1]!.messages);
-    const second = JSON.stringify(bodies[2]!.messages);
+    // The meter rides on the last message of each request and is not part of the history; strip it before comparing.
+    const history = (body: Body) => JSON.stringify(body.messages.map((m) => ({ ...m, ...(typeof m.content === "string" ? { content: withoutMeter(m.content) } : {}) })));
+    const first = history(bodies[1]!);
+    const second = history(bodies[2]!);
     expect(first).not.toContain("[pruned:");
     expect(second.startsWith(first.slice(0, -1))).toBe(true); // same messages, then one more
     expect(s.out).not.toContain("pruned context");

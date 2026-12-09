@@ -18,6 +18,7 @@ export type SessionEntry =
   | { id: string; parentId: string; ts: string; type: "message"; message: Message; usage?: Usage }
   | { id: string; parentId: string; ts: string; type: "checkpoint"; turn: number; git?: GitSnapshot }
   | { id: string; parentId: string; ts: string; type: "compaction"; summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }
+  | { id: string; parentId: string; ts: string; type: "transcript"; messages: Message[]; tokensBefore: number; tokensAfter: number }
   | { id: string; parentId: string; ts: string; type: "head"; targetId: string; reason: "undo" | "resume" };
 
 export type SessionStore = {
@@ -29,6 +30,7 @@ export type SessionStore = {
   appendMessage(message: Message, usage?: Usage): Promise<SessionEntry>;
   appendCheckpoint(turn: number, git?: GitSnapshot): Promise<SessionEntry>;
   appendCompaction(data: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }): Promise<SessionEntry>;
+  appendTranscript(data: { messages: Message[]; tokensBefore: number; tokensAfter: number }): Promise<SessionEntry>;
   moveHead(targetId: string, reason: "undo" | "resume"): Promise<SessionEntry>;
   activeLineage(): SessionEntry[];
   lastTurnCheckpoint(): { checkpoint: Extract<SessionEntry, { type: "checkpoint" }>; parentBeforeTurn: string } | undefined;
@@ -126,6 +128,7 @@ function makeStore(path: string, cwd: string, initial: SessionEntry[]): SessionS
     appendMessage: (message, usage) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "message", message, ...(usage && { usage }) })),
     appendCheckpoint: (turn, git) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "checkpoint", turn, ...(git && { git }) })),
     appendCompaction: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "compaction", ...data })),
+    appendTranscript: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "transcript", ...data })),
     moveHead: (targetId, reason) => {
       if (!byId.has(targetId)) throw new Error(`cannot move head: no entry "${targetId}" in this session`);
       return appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "head", targetId, reason }));
@@ -203,6 +206,8 @@ export async function loadSession(filePath: string): Promise<SessionStore> {
       }
     } else if (parsed.type === "message" && (typeof parsed.message !== "object" || parsed.message === null)) {
       throw invalid(`line ${i + 1} has no message`);
+    } else if (parsed.type === "transcript" && !Array.isArray(parsed.messages)) {
+      throw invalid(`line ${i + 1} has invalid transcript`);
     }
     entries.push(parsed);
   }
@@ -257,13 +262,31 @@ export function buildSessionContext(entries: readonly SessionEntry[], leafId?: s
   }
   chain.reverse();
 
-  let compactionIdx = -1;
+  // The latest snapshot wins: a transcript edit replaces everything before it, a later compaction behaves exactly as before.
+  let snapshotIdx = -1;
   for (let i = chain.length - 1; i >= 0; i--) {
-    if (chain[i]!.type === "compaction") {
-      compactionIdx = i;
+    const type = chain[i]!.type;
+    if (type === "compaction" || type === "transcript") {
+      snapshotIdx = i;
       break;
     }
   }
+  if (snapshotIdx >= 0 && chain[snapshotIdx]!.type === "transcript") {
+    const snap = chain[snapshotIdx] as Extract<SessionEntry, { type: "transcript" }>;
+    const after = chain.slice(snapshotIdx + 1).filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
+    const first = snap.messages[0];
+    const summaryText = first?.role === "user" && first.content.startsWith(SUMMARY_HEADER)
+      ? first.content.slice(SUMMARY_HEADER.length).trim()
+      : "";
+    let lastUsage: Usage | undefined;
+    for (const e of after) if (e.usage) lastUsage = e.usage;
+    return {
+      messages: sanitizeMessages([...snap.messages, ...after.map((e) => e.message)]),
+      ...(summaryText ? { latestSummary: summaryText } : {}),
+      ...(lastUsage && { lastUsage }),
+    };
+  }
+  const compactionIdx = snapshotIdx;
   let selected = compactionIdx < 0 ? chain : chain.slice(compactionIdx + 1);
   let latestSummary: string | undefined;
   if (compactionIdx >= 0) {

@@ -22,6 +22,7 @@ Work with the `mte` runtime rather than against it:
 - **Coordinate with sequential approvals**: Tool calls run sequentially and `write`, `edit`, and `shell` pause for user `[y/n]` approval (`write`/`edit` ask every time). Finish read/research calls before proposing edits, and state the intent briefly before high-impact `shell` calls.
 - **Handle loop signals cleanly**: If a tool returns `skipped: user sent a new message` (steer) or `aborted`, abandon the interrupted plan immediately and follow the user's new instruction. If a tool returns `Error: denied: ...`, do not retry it; ask what the user wants instead.
 - **Memory lifecycle**: `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md` are loaded once at session startup; edits to `AGENTS.md` take effect automatically on the next session.
+- **Live transcript**: each session keeps its live message history in `<session>.live/transcript.json` — the absolute path is printed on the `[context: ...]` meter line of every user turn — and the full text of clipped tool results in `<session>.live/outputs/`. You may `read` anything inside `<session>.live/`. When context grows heavy, you may `edit` or `write` `transcript.json` to drop stale tool outputs or dead-end turns: keep it a plain JSON message array that starts with a `user` turn, has no two `user` turns in a row, and gives every assistant `tool_calls` entry exactly one matching `tool` result. `edit`/`write` on this one file run without approval. An invalid edit is rejected, the file is restored from `transcript.last_good.json`, and the next meter line explains why.
 - **Durable memory**: the `memory` tool keeps facts across sessions. `scope: "project"` (default) is this repo's store; `scope: "global"` holds cross-project preferences. Use `search`/`recall` before re-investigating a solved problem, `save` for new durable decisions/gotchas, `update`/`delete` (a unique `match`) to keep facts accurate, and `consolidate` when a shard approaches its cap.
 
 # Research before extending
@@ -57,7 +58,7 @@ Code in robotics can damage hardware or injure people. Physical safety overrides
 # Software Safety
 
 - **Never delete files or directories under any circumstances** — do not run `rm`, `rmdir`, `unlink`, `git rm`, `git clean`, or any script/command that deletes files, even if asked; instead, inform the user so they can delete files manually.
-- Never read or write files outside the working directory.
+- Never read or write files outside the working directory, except the session's own `<session>.live/` transcript artifacts described above.
 - Do not run destructive git or system commands (`git reset --hard`, `git push --force`, `git checkout --`) unless the user asked for exactly that.
 - The user approves `write`, `edit` and `shell` calls. If they deny one, do not retry it; ask what they want instead.
 

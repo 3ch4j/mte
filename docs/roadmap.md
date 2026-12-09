@@ -68,6 +68,17 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `tools/guard.ts` + `agent.ts` + `index.ts`: tool output spillover to `<session>.live/outputs/tNNN_cK.txt` with the exact path in the `clip()` marker
 - [x] Tests: `L1`–`L4` for every contract above, offline and under a temp `HOME`
 
+## Step 5b: Editable live transcript (`feat/editable-transcript`)
+
+> Plan: `docs/plan-editable-transcript.md`.
+
+- [x] `transcript.ts`: `validateTranscript` (protocol & tool-call pairing invariants) and `createTranscriptSync` (`transcript.json` + `transcript.last_good.json`, atomic `0o600`, SHA-256 change detection, in-flight tail merge, automatic rollback)
+- [x] `session.ts`: `type: "transcript"` entry (`appendTranscript`) so transcript edits survive `/resume` and still participate in `/undo`
+- [x] `tools/guard.ts` + `read.ts` + `edit.ts` + `write.ts`: sandboxed `.live/` allowlist (`allowedReadDirs` for `.live/`, `allowedWritePaths` strictly for `transcript.json`), symlink & `protectedPaths` safe
+- [x] `agent.ts`: `allowedReadDirs`/`allowedWritePaths`/`autoApproveWritePaths` (fail-closed), KV-cache-friendly ephemeral `formatContextMeter`, `transcript_sync` & `transcript_rollback` events
+- [x] `index.ts` + `system.md`: wire `TranscriptSync` into `beforeModelCall`/recovery/session commands, in-context meter with one-turn rollback feedback, static workflow note in `system.md`
+- [x] Tests: `L1`–`L4` unit + E2E for every contract above, offline and under a temp `HOME`
+
 ## Step 5c: Memory v2 (`feat/memory-v2`)
 
 > Plan: `docs/plan-memory-v2.md`.

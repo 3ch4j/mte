@@ -191,12 +191,16 @@ type AgentEvent =
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
-  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip"; before: number; after: number; chunks?: number; warning?: string }
+  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip" | "transcript_sync" | "transcript_rollback"; before: number; after: number; chunks?: number; warning?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 ```
 
-`context` actions: `prune` (selective tool pruning), `compact` (distillation), `fallback` (emergency truncation), `overflow_retry` (the router said the prompt is too long: force-compacted and retried once) and `reasoning_strip` (the router rejected the echoed reasoning data: stripped it from the history and retried once).
+`context` actions: `prune` (selective tool pruning), `compact` (distillation), `fallback` (emergency truncation), `overflow_retry` (the router said the prompt is too long: force-compacted and retried once), `reasoning_strip` (the router rejected the echoed reasoning data: stripped it from the history and retried once), `transcript_sync` (a valid edit to `<session>.live/transcript.json` was adopted into live history), and `transcript_rollback` (an invalid edit to `transcript.json` was rejected and restored from `transcript.last_good.json`).
+
+**Editable transcript & in-context meter hooks** (`createAgent` optional hooks):
+- `allowedReadDirs` / `allowedWritePaths` / `autoApproveWritePaths` (getters so `/clear` and `/resume` rotate the active `.live/` immediately): `read` may read inside `<session>.live/`; `edit`/`write` may write ONLY the exact real path `<session>.live/transcript.json` and skip `approve()` only after verifying the real target matches `autoApproveWritePaths` (fail-closed).
+- `formatContextMeter(messages)`: appends a one-line ephemeral context meter to a shallow copy of `sent[sent.length - 1]` (only when `last.role` is `"user"` or `"tool"`) right before calling the provider; never mutates `messages`, `session.jsonl`, or `transcript.json`, keeping `sent[0..N-2]` byte-identical for KV-cache preservation.
 
 ### Steering and follow-up
 
@@ -229,6 +233,8 @@ type Tool = {
     signal: AbortSignal;       // abort cancels fetches and child processes
     env?: Record<string, string | undefined>; // mte's own secrets (e.g. TAVILY_API_KEY), never put in process.env
     protectedPaths?: string[]; // real path of mte's config: read/write/edit/search refuse it; shell does not auto-load env files when it lives in cwd (or a link points at it)
+    allowedReadDirs?: string[]; // extra real directories outside cwd that read() may read (e.g. session .live/)
+    allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (e.g. <session>.live/transcript.json)
   }): Promise<string>;
 };
 ```
@@ -309,9 +315,9 @@ Do not put anything that changes per turn (time of day, `git status`) into the s
 **c) Session history: append-only tree JSONL** (`session.ts`)
 
 - Files live outside the repo: `~/.mte/sessions/<encoded-cwd>/<YYYYMMDD-HHMMSS>_<id>.jsonl` (`0o600`, dir `0o700`).
-- Every line is one entry with `id`/`parentId`: a `session` header (cwd, model, start git state), `message` (the exact `Message` object + optional `usage`), `checkpoint` (turn number + git shadow snapshot), `compaction` (summary, `firstKeptEntryId`, before/after tokens, chunks) or `head` (`targetId`, reason `undo`/`resume`). The last line decides the active leaf; a `head` entry makes its target active, so an undo keeps the old branch in the same file.
+- Every line is one entry with `id`/`parentId`: a `session` header (cwd, model, start git state), `message` (the exact `Message` object + optional `usage`), `checkpoint` (turn number + git shadow snapshot), `compaction` (summary, `firstKeptEntryId`, before/after tokens, chunks), `transcript` (edited `messages` snapshot + before/after tokens from `<session>.live/transcript.json`), or `head` (`targetId`, reason `undo`/`resume`). The last line decides the active leaf; a `head` entry makes its target active, so an undo keeps the old branch in the same file.
 - Appends are serialized through one promise queue and compute their parent inside it, so concurrent writes form a chain and never interleave lines. `loadSession` drops only a truncated **last** line; a missing/invalid header throws `invalid session file: ...`.
-- `buildSessionContext(entries, leafId?)` walks the active lineage (cycle-guarded), applies the last compaction (summary message + messages from `firstKeptEntryId`, or only messages after it when the id is null/missing), merges a summary with a following user turn, and repairs history so every retained `assistant(tool_calls)` has exactly its tool results and no two `user` turns are adjacent.
+- `buildSessionContext(entries, leafId?)` walks the active lineage (cycle-guarded), applies the latest of `"compaction"` or `"transcript"` (for `"compaction"`: summary message + messages from `firstKeptEntryId`; for `"transcript"`: the snapshot `messages` + any subsequent `"message"` entries), merges a summary with a following user turn, and repairs history so every retained `assistant(tool_calls)` has exactly its tool results and no two `user` turns are adjacent.
 - `/resume` lists sessions (id, message count, first-user preview), loads one and replaces `agent.messages`; when the recorded `git.head`/`git.branch` differs from the current repo it warns `⚠ Repo state changed since session was saved (...)`. `/clear` starts a fresh session; `/undo` moves the head to the checkpoint's parent and rebuilds the context.
 
 **d) Git shadow snapshots** (`captureGitSnapshot`, `restoreGitSnapshot`)
@@ -381,6 +387,7 @@ the selected model by default (see "Flex context" below) and falls back to `128_
   `tool_calls[].extra_content`, plus `strippedCount`.
 - **Invariant**: none of these layers may remove reasoning fields from a retained assistant message or orphan a `tool_call` from its result (DeepSeek 400 / OpenRouter signature loss). Removing them is the explicit, retried
   `reasoning_strip` recovery only.
+- **Live editable transcript (`src/transcript.ts`)**: `<session>.live/transcript.json` exposes the active `Message[]` array for direct inspection and curation by the LLM (or user), paired with `<session>.live/transcript.last_good.json` (`0o700` dir, `0o600` atomic writes). `syncOut(messages)` writes both files and records a SHA-256 hash plus `syncedCount`. Before every model call (`beforeModelCall`), `syncIn(currentMessages)` runs before auto-compaction: if `transcript.json` changed on disk, `validateTranscript` checks JSON/array shape, allowed roles (`user`/`assistant`/`tool`, never `system`), `user`-first, no consecutive `user` turns, non-empty `assistant` messages, and exact `assistant.tool_calls` ↔ `tool` pairing. Valid edits merge any in-flight tail appended after `syncedCount` (e.g. the `edit` tool call + result or a new user prompt), persist a `type: "transcript"` entry in `session.jsonl`, update `transcript.last_good.json`, reset `ContextTracker`, and emit `transcript_sync`. Invalid edits atomically restore `transcript.json` from `transcript.last_good.json` (falling back to `currentMessages`), emit `transcript_rollback`, and surface the reason once in the next turn's ephemeral in-context meter.
 
 ---
 
