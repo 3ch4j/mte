@@ -247,7 +247,9 @@ export function findCutPoint(messages: readonly Message[], keepRecentTokens: num
   if (cut === 0) return NO_CUT;
   let turnStart = 0;
   for (let j = cut; j >= 0; j--) if (messages[j]!.role === "user") { turnStart = j; break; }
-  const split = messages[cut]!.role !== "user" && turnStart < cut;
+  // A split is only meaningful when a user message opens the turn: with a user-less history (or a leading tool message)
+  // the turn start is not a request, and the fallback/rebuild path would orphan the first assistant's tool_call.
+  const split = messages[cut]!.role !== "user" && turnStart < cut && messages[turnStart]?.role === "user";
   return { cut, turnStart, split };
 }
 
@@ -481,7 +483,28 @@ function pruneEverything(messages: readonly Message[]): Message[] {
   );
 }
 
-// Partition along user-message boundaries into chunks <= budget; a single oversized turn gets its tool results pruned first.
+// Subdivide one block at assistant messages where no tool_call is pending (the findCutPoint rule). Pruning cannot shrink
+// large tool_call arguments, so a split-turn `prefix` made of many expensive calls has no user boundary left; these are
+// the only safe chunk starts. A piece that is still over budget on its own stays one chunk: no valid boundary can cut it.
+function splitOversized(block: readonly Message[]): Message[][] {
+  const pending = new Set<string>();
+  const parts: Message[][] = [];
+  let start = 0;
+  for (let i = 0; i < block.length; i++) {
+    const m = block[i]!;
+    if (i > start && pending.size === 0 && m.role === "assistant") {
+      parts.push(block.slice(start, i));
+      start = i;
+    }
+    if (m.role === "assistant") for (const c of m.tool_calls ?? []) pending.add(c.id);
+    else if (m.role === "tool") pending.delete(m.tool_call_id);
+  }
+  parts.push(block.slice(start));
+  return parts;
+}
+
+// Partition along user-message boundaries into chunks <= budget; a single oversized turn gets its tool results pruned first,
+// then (if pruning is not enough) is cut at safe assistant boundaries.
 function chunkOlder(messages: readonly Message[], budget: number): Message[][] {
   const starts: number[] = [];
   for (let i = 0; i < messages.length; i++) if (messages[i]!.role === "user") starts.push(i);
@@ -490,13 +513,20 @@ function chunkOlder(messages: readonly Message[], budget: number): Message[][] {
   for (let b = 0; b < starts.length; b++) blocks.push(messages.slice(starts[b]!, starts[b + 1] ?? messages.length));
   const chunks: Message[][] = [];
   let current: Message[] = [];
-  for (const block of blocks) {
-    let part = block;
-    if (estimateMessagesTokens(part) > budget) part = pruneEverything(part);
+  const append = (part: readonly Message[]) => {
     if (current.length && estimateMessagesTokens([...current, ...part]) > budget) {
       chunks.push(current);
       current = [...part];
     } else current.push(...part);
+  };
+  for (const block of blocks) {
+    if (estimateMessagesTokens(block) <= budget) {
+      append(block);
+      continue;
+    }
+    const pruned = pruneEverything(block);
+    const parts = estimateMessagesTokens(pruned) > budget ? splitOversized(pruned) : [pruned];
+    for (const part of parts) append(part);
   }
   if (current.length) chunks.push(current);
   return chunks;
@@ -576,14 +606,17 @@ export async function compactMessages(
     let summary: string;
     let chunks: number;
     if (point.split) {
-      const older = history.length || opts.previousSummary
+      // No history before the turn: nothing to distil. An empty slice would send a blank user message (a 400 on many
+      // routers) and waste a call; the prior summary is carried forward as-is instead. The turn's earlier steps are
+      // still distilled below.
+      const older = history.length
         ? await distillSlice(opts.provider, history, {
           chunkBudget,
           signal: opts.signal,
           systemOf: (merge) => distillSystem(opts.previousSummary, opts.focus, merge),
           mergeSingle: Boolean(opts.previousSummary),
         })
-        : { summary: "", chunks: 0 };
+        : { summary: opts.previousSummary ?? "", chunks: 0 };
       const early = await distillSlice(opts.provider, prefix, {
         chunkBudget,
         signal: opts.signal,
@@ -625,10 +658,11 @@ export async function compactMessages(
     if (!opts.allowFallback) throw e;
     // Emergency truncation: older turns are dropped, not summarised. The kept tail and the previous summary survive.
     const summary = opts.previousSummary ?? "";
+    const turnStartMessage = messages[point.turnStart];
     const next = summary
       ? assemble(summary, kept, cut, tokensBefore, opts.system, 0).messages
-      : point.split
-        ? [messages[point.turnStart]!, ...kept] // the turn's original request opens the history again
+      : point.split && turnStartMessage?.role === "user"
+        ? [turnStartMessage, ...kept] // the turn's original request opens the history again
         : [...kept];
     return {
       messages: next,
@@ -709,9 +743,11 @@ const EFFORT_WORDS = /\beffort\b|\breasoning_effort\b/i;
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
 // model gets another model's signatures)? Only an HTTP 400 / invalid-request answer counts, and never an effort error.
 export function isReasoningRejectError(err: unknown): boolean {
-  const { text, status } = errInfo(err);
+  const { text, status, code } = errInfo(err);
   if (EFFORT_WORDS.test(text)) return false;
-  if (status !== 400 && !/invalid request/i.test(text)) return false;
+  // Some routers omit the HTTP status and only name the OpenAI error code, or spell it in the message body.
+  const invalidRequest = status === 400 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
+  if (!invalidRequest) return false;
   return REASONING_REJECT.test(text);
 }
 

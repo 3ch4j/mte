@@ -311,6 +311,24 @@ describe("L3 context-resilience: errors and recovery", () => {
     expect(messages.length).toBe(1 + 6 * 3);
   });
 
+  test("a user-less history is never a split turn, so the emergency fallback keeps every tool_call paired", async () => {
+    const messages: Message[] = [call("c1"), result("c1", "r1"), call("c2"), result("c2", "r2")];
+    // No user message opens the turn: `cut` lands on an assistant, but there is no request to rebuild the history around.
+    expect(findCutPoint(messages, 1)).toEqual({ cut: 2, turnStart: 0, split: false });
+    const res = await compactMessages(messages, {
+      provider: fake(() => new Error("HTTP 500: router down")),
+      contextWindow: 10_000,
+      keepRecentTokens: 1,
+      allowFallback: true,
+      signal: new AbortController().signal,
+    });
+    expect(res.fallback).toBe(true);
+    expect(res.split).toBeUndefined();
+    // The old fallback prepended messages[0] (assistant c1) while dropping its result: an orphaned tool_call.
+    expect(noOrphans(res.messages)).toBe(true);
+    expect(res.messages).toEqual([call("c2"), result("c2", "r2")]);
+  });
+
   test("rate-limit answers never look like an overflow; effort errors never look like a reasoning rejection", () => {
     expect(isContextOverflowError(new Error("HTTP 413: too large"))).toBe(true);
     expect(isContextOverflowError({ status: 413 })).toBe(true);
@@ -340,6 +358,18 @@ describe("L3 context-resilience: errors and recovery", () => {
     expect(isReasoningRejectError(new Error("HTTP 500: signature store unavailable"))).toBe(false);
     expect(isReasoningRejectError(new Error("HTTP 400: invalid tool schema"))).toBe(false);
     expect(isReasoningRejectError(new Error("400: reasoning looks wrong"))).toBe(false);
+  });
+
+  test("a reasoning rejection is recognized from the invalid_request_error code alone or an underscored body", () => {
+    // No HTTP status: the OpenAI error code is the only invalid-request marker.
+    expect(isReasoningRejectError({ code: "invalid_request_error", message: "invalid thinking signature" })).toBe(true);
+    expect(isReasoningRejectError({ code: "invalid_request_error", message: "thinking block is invalid" })).toBe(true);
+    // Vendors also spell the code with an underscore inside the message body.
+    expect(isReasoningRejectError(new Error("invalid_request_error: thinking signature mismatch"))).toBe(true);
+    // The invalid-request marker alone is not enough: the error must name reasoning data, and an effort error still loses.
+    expect(isReasoningRejectError({ code: "invalid_request_error", message: "invalid tool schema" })).toBe(false);
+    expect(isReasoningRejectError({ code: "invalid_request_error", message: "reasoning_effort must be low|high" })).toBe(false);
+    expect(isReasoningRejectError({ code: "server_error", message: "invalid thinking signature" })).toBe(false);
   });
 
   test("the agent retries once after onModelError and never loops", async () => {
@@ -524,5 +554,59 @@ describe("L4 context-resilience: real-world edges", () => {
     expect((res.messages[0]!.content as string).startsWith("[Context summary from earlier turns]\n\nHISTORY\n\n## Current Turn (Earlier Steps)\nSPLIT")).toBe(true);
     expect(res.messages[1]!.role).toBe("assistant");
     expect(noAdjacentUsers(res.messages)).toBe(true);
+  });
+
+  test("a second split-turn compaction with no older history carries the prior summary without a blank request", async () => {
+    // The shape a resumed split-compacted turn has: messages[0] is the compaction summary, the kept tail opens at an assistant.
+    const prior = "## Goal & Invariants\n- keep the API stable";
+    const messages: Message[] = [user(`[Context summary from earlier turns]\n\n${prior}`), ...longTurn(5).slice(1)];
+    const calls: Call[] = [];
+    const provider = fake(SUMMARIES, calls);
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 6_000,
+      keepRecentTokens: 1,
+      previousSummary: prior,
+      signal: new AbortController().signal,
+    });
+    expect(res.split).toBe(true);
+    expect(res.messages[0]!.role).toBe("user");
+    // Only the turn's earlier steps need a provider call; the empty history slice must not become `{ role: "user", content: "" }`.
+    expect(calls.length).toBe(1);
+    for (const c of calls) expect((c.messages[1]!.content as string).length).toBeGreaterThan(0);
+    expect(res.summary.startsWith(prior)).toBe(true);
+    expect(res.summary).toContain("## Current Turn (Earlier Steps)");
+    expect((res.messages[0]!.content as string).startsWith("[Context summary from earlier turns]")).toBe(true);
+    expect(noOrphans(res.messages)).toBe(true);
+    expect(res.tokensAfter).toBeLessThan(res.tokensBefore);
+  });
+
+  test("an oversized single-turn prefix is map-reduced at safe assistant boundaries", async () => {
+    // Pruning cannot shrink tool_call arguments: 16 write() calls with large payloads leave one huge turn with no user boundary.
+    const messages: Message[] = [user("write all the files")];
+    for (let i = 0; i < 16; i++) {
+      messages.push(
+        call(`b${i}`, "write", { path: `src/f${i}.ts`, content: `export const v${i} = "${"x".repeat(2_000)}";` }),
+        result(`b${i}`, "ok"),
+        assistant(`step ${i} done`),
+      );
+    }
+    const calls: Call[] = [];
+    const res = await compactMessages(messages, {
+      provider: fake(SUMMARIES, calls),
+      contextWindow: 10_000, // chunkBudget = 4_500 tokens, far under the prefix
+      keepRecentTokens: 1,
+      signal: new AbortController().signal,
+    });
+    expect(res.split).toBe(true);
+    expect(res.chunks).toBeGreaterThan(1); // map-reduce, not one oversized single-shot request
+    expect(calls.length).toBe(res.chunks + 1);
+    const maps = calls.slice(0, res.chunks).map((c) => c.messages[1]!.content as string);
+    for (const m of maps) expect(m.length).toBeGreaterThan(0);
+    // Each chunk carries a slice of the calls; none may send the whole turn (the old behavior: one oversized chunk).
+    expect(maps.every((m) => !(m.includes("(b0)") && m.includes("(b15)")))).toBe(true);
+    expect(maps.join("\n")).toContain("(b0)");
+    expect(maps.join("\n")).toContain("(b15)");
+    expect(noOrphans(res.messages)).toBe(true);
   });
 });
