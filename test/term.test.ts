@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { clean } from "../src/ui.ts";
 import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "../src/term.ts";
+import { lastSent, withoutMeter } from "./meter.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
 type Editor = ReturnType<typeof initEditor>;
@@ -292,7 +293,7 @@ describe("L1 contract basics", () => {
       expect(b.status).toMatch(STATUS);
       expect(s.lines().slice(0, b.top).join("\n")).toContain("Hello from the model");
       expect(s.lines().slice(0, b.top).join("\n")).toMatch(/┃ hi/); // the sent prompt is echoed as a card above the bar
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hi" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "hi" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -373,7 +374,7 @@ describe("L2 format", () => {
       await s.type(ENTER);
       await s.waitScreen(/got the block/);
       expect(r.bodies.length).toBe(1);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "first\nsecond\nthird" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "first\nsecond\nthird" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -396,7 +397,7 @@ describe("L2 format", () => {
       await s.type(ENTER);
       await s.waitScreen(/↳ steer: zqx typed mid stream/, 15_000);
       await s.waitScreen(/steer seen/, 15_000);
-      expect(r.bodies[1].messages.at(-1)).toEqual({ role: "user", content: "zqx typed mid stream" });
+      expect(lastSent(r.bodies[1].messages)).toEqual({ role: "user", content: "zqx typed mid stream" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -657,7 +658,7 @@ describe("L4 real-world edges", () => {
       await s.type(BS + BS); // the IME takes back "et"
       await s.type("ệt" + ENTER);
       await s.waitScreen(/nhận rồi/);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "việt" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "việt" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -672,13 +673,13 @@ describe("L4 real-world edges", () => {
       await s.type("\x1b[D"); // before "o"
       await s.type("l" + ENTER);
       await s.waitScreen(/first ok/);
-      expect(r.bodies[0].messages.at(-1).content).toBe("hello");
+      expect(withoutMeter(r.bodies[0].messages.at(-1).content)).toBe("hello");
       await s.waitFor(() => idle(s), "idle");
       await s.type("\x1b[A"); // recall
       await s.waitFor(() => s.bar().input.includes("hello"), "history recall in the bar");
       await s.type(ENTER);
       await s.waitScreen(/second ok/);
-      expect(r.bodies[1].messages.at(-1)).toEqual({ role: "user", content: "hello" });
+      expect(lastSent(r.bodies[1].messages)).toEqual({ role: "user", content: "hello" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -753,7 +754,7 @@ describe("L1 contract basics (review fixes)", () => {
       await Bun.sleep(200); // longer than the 50 ms lone-Esc wait
       await s.type("hello" + ENTER);
       await s.waitScreen(/got it/);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hello" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "hello" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -870,7 +871,7 @@ describe("L3 errors (review fixes)", () => {
       await s.type(ENTER);
       await s.waitScreen(/early ok/, 15_000);
       expect(r.bodies.length).toBe(1);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "early" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "early" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -1145,7 +1146,7 @@ describe("L4 real-world edges (Esc + control key)", () => {
       expect(r.bodies.length).toBe(1); // Alt+Enter sent nothing
       await s.type("more" + ENTER);
       await s.waitScreen(/sent after esc/);
-      expect(r.bodies[1].messages.at(-1)).toEqual({ role: "user", content: "again\nmore" });
+      expect(lastSent(r.bodies[1].messages)).toEqual({ role: "user", content: "again\nmore" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -1250,13 +1251,13 @@ describe("L3 errors (review round 2)", () => {
       await Bun.sleep(200);
       await s.type("hello" + ENTER);
       await s.waitScreen(/got hello/);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hello" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "hello" });
       await s.waitFor(() => idle(s), "idle");
       await s.type("\x1bO");
       await Bun.sleep(200);
       await s.type("world" + ENTER);
       await s.waitScreen(/got world/);
-      expect(r.bodies[1].messages.at(-1)).toEqual({ role: "user", content: "world" });
+      expect(lastSent(r.bodies[1].messages)).toEqual({ role: "user", content: "world" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -1310,7 +1311,7 @@ describe("L4 real-world edges (review round 2)", () => {
       await s.type(ENTER);
       await s.waitScreen(/one block/);
       expect(r.bodies.length).toBe(1);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "line1\nline2\nline3" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "line1\nline2\nline3" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
@@ -1324,7 +1325,7 @@ describe("L4 real-world edges (review round 2)", () => {
       await s.type("alpha\rbeta\r");
       await s.waitScreen(/block sent/);
       expect(r.bodies.length).toBe(1);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "alpha\nbeta" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "alpha\nbeta" });
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }

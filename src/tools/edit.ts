@@ -17,7 +17,7 @@ export const edit: Tool = {
     },
     required: ["path", "old_string", "new_string"],
   },
-  async run(args, { cwd, signal, protectedPaths }) {
+  async run(args, { cwd, signal, protectedPaths, allowedWritePaths }) {
     const path = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
@@ -28,7 +28,7 @@ export const edit: Tool = {
     if (oldS === newS) throw new Error(`old_string and new_string are identical; nothing to change`);
     // Read and write the one real target that was judged (links already followed, config refused); not the lexical path,
     // which the OS would resolve through links again.
-    const real = realTargetIn(cwd, path, protectedPaths);
+    const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
     const file = Bun.file(real);
 
     // exists() is false for a directory too: stat tells "missing" from "not a regular file" (and never opens a FIFO).

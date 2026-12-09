@@ -18,11 +18,11 @@ export const read: Tool = {
     },
     required: ["path"],
   },
-  async run(args, { cwd, protectedPaths }) {
+  async run(args, { cwd, protectedPaths, allowedReadDirs }) {
     const offset = int(args, "offset", 1);
     const limit = int(args, "limit", MAX_LINES);
     const path = str(args, "path");
-    const text = await Bun.file(resolveIn(cwd, path, protectedPaths)).text(); // refuses the mte config before reading it
+    const text = await Bun.file(resolveIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs })).text(); // refuses the mte config before reading it
     const all = splitLines(text);
     if (offset === 1 && !all.length) return ""; // before the offset check: 1 > 0 would otherwise read as past the end
     if (offset > all.length) throw new Error(`offset ${offset} is past the end: the file has ${all.length} lines`);

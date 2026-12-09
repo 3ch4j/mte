@@ -28,6 +28,7 @@ import {
   type GitSnapshot, type SessionStore, type SessionSummary,
 } from "./session.ts";
 import * as theme from "./theme.ts";
+import { createTranscriptSync, type SyncInResult, type TranscriptSync } from "./transcript.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, spawnTool, type Tool } from "./tools/guard.ts";
 import {
@@ -728,6 +729,14 @@ async function main() {
       case "context": {
         flushText();
         flushTools();
+        if (e.action === "transcript_sync") {
+          section(theme.dim(`context: synced transcript.json (${fmtTokens(e.before)} → ${fmtTokens(e.after)})`, color));
+          break;
+        }
+        if (e.action === "transcript_rollback") {
+          section(theme.warn(`⚠ ${clean(e.warning ?? "invalid transcript.json; rolled back to last good state")}`, color));
+          break;
+        }
         const kind = e.action === "prune" ? "pruned context"
           : e.action === "compact" ? "compacted context"
           : e.action === "overflow_retry" ? "context overflow: compacted and retried"
@@ -749,17 +758,32 @@ async function main() {
         }
         break;
       }
-      case "end":
+      case "end": {
         flushText();
         flushTools();
         retracted = !persistedThisTurn; // nothing of this run reached the session: /undo has no turn of its own to undo
+        // A failed run retracts its unanswered user turn from the live history; the snapshot that already holds it must be
+        // superseded, or /resume would bring back a prompt the run never answered.
+        if (transcriptSnapshotLive && retracted && session) {
+          const messages = [...agent.messages];
+          const tokens = estimateMessagesTokens(messages, system);
+          void session.appendTranscript({ messages, tokensBefore: tokens, tokensAfter: tokens }).catch(warnSession);
+        }
+        transcriptSnapshotLive = false;
+        transcriptSnapshot = undefined;
         busy = false;
         term?.setActivity(undefined);
         if (term) {
           term.setBusy(false);
           setMeter();
-        } else if (!crashed) out("\n› ");
+        }
+        // The settled history reaches the live file before the next prompt is offered: a hand edit then starts from the
+        // turn's own snapshot instead of racing this write.
+        void transcriptOut(agent.messages).then(() => {
+          if (!term && !crashed) out("\n› ");
+        });
         break;
+      }
     }
   }
 
@@ -1424,8 +1448,9 @@ async function main() {
   let systemHash = "";
   const fingerprint = (): UsageFingerprint => ({ model: cfg.model, systemHash, toolsHash });
 
-  // Private artifacts of THIS session: `<id>.live/archives/compact-NNN.json` and `<id>.live/outputs/tNNN_cK.txt`. They live
-  // under ~/.mte/sessions/<encoded-cwd>/ (never in cwd), in 0o700 directories, and every file inside is 0o600.
+  // Private artifacts of THIS session: `<id>.live/archives/compact-NNN.json`, `<id>.live/outputs/tNNN_cK.txt` and the live
+  // editable `transcript.json`/`transcript.last_good.json`. They live under ~/.mte/sessions/<encoded-cwd>/ (never in cwd),
+  // in 0o700 directories, and every file inside is 0o600.
   const liveRoot = () => (session ? join(homedir(), ".mte", "sessions", encodeProjectPath(cwd), `${session.id}.live`) : undefined);
   const privateDir = async (dir: string) => {
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -1447,6 +1472,30 @@ async function main() {
       throw e;
     }
   };
+  // ---- Live editable transcript (plan-editable-transcript): `<id>.live/transcript.json`, synced in before every model call. ----
+  let transcriptSync: TranscriptSync | undefined;
+  let lastRollbackReason: string | undefined;
+  // A transcript entry appended during this run already holds the current user turn (which the agent persists only when the
+  // model answers). The answer boundary then persists that same snapshot again instead of a duplicate user message entry.
+  let transcriptSnapshotLive = false;
+  let transcriptSnapshot: readonly Message[] | undefined;
+  // One write order for syncOut: an end-of-turn write lands before the next syncIn compares hashes, and a session switch never
+  // lets a queued write from the old session touch the new sync. Best-effort: a read-only HOME leaves the turn untouched.
+  let transcriptWrites: Promise<void> = Promise.resolve();
+  const transcriptOut = (messages: readonly Message[]): Promise<void> => {
+    const sync = transcriptSync;
+    if (!sync) return Promise.resolve();
+    transcriptWrites = transcriptWrites.then(() => sync.syncOut(messages)).catch(() => {});
+    return transcriptWrites;
+  };
+  // A new active session (/clear, /resume) gets its own `.live/` and an immediate snapshot; the old allowlist is gone at once.
+  const refreshTranscriptSync = (): Promise<void> => {
+    const root = liveRoot();
+    transcriptSync = root ? createTranscriptSync(root) : undefined;
+    lastRollbackReason = undefined;
+    return transcriptOut(agent.messages);
+  };
+
   // The pre-compaction snapshot. Best-effort: an unwritable HOME must never stop the compaction it protects.
   let archiveRoot: string | undefined;
   let archiveSeq = 0;
@@ -1515,11 +1564,49 @@ async function main() {
   };
 
   const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
+    // Editable transcript first, BEFORE the compaction line: a valid trim from the model (or the user) can keep the turn under
+    // the threshold. The merge appends whatever the last syncOut did not see (the new prompt, the tool call doing the edit).
+    let working = messages;
+    let updated = false;
+    if (transcriptSync) {
+      await transcriptWrites; // an end-of-turn write must land before the hashes are compared
+      let sync: SyncInResult | undefined;
+      try {
+        sync = await transcriptSync.syncIn(messages);
+      } catch {
+        sync = undefined; // a read-only HOME or a vanished dir: the in-memory history stays authoritative
+      }
+      if (sync?.status === "updated") {
+        const beforeTokens = estimateMessagesTokens(messages, system);
+        lastRollbackReason = undefined;
+        tracker.reset();
+        working = sync.messages;
+        updated = true;
+        const afterTokens = estimateMessagesTokens(working, system);
+        if (session) await session.appendTranscript({ messages: working, tokensBefore: beforeTokens, tokensAfter: afterTokens }).catch(warnSession);
+        transcriptSnapshotLive = true;
+        transcriptSnapshot = working;
+        agent.emit({ type: "context", action: "transcript_sync", before: beforeTokens, after: afterTokens });
+      } else if (sync?.status === "rolled_back") {
+        const st = tracker.status(messages, fingerprint());
+        lastRollbackReason = sync.reason;
+        agent.emit({
+          type: "context",
+          action: "transcript_rollback",
+          before: st.used,
+          after: st.used,
+          warning: `invalid transcript.json (${sync.reason}); rolled back to last good state`,
+        });
+      }
+    }
     // No in-place pruning here: the request prefix stays byte-identical from 0% up to the compaction line, so a router's
     // prompt cache keeps hitting (plan-context-resilience §1). `pruneToolResults` stays exported for an emergency caller.
-    const before = tracker.status(messages, fingerprint()); // the router's own usage while it still describes this request
-    if (before.used < before.compactLimit) return;
-    const res = await compactMessages(messages, {
+    const before = tracker.status(working, fingerprint()); // the router's own usage while it still describes this request
+    if (before.used < before.compactLimit) {
+      await transcriptOut(working); // the live file holds the exact history the model is about to receive
+      return updated ? working : undefined;
+    }
+    const res = await compactMessages(working, {
       provider,
       contextWindow: cfg.contextWindow,
       system,
@@ -1532,10 +1619,12 @@ async function main() {
       if (res.warning) {
         agent.emit({ type: "context", action: "compact", before: res.tokensBefore, after: res.tokensAfter, warning: res.warning });
       }
-      return;
+      await transcriptOut(working);
+      return updated ? working : undefined;
     }
-    await archiveMessages(messages).catch(() => {}); // the pre-compaction history, before it is replaced
-    await commitCompaction(messages, res, res.fallback ? "fallback" : "compact");
+    await archiveMessages(working).catch(() => {}); // the pre-compaction history, before it is replaced
+    await commitCompaction(working, res, res.fallback ? "fallback" : "compact");
+    await transcriptOut(res.messages);
     return res.messages;
   };
   const onUsage = (usage: Usage, count: number) => {
@@ -1567,6 +1656,7 @@ async function main() {
       if (res.skipped || (res.chunks === 0 && !res.fallback)) return { action: "fail" };
       await archiveMessages(messages).catch(() => {});
       await commitCompaction(messages, res, "overflow_retry");
+      await transcriptOut(res.messages); // the live file must match the history the retry sends
       return { action: "retry", messages: res.messages, kind: "overflow" };
     }
     if (!attempt.reasoningRetried && isReasoningRejectError(err)) {
@@ -1578,6 +1668,7 @@ async function main() {
         before: estimateMessagesTokens(messages, system),
         after: estimateMessagesTokens(stripped.messages, system),
       });
+      await transcriptOut(stripped.messages); // the live file must match the history the retry sends
       return { action: "retry", messages: stripped.messages, kind: "reasoning" };
     }
     return { action: "fail" };
@@ -1591,6 +1682,23 @@ async function main() {
     const cp = pendingCheckpoint;
     pendingCheckpoint = undefined;
     const ready = cp ? store.appendCheckpoint(cp.turn, cp.git).catch(warnSession) : Promise.resolve();
+    // The user turn the model answered is already inside the live transcript snapshot (steers included): persist the settled
+    // snapshot again instead of a message entry that buildSessionContext would append as a duplicate. The checkpoint stays
+    // first, so /undo still drops everything this turn added after it.
+    if (m.role === "user" && transcriptSnapshotLive) {
+      transcriptSnapshotLive = false;
+      // The stored snapshot holds the settled user turn: agent.messages may already have moved on to the answer (the user
+      // write is queued), so it is not a safe boundary here.
+      const messages = [...(transcriptSnapshot ?? agent.messages)];
+      transcriptSnapshot = undefined;
+      const tokens = estimateMessagesTokens(messages, system);
+      return ready
+        .then(() => store.appendTranscript({ messages, tokensBefore: tokens, tokensAfter: tokens }))
+        .then(() => {
+          persistedThisTurn = true;
+        })
+        .catch(warnSession);
+    }
     return ready
       .then(() => store.appendMessage(m, usage))
       .then((entry) => {
@@ -1612,6 +1720,20 @@ async function main() {
     system,
     env: { TAVILY_API_KEY: cfg.tavilyApiKey },
     protectedPaths: [realOrResolve(envFile), providerFileReal()],
+    allowedReadDirs: () => (transcriptSync ? [transcriptSync.liveDir] : undefined),
+    allowedWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
+    autoApproveWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
+    formatContextMeter: (messages) => {
+      if (!transcriptSync) return undefined;
+      const st = tracker.status(messages, fingerprint());
+      let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)} · transcript: ${transcriptSync.transcriptPath}]`;
+      // The one-turn rollback note: the model must learn its edit was rejected, and why, in the request that follows.
+      if (lastRollbackReason !== undefined) {
+        line += ` · note: last transcript.json edit rolled back (${lastRollbackReason})`;
+        lastRollbackReason = undefined;
+      }
+      return line;
+    },
     beforeModelCall,
     onUsage,
     onModelError,
@@ -1620,6 +1742,7 @@ async function main() {
     approve,
     onEvent,
   });
+  await refreshTranscriptSync(); // the live transcript exists before the first prompt, even when it is still `[]`
 
   // A configured model in auto mode: ask the router once, in the background, so neither the header nor the first prompt
   // waits for /models. A pinned CONTEXT_WINDOW needs no lookup at all.
@@ -1974,6 +2097,7 @@ async function main() {
           session = await startSession();
           entryId = new WeakMap();
           tracker.reset();
+          await refreshTranscriptSync(); // the new session's .live/ takes over at once; the old one is no longer readable
           // The meter stays: the limit still applies to the fresh history, so the row shows `0/<limit> (0%)` instead of
           // dropping the context badge until the next usage event.
           setMeter();
@@ -2006,6 +2130,7 @@ async function main() {
           const ctx = buildSessionContext(session.entries());
           agent.replaceMessages(ctx.messages);
           seat(ctx);
+          await transcriptOut(agent.messages); // the live file follows the undone history
           if (lastTurn.checkpoint.git) {
             const r = await restoreGitSnapshot(cwd, lastTurn.checkpoint.git).catch((e) => ({ ok: false, restored: 0, removed: 0, reason: errText(e) }));
             if (r.ok) print(`undid last turn (restored ${r.restored} files, removed ${r.removed} files)\n`);
@@ -2067,6 +2192,7 @@ async function main() {
             pendingCheckpoint = undefined;
             agent.replaceMessages(ctx.messages);
             seat(ctx);
+            await refreshTranscriptSync(); // the resumed session's .live/ replaces the previous one
             const header = loaded.entries()[0];
             if (header?.type === "session" && header.git) {
               const now = await captureGitSnapshot(cwd).catch(() => undefined);
@@ -2126,6 +2252,7 @@ async function main() {
             await distillMemoryFromSummary(cwd, res.summary).catch(() => {});
             agent.replaceMessages(res.messages);
             tracker.reset();
+            await transcriptOut(agent.messages); // the compacted history replaces the live transcript too
             setMeter();
             print(`compacted: ${res.tokensBefore} → ${res.tokensAfter} tokens (${res.chunks} chunk(s))\n`);
           } catch (e) {

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withoutMeter } from "./meter.ts";
 
 type Reply = { text: string; gate?: Promise<void> };
 function fakeRouter(replies: Reply[]) {
@@ -108,7 +109,7 @@ const userTexts = (body: unknown): (string | null)[] => {
   if (typeof body !== "object" || body === null || !("messages" in body) || !Array.isArray(body.messages)) return [];
   return body.messages
     .filter((m): m is { role: string; content: string | null } => typeof m === "object" && m !== null && "role" in m && m.role === "user")
-    .map((m) => m.content);
+    .map((m) => withoutMeter(m.content));
 };
 
 describe("L1 contract basics", () => {
