@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { checkGit, loadConfig } from "../src/index.ts";
 import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "../src/ui.ts";
+import { lastSent, withoutMeter } from "./meter.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
@@ -355,7 +356,7 @@ describe("L4 real-world edges", () => {
       await s.waitFor(READY); // the header is up
       s.send("hi there");
       await s.waitFor(/Hello from the fake model/);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "hi there" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "hi there" });
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
   }, 20_000);
@@ -548,7 +549,7 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/actually, change plan/); // the UI acknowledges the steer (stdin is a pipe, so this is mte's own echo)
       await s.waitFor(/steer received/, 15_000);
       const msgs = r.bodies[1].messages;
-      expect(msgs.at(-1)).toEqual({ role: "user", content: "actually, change plan" });
+      expect(lastSent(msgs)).toEqual({ role: "user", content: "actually, change plan" });
       await s.exit();
     } finally { r.stop(); }
   }, 30_000);
@@ -564,7 +565,7 @@ describe("L4 real-world edges", () => {
       expect(s.out).not.toMatch(/^\s+at .+:\d+:\d+/m); // no stack frames
       s.send("second try");
       await s.waitFor(/recovered/);
-      expect(r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => m.content)).toEqual(["second try"]); // the failed prompt was rolled back
+      expect(r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => withoutMeter(m.content))).toEqual(["second try"]); // the failed prompt was rolled back
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
   }, 25_000);
@@ -810,7 +811,7 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/bye now/, 15_000);
       expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("slow-done"); // not skipped
       expect(r.bodies[1].messages.some((m: any) => m.role === "user" && String(m.content).includes("then say bye"))).toBe(false); // not a steer
-      expect(r.bodies[2].messages.at(-1)).toEqual({ role: "user", content: "then say bye" });
+      expect(lastSent(r.bodies[2].messages)).toEqual({ role: "user", content: "then say bye" });
       await s.exit();
     } finally { r.stop(); }
   }, 30_000);
@@ -1290,7 +1291,7 @@ describe("L2 format (round 6)", () => {
       await s.waitFor(/got all three/);
       await Bun.sleep(500); // a stray steer would trigger a second request here
       expect(r.bodies.length).toBe(1);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "first line\nsecond line\nthird line" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "first line\nsecond line\nthird line" });
       expect(s.out).not.toMatch(/steer/i);
       await s.exit();
     } finally { r.stop(); }
@@ -1305,7 +1306,7 @@ describe("L2 format (round 6)", () => {
       s.proc.stdin.write("/model evil\n/exit\nexplain these lines\n"); s.proc.stdin.flush();
       await s.waitFor(/pasted block answered/);
       expect(r.bodies[0].model).toBe("fake-model");
-      expect(r.bodies[0].messages.at(-1).content).toBe("/model evil\n/exit\nexplain these lines");
+      expect(withoutMeter(r.bodies[0].messages.at(-1).content)).toBe("/model evil\n/exit\nexplain these lines");
       expect(s.proc.exitCode).toBeNull(); // still running
       await s.exit();
     } finally { r.stop(); }
@@ -1437,7 +1438,7 @@ describe("L2 format (round 6, batch 2)", () => {
       s.proc.stdin.write("/model\nevil-model\n"); s.proc.stdin.flush(); // \s in a /model pattern would join these into "/model evil-model"
       await s.waitFor(/two pasted lines answered/);
       expect(r.bodies[0].model).toBe("fake-model");
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "/model\nevil-model" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "/model\nevil-model" });
       expect(s.out).not.toMatch(/model: evil-model/);
       await s.exit();
     } finally { r.stop(); }
@@ -1452,7 +1453,7 @@ describe("L2 format (round 6, batch 2)", () => {
       s.proc.stdin.write("alpha\r\nbeta\r\n"); s.proc.stdin.flush();
       await s.waitFor(/crlf ok/);
       expect(r.bodies.length).toBe(1);
-      expect(r.bodies[0].messages.at(-1)).toEqual({ role: "user", content: "alpha\nbeta" });
+      expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "alpha\nbeta" });
       await s.exit();
     } finally { r.stop(); }
   }, 20_000);
@@ -1471,7 +1472,7 @@ describe("L2 format (round 6, batch 2)", () => {
       s.proc.stdin.write("change plan\nuse the other file\n"); s.proc.stdin.flush();
       await s.waitFor(/one steer received/, 15_000);
       const users = r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => m.content);
-      expect(users.at(-1)).toBe("change plan\nuse the other file");
+      expect(withoutMeter(users.at(-1))).toBe("change plan\nuse the other file");
       expect(users).not.toContain("change plan"); // not split into two turns
       expect(count(s.out, /↳ steer:/)).toBe(1);
       await s.exit();

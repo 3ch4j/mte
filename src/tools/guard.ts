@@ -2,13 +2,21 @@
 // (clip / cutAt) and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
 import { lstatSync, realpathSync } from "node:fs";
 import { access, chmod, constants, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type ToolCtx = {
   cwd: string;
   signal: AbortSignal;
   env?: Record<string, string | undefined>; // variables a tool may use (e.g. the search key); never process.env
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
+  allowedReadDirs?: string[]; // real directories outside cwd that read() may read (the session's .live/)
+  allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (the live transcript.json)
+};
+
+// Extra places a path tool may touch outside cwd. Reads name whole directories; writes name exact files only.
+export type PathAccessOpts = {
+  allowedDirs?: readonly string[];
+  allowedPaths?: readonly string[];
 };
 
 export type Tool = {
@@ -79,10 +87,30 @@ export const realTarget = (abs: string): string => {
 // reads is what was checked: `innocent/x` where `innocent` is a link to `.git/hooks` is shown (and checked) as `.git/hooks/x`.
 // Also refuses a protected path (the mte config, through a link or not), so every tool that reads or writes a file judges both
 // in this one call and then uses the path it returned.
-export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly string[]): string {
+export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly string[], opts?: PathAccessOpts): string {
   const abs = resolve(cwd, p);
-  const real = isInside(cwd, abs) ? realTarget(abs) : undefined; // the real path is only looked up for a lexically inside path
-  if (!real || !isInside(realpathSync.native(cwd), real)) throw new Error(`path is outside the working directory: ${p}`);
+  let real: string | undefined;
+  if (isInside(cwd, abs)) {
+    const target = realTarget(abs); // the real path is only looked up for a lexically inside path
+    if (isInside(realpathSync.native(cwd), target)) real = target;
+  } else if (opts?.allowedDirs?.length) {
+    // A read-only pane outside cwd (the session's .live/): the lexical or the real directory must contain the path, and the
+    // real target must still be inside that directory, so a link planted in it cannot reach the rest of the disk.
+    const dir = opts.allowedDirs.find((d) => isInside(resolve(d), abs) || isInside(realOr(d), abs));
+    if (dir !== undefined) {
+      const target = realTarget(abs);
+      if (isInside(realOr(dir), target)) real = target;
+    }
+  } else if (opts?.allowedPaths?.length) {
+    // Exact files only (the live transcript.json): the path must name an allowed entry lexically or by its real path, and the
+    // judged target must be that entry's exact file. A symlink swapped in AT the file resolves elsewhere and is refused.
+    const allowed = opts.allowedPaths.find((a) => foldPath(abs) === foldPath(resolve(a)) || foldPath(abs) === foldPath(realOr(a)));
+    if (allowed !== undefined) {
+      const target = realTarget(abs);
+      if (foldPath(target) === foldPath(exactRealPath(allowed))) real = target;
+    }
+  }
+  if (real === undefined) throw new Error(`path is outside the working directory: ${p}`);
   if (isProtectedReal(real, protectedPaths)) throw new Error(`path is protected (mte config): ${p}`);
   return real;
 }
@@ -93,6 +121,10 @@ export const foldPath = (p: string) => (process.platform === "linux" ? p : p.nor
 
 const realOr = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
 
+// The exact file an allowed path names: every ancestor is resolved, the final component is judged literally. This is what
+// makes an allowed write target immune to a symlink swapped in at the file itself (realTarget would follow it elsewhere).
+export const exactRealPath = (p: string) => join(realOr(dirname(resolve(p))), basename(resolve(p)));
+
 // Whether a REAL path (already through realpath) names one of the protected files.
 export const isProtectedReal = (real: string, protectedPaths?: readonly string[]) => {
   if (!protectedPaths?.length) return false;
@@ -102,8 +134,8 @@ export const isProtectedReal = (real: string, protectedPaths?: readonly string[]
 
 // The config file must be unreadable and unwritable through every tool, even behind a symlink: realTargetIn judges the real
 // target (and refuses one outside the working directory) and then checks it against the protected list.
-export function resolveIn(cwd: string, p: string, protectedPaths?: readonly string[]): string {
-  realTargetIn(cwd, p, protectedPaths);
+export function resolveIn(cwd: string, p: string, protectedPaths?: readonly string[], opts?: PathAccessOpts): string {
+  realTargetIn(cwd, p, protectedPaths, opts);
   return resolve(cwd, p);
 }
 

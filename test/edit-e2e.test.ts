@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { withoutMeter } from "./meter.ts";
 setDefaultTimeout(30_000);
 
 const ROOT = process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`;
@@ -69,7 +70,7 @@ async function session(replies: Reply[], answers: string[]) {
   await wait("done");
   proc.stdin.end();
   await proc.exited;
-  const toolMsgs = r.bodies.at(-1).messages.filter((m: any) => m.role === "tool").map((m: any) => m.content);
+  const toolMsgs = r.bodies.at(-1).messages.filter((m: any) => m.role === "tool").map((m: any) => withoutMeter(m.content));
   return { out, toolMsgs, bodies: r.bodies };
 }
 

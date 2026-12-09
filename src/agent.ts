@@ -1,6 +1,7 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { ContextStatus } from "./context.ts";
+import { exactRealPath, foldPath, realTargetIn } from "./tools/guard.ts";
 import { clip, MAX_RESULT, type Tool } from "./tools/index.ts";
 
 export type AgentEvent =
@@ -9,7 +10,7 @@ export type AgentEvent =
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
-  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip"; before: number; after: number; chunks?: number; warning?: string }
+  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip" | "transcript_sync" | "transcript_rollback"; before: number; after: number; chunks?: number; warning?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 
@@ -50,6 +51,13 @@ export function createAgent(o: {
   maxTurns?: number;
   env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
+  // Getters, not values: /clear and /resume rotate the active session's .live/ while the agent object lives on.
+  allowedReadDirs?: () => string[] | undefined; // extra directories read() may read (the session's .live/)
+  allowedWritePaths?: () => string[] | undefined; // exact files edit()/write() may modify (its transcript.json)
+  autoApproveWritePaths?: () => string[] | undefined; // exact files where edit()/write() skip approve() (same transcript.json)
+  // The ephemeral in-context meter (plan-editable-transcript §3.3): appended to a shallow copy of the last sent message,
+  // never stored in the history or any session/transcript file.
+  formatContextMeter?: (messages: readonly Message[]) => string | undefined;
   beforeModelCall?: (messages: Message[], signal: AbortSignal) => Promise<Message[] | void>; // prune/compact hook, each turn
   // Reactive recovery (plan-context-resilience §3.3): the router rejected the request. `retry` replaces the history and calls
   // the provider once more; each kind can be retried at most once per model call, whatever the hook returns.
@@ -164,7 +172,22 @@ export function createAgent(o: {
       return [`Error: arguments are not valid JSON (${errText(e)}). Send the call again with valid JSON.`, true];
     }
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
-    if (tool.dangerous && !always.has(tool.name)) {
+    // The live transcript is the only write that skips the prompt: only when the REAL target is exactly an auto-approve file.
+    // Every failure (a bad path, a link pointing elsewhere) falls through to the normal approve(), so a broken check can only
+    // ask one more question, never write more.
+    const auto = o.autoApproveWritePaths?.();
+    const path = "path" in args ? args.path : undefined;
+    const bypass = (tool.name === "edit" || tool.name === "write") && auto?.length && typeof path === "string"
+      ? (() => {
+          try {
+            const real = realTargetIn(o.cwd, path, o.protectedPaths, { allowedPaths: auto });
+            return auto.some((p) => foldPath(real) === foldPath(exactRealPath(p)));
+          } catch {
+            return false;
+          }
+        })()
+      : false;
+    if (tool.dangerous && !always.has(tool.name) && !bypass) {
       let answer: Approval;
       try {
         // Ctrl+C at the prompt: the UI gets the signal to tear it down, and the wait ends with the run even if it never answers.
@@ -181,7 +204,14 @@ export function createAgent(o: {
     }
     emit({ type: "tool_start", call: c });
     try {
-      const pending = Promise.resolve(tool.run(args, { cwd: o.cwd, signal, env: o.env, protectedPaths: o.protectedPaths }));
+      const pending = Promise.resolve(tool.run(args, {
+        cwd: o.cwd,
+        signal,
+        env: o.env,
+        protectedPaths: o.protectedPaths,
+        allowedReadDirs: o.allowedReadDirs?.(),
+        allowedWritePaths: o.allowedWritePaths?.(),
+      }));
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
       if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
       // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.
@@ -217,6 +247,17 @@ export function createAgent(o: {
         finishReason = null;
         usage = undefined;
         const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
+        // The meter rides on a shallow copy of the last message only, right before the request: `messages` (and therefore
+        // session.jsonl and transcript.json) never sees it, and every earlier element stays the stored object.
+        if (o.formatContextMeter) {
+          try {
+            const meter = o.formatContextMeter(messages);
+            const last = sent.at(-1);
+            if (meter && last && (last.role === "user" || last.role === "tool")) {
+              sent[sent.length - 1] = { ...last, content: `${last.content}\n\n${meter}` };
+            }
+          } catch {}
+        }
         try {
           for await (const ev of o.provider(sent, schemas, signal)) {
             if (ev.type === "text") emit(ev);
