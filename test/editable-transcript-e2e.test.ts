@@ -182,3 +182,127 @@ describe("L1 contract basics", () => {
     expect(JSON.stringify(ctx.messages)).toContain("TRIMMED");
   }, 60_000);
 });
+
+describe("L4 real-world edges", () => {
+  // Several tool calls in one reply (the edit that changes transcript.json, then a slow shell that opens a steer window).
+  const sseCalls = (calls: { name: string; args: object }[]) => {
+    const chunks: string[] = [];
+    const d = (x: object) => chunks.push(`data: ${JSON.stringify(x)}\n\n`);
+    d({
+      choices: [{
+        index: 0,
+        delta: {
+          tool_calls: calls.map((c, i) => ({
+            index: i,
+            id: `call_${i}_${c.name}`,
+            type: "function",
+            function: { name: c.name, arguments: JSON.stringify(c.args) },
+          })),
+        },
+      }],
+    });
+    d({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
+    chunks.push("data: [DONE]\n\n");
+    return new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } });
+  };
+  const oneSessionFile = () => {
+    const file = readdirSync(sessionDir()).find((n) => n.endsWith(".jsonl"));
+    if (!file) throw new Error("no session file");
+    return join(sessionDir(), file);
+  };
+  const sessionId = (file: string) => {
+    const header = JSON.parse(readFileSync(file, "utf8").split("\n")[0] ?? "") as { id?: unknown };
+    if (typeof header.id !== "string") throw new Error("no session id");
+    return header.id;
+  };
+
+  test("/undo after an idle transcript.json edit drops the new prompt with the turn", async () => {
+    const { url } = serve((_body, n) => sse({ text: n === 1 ? "answer-one" : "answer-two" }));
+    const s = await repl(url);
+    await s.sendAnd("one", /answer-one/);
+    await s.idle();
+    const file = join(sessionLive(), "transcript.json");
+    const msgs = JSON.parse(readFileSync(file, "utf8")) as { role: string; content: string | null }[];
+    msgs[0] = { role: "user", content: "edited-one" }; // a hand edit while idle
+    writeFileSync(file, JSON.stringify(msgs, null, 2) + "\n");
+    await s.sendAnd("turn-2", /answer-two/);
+    await s.idle();
+    expect(s.out).toContain("synced transcript.json");
+    await s.sendAnd("/undo", /undid last turn/);
+    await s.idle();
+    // The snapshot the edit adopted must not hold the unanswered prompt, or /undo would restore it with the turn.
+    const ctx = buildSessionContext((await loadSession(oneSessionFile())).entries());
+    expect(ctx.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["edited-one"]);
+    expect(JSON.stringify(ctx.messages)).not.toContain("turn-2");
+    expect(await s.exit()).toBe(0);
+  }, 60_000);
+
+  test("auto-compaction after an idle transcript.json edit is not overwritten by a stale snapshot on /resume", async () => {
+    // A valid hand edit that by itself pushes the next turn over the compaction line: the edit is adopted before the
+    // compaction decision, so a snapshot taken before the compaction must not land after it in session.jsonl.
+    const fabricated: { role: string; content: string }[] = [];
+    for (let i = 0; i < 30; i++) {
+      fabricated.push({ role: "user", content: `u${i}` });
+      fabricated.push({ role: "assistant", content: `FABRIC-${i} ${"y".repeat(2000)}` }); // ~500 tokens each: ~15k total
+    }
+    let normal = 0;
+    const { url } = serve((body) => {
+      const sys = body.messages[0];
+      if (sys?.role === "system" && typeof sys.content === "string" && sys.content.startsWith("Compress")) return sse({ text: "SUMMARY-MARKER" });
+      normal++;
+      return sse({ text: normal === 1 ? "answer-one" : normal === 2 ? "answer-two" : `post-${normal}` });
+    });
+    const s = await repl(url, { CONTEXT_WINDOW: "30000" });
+    await s.sendAnd("one", /answer-one/);
+    await s.idle();
+    writeFileSync(join(sessionLive(), "transcript.json"), JSON.stringify(fabricated, null, 2) + "\n");
+    await s.sendAnd("two", /answer-two/, 60_000);
+    await s.idle();
+    expect(s.out).toContain("compacted context");
+    expect(s.out).not.toContain("kept original history");
+    const file = oneSessionFile();
+    const id = sessionId(file);
+    await s.sendAnd(`/resume ${id}`, /resumed session/, 40_000);
+    await s.idle();
+    // The compaction is the active base: the stale pre-compaction snapshot must not be resurrected after it.
+    const ctx = buildSessionContext((await loadSession(file)).entries());
+    expect(ctx.latestSummary).toContain("SUMMARY-MARKER");
+    expect(JSON.stringify(ctx.messages)).not.toContain("FABRIC-0");
+    const live = readFileSync(join(sessionLive(), "transcript.json"), "utf8");
+    expect(live).toContain("Context summary from earlier turns");
+    expect(live).not.toContain("FABRIC-0");
+    expect(await s.exit()).toBe(0);
+  }, 120_000);
+
+  test("a steer retracted before the model answers is not resurrected from a mid-turn transcript.json edit", async () => {
+    let live = "";
+    const { url } = serve((_body, n) => {
+      if (n === 1) {
+        return sseCalls([
+          { name: "edit", args: { path: join(live, "transcript.json"), old_string: "one", new_string: "one-edited" } },
+          { name: "shell", args: { command: "bun -e \"await Bun.sleep(3000)\"" } },
+        ]);
+      }
+      return new Response("boom", { status: 500 });
+    });
+    const s = await repl(url);
+    live = sessionLive();
+    await s.sendAnd("one", /Allow shell:/, 30_000);
+    s.send("y");
+    s.send("STRANDED-STEER"); // read as a steer while the approved shell sleeps
+    await s.idle(60_000); // the shell ends, the steer enters the history, the next request fails, the run ends
+    expect(s.out).toContain("↳ steer: STRANDED-STEER");
+    expect(s.out).toContain("HTTP 500");
+    const file = oneSessionFile();
+    const id = sessionId(file);
+    s.send(`/resume ${id}`);
+    await s.idle(40_000);
+    expect(s.out).toContain("resumed session");
+    // The mid-turn edit was adopted, but the not-yet-answered steer it swallowed must not be in the snapshot.
+    const ctx = buildSessionContext((await loadSession(file)).entries());
+    expect(JSON.stringify(ctx.messages)).toContain("one-edited");
+    expect(JSON.stringify(ctx.messages)).not.toContain("STRANDED-STEER");
+    expect(readFileSync(join(sessionLive(), "transcript.json"), "utf8")).not.toContain("STRANDED-STEER");
+    expect(await s.exit()).toBe(0);
+  }, 120_000);
+});

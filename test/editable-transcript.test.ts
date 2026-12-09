@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createAgent, type AgentEvent, type Approval } from "../src/agent.ts";
 import type { AssistantMessage, Message, Provider, ToolCall } from "../src/provider.ts";
 import { buildSessionContext, createSession, formatCompactionMessage } from "../src/session.ts";
-import { createTranscriptSync, validateTranscript } from "../src/transcript.ts";
+import { createTranscriptSync, createTranscriptWriter, validateTranscript } from "../src/transcript.ts";
 import { tools } from "../src/tools/index.ts";
 
 const POSIX = process.platform !== "win32";
@@ -485,6 +485,22 @@ describe("L4 real-world edges", () => {
     await agent.prompt("turn 2");
     expect(approvals).toHaveLength(1);
     expect(readFileSync(syncB.transcriptPath, "utf8")).toContain("\"B\"");
+  });
+
+  test("a queued transcript write keeps the history it was queued with when /clear replaces the live array", async () => {
+    const sync = createTranscriptSync(live);
+    const writer = createTranscriptWriter(() => sync);
+    const agent = createAgent({ provider: scripted([{ content: "answer" }]), tools: [], cwd, approve: async () => "no", onEvent: () => {} });
+    await agent.prompt("before-clear");
+    // The end-of-turn write is queued; /clear runs before it lands and replaces the live history in place.
+    const queued = writer.out(agent.messages);
+    agent.replaceMessages([]);
+    expect(agent.messages).toEqual([]);
+    await queued;
+    expect(JSON.parse(readFileSync(sync.transcriptPath, "utf8"))).toEqual([
+      { role: "user", content: "before-clear" },
+      { role: "assistant", content: "answer" },
+    ]);
   });
 
   test("a fail-closed bypass asks when the path cannot be resolved", async () => {

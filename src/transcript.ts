@@ -183,3 +183,28 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
     },
   };
 }
+
+export type TranscriptWriter = {
+  // Queues one syncOut. The messages are copied at CALL time: a /clear, /undo or /resume may replace the live history before
+  // the write runs, and that newer history must never be written into the session that was being written when it was queued.
+  out(messages: readonly Message[]): Promise<void>;
+  // Everything queued so far: a syncIn compares hashes only after the last write landed.
+  settled(): Promise<void>;
+};
+
+// One write order for syncOut across session switches. The sync is resolved at call time too, so a write queued for the old
+// session still lands in that session's `.live/`, and the new session's first write lands after it. Best-effort: a read-only
+// HOME leaves the turn untouched, exactly like the direct call.
+export function createTranscriptWriter(current: () => TranscriptSync | undefined): TranscriptWriter {
+  let queue: Promise<void> = Promise.resolve();
+  return {
+    out(messages) {
+      const sync = current();
+      if (!sync) return Promise.resolve();
+      const snapshot = [...messages];
+      queue = queue.then(() => sync.syncOut(snapshot)).catch(() => {});
+      return queue;
+    },
+    settled: () => queue,
+  };
+}

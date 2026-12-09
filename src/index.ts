@@ -28,7 +28,7 @@ import {
   type GitSnapshot, type SessionStore, type SessionSummary,
 } from "./session.ts";
 import * as theme from "./theme.ts";
-import { createTranscriptSync, type SyncInResult, type TranscriptSync } from "./transcript.ts";
+import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type TranscriptSync } from "./transcript.ts";
 import { tools } from "./tools/index.ts";
 import { childEnv, spawnTool, type Tool } from "./tools/guard.ts";
 import {
@@ -762,15 +762,6 @@ async function main() {
         flushText();
         flushTools();
         retracted = !persistedThisTurn; // nothing of this run reached the session: /undo has no turn of its own to undo
-        // A failed run retracts its unanswered user turn from the live history; the snapshot that already holds it must be
-        // superseded, or /resume would bring back a prompt the run never answered.
-        if (transcriptSnapshotLive && retracted && session) {
-          const messages = [...agent.messages];
-          const tokens = estimateMessagesTokens(messages, system);
-          void session.appendTranscript({ messages, tokensBefore: tokens, tokensAfter: tokens }).catch(warnSession);
-        }
-        transcriptSnapshotLive = false;
-        transcriptSnapshot = undefined;
         busy = false;
         term?.setActivity(undefined);
         if (term) {
@@ -1475,19 +1466,11 @@ async function main() {
   // ---- Live editable transcript (plan-editable-transcript): `<id>.live/transcript.json`, synced in before every model call. ----
   let transcriptSync: TranscriptSync | undefined;
   let lastRollbackReason: string | undefined;
-  // A transcript entry appended during this run already holds the current user turn (which the agent persists only when the
-  // model answers). The answer boundary then persists that same snapshot again instead of a duplicate user message entry.
-  let transcriptSnapshotLive = false;
-  let transcriptSnapshot: readonly Message[] | undefined;
   // One write order for syncOut: an end-of-turn write lands before the next syncIn compares hashes, and a session switch never
-  // lets a queued write from the old session touch the new sync. Best-effort: a read-only HOME leaves the turn untouched.
-  let transcriptWrites: Promise<void> = Promise.resolve();
-  const transcriptOut = (messages: readonly Message[]): Promise<void> => {
-    const sync = transcriptSync;
-    if (!sync) return Promise.resolve();
-    transcriptWrites = transcriptWrites.then(() => sync.syncOut(messages)).catch(() => {});
-    return transcriptWrites;
-  };
+  // lets a queued write from the old session touch the new sync. The writer snapshots the history at call time, so a /clear,
+  // /undo or /resume that replaces `agent.messages` before the queued write runs cannot corrupt the previous transcript.
+  const transcriptWriter = createTranscriptWriter(() => transcriptSync);
+  const transcriptOut = transcriptWriter.out;
   // A new active session (/clear, /resume) gets its own `.live/` and an immediate snapshot; the old allowlist is gone at once.
   const refreshTranscriptSync = (): Promise<void> => {
     const root = liveRoot();
@@ -1569,7 +1552,7 @@ async function main() {
     let working = messages;
     let updated = false;
     if (transcriptSync) {
-      await transcriptWrites; // an end-of-turn write must land before the hashes are compared
+      await transcriptWriter.settled(); // an end-of-turn write must land before the hashes are compared
       let sync: SyncInResult | undefined;
       try {
         sync = await transcriptSync.syncIn(messages);
@@ -1583,9 +1566,14 @@ async function main() {
         working = sync.messages;
         updated = true;
         const afterTokens = estimateMessagesTokens(working, system);
-        if (session) await session.appendTranscript({ messages: working, tokensBefore: beforeTokens, tokensAfter: afterTokens }).catch(warnSession);
-        transcriptSnapshotLive = true;
-        transcriptSnapshot = working;
+        // A trailing user turn has no session entry yet: it is the new prompt, a queued steer, or text a hand edit left
+        // unanswered. A run that ends before the model answers retracts it, so a snapshot holding it would resurrect a
+        // prompt the model never answered on /resume. Persist the settled history only: the answer boundary appends the
+        // user turn itself (`onMessage`), and the checkpoint comes first.
+        const settled = working.at(-1)?.role === "user" ? working.slice(0, -1) : working;
+        if (session && settled.length > 0) {
+          await session.appendTranscript({ messages: settled, tokensBefore: beforeTokens, tokensAfter: afterTokens }).catch(warnSession);
+        }
         agent.emit({ type: "context", action: "transcript_sync", before: beforeTokens, after: afterTokens });
       } else if (sync?.status === "rolled_back") {
         const st = tracker.status(messages, fingerprint());
@@ -1682,23 +1670,6 @@ async function main() {
     const cp = pendingCheckpoint;
     pendingCheckpoint = undefined;
     const ready = cp ? store.appendCheckpoint(cp.turn, cp.git).catch(warnSession) : Promise.resolve();
-    // The user turn the model answered is already inside the live transcript snapshot (steers included): persist the settled
-    // snapshot again instead of a message entry that buildSessionContext would append as a duplicate. The checkpoint stays
-    // first, so /undo still drops everything this turn added after it.
-    if (m.role === "user" && transcriptSnapshotLive) {
-      transcriptSnapshotLive = false;
-      // The stored snapshot holds the settled user turn: agent.messages may already have moved on to the answer (the user
-      // write is queued), so it is not a safe boundary here.
-      const messages = [...(transcriptSnapshot ?? agent.messages)];
-      transcriptSnapshot = undefined;
-      const tokens = estimateMessagesTokens(messages, system);
-      return ready
-        .then(() => store.appendTranscript({ messages, tokensBefore: tokens, tokensAfter: tokens }))
-        .then(() => {
-          persistedThisTurn = true;
-        })
-        .catch(warnSession);
-    }
     return ready
       .then(() => store.appendMessage(m, usage))
       .then((entry) => {
