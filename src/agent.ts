@@ -1,7 +1,7 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { ContextStatus } from "./context.ts";
-import { clip, type Tool } from "./tools/index.ts";
+import { clip, MAX_RESULT, type Tool } from "./tools/index.ts";
 
 export type AgentEvent =
   | { type: "text"; delta: string }
@@ -9,7 +9,7 @@ export type AgentEvent =
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
-  | { type: "context"; action: "prune" | "compact" | "fallback"; before: number; after: number; chunks?: number; warning?: string }
+  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip"; before: number; after: number; chunks?: number; warning?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 
@@ -51,6 +51,17 @@ export function createAgent(o: {
   env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
   beforeModelCall?: (messages: Message[], signal: AbortSignal) => Promise<Message[] | void>; // prune/compact hook, each turn
+  // Reactive recovery (plan-context-resilience §3.3): the router rejected the request. `retry` replaces the history and calls
+  // the provider once more; each kind can be retried at most once per model call, whatever the hook returns.
+  onModelError?: (
+    err: unknown,
+    messages: Message[],
+    signal: AbortSignal,
+    attempt: { overflowRetried: boolean; reasoningRetried: boolean },
+  ) => Promise<{ action: "retry"; messages: Message[]; kind: "overflow" | "reasoning" } | { action: "fail" }>;
+  // Tool spillover (plan-context-resilience §3.3): the full text of a result over MAX_RESULT, and the path the clip marker
+  // must name. Best-effort: a throw or `undefined` leaves the clipped result exactly as it was.
+  spillOutput?: (toolName: string, callIndex: number, turn: number, fullOutput: string) => Promise<string | undefined>;
   onUsage?: (usage: Usage, messageCount: number) => ContextStatus | undefined;
   onMessage?: (message: Message, usage?: Usage) => void | Promise<void>; // persistence hook (session JSONL)
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
@@ -173,10 +184,31 @@ export function createAgent(o: {
       let reply: AssistantMessage | undefined;
       let finishReason: string | null = null;
       let usage: Usage | undefined;
-      const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
-      for await (const ev of o.provider(sent, schemas, signal)) {
-        if (ev.type === "text") emit(ev);
-        else ({ message: reply, finishReason, usage } = ev);
+      // One retry per recovery kind (plan-context-resilience §3.3): an overflow can be fixed by compacting and a rejected
+      // reasoning block by stripping it, but each only once — a router that keeps refusing must fail the turn, never loop.
+      let overflowRetried = false;
+      let reasoningRetried = false;
+      for (;;) {
+        reply = undefined;
+        finishReason = null;
+        usage = undefined;
+        const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
+        try {
+          for await (const ev of o.provider(sent, schemas, signal)) {
+            if (ev.type === "text") emit(ev);
+            else ({ message: reply, finishReason, usage } = ev);
+          }
+          break; // the stream ended normally
+        } catch (e) {
+          if (signal.aborted || !o.onModelError) throw e;
+          const next = await o.onModelError(e, messages, signal, { overflowRetried, reasoningRetried });
+          if (signal.aborted) return; // aborted while the hook ran: nothing is retried and nothing partial is kept
+          if (next.action !== "retry") throw e;
+          if (next.kind === "overflow" ? overflowRetried : reasoningRetried) throw e; // already recovered once
+          if (next.kind === "overflow") overflowRetried = true;
+          else reasoningRetried = true;
+          messages.splice(0, messages.length, ...next.messages);
+        }
       }
       if (signal.aborted) return; // nothing partial is kept
       if (!reply) throw new Error("provider ended without a reply");
@@ -202,13 +234,22 @@ export function createAgent(o: {
       }
 
       // Exactly one result per call, in order, before anything else is appended.
-      for (const c of calls) {
+      for (const [callIdx, c] of calls.entries()) {
         let result = "";
         let isError = true;
         if (signal.aborted) result = "aborted";
         else if (steers.length) result = SKIPPED;
         else [result, isError] = await execute(c, signal);
-        const content = clip(result) || "(no output)";
+        // A result over the clip limit is written out in full first, so the model can read the whole thing instead of a marker.
+        let spillPath: string | undefined;
+        if (result.length > MAX_RESULT && o.spillOutput) {
+          try {
+            spillPath = await o.spillOutput(c.function.name, callIdx, turn, result);
+          } catch {
+            spillPath = undefined; // best-effort: a failed spill never breaks the tool call
+          }
+        }
+        const content = clip(result, MAX_RESULT, spillPath) || "(no output)";
         const message: Message = { role: "tool", tool_call_id: c.id, content };
         messages.push(message);
         emit({ type: "tool_end", call: c, result: content, error: isError });

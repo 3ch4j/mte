@@ -156,11 +156,12 @@ export const cutAt = (s: string, max: number) => (isHigh(s.charCodeAt(max - 1)) 
 // Long output keeps its head (about 2/3) and its tail (1/3): the end holds the exit code, the error, where it hung.
 // The result is at most `max` chars, marker included. Both cuts prefer a line boundary (no fragment after the marker
 // passes for a real line, e.g. a search hit with its path cut off) and never split a surrogate pair.
+// `spillPath` (plan-context-resilience §3.2) is the file the FULL output was written to: the marker then says so, and its own
+// length counts toward `max`. Without it the marker is byte-identical to what it has always been.
 const MARKER_ROOM = 40; // the "[clipped N chars]" marker counts toward max
-export function clip(s: string, max = MAX_RESULT) {
-  if (s.length <= max) return s;
-  if (max < 2 * MARKER_ROOM) return s.slice(0, cutAt(s, max)); // no room for a marker plus both ends
-  const room = max - MARKER_ROOM;
+
+// Where one clip lands: `end` closes the head, `start` opens the tail, `room` chars of source are kept in all.
+function clipWindow(s: string, room: number): { end: number; start: number } {
   const head = Math.floor((room * 2) / 3);
   const from = s.length - (room - head); // start of the tail window
   // a line cut is used only if it keeps at least half of its window; otherwise cut on characters
@@ -168,5 +169,30 @@ export function clip(s: string, max = MAX_RESULT) {
   if (end < head / 2) end = cutAt(s, head);
   let start = s.indexOf("\n", from - 1) + 1; // from - 1: a line that starts exactly at the window is kept whole
   if (start === 0 || start - from > (s.length - from) / 2) start = from + (isLow(s.charCodeAt(from)) ? 1 : 0);
-  return s.slice(0, end) + `\n… [clipped ${start - end} chars] …\n` + s.slice(start);
+  return { end, start };
+}
+
+const plainMarker = (omitted: number) => `\n… [clipped ${omitted} chars] …\n`;
+const spillMarker = (omitted: number, path: string) => `\n… [clipped ${omitted} chars; full output: ${path}] …\n`;
+
+export function clip(s: string, max = MAX_RESULT, spillPath?: string): string {
+  if (s.length <= max) return s;
+  if (spillPath === undefined) {
+    if (max < 2 * MARKER_ROOM) return s.slice(0, cutAt(s, max)); // no room for a marker plus both ends
+    const { end, start } = clipWindow(s, max - MARKER_ROOM);
+    return s.slice(0, end) + plainMarker(start - end) + s.slice(start);
+  }
+  // The marker carries a path, and the omitted count's own digits are part of it, so the room is a fixed point: find it with
+  // the smallest marker first and shrink only when the real count needed more digits. The plain clip is the fallback when
+  // `max` leaves no room for a path at all (the file still holds the full output; the caller's result stays <= max).
+  let room = max - spillMarker(0, spillPath).length;
+  if (room < MARKER_ROOM) return clip(s, max);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const { end, start } = clipWindow(s, room);
+    const marker = spillMarker(start - end, spillPath);
+    if (room + marker.length <= max) return s.slice(0, end) + marker + s.slice(start);
+    room = max - marker.length;
+    if (room < 0) return clip(s, max);
+  }
+  return clip(s, max);
 }

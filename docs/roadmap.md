@@ -55,6 +55,19 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] TUI status-line context meter (`42.1k/128k (33%)`, warn ≥ 75%, error ≥ 90%)
 - [x] `scripts/eval-context.ts` + `bun run eval:context`: opt-in live-router benchmark of `full`, `pruned`, `distilled-single`, `distilled-chunked` (never runs in `bun test`)
 
+## Step 5a: Context resilience (`feat/context-resilience`)
+
+> Plan: `docs/plan-context-resilience.md`.
+
+- [x] `context.ts`: split-turn compaction (`findCutPoint`, `SPLIT_FORMAT`) for a long single user turn, never orphaning a `tool_call`
+- [x] `context.ts`: effective compaction limit (`RESERVE_TOKENS`, `DEFAULT_SOFT_CAP`, `SOFT_CAP_MIN_WINDOW`, `effectiveCompactLimit`) and `/context cap <value|off|auto>`
+- [x] `index.ts`: no automatic 60% in-place pruning before the compaction line (KV-cache-friendly prefix); `pruneToolResults`/`PRUNE_THRESHOLD` stay exported
+- [x] `context.ts`: fingerprint-validated `ContextTracker` (SHA-256 prefix + request metadata), `compactLimit` and `cacheHitRate` in `status()`
+- [x] `context.ts` + `index.ts`: post-compaction sanity guard and pre-compaction archives under `<session>.live/archives/`
+- [x] `context.ts` + `agent.ts` + `index.ts`: reactive recovery (`isContextOverflowError` → force-compact + 1 retry, `isReasoningRejectError` → `stripReasoningFields` + 1 retry), rate-limit safe
+- [x] `tools/guard.ts` + `agent.ts` + `index.ts`: tool output spillover to `<session>.live/outputs/tNNN_cK.txt` with the exact path in the `clip()` marker
+- [x] Tests: `L1`–`L4` for every contract above, offline and under a temp `HOME`
+
 ## Later (only when really needed)
 
 - Responses API / Anthropic's, Gemini's own API

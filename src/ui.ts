@@ -31,16 +31,19 @@ export function parseApproval(s: string): Approval | null {
 }
 
 // A command is the WHOLE line and nothing else: `/exit`, `/clear`, `/undo` (no argument at all), `/model`/`/thinking`/`/resume`/
-// `/context` (no token or exactly one whitespace-free token), `/compact [focus…]`, `/remember [note…]`, `/memory [list | read <topic>]`,
-// and the `/providers` forms below. Anything else that starts with a slash ("/tmp is full", "/undo that", "/resume the work",
-// "/context is full", "/providers are broken today") is text for the model: a sentence must never undo a turn, quit the session
-// or switch the router.
+// `/context` (no token or exactly one whitespace-free token), `/context cap [token]`, `/compact [focus…]`, `/remember [note…]`,
+// `/memory [list | read <topic>]`, and the `/providers` forms below. Anything else that starts with a slash ("/tmp is full",
+// "/undo that", "/resume the work", "/context is full", "/context cap 200k now", "/providers are broken today") is text for the
+// model: a sentence must never undo a turn, quit the session or switch the router.
 const PROVIDERS_ARGS = /^(?:list|presets|show(?: \S+)?|use(?: \S+)?|add(?: \S+)?|edit(?: \S+)?|remove(?: \S+)?)$/;
 
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
   if (t === "/exit" || t === "/clear" || t === "/undo") return { kind: "command", name: t.slice(1) as "exit" | "clear" | "undo", args: "" };
+  // `/context cap <token>`: the one two-token command (the session's anti-context-rot cap, plan-context-resilience §3.4).
+  const cap = t.match(/^\/context cap(?:\s+(\S+))?$/);
+  if (cap) return { kind: "command", name: "context", args: `cap${cap[1] ? ` ${cap[1]}` : ""}` };
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
   const cmd = t.match(/^\/(model|thinking|resume|context)(?:\s+(\S+))?$/);
   if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "resume" | "context", args: cmd[2] ?? "" };

@@ -83,10 +83,17 @@ describe("L1 contract basics", () => {
   });
 
   test("compact produces a five-section summary merged into the kept user turn", async () => {
-    const messages: Message[] = [user("old question"), assistant("old answer"), user("recent question"), assistant("recent answer")];
+    // A real history is far larger than the summary it is replaced with (the sanity guard rejects a summary that does not
+    // shrink the prompt), and the recent window covers the LAST turn, so the cut lands on its user message.
+    const messages: Message[] = [user("old question"), assistant(`old answer ${"d".repeat(4_000)}`), user("recent question"), assistant("recent answer")];
     const calls: Call[] = [];
     const provider = fake(() => "## Goal & Invariants\n- G\n## Decisions & Rationale\n- D\n## Files & Symbols\n- F\n## Verified Facts & Dead Ends\n- V\n## Active Work & Next Step\n- A", calls);
-    const res = await compactMessages(messages, { provider, contextWindow: 10_000, keepRecentTokens: 1, signal: new AbortController().signal });
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 10_000,
+      keepRecentTokens: estimateMessagesTokens(messages.slice(2)),
+      signal: new AbortController().signal,
+    });
     expect(res.chunks).toBe(1);
     expect(res.firstKeptIndex).toBe(2);
     expect(calls).toHaveLength(1);
@@ -145,9 +152,14 @@ describe("L2 format and framing", () => {
   });
 
   test("a kept first user turn is merged with the summary (no consecutive user turns)", async () => {
-    const messages: Message[] = [user("old"), assistant("a"), user("new"), assistant("b")];
+    const messages: Message[] = [user("old"), assistant("a".repeat(400)), user("new"), assistant("b")];
     const provider = fake(() => "SUMMARY");
-    const res = await compactMessages(messages, { provider, contextWindow: 10_000, keepRecentTokens: 1, signal: new AbortController().signal });
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 10_000,
+      keepRecentTokens: estimateMessagesTokens(messages.slice(2)), // the last turn is recent: the cut keeps its user message
+      signal: new AbortController().signal,
+    });
     expect(res.messages.filter((m) => m.role === "user")).toHaveLength(1);
     expect(res.messages[0]!.content).toBe("[Context summary from earlier turns]\n\nSUMMARY\n\nnew");
     expect(noAdjacentUsers(res.messages)).toBe(true);
@@ -163,7 +175,7 @@ describe("L3 errors and recovery", () => {
     const res = await compactMessages(messages, {
       provider,
       contextWindow: 6_000,
-      keepRecentTokens: 1,
+      keepRecentTokens: estimateMessagesTokens(messages.slice(-2)), // keep the last turn whole: the cut opens at its user message
       signal: new AbortController().signal,
     });
     expect(res.chunks).toBeGreaterThan(1);
@@ -176,12 +188,12 @@ describe("L3 errors and recovery", () => {
   test("incremental compaction passes the previous summary into the prompt", async () => {
     const calls: Call[] = [];
     const provider = fake(() => "MERGED", calls);
-    const messages = [user("old"), assistant("a"), user("new"), assistant("b")];
+    const messages = [user("old"), assistant("a".repeat(4_000)), user("new"), assistant("b")];
     const res = await compactMessages(messages, {
       provider,
       contextWindow: 10_000,
       previousSummary: "PREVIOUS-INVARIANT-9443",
-      keepRecentTokens: 1,
+      keepRecentTokens: estimateMessagesTokens(messages.slice(2)),
       signal: new AbortController().signal,
     });
     const system = calls[0]!.messages[0]!;

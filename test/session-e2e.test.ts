@@ -176,14 +176,18 @@ describe("L3 errors and recovery", () => {
 
 describe("L4 real-world edges", () => {
   test("/compact summarises the older turn and keeps the recent tail", async () => {
+    // The recent window (20% of 10k) is protected, so the history must hold more than it above the tail for the summary to
+    // shrink the prompt (the sanity guard rejects a summary that does not).
     const huge = "A".repeat(12_000);
-    const r = fakeRouter([{ text: "ok one" }, { text: huge }, { text: "SUMMARY: kept the important bits" }]);
+    const huge2 = "B".repeat(12_000);
+    const r = fakeRouter([{ text: "ok one" }, { text: huge }, { text: huge2 }, { text: "SUMMARY: kept the important bits" }]);
     routers.push(r);
     const s = await repl(r.url, { CONTEXT_WINDOW: "10000" }); // ready: the startup prompt is on stdout
     await s.sendAnd("one", /ok one/);
     // The huge answer's end is the turn's own prompt, not the prompt /compact below it.
     await s.sendAnd("two", /A{1000}/, 20_000);
-    await s.sendAnd("/compact", /compacted: \d+ → \d+ tokens \(1 chunk\(s\)\)/, 15_000);
+    await s.sendAnd("three", /B{1000}/, 20_000);
+    await s.sendAnd("/compact", /compacted: \d+ → \d+ tokens \(\d+ chunk\(s\)\)/, 15_000);
     expect(s.out).toContain("compacted:");
     const body = r.bodies.at(-1);
     const tools = typeof body === "object" && body !== null && "tools" in body && Array.isArray(body.tools) ? body.tools : [];

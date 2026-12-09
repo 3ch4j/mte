@@ -9,5 +9,5 @@ import { shell } from "./shell.ts";
 import { web } from "./web.ts";
 import { write } from "./write.ts";
 
-export { clip, resolveIn, type Tool } from "./guard.ts";
+export { clip, MAX_RESULT, resolveIn, type Tool } from "./guard.ts";
 export const tools: Tool[] = [read, edit, write, shell, search, glob, web, memory];

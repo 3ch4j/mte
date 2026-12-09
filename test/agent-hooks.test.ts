@@ -62,7 +62,7 @@ describe("L1 contract basics", () => {
       onMessage: (message, u) => { persisted.push({ message, usage: u }); },
       onUsage: (u, count) => {
         counted.push([u, count]);
-        return { used: 105, limit: 1000, percent: 11, source: "usage", cachedTokens: 64 };
+        return { used: 105, limit: 1000, compactLimit: 800, percent: 11, source: "usage", cachedTokens: 64 };
       },
     });
     await agent.prompt("hi");
