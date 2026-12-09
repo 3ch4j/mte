@@ -9,6 +9,7 @@ import { createAgent, type AgentEvent, type Approval } from "../src/agent.ts";
 import type { AssistantMessage, Message, Provider, ToolCall } from "../src/provider.ts";
 import { buildSessionContext, createSession, formatCompactionMessage } from "../src/session.ts";
 import { createTranscriptSync, createTranscriptWriter, validateTranscript } from "../src/transcript.ts";
+import { realTargetIn } from "../src/tools/guard.ts";
 import { tools } from "../src/tools/index.ts";
 
 const POSIX = process.platform !== "win32";
@@ -265,6 +266,26 @@ describe("L2 format and framing", () => {
     expect(ctx.latestSummary).toBe("sum");
   });
 
+  test("the latest snapshot wins across compaction → transcript → compaction", async () => {
+    const store = await createSession({ cwd, model: "fake", home });
+    await store.appendCompaction({ summary: "first summary", firstKeptEntryId: null, tokensBefore: 100, tokensAfter: 20 });
+    await store.appendMessage({ role: "user", content: "kept by the first compaction" });
+    // A transcript edit made after the compaction replaces that compaction base entirely.
+    await store.appendTranscript({
+      messages: [{ role: "user", content: "edited" }, { role: "assistant", content: "edited answer" }],
+      tokensBefore: 20,
+      tokensAfter: 4,
+    });
+    let ctx = buildSessionContext(store.entries());
+    expect(texts(ctx.messages)).toEqual(["edited", "edited answer"]);
+    expect(ctx.latestSummary).toBeUndefined(); // the edited snapshot does not carry the older summary
+    // A later compaction wins over the older transcript snapshot, just as the transcript won over the older compaction.
+    await store.appendCompaction({ summary: "second summary", firstKeptEntryId: null, tokensBefore: 50, tokensAfter: 5 });
+    ctx = buildSessionContext(store.entries());
+    expect(texts(ctx.messages)).toEqual([formatCompactionMessage("second summary")]);
+    expect(ctx.latestSummary).toBe("second summary");
+  });
+
   test("a transcript snapshot that opens with the summary header exposes the summary text", async () => {
     const store = await createSession({ cwd, model: "fake", home });
     await store.appendTranscript({
@@ -363,6 +384,24 @@ describe("L3 errors and recovery", () => {
     writeFileSync(protectedFile, "KEY=1");
     const e = await fail(runTool("write", { path: protectedFile, content: "x" }, { allowedWritePaths: [protectedFile], protectedPaths: [protectedFile] }));
     expect(e.message).toContain("path is protected");
+  });
+
+  test("a protected path inside allowedReadDirs stays refused by read and realTargetIn", async () => {
+    const sync = createTranscriptSync(live);
+    await sync.syncOut(history());
+    const protectedFile = join(live, "config.env");
+    writeFileSync(protectedFile, "KEY=1");
+    // Without the protected entry the whole .live/ directory is readable, so the refusal below is the config, not the sandbox.
+    expect(await runTool("read", { path: protectedFile }, { allowedReadDirs: [live] })).toBe("KEY=1");
+    const e = await fail(runTool("read", { path: protectedFile }, { allowedReadDirs: [live], protectedPaths: [protectedFile] }));
+    expect(e.message).toContain("path is protected");
+    let guardError: Error | undefined;
+    try {
+      realTargetIn(cwd, protectedFile, [protectedFile], { allowedDirs: [live] });
+    } catch (err) {
+      guardError = err as Error;
+    }
+    expect(guardError?.message).toContain("path is protected");
   });
 
   test("a throwing meter hook never breaks the run", async () => {
