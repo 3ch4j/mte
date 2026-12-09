@@ -68,6 +68,18 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `tools/guard.ts` + `agent.ts` + `index.ts`: tool output spillover to `<session>.live/outputs/tNNN_cK.txt` with the exact path in the `clip()` marker
 - [x] Tests: `L1`–`L4` for every contract above, offline and under a temp `HOME`
 
+## Step 5c: Memory v2 (`feat/memory-v2`)
+
+> Plan: `docs/plan-memory-v2.md`.
+
+- [x] `memory.ts`: dual scope (`project` + `_global`), `updateMemoryNote`/`deleteMemoryNote` (unique case-sensitive substring on whole logical bullet entries), `consolidateShard`, `searchMemory` (line hits) and `recallMemory` (zero-dep IDF-weighted top-K), all sandboxed and atomic `0o600`
+- [x] `memory.ts`: `index.md` v2 metadata (` · <E> note(s) · <YYYY-MM-DD>`) and `readCombinedMemoryIndex` (project rows first, `_global` under `## Global`, one `MAX_INDEX_CHARS` budget, line-boundary clipping)
+- [x] `memory.ts`: `distillMemoryFromSummary` v2 (`ADD`/`SUPERSEDE`, `global:topic`, `- none` no-op, legacy fallback when section 6 is absent, best-effort)
+- [x] `tools/memory.ts`: full CRUD + `search`/`recall` + `scope` (`project`/`global`/`all`), still auto-approved (strictly sandboxed outside `cwd`)
+- [x] `prompt.ts` + `context.ts`: combined index injection under `# Project Memory Index`; 6th distillation section `## Durable Memory Updates`
+- [x] `ui.ts` + `index.ts` + `system.md`: `/remember global:` and `/memory list|read|search|recall|delete`, one-line compaction-flush status, static v2 memory guidance
+- [ ] Tests: `L1`–`L4` unit + E2E for every contract above, offline and under a temp `HOME` (coordinator's public + hidden suites)
+
 ## Later (only when really needed)
 
 - Responses API / Anthropic's, Gemini's own API

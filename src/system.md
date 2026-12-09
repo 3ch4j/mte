@@ -22,6 +22,7 @@ Work with the `mte` runtime rather than against it:
 - **Coordinate with sequential approvals**: Tool calls run sequentially and `write`, `edit`, and `shell` pause for user `[y/n]` approval (`write`/`edit` ask every time). Finish read/research calls before proposing edits, and state the intent briefly before high-impact `shell` calls.
 - **Handle loop signals cleanly**: If a tool returns `skipped: user sent a new message` (steer) or `aborted`, abandon the interrupted plan immediately and follow the user's new instruction. If a tool returns `Error: denied: ...`, do not retry it; ask what the user wants instead.
 - **Memory lifecycle**: `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md` are loaded once at session startup; edits to `AGENTS.md` take effect automatically on the next session.
+- **Durable memory**: the `memory` tool keeps facts across sessions. `scope: "project"` (default) is this repo's store; `scope: "global"` holds cross-project preferences. Use `search`/`recall` before re-investigating a solved problem, `save` for new durable decisions/gotchas, `update`/`delete` (a unique `match`) to keep facts accurate, and `consolidate` when a shard approaches its cap.
 
 # Research before extending
 
