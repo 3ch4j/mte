@@ -808,7 +808,7 @@ describe("L4 real-world edges", () => {
     await s.type("go\r");
     await s.wait(/Thinking/);
     await s.type("/context\r");
-    await s.wait(/context: [\d.]+k\/128k \(\d+%\) · limit: 128000 \(default\)/);
+    await s.wait(/context: [\d.]+k?\/128k \(\d+%\) · limit: 128000 \(default\)/);
     await s.type("/context auto\r");
     await s.wait(/context: 128k \(default; model metadata unavailable while busy\)/);
     expect(models).toBe(1); // only the startup lookup; the busy /context auto made no request
@@ -834,7 +834,7 @@ describe("L4 real-world edges", () => {
     await s.wait(new RegExp(`${after.includes("/1M (") ? "" : "(?!x)x"}`)); // the slice already proves the redraw raced nothing
     expect(after).toMatch(/\/1M \(\d+%\)/);
     await s.type("/context\r");
-    await s.wait(/context: [\d.]+k\/1M \(\d+%\) · limit: 1000000 \(router\)/);
+    await s.wait(/context: [\d.]+k?\/1M \(\d+%\) · limit: 1000000 \(router\)/);
     expect(await s.exit()).toBe(0);
   }, 30_000);
 
@@ -863,7 +863,7 @@ describe("L4 real-world edges", () => {
     expect(s.proc.exitCode).toBeNull(); // the session is alive: Ctrl+C did not shut it down
     // ...and it still answers commands, still on the default ceiling (the aborted list filled no cache entry).
     await s.type("/context\r");
-    await s.wait(/context: [\d.]+k\/128k \(\d+%\) · limit: 128000 \(default\)/);
+    await s.wait(/context: [\d.]+k?\/128k \(\d+%\) · limit: 128000 \(default\)/);
     // The bar is idle again: the spinner row and the switch's busy flag were restored in the finally, so a command that
     // refuses while busy (/providers) runs, and no "Loading models" activity row is redrawn after the cancellation.
     await s.type("/providers list\r");

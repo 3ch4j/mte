@@ -16,7 +16,7 @@ const row = (s: { topic: string; lines: number; chars: number; summary: string }
 export const memory: Tool = {
   name: "memory",
   description:
-    "Durable memory kept outside the working directory. scope \"project\" (the default for read/save/update/delete/consolidate) or \"global\" (~/.mte/memory/_global); \"all\" (the default for list/search/recall) spans both. action \"search\" matches text, \"recall\" ranks notes by relevance, \"save\" appends, \"update\"/\"delete\" need a unique match, \"consolidate\" rewrites a whole shard.",
+    "Durable cross-session memory outside the working directory. Supports project and global shards: list, read, search, recall, save, update/delete (unique match), or consolidate.",
   parameters: {
     type: "object",
     properties: {

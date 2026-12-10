@@ -448,8 +448,7 @@ export function createWeb(opts: WebOptions = {}): Tool {
     name: "web",
     dangerous: false, // no approval: reading a public page is not a local change; SSRF checks still apply
     description:
-      "Open a URL or search the web. Give exactly one of url (read a page as text) or query (find pages; returns titles, URLs and snippets). " +
-      "For library or API work: search when you do not know the URL, then open the official/versioned result with url; never write code from a snippet alone.",
+      "Open a URL as text or search the web. Give exactly one of url or query (search returns titles, URLs, and snippets; open the official URL with url to read full docs).",
     parameters: {
       type: "object",
       properties: {
