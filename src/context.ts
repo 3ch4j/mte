@@ -37,6 +37,17 @@ export function fmtTokens(n: number): string {
   return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
 }
 
+// One elapsed duration, short: 0s, 4.2s, 59.9s, 1m00s, 1m05s. Used in the ephemeral in-context meter.
+export function fmtElapsed(ms: number): string {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  const tenths = Math.round(safeMs / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1).replace(/\.0$/, "")}s`;
+  const roundedSecs = Math.round(safeMs / 1_000);
+  const mins = Math.floor(roundedSecs / 60);
+  const secs = roundedSecs % 60;
+  return `${mins}m${String(secs).padStart(2, "0")}s`;
+}
+
 export type ContextStatus = {
   used: number;
   limit: number; // the model's context window (the ACTIVE limit: config, /context, or the router's metadata)

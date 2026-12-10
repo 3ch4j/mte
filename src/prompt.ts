@@ -61,7 +61,7 @@ export async function buildSystem(cwd: string, opts: { home?: string; now?: Date
   if (projectMem) parts.push(`# AGENTS.md (project)\n\n${projectMem}`);
   if (memoryIndex) {
     parts.push(
-      `# Project Memory Index\n\nUse the \`memory\` tool (\`action: "read"\`/\`"search"\`/\`"recall"\`) to load a shard or find a note on demand, or \`action: "save"\` to record durable project decisions/gotchas. A \`global\` scope (\`~/.mte/memory/_global/\`) holds cross-project preferences.\n\n${memoryIndex}`,
+      `# Project Memory Index\n\nUse the \`memory\` tool to load/search/recall shards or save durable notes.\n\n${memoryIndex}`,
     );
   }
   return parts.join("\n\n") + "\n";

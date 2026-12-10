@@ -57,7 +57,11 @@ export function createAgent(o: {
   autoApproveWritePaths?: () => string[] | undefined; // exact files where edit()/write() skip approve() (same transcript.json)
   // The ephemeral in-context meter (plan-editable-transcript §3.3): appended to a shallow copy of the last sent message,
   // never stored in the history or any session/transcript file.
-  formatContextMeter?: (messages: readonly Message[]) => string | undefined;
+  formatContextMeter?: (
+    messages: readonly Message[],
+    meta?: { turn: number; maxTurns: number; elapsedMs: number },
+  ) => string | undefined;
+  now?: () => number; // clock source for elapsed time in formatContextMeter (default Date.now)
   beforeModelCall?: (messages: Message[], signal: AbortSignal) => Promise<Message[] | void>; // prune/compact hook, each turn
   // Reactive recovery (plan-context-resilience §3.3): the router rejected the request. `retry` replaces the history and calls
   // the provider once more; each kind can be retried at most once per model call, whatever the hook returns.
@@ -77,6 +81,7 @@ export function createAgent(o: {
 }): Agent {
   const messages: Message[] = [];
   const maxTurns = o.maxTurns ?? 50;
+  const now = o.now ?? Date.now;
   const byName = new Map(o.tools.map((t) => [t.name, t]));
   const schemas = o.tools.map((t) => ({ type: "function" as const, function: { name: t.name, description: t.description, parameters: t.parameters } }));
   const always = new Set<string>(); // dangerous tools the user approved for the whole session (never one that is not alwaysable)
@@ -225,6 +230,7 @@ export function createAgent(o: {
   }
 
   async function loop(signal: AbortSignal) {
+    const runStart = now();
     for (let turn = 0; ; turn++) {
       if (turn >= maxTurns) return error(new Error(`stopped after ${maxTurns} turns (maxTurns reached)`));
 
@@ -251,9 +257,9 @@ export function createAgent(o: {
         // session.jsonl and transcript.json) never sees it, and every earlier element stays the stored object.
         if (o.formatContextMeter) {
           try {
-            const meter = o.formatContextMeter(messages);
+            const meter = o.formatContextMeter(messages, { turn: turn + 1, maxTurns, elapsedMs: now() - runStart });
             const last = sent.at(-1);
-            if (meter && last && (last.role === "user" || last.role === "tool")) {
+            if (typeof meter === "string" && meter.trim() && last && (last.role === "user" || last.role === "tool")) {
               sent[sent.length - 1] = { ...last, content: `${last.content}\n\n${meter}` };
             }
           } catch {}
@@ -302,9 +308,12 @@ export function createAgent(o: {
       for (const [callIdx, c] of calls.entries()) {
         let result = "";
         let isError = true;
+        let wasSkipped = false;
         if (signal.aborted) result = "aborted";
-        else if (steers.length) result = SKIPPED;
-        else [result, isError] = await execute(c, signal);
+        else if (steers.length) {
+          result = SKIPPED;
+          wasSkipped = true;
+        } else [result, isError] = await execute(c, signal);
         // A result over the clip limit is written out in full first, so the model can read the whole thing instead of a marker.
         let spillPath: string | undefined;
         if (result.length > MAX_RESULT && o.spillOutput) {
@@ -317,7 +326,7 @@ export function createAgent(o: {
         const content = clip(result, MAX_RESULT, spillPath) || "(no output)";
         const message: Message = { role: "tool", tool_call_id: c.id, content };
         messages.push(message);
-        if (result === SKIPPED) skippedForUser.push(message);
+        if (wasSkipped) skippedForUser.push(message);
         emit({ type: "tool_end", call: c, result: content, error: isError });
         notify(message);
       }

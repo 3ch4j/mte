@@ -10,7 +10,7 @@ import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
 import {
   DEFAULT_CONTEXT_WINDOW, DEFAULT_SOFT_CAP, SOFT_CAP_MIN_WINDOW, compactMessages, createContextTracker, estimateMessagesTokens,
-  fmtTokens, isContextOverflowError, isReasoningRejectError, parseContextWindow, stripReasoningFields, type CompactResult,
+  fmtElapsed, fmtTokens, isContextOverflowError, isReasoningRejectError, parseContextWindow, stripReasoningFields, type CompactResult,
   type ContextTracker, type UsageFingerprint,
 } from "./context.ts";
 import {
@@ -1705,10 +1705,11 @@ async function main() {
     allowedReadDirs: () => (transcriptSync ? [transcriptSync.liveDir] : undefined),
     allowedWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
     autoApproveWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
-    formatContextMeter: (messages) => {
+    formatContextMeter: (messages, meta) => {
       if (!transcriptSync) return undefined;
       const st = tracker.status(messages, fingerprint());
-      let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)} · transcript: ${transcriptSync.transcriptPath}]`;
+      const budget = meta ? ` · turn ${meta.turn}/${meta.maxTurns} · elapsed ${fmtElapsed(meta.elapsedMs)}` : "";
+      let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)}${budget} · transcript: ${transcriptSync.transcriptPath}]`;
       // The one-turn rollback note: the model must learn its edit was rejected, and why, in the request that follows.
       if (lastRollbackReason !== undefined) {
         line += ` · note: last transcript.json edit rolled back (${lastRollbackReason})`;
