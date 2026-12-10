@@ -1,8 +1,9 @@
 // Google Gemini native (`POST /v1beta/models/<model>:streamGenerateContent?alt=sse`). See docs/plan-native-endpoints.md §3.7.
 // Level-based thinking (`thinkingLevel`), schema sanitizing for v1beta, and opaque thought/thoughtSignature replay.
 import {
-  MAX_TOKENS, clip, emptyCall, endStreamCheck, finalizeToolCalls, geminiStreamUrl, lines, nativeReasoningHint, openSse,
-  parseToolArgs, transportOf, type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
+  MAX_TOKENS, OWNED_BODY, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls,
+  geminiStreamUrl, lines, nativeReasoningHint, openSse, parseToolArgs, transportOf,
+  type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
 import { isObj, type Effort } from "../reasoning.ts";
@@ -99,6 +100,9 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
+// Gemini owns `contents` (the translated history) in addition to the shared protocol keys.
+const OWNED_GEMINI: ReadonlySet<string> = new Set([...OWNED_BODY, "contents"]);
+
 export async function* streamGemini(
   cfg: ProviderConfig,
   messages: Message[],
@@ -107,15 +111,20 @@ export async function* streamGemini(
 ): AsyncGenerator<ProviderEvent> {
   const { system, contents, declarations } = translate(messages, tools);
   const thinking = thinkingConfig(cfg.reasoningEffort);
-  const body = {
+  const body: Record<string, unknown> = {
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     ...(declarations.length ? { tools: [{ functionDeclarations: declarations }] } : {}),
     contents,
-    generationConfig: {
-      maxOutputTokens: MAX_TOKENS,
-      ...(thinking && { thinkingConfig: thinking }),
-    },
+    generationConfig: { maxOutputTokens: MAX_TOKENS },
   };
+  applyExtraBody(body, cfg.extraBody, OWNED_GEMINI);
+  // Active `/thinking` wins `thinkingConfig` even when `extraBody` replaced or nulled `generationConfig`.
+  if (thinking) {
+    body.generationConfig = {
+      ...(isObj(body.generationConfig) ? body.generationConfig : {}),
+      thinkingConfig: thinking,
+    };
+  }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
     url: geminiStreamUrl(cfg.baseUrl, cfg.model),
@@ -123,7 +132,7 @@ export async function* streamGemini(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("gemini", cfg.reasoningEffort),
+    hint: nativeReasoningHint("gemini", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, OWNED_GEMINI),
     apiKey: cfg.apiKey,
   });
 

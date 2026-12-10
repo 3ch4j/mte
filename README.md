@@ -32,6 +32,25 @@ mte providers add openrouter  # add from a built-in preset
 mte providers use <name>      # switch active provider profile
 ```
 
+### Router extras
+
+When a router needs a header or a top-level body field mte does not know, add it without a code change:
+
+```sh
+# .env / --config mode: one line of JSON each
+EXTRA_HEADERS='{"X-Org":"acme","api-key":"k-123"}'
+EXTRA_BODY='{"top_p":0.9,"max_tokens":8192,"provider":{"order":["anthropic"],"allow_fallbacks":false}}'
+```
+
+`EXTRA_BODY` is a shallow merge into the request body; a `null` value deletes a default (`stream_options: null`), while
+`model`, `messages`, `tools` and `stream` stay owned by mte. Use single quotes around the JSON (an unquoted `#` starts a comment;
+write `\u0027` or use backticks for a `'` inside a value).
+
+A named profile stores the same override with `mte providers edit <name> --extra-body '<json>'` (`""` or `{}` clears it), or
+`mte providers add <preset-or-name> --url <url> --key <key> --extra-body '<json>'` for a new one (a preset supplies the URL, and
+`--key` is required unless the preset is local). `mte providers show` lists only the key names. Profile mode ignores the `.env`
+extras: `profile.headers`/`profile.extraBody` are the only router-specific settings it reads.
+
 ## In-session commands
 
 | Command | Purpose |

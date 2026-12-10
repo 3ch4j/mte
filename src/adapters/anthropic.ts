@@ -2,8 +2,9 @@
 // No provider SDK: plain fetch + the shared SSE reader. Thinking is effort-based (`adaptive` + `output_config.effort`),
 // never a hardcoded budget table, so a new model works without a code edit.
 import {
-  MAX_TOKENS, anthropicMessagesUrl, clip, emptyCall, endStreamCheck, finalizeToolCalls, lines, nativeReasoningHint, openSse,
-  parseToolArgs, transportOf, type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
+  MAX_TOKENS, anthropicMessagesUrl, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
+  nativeReasoningHint, openSse, parseToolArgs, transportOf,
+  type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
 import { isObj, type Effort } from "../reasoning.ts";
@@ -140,15 +141,16 @@ export async function* streamAnthropic(
   signal: AbortSignal,
 ): AsyncGenerator<ProviderEvent> {
   const { system, turns, tools: mappedTools } = translate(messages, tools);
-  const body = {
+  const body: Record<string, unknown> = {
     model: cfg.model,
     stream: true,
     max_tokens: MAX_TOKENS,
     ...(system.trim() ? { system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] } : {}),
     ...(mappedTools.length ? { tools: mappedTools } : {}),
     messages: turns,
-    ...thinkingFields(cfg.reasoningEffort),
   };
+  applyExtraBody(body, cfg.extraBody);
+  Object.assign(body, thinkingFields(cfg.reasoningEffort));
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json", "anthropic-version": "2023-06-01" });
   const conn = await openSse({
     url: anthropicMessagesUrl(cfg.baseUrl),
@@ -156,7 +158,7 @@ export async function* streamAnthropic(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("anthropic", cfg.reasoningEffort),
+    hint: nativeReasoningHint("anthropic", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders),
     apiKey: cfg.apiKey,
   });
 

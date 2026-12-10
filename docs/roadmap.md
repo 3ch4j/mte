@@ -36,6 +36,15 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] an active profile drives the session (`.env` only adds the optional settings); `--config` and env-only setups unchanged; `providers.json` protected like the `.env`
 - [x] `completionsUrl` and per-profile `authHeader`/`authScheme`/`headers`; `authScheme: ""` (a raw key) round-trips
 
+## Step 2e: Provider extras (`feat/provider-flex`)
+
+> Plan: `docs/plan-provider-flex.md`.
+
+- [x] `provider.ts`: `OWNED_BODY`, `parseExtraHeaders`/`parseExtraBody`/`validateExtraBody`, shallow `extraBody` merge (`null` deletes a key), names-only 400 hint
+- [x] `providers.ts` + `ui.ts`: `ProviderProfile.extraBody` validation/round-trip, `providers show` prints keys only
+- [x] `index.ts`: `.env` `EXTRA_HEADERS`/`EXTRA_BODY`, live `/providers` switch, CLI `--extra-body`, TUI add/edit prompt
+- [x] Tests: `L1`–`L4` offline (`test/provider-flex.test.ts`), fake routers only
+
 ## Step 3: Sessions (`feat/memory-context`)
 
 - [x] `session.ts`: append-only tree JSONL (`id`/`parentId`/`head`) under `~/.mte/sessions/<encoded-cwd>/`, `0o600` files

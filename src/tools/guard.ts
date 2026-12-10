@@ -36,6 +36,9 @@ export type Tool = {
 export const childEnv = () => {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.TAVILY_API_KEY;
+  // Provider extras can carry a gateway key or a body secret; like TAVILY_API_KEY they must never reach a shell child.
+  delete env.EXTRA_HEADERS;
+  delete env.EXTRA_BODY;
   return env;
 };
 
