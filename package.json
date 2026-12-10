@@ -3,6 +3,7 @@
   "version": "0.0.0",
   "description": "Coding agent for Mechatronics and Robotics Engineers",
   "author": "Bach Vi",
+  "license": "MIT",
   "module": "src/index.ts",
   "bin": { "mte": "src/index.ts" },
   "type": "module",
