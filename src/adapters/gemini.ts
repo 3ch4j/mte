@@ -97,7 +97,6 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   };
 }
 
-const FINISH: Record<string, string> = { STOP: "stop", MAX_TOKENS: "length" };
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
 export async function* streamGemini(

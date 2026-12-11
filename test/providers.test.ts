@@ -433,6 +433,26 @@ describe("L1 contract basics", () => {
     expect(r.out).not.toContain("top-secret-key-123");
   }, 30_000);
 
+  test("the add wizard resets a native preset's raw-key authScheme only when the auth header changes", async () => {
+    // Starting from anthropic (x-api-key + authScheme "") and switching the header to Authorization must accept the
+    // header's default Bearer scheme on Enter, not silently keep the preset's raw-key "". Keeping x-goog-api-key must
+    // still keep the preset's "" raw-key scheme.
+    const changed = await cliRun(["add"], `anthropic\n\n${SECRET}\nAuthorization\n\n\n\n`);
+    expect(changed.code).toBe(0);
+    expect(changed.out).not.toContain(SECRET);
+    let stored = (await loadProviders(storeFile())).store;
+    const anthropic = stored.providers.find((p) => p.name === "anthropic")!;
+    expect(anthropic).toMatchObject({ protocol: "anthropic", reasoningFormat: "openai", headers: { "anthropic-version": "2023-06-01" } });
+    expect(anthropic.authHeader).toBeUndefined(); // Authorization is the default header
+    expect(anthropic.authScheme).toBeUndefined(); // ...and Enter accepted its Bearer default
+
+    const kept = await cliRun(["add"], `gemini-native\n\n${SECRET}\n\n\n\n\n`);
+    expect(kept.code).toBe(0);
+    stored = (await loadProviders(storeFile())).store;
+    const gemini = stored.providers.find((p) => p.name === "gemini-native")!;
+    expect(gemini).toMatchObject({ protocol: "gemini", authHeader: "x-goog-api-key", authScheme: "" });
+  }, 40_000);
+
   test("on a terminal the key is typed in raw mode: never echoed, one bullet per grapheme, and the next line still reads (B2)", async () => {
     const c = ttyCli(["add"]);
     await c.wait(/preset or name/);

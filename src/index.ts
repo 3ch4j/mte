@@ -2689,12 +2689,17 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
       ...(chosen?.headers ? { headers: { ...chosen.headers } } : {}),
       reasoningFormat: chosen?.reasoningFormat ?? DEFAULT_FORMAT,
     };
+    const headerBefore = profile.authHeader;
     const header = await readLine(`auth header [${profile.authHeader ?? "Authorization"}]: `);
     if (header === undefined) return 0;
     if (header.trim()) {
       if (header.trim().toLowerCase() === "authorization") delete profile.authHeader;
       else profile.authHeader = header.trim();
     }
+    // A scheme inherited from the preset belongs to the preset's header. When the header changes, drop it so Enter at
+    // the scheme prompt accepts the NEW header's default (Bearer for Authorization, no prefix for any other header)
+    // instead of silently keeping the preset's raw-key "".
+    if ((profile.authHeader ?? undefined) !== headerBefore) delete profile.authScheme;
     const schemeDefault = profile.authHeader ? "(none)" : "Bearer";
     const scheme = await readLine(`auth scheme [${schemeDefault}]: `);
     if (scheme === undefined) return 0;

@@ -260,7 +260,9 @@ export async function* streamAnthropic(
           const call = emptyCall();
           call.id = slot.id;
           call.function.name = slot.name;
-          call.function.arguments = slot.arguments;
+          // A zero-argument tool call may stream no input_json_delta at all (or only empty deltas). Keep the stored
+          // arguments valid JSON so a later protocol switch to responses/chat-completions replays "{}" and not "".
+          call.function.arguments = slot.arguments || "{}";
           calls.push(call);
         } else if (slot.type === "thinking") {
           if (slot.signature) nativeBlocks.push({ ...slot.start, type: "thinking", thinking: slot.thinking, signature: slot.signature });

@@ -558,6 +558,7 @@ describe("L3 errors and recovery", () => {
     for (const e of [
       new Error("HTTP 400: invalid_request_error: budget_tokens is not supported for this model"),
       new Error("HTTP 400: invalid_request_error: thinking.budget_tokens is not supported"),
+      new Error("HTTP 400: invalid_request_error: thinkingBudget is not supported"),
       new Error("HTTP 400: thinking_budget must be positive"),
       new Error("HTTP 400: thinkingLevel is invalid"),
       new Error("HTTP 400: output_config.effort is not supported"),
@@ -683,6 +684,42 @@ describe("L4 real-world edges", () => {
     await run("chat-completions", { base: c.base, messages });
     expect(JSON.stringify(c.captures[0]!.body.messages)).not.toContain("native_reasoning");
     expect(JSON.stringify(c.captures[0]!.body.messages)).not.toContain("secret");
+  });
+
+  test("Anthropic normalizes a zero-argument tool_use to valid JSON across a protocol switch", async () => {
+    const a = servePieces([
+      event("message_start", { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } }),
+      // No input_json_delta at all.
+      event("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_zero", name: "read", input: {} } }),
+      event("content_block_stop", { type: "content_block_stop", index: 0 }),
+      // An empty input_json_delta is the same zero-argument call.
+      event("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "toolu_empty", name: "read", input: {} } }),
+      event("content_block_delta", { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "" } }),
+      event("content_block_stop", { type: "content_block_stop", index: 1 }),
+      event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } }),
+      event("message_stop", { type: "message_stop" }),
+    ]);
+    const one = await run("anthropic", { base: a.base });
+    expect(one.done.message.tool_calls.map((c: any) => c.function.arguments)).toEqual(["{}", "{}"]);
+    const messages: Message[] = [
+      { role: "user", content: "u" },
+      one.done.message,
+      { role: "tool", tool_call_id: "toolu_zero", content: "R0" },
+      { role: "tool", tool_call_id: "toolu_empty", content: "R1" },
+    ];
+    // A mid-session switch to Responses must replay valid JSON, not "".
+    const r = servePieces(responsesText("ok"));
+    await run("responses", { base: r.base, messages });
+    expect(r.captures[0]!.body.input.filter((x: any) => x.type === "function_call").map((x: any) => x.arguments)).toEqual(["{}", "{}"]);
+    // The same for chat-completions.
+    const c = servePieces([
+      data({ choices: [{ index: 0, delta: { content: "ok" } }] }),
+      data({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }),
+      "data: [DONE]\n\n",
+    ]);
+    await run("chat-completions", { base: c.base, messages });
+    const assistant = c.captures[0]!.body.messages.find((m: any) => m.role === "assistant");
+    expect(assistant.tool_calls.map((x: any) => x.function.arguments)).toEqual(["{}", "{}"]);
   });
 
   test("empty tool ids are synthesized uniquely and malformed arguments replay as {}", async () => {
