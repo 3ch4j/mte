@@ -15,7 +15,7 @@ export const isEffort = (s: string): s is Effort => (EFFORTS as readonly string[
 
 export type Detail = Record<string, unknown>;
 // The message fields the replay and placeholder rules read; the agent's own message type satisfies it structurally.
-type Replayable = { role: string; tool_calls?: object[]; reasoning?: string; reasoning_content?: string; reasoning_details?: object[] };
+type Replayable = { role: string; tool_calls?: object[]; reasoning?: string; reasoning_content?: string; reasoning_details?: object[]; native_reasoning?: unknown };
 
 export const isObj = (v: unknown): v is Detail => typeof v === "object" && v !== null && !Array.isArray(v);
 // A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
@@ -125,14 +125,17 @@ function canonicalKey(d: Detail): string | undefined {
 export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]): M[] {
   const seen = new Set<string>();
   return messages.map((m) => {
-    if (!("reasoning_details" in m)) return m; // string-only message (vLLM, a provider that never sends the array): leave it
-    const out = { ...m };
-    if (!Array.isArray(m.reasoning_details)) {
+    // Native reasoning is another protocol's opaque wire data: it must never leak into a chat-completions body. It is
+    // replayed only by its own adapter, and a mid-session /providers switch simply drops it here.
+    const base = "native_reasoning" in m ? (() => { const { native_reasoning: _native, ...rest } = m; return rest as M; })() : m;
+    if (!("reasoning_details" in base)) return base; // string-only message (vLLM, a provider that never sends the array): leave it
+    const out = { ...base };
+    if (!Array.isArray(base.reasoning_details)) {
       delete out.reasoning_details; // a string/object here is a router bug: echo nothing rather than a shape that 500s
       return out;
     }
     const cleaned: Detail[] = [];
-    for (const raw of m.reasoning_details) {
+    for (const raw of base.reasoning_details) {
       if (!isObj(raw) || !keepForReplay(raw)) continue;
       const key = canonicalKey(raw);
       if (key === undefined || seen.has(key)) continue;
@@ -142,7 +145,7 @@ export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]):
     out.reasoning_details = renumberDetails(cleaned);
     // An unsigned string would replay as an unsigned thinking block (Claude 400) once
     // its signed details were all filtered out. A router-sent [] filtered nothing.
-    if (m.reasoning_details.length && !cleaned.length) delete out.reasoning;
+    if (base.reasoning_details.length && !cleaned.length) delete out.reasoning;
     return out;
   });
 }

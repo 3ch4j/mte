@@ -102,9 +102,21 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `scripts/eval-context.ts` thin CLI entrypoint (`bun run eval:context`), `--list`
 - [x] Tests: `L1`–`L4` offline under temp `HOME`, never a real router
 
+## Step 5e: Native Endpoints (`feat/native-endpoints-44`)
+
+> Plan: `docs/plan-native-endpoints.md`.
+
+- [x] `providers.ts`: `PROTOCOLS`/`Protocol`, per-profile `protocol` (default `chat-completions`), `API_PROTOCOL`, 3 native presets, validation/persistence
+- [x] `provider.ts`: shared transport (`openSse`/`lines`/timeouts), `responsesUrl`/`anthropicMessagesUrl`/`geminiStreamUrl`, `supportsProtocolEndpoint`, Gemini `{ models: [...] }` discovery, `native_reasoning`
+- [x] `adapters/anthropic.ts`: system/tools/messages translation, 3-breakpoint ephemeral cache, adaptive effort thinking, signed-thinking replay, usage normalization
+- [x] `adapters/responses.ts`: strict stateless `store: false` body, encrypted reasoning replay, effort mapping, usage normalization
+- [x] `adapters/gemini.ts`: `systemInstruction`, sanitized function schemas, functionResponse name resolution, `thinkingLevel`, `thoughtSignature` replay
+- [x] `context.ts`: strip `native_reasoning`, expanded effort-word classifier, existing overflow matching for all 3 native error wordings
+- [x] `/providers` wizard/TUI/CLI `--protocol`, `list`/`show` protocol display, live protocol switch; native `reasoningFormat` hidden
+- [x] Tests: `L1`–`L4` offline fake HTTP/SSE servers + temp `HOME`, plus hidden holdout tests and mutation check
+
 ## Later (only when really needed)
 
-- Responses API / Anthropic's, Gemini's own API
 - Retry/backoff
 - Show reasoning
 - Ink or OpenTUI

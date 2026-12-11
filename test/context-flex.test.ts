@@ -912,6 +912,8 @@ describe("L4 key input hygiene", () => {
     await c.type("\r");
     await c.wait(/auth scheme/);
     await c.type("\r");
+    await c.wait(/protocol \[chat-completions\]/);
+    await c.type("\r");
     await c.wait(/format \[openai\]/);
     await c.type("\r");
     await c.wait(/default model/);

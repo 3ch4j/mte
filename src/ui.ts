@@ -8,7 +8,7 @@ import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
-import { maskApiKey, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
+import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
 import { EFFORTS } from "./reasoning.ts";
 import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
@@ -547,8 +547,11 @@ export function formatProviderList(store: ProvidersStore, fallback?: string, col
   for (const p of store.providers) {
     const mark = p.name === store.active ? theme.accent("▸", color) : " ";
     const name = clean(p.name);
+    const protocol = protocolOf(p);
+    // Native protocols have no reasoning format on the wire: show the protocol instead (the default stays implicit).
+    const shape = protocol === DEFAULT_PROTOCOL ? clean(p.reasoningFormat) : clean(protocol);
     const detail = theme.dim(
-      ` · ${clean(hostOf(p.baseUrl))} · key ${maskApiKey(p.apiKey)} · ${clean(p.reasoningFormat)}${p.model ? ` · ${clean(p.model)}` : ""}`,
+      ` · ${clean(hostOf(p.baseUrl))} · key ${maskApiKey(p.apiKey)} · ${shape}${p.model ? ` · ${clean(p.model)}` : ""}`,
       color,
     );
     rows.push(`${mark} ${name}${detail}`);
@@ -569,19 +572,25 @@ export function formatProviderList(store: ProvidersStore, fallback?: string, col
 // `/providers presets`: the routers mte knows by name, with whether they need a key.
 export function formatPresetList(color = true): string {
   return PROVIDER_PRESETS.map(
-    (p) => `  ${clean(p.name)}${theme.dim(` · ${clean(p.baseUrl)} · ${clean(p.reasoningFormat)}${p.requiresKey ? "" : " · no key needed"}`, color)}`,
+    (p) => {
+      const shape = p.protocol && p.protocol !== DEFAULT_PROTOCOL ? p.protocol : p.reasoningFormat;
+      return `  ${clean(p.name)}${theme.dim(` · ${clean(p.baseUrl)} · ${clean(shape)}${p.requiresKey ? "" : " · no key needed"}`, color)}`;
+    },
   ).join("\n");
 }
 
 // `/providers show`: every field of one profile. The key is masked here too: no code path prints a full key.
 export function formatProviderDetail(p: ProviderProfile, color = true): string {
+  const protocol = protocolOf(p);
   const rows = [
     `name: ${clean(p.name)}`,
     `baseUrl: ${clean(p.baseUrl)}`,
     `apiKey: ${maskApiKey(p.apiKey)}`,
     `authHeader: ${clean(p.authHeader ?? "Authorization")}`,
     `authScheme: ${clean(effectiveScheme(p.authHeader ?? "Authorization", p.authScheme)) || "(none)"}`,
-    `reasoningFormat: ${clean(p.reasoningFormat)}`,
+    `protocol: ${clean(protocol)}`,
+    // A native protocol never sends reasoningFormat: show the fields it really uses instead of a dead setting.
+    ...(protocol === DEFAULT_PROTOCOL ? [`reasoningFormat: ${clean(p.reasoningFormat)}`] : []),
     `model: ${p.model ? clean(p.model) : "(none)"}`,
   ];
   const headers = Object.entries(p.headers ?? {});
