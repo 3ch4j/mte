@@ -20,9 +20,9 @@ import {
 import { createMarkdownStream } from "./md.ts";
 import { createProvider, listModels, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
 import {
-  PROVIDER_PRESETS, emptyStore, getActiveProvider, hostOf, isValidProviderName, loadProviders, maskApiKey, presetByName,
-  providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider, validateProfile,
-  type Preset, type ProviderProfile, type ProvidersStore,
+  DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, emptyStore, getActiveProvider, hostOf, isProtocol, isValidProviderName, loadProviders,
+  maskApiKey, presetByName, protocolOf, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
+  validateProfile, type Preset, type Protocol, type ProviderProfile, type ProvidersStore,
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Format } from "./reasoning.ts";
 import { buildSystem } from "./prompt.ts";
@@ -71,6 +71,10 @@ export function loadConfig(env: Env) {
   };
   const baseUrl = need("OPENAI_BASE_URL");
   if (!isHttpUrl(baseUrl)) throw new Error("OPENAI_BASE_URL must be an http:// or https:// URL");
+  // API_PROTOCOL picks the wire protocol. It is env-only in .env mode; a saved profile supplies its own fixed protocol.
+  const rawProtocol = env.API_PROTOCOL?.trim() ?? "";
+  const protocol = (rawProtocol.toLowerCase() || DEFAULT_PROTOCOL) as Protocol;
+  if (!isProtocol(protocol)) throw new Error(`API_PROTOCOL must be one of ${PROTOCOLS.join(", ")} (got "${rawProtocol}")`);
   // REASONING_FORMAT picks the SHAPE of the body (env-only in .env mode: a session cannot switch it by accident).
   const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
   if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
@@ -78,6 +82,7 @@ export function loadConfig(env: Env) {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
     model: env.MODEL?.trim() ?? "", // optional: /model, or the startup picker, chooses one
+    protocol,
     reasoningFormat,
     ...settingsOf(env),
   };
@@ -150,6 +155,7 @@ export function loadProfileConfig(env: Env, profile: ProviderProfile): Config {
     baseUrl: profile.baseUrl,
     apiKey: profile.apiKey, // never trimmed: a key is opaque
     model: profile.model?.trim() ?? "",
+    protocol: protocolOf(profile), // a profile's protocol is fixed; .env only adds the optional settings
     reasoningFormat: profile.reasoningFormat,
     ...(profile.authHeader && { authHeader: profile.authHeader }),
     ...(profile.authScheme !== undefined && { authScheme: profile.authScheme }),
@@ -401,6 +407,7 @@ function parseProviderArgs(argv: string[]) {
         "auth-header": { type: "string" },
         "auth-scheme": { type: "string" },
         header: { type: "string", multiple: true },
+        protocol: { type: "string" },
         format: { type: "string" },
         model: { type: "string" },
         use: { type: "boolean" },
@@ -417,8 +424,9 @@ function parseProviderArgs(argv: string[]) {
 const PROVIDERS_USAGE = [
   "usage: mte providers [list | presets | show [name] | use <name>]",
   "       mte providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]",
-  "                                  [--header <k:v>] [--format <openai|deepseek|openrouter>] [--model <m>] [--use]",
-  "       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--format …] [--model …]",
+  "                                  [--header <k:v>] [--protocol <chat-completions|responses|anthropic|gemini>]",
+  "                                  [--format <openai|deepseek|openrouter>] [--model <m>] [--use]",
+  "       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--protocol …] [--format …] [--model …]",
   "       mte providers remove <name> [--yes]",
 ].join("\n");
 
@@ -519,7 +527,7 @@ export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: A
 // The key and the scheme of a new profile: a preset needs a key (and points at its own router); a bare custom name takes the
 // URL from the caller and defaults to `openai`. Returns one line on bad input instead of throwing, so a wizard can re-ask.
 function profileFrom(
-  o: { name: string; preset?: Preset; baseUrl?: string; apiKey?: string; format?: Format },
+  o: { name: string; preset?: Preset; baseUrl?: string; apiKey?: string; protocol?: Protocol; format?: Format },
 ): ProviderProfile | string {
   const preset = o.preset;
   if (!isValidProviderName(o.name)) return `invalid provider name "${o.name}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
@@ -528,9 +536,28 @@ function profileFrom(
   if (!baseUrl) return "a base URL is required (--url <url>)";
   const apiKey = o.apiKey ?? "";
   if (preset?.requiresKey && !apiKey) return `the ${preset.name} preset needs an API key (--key <key>)`;
-  const profile: ProviderProfile = { name: o.name, baseUrl, apiKey, reasoningFormat: o.format ?? preset?.reasoningFormat ?? DEFAULT_FORMAT };
+  const protocol = o.protocol ?? preset?.protocol;
+  const profile: ProviderProfile = {
+    name: o.name,
+    baseUrl,
+    apiKey,
+    ...(protocol ? { protocol } : {}),
+    // A native preset carries the auth fields its router expects; flags can still override them below.
+    ...(preset?.authHeader ? { authHeader: preset.authHeader } : {}),
+    ...(preset?.authScheme !== undefined ? { authScheme: preset.authScheme } : {}),
+    ...(preset?.headers ? { headers: { ...preset.headers } } : {}),
+    reasoningFormat: o.format ?? preset?.reasoningFormat ?? DEFAULT_FORMAT,
+  };
   const err = validateProfile(profile);
   return err ?? profile;
+}
+
+// `--protocol` is user input: trimmed, case-insensitive, and refused with the profile field's own wording.
+function protocolFlag(raw: string | undefined): Protocol | undefined {
+  if (raw === undefined) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (!isProtocol(v)) throw new Error(`invalid protocol "${clean(raw)}" (use ${PROTOCOLS.join(", ")})`);
+  return v;
 }
 
 // A profile with one field changed. An empty value CLEARS an optional field (authHeader, model), which is the only way to get back
@@ -538,11 +565,12 @@ function profileFrom(
 // (`""` means a raw key with no `Bearer ` prefix, so it must not be turned back into `undefined`).
 function withFields(
   p: ProviderProfile,
-  f: { baseUrl?: string; apiKey?: string; authHeader?: string; authScheme?: string; headers?: Record<string, string>; format?: Format; model?: string },
+  f: { baseUrl?: string; apiKey?: string; protocol?: Protocol; authHeader?: string; authScheme?: string; headers?: Record<string, string>; format?: Format; model?: string },
 ): ProviderProfile | string {
   const next: ProviderProfile = { ...p };
   if (f.baseUrl !== undefined) next.baseUrl = f.baseUrl;
   if (f.apiKey !== undefined) next.apiKey = f.apiKey;
+  if (f.protocol !== undefined) next.protocol = f.protocol;
   if (f.authHeader !== undefined) { if (f.authHeader) next.authHeader = f.authHeader; else delete next.authHeader; }
   if (f.authScheme !== undefined) next.authScheme = f.authScheme;
   if (f.headers !== undefined) { if (Object.keys(f.headers).length) next.headers = f.headers; else delete next.headers; }
@@ -833,7 +861,7 @@ async function main() {
   const loadContextInBackground = (startModel: string) => {
     const gen = contextGen;
     const router = routerGen;
-    void listModels(cfg, bg.signal)
+    void listModels(cfg, bg.signal, cfg.protocol ?? DEFAULT_PROTOCOL)
       .then((models) => {
         if (router !== routerGen) return; // the router changed: none of this belongs to the live session
         modelCache.clear();
@@ -861,7 +889,7 @@ async function main() {
     term?.setActivity("Loading models");
     const timer = setTimeout(() => ctl.abort(), 5_000);
     try {
-      const models = await listModels(cfg, AbortSignal.any([bg.signal, ctl.signal]));
+      const models = await listModels(cfg, AbortSignal.any([bg.signal, ctl.signal]), cfg.protocol ?? DEFAULT_PROTOCOL);
       if (router !== routerGen) return; // a later switch owns the cache and the limit
       modelCache.clear();
       for (const m of models) modelCache.set(m.id, m);
@@ -888,7 +916,7 @@ async function main() {
       term!.setActivity("Loading models");
     }
     try {
-      return await listModels(cfg, ctl.signal);
+      return await listModels(cfg, ctl.signal, cfg.protocol ?? DEFAULT_PROTOCOL);
     } catch (e) {
       if (ctl.signal.aborted) print("model list cancelled\n");
       else print(`model list failed: ${clean(errText(e))}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\n`);
@@ -1013,6 +1041,7 @@ async function main() {
     }
     cfg.baseUrl = profile.baseUrl;
     cfg.apiKey = profile.apiKey;
+    cfg.protocol = protocolOf(profile);
     if (profile.authHeader) cfg.authHeader = profile.authHeader; else delete cfg.authHeader;
     if (profile.authScheme !== undefined) cfg.authScheme = profile.authScheme; else delete cfg.authScheme;
     if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers }; else delete cfg.extraHeaders;
@@ -1097,13 +1126,23 @@ async function main() {
     else if (sw.toLowerCase() === "default") delete draft.authScheme;
     else if (sw.toLowerCase() === "none") draft.authScheme = "";
     else draft.authScheme = sw;
-    const fmt = await term.pick({
-      title: "Reasoning format",
-      items: FORMATS.map((f) => ({ value: f, label: f })),
-      selected: Math.max(0, FORMATS.indexOf(draft.reasoningFormat)),
+    const protocol = await term.pick({
+      title: "Protocol",
+      items: PROTOCOLS.map((p) => ({ value: p, label: p })),
+      selected: Math.max(0, PROTOCOLS.indexOf(protocolOf(draft))),
     });
-    if (!fmt || !isFormat(fmt)) return undefined;
-    draft.reasoningFormat = fmt;
+    if (!protocol || !isProtocol(protocol)) return undefined;
+    draft.protocol = protocol;
+    // The reasoning format shapes chat-completions only: a native protocol owns its thinking fields, so the step is hidden.
+    if (draft.protocol === DEFAULT_PROTOCOL) {
+      const fmt = await term.pick({
+        title: "Reasoning format",
+        items: FORMATS.map((f) => ({ value: f, label: f })),
+        selected: Math.max(0, FORMATS.indexOf(draft.reasoningFormat)),
+      });
+      if (!fmt || !isFormat(fmt)) return undefined;
+      draft.reasoningFormat = fmt;
+    }
     const model = await term.prompt({ title: "Default model (Enter for none)", initial: draft.model ?? "", placeholder: "e.g. gpt-4o-mini" });
     if (model === undefined) return undefined;
     if (model.trim()) draft.model = model.trim(); else delete draft.model;
@@ -1139,6 +1178,10 @@ async function main() {
       name,
       baseUrl: preset?.baseUrl ?? "",
       apiKey: "",
+      ...(preset?.protocol ? { protocol: preset.protocol } : {}),
+      ...(preset?.authHeader ? { authHeader: preset.authHeader } : {}),
+      ...(preset?.authScheme !== undefined ? { authScheme: preset.authScheme } : {}),
+      ...(preset?.headers ? { headers: { ...preset.headers } } : {}),
       reasoningFormat: preset?.reasoningFormat ?? DEFAULT_FORMAT,
     };
     if (!term) {
@@ -2039,6 +2082,8 @@ async function main() {
           // Session-only, like /model: the file is never rewritten and the old level survives a bad argument.
           flushText();
           flushTools();
+          // Native protocols own their thinking fields; show the protocol where a chat-completions session shows its format.
+          const thinkingName = (cfg.protocol ?? DEFAULT_PROTOCOL) === DEFAULT_PROTOCOL ? cfg.reasoningFormat : cfg.protocol!;
           const level = m.args.toLowerCase();
           if (level) {
             if (isEffort(level)) cfg.reasoningEffort = level;
@@ -2048,12 +2093,12 @@ async function main() {
               break;
             }
             if (term) term.setEffort(cfg.reasoningEffort);
-            else print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
+            else print(formatThinking(thinkingName, cfg.reasoningEffort) + "\n");
             break;
           }
           if (term) {
             const picked = await term.pick({
-              title: `Thinking effort (${cfg.reasoningFormat})`,
+              title: `Thinking effort (${thinkingName})`,
               items: EFFORTS.map((e) => ({ value: e, label: e })),
               selected: Math.max(0, EFFORTS.indexOf(cfg.reasoningEffort)),
               hint: "↑/↓ move · Enter select · Esc cancel · Ctrl+T cycle",
@@ -2064,7 +2109,7 @@ async function main() {
             }
             break;
           }
-          print(formatThinking(cfg.reasoningFormat, cfg.reasoningEffort) + "\n");
+          print(formatThinking(thinkingName, cfg.reasoningEffort) + "\n");
           break;
         }
         case "clear": {
@@ -2584,29 +2629,31 @@ const wired = (p: ProviderProfile) => `provider "${clean(p.name)}" is active: mt
 
 async function providersAdd(file: string, store: ProvidersStore, arg: string | undefined, f: ReturnType<typeof parseProviderArgs>["values"]): Promise<number> {
   if (f.format !== undefined && !isFormat(f.format)) throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
+  const protocol = protocolFlag(f.protocol);
   const preset = arg === undefined ? undefined : presetByName(arg);
   const name = preset?.name ?? arg ?? "";
   if (name && !isValidProviderName(name)) throw new Error(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)`);
   // The flags that make an add fully non-interactive. `--key ""` is the explicit "no key" (a local router) and is not a prompt.
-  const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined);
+  const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined || protocol !== undefined);
   let profile: ProviderProfile;
   if (flagged) {
     // `--key` is user input like a pasted answer: a copy that carried a space must not become an Authorization header the
     // router rejects. The trim happens here, at the boundary; a saved key is never altered on READ (it is opaque on disk).
-    const made = profileFrom({ name, preset, baseUrl: f.url, apiKey: f.key?.trim(), format: f.format });
+    const made = profileFrom({ name, preset, baseUrl: f.url, apiKey: f.key?.trim(), protocol, format: f.format });
     if (typeof made === "string") throw new Error(made);
     profile = made;
     if (f["auth-header"] !== undefined) profile.authHeader = f["auth-header"];
     if (f["auth-scheme"] !== undefined) profile.authScheme = f["auth-scheme"];
     const headers = headerFlags(f.header);
-    if (Object.keys(headers).length) profile.headers = headers;
+    if (f.header !== undefined) profile.headers = headers;
     if (f.model !== undefined) profile.model = f.model;
     if (profile.authHeader === "") delete profile.authHeader;
     if (profile.headers && !Object.keys(profile.headers).length) delete profile.headers;
     const err = validateProfile(profile);
     if (err) throw new Error(err);
   } else {
-    // The wizard: name, URL, key, auth header, auth scheme, format, model. Enter keeps the value shown, EOF stops before saving.
+    // The wizard: name, URL, key, auth header, auth scheme, protocol, format (chat-completions only), model. Enter keeps the
+    // value shown; a preset fills its own protocol and auth fields, EOF stops before saving.
     out(`Adding a provider (Enter keeps the value shown, Ctrl+C stops)\n`);
     let pick = arg;
     if (!pick) {
@@ -2632,20 +2679,42 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
     // A pasted key often carries the copy's trailing space: trim at the input boundary only (the store keeps a key opaque).
     const apiKey = key.trim();
     if (chosen?.requiresKey && !apiKey) throw new Error(`the ${chosen.name} preset needs an API key`);
-    profile = { name: pname, baseUrl, apiKey, reasoningFormat: chosen?.reasoningFormat ?? DEFAULT_FORMAT };
-    const header = await readLine('auth header [Authorization]: ');
+    profile = {
+      name: pname,
+      baseUrl,
+      apiKey,
+      ...(chosen?.protocol ? { protocol: chosen.protocol } : {}),
+      ...(chosen?.authHeader ? { authHeader: chosen.authHeader } : {}),
+      ...(chosen?.authScheme !== undefined ? { authScheme: chosen.authScheme } : {}),
+      ...(chosen?.headers ? { headers: { ...chosen.headers } } : {}),
+      reasoningFormat: chosen?.reasoningFormat ?? DEFAULT_FORMAT,
+    };
+    const header = await readLine(`auth header [${profile.authHeader ?? "Authorization"}]: `);
     if (header === undefined) return 0;
-    if (header.trim() && header.trim().toLowerCase() !== "authorization") profile.authHeader = header.trim();
-    const scheme = await readLine(`auth scheme [${profile.authHeader ? "(none)" : "Bearer"}]: `);
+    if (header.trim()) {
+      if (header.trim().toLowerCase() === "authorization") delete profile.authHeader;
+      else profile.authHeader = header.trim();
+    }
+    const schemeDefault = profile.authHeader ? "(none)" : "Bearer";
+    const scheme = await readLine(`auth scheme [${schemeDefault}]: `);
     if (scheme === undefined) return 0;
     if (scheme.trim().toLowerCase() === "none") profile.authScheme = "";
     else if (scheme.trim()) profile.authScheme = scheme.trim();
-    const format = await readLine(`format [${profile.reasoningFormat}]: `);
-    if (format === undefined) return 0;
-    const fmt = format.trim();
-    if (fmt) {
-      if (!isFormat(fmt)) throw new Error(`invalid format "${clean(fmt)}" (use ${FORMATS.join(", ")})`);
-      profile.reasoningFormat = fmt;
+    const protocolAnswer = await readLine(`protocol [${protocolOf(profile)}]: `);
+    if (protocolAnswer === undefined) return 0;
+    if (protocolAnswer.trim()) {
+      const p = protocolAnswer.trim().toLowerCase();
+      if (!isProtocol(p)) throw new Error(`invalid protocol "${clean(protocolAnswer)}" (use ${PROTOCOLS.join(", ")})`);
+      profile.protocol = p;
+    }
+    if (protocolOf(profile) === DEFAULT_PROTOCOL) {
+      const format = await readLine(`format [${profile.reasoningFormat}]: `);
+      if (format === undefined) return 0;
+      const fmt = format.trim();
+      if (fmt) {
+        if (!isFormat(fmt)) throw new Error(`invalid format "${clean(fmt)}" (use ${FORMATS.join(", ")})`);
+        profile.reasoningFormat = fmt;
+      }
     }
     const model = await readLine("default model [none]: ");
     if (model === undefined) return 0;
@@ -2665,17 +2734,19 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
 
 async function providersEdit(file: string, store: ProvidersStore, name: string | undefined, f: ReturnType<typeof parseProviderArgs>["values"]): Promise<number> {
   if (f.format !== undefined && !isFormat(f.format)) throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
+  const protocol = protocolFlag(f.protocol);
   const target = name ?? store.active;
   if (!target) throw new Error("usage: mte providers edit <name>");
   const base = store.providers.find((x) => x.name === target);
   if (!base) throw new Error(`no provider "${target}" (see \`mte providers list\`)`);
   const headers = f.header === undefined ? undefined : headerFlags(f.header);
-  const flagMode = f.url !== undefined || f.key !== undefined || f["auth-header"] !== undefined || f["auth-scheme"] !== undefined || headers !== undefined || f.format !== undefined || f.model !== undefined;
+  const flagMode = f.url !== undefined || f.key !== undefined || protocol !== undefined || f["auth-header"] !== undefined || f["auth-scheme"] !== undefined || headers !== undefined || f.format !== undefined || f.model !== undefined;
   let profile: ProviderProfile;
   if (flagMode) {
     const next = withFields(base, {
       ...(f.url !== undefined && { baseUrl: f.url }),
       ...(f.key !== undefined && { apiKey: f.key.trim() }),
+      ...(protocol !== undefined && { protocol }),
       ...(f["auth-header"] !== undefined && { authHeader: f["auth-header"] }),
       ...(f["auth-scheme"] !== undefined && { authScheme: f["auth-scheme"] }),
       ...(headers !== undefined && { headers }),
@@ -2695,17 +2766,26 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     const trimmedKey = key.trim();
     const header = await readLine(`auth header [${base.authHeader ?? "Authorization"}]: `);
     if (header === undefined) return 0;
-    const scheme = await readLine(`auth scheme [${base.authScheme ?? "(default)"}]: `);
+    const scheme = await readLine(`auth scheme [${base.authScheme !== undefined ? base.authScheme || "none" : "(default)"}]: `);
     if (scheme === undefined) return 0;
-    const format = await readLine(`format [${base.reasoningFormat}]: `);
-    if (format === undefined) return 0;
-    const fmt = format.trim();
-    if (fmt && !isFormat(fmt)) throw new Error(`invalid format "${clean(fmt)}" (use ${FORMATS.join(", ")})`);
+    const protocolAnswer = await readLine(`protocol [${protocolOf(base)}]: `);
+    if (protocolAnswer === undefined) return 0;
+    const typedProtocol = protocolAnswer.trim().toLowerCase();
+    if (typedProtocol && !isProtocol(typedProtocol)) throw new Error(`invalid protocol "${clean(protocolAnswer)}" (use ${PROTOCOLS.join(", ")})`);
+    const nextProtocol = typedProtocol || protocolOf(base);
+    let fmt = "";
+    if (nextProtocol === DEFAULT_PROTOCOL) {
+      const format = await readLine(`format [${base.reasoningFormat}]: `);
+      if (format === undefined) return 0;
+      fmt = format.trim();
+      if (fmt && !isFormat(fmt)) throw new Error(`invalid format "${clean(fmt)}" (use ${FORMATS.join(", ")})`);
+    }
     const model = await readLine(`default model [${base.model ?? "none"}]: `);
     if (model === undefined) return 0;
     const next = withFields(base, {
       ...(url.trim() && { baseUrl: url.trim() }),
       ...(trimmedKey && { apiKey: trimmedKey }),
+      ...(typedProtocol && { protocol: typedProtocol as Protocol }),
       ...(header.trim() && { authHeader: header.trim() }),
       ...(scheme.trim() && { authScheme: scheme.trim().toLowerCase() === "none" ? "" : scheme.trim() }),
       ...(fmt && { format: fmt as Format }),

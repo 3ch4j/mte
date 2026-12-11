@@ -5,20 +5,37 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isFormat, type Format } from "./reasoning.ts";
 
+// The wire protocol one profile speaks. It is FIXED per profile: no per-model auto-routing, no model-name guessing.
+// `chat-completions` is the historical default, so a store written before this field existed loads unchanged.
+export const PROTOCOLS = ["chat-completions", "responses", "anthropic", "gemini"] as const;
+export type Protocol = (typeof PROTOCOLS)[number];
+export const DEFAULT_PROTOCOL: Protocol = "chat-completions";
+export const isProtocol = (s: string): s is Protocol => (PROTOCOLS as readonly string[]).includes(s);
+
 export type ProviderProfile = {
   name: string; // /^[a-z0-9][a-z0-9._-]{0,47}$/
   baseUrl: string; // http(s) URL, subpaths and query strings preserved
   apiKey: string; // opaque: "" for a local router; no prefix assumption (sk-, cmd_, a JWT, base64 with +/= ...)
+  protocol?: Protocol; // wire protocol; default "chat-completions"
   authHeader?: string; // default "Authorization" (e.g. x-api-key, api-key)
   authScheme?: string; // default "Bearer" when authHeader is Authorization, "" otherwise
   headers?: Record<string, string>; // extra HTTP headers (gateway/version/referer headers)
-  reasoningFormat: Format;
+  reasoningFormat: Format; // still persisted for schema v1; unused on the wire by native protocols
   model?: string; // optional per-provider default model
 };
 
 export type ProvidersStore = { version: 1; active: string | null; providers: ProviderProfile[] };
 
-export type Preset = { name: string; baseUrl: string; reasoningFormat: Format; requiresKey: boolean };
+export type Preset = {
+  name: string;
+  baseUrl: string;
+  reasoningFormat: Format;
+  requiresKey: boolean;
+  protocol?: Protocol;
+  authHeader?: string;
+  authScheme?: string;
+  headers?: Record<string, string>;
+};
 
 // The routers mte knows by name. `requiresKey: false` is a local router: an empty key is normal, not a mistake.
 export const PROVIDER_PRESETS: readonly Preset[] = [
@@ -30,9 +47,16 @@ export const PROVIDER_PRESETS: readonly Preset[] = [
   { name: "groq", baseUrl: "https://api.groq.com/openai/v1", reasoningFormat: "openai", requiresKey: true },
   { name: "ollama", baseUrl: "http://localhost:11434/v1", reasoningFormat: "openai", requiresKey: false },
   { name: "lmstudio", baseUrl: "http://localhost:1234/v1", reasoningFormat: "openai", requiresKey: false },
+  // Native protocols: the key travels in the provider's own header, never in the URL.
+  { name: "anthropic", baseUrl: "https://api.anthropic.com/v1", reasoningFormat: "openai", requiresKey: true, protocol: "anthropic", authHeader: "x-api-key", authScheme: "", headers: { "anthropic-version": "2023-06-01" } },
+  { name: "openai-responses", baseUrl: "https://api.openai.com/v1", reasoningFormat: "openai", requiresKey: true, protocol: "responses" },
+  { name: "gemini-native", baseUrl: "https://generativelanguage.googleapis.com/v1beta", reasoningFormat: "openai", requiresKey: true, protocol: "gemini", authHeader: "x-goog-api-key", authScheme: "" },
 ];
 
 export const presetByName = (name: string): Preset | undefined => PROVIDER_PRESETS.find((p) => p.name === name);
+
+// The protocol a profile really speaks: a missing field (an older store) is the chat-completions default.
+export const protocolOf = (p: { protocol?: Protocol }): Protocol => p.protocol ?? DEFAULT_PROTOCOL;
 
 export const emptyStore = (): ProvidersStore => ({ version: 1, active: null, providers: [] });
 
@@ -61,6 +85,9 @@ export function validateProfile(p: ProviderProfile): string | undefined {
   if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl)) return `invalid baseUrl "${String(p.baseUrl ?? "")}" (must be an http:// or https:// URL)`;
   if (typeof p.apiKey !== "string") return "invalid apiKey (must be a string)";
   if (!TRANSMITTABLE.test(p.apiKey)) return "invalid apiKey (contains CR, LF or a non-ASCII character; a header cannot carry it)";
+  if (p.protocol !== undefined && (typeof p.protocol !== "string" || !isProtocol(p.protocol))) {
+    return `invalid protocol "${String(p.protocol)}" (use chat-completions, responses, anthropic or gemini)`;
+  }
   if (p.authHeader !== undefined && (typeof p.authHeader !== "string" || !isHeaderName(p.authHeader))) {
     return `invalid authHeader "${String(p.authHeader)}" (must be a valid HTTP header name, not Content-Length or Transfer-Encoding)`;
   }
@@ -193,6 +220,7 @@ function cleanProfile(p: ProviderProfile): ProviderProfile {
     name: p.name,
     baseUrl: p.baseUrl,
     apiKey: p.apiKey,
+    ...(p.protocol && p.protocol !== DEFAULT_PROTOCOL ? { protocol: p.protocol } : {}),
     ...(p.authHeader ? { authHeader: p.authHeader } : {}),
     ...(p.authScheme !== undefined ? { authScheme: p.authScheme } : {}),
     ...(p.headers && Object.keys(p.headers).length ? { headers: { ...p.headers } } : {}),

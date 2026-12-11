@@ -796,7 +796,7 @@ export function isContextOverflowError(err: unknown): boolean {
 const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought)(?=$|[^a-z0-9])/i;
 // An effort-validation error names the level mte sent; stripping history cannot fix it, so it must never be retried as a
 // reasoning problem. `reasoning_effort` is spelled out because it contains `reasoning` for REASONING_REJECT.
-const EFFORT_WORDS = /\beffort\b|\breasoning_effort\b/i;
+const EFFORT_WORDS = /\beffort\b|\breasoning_effort\b|\boutput_config\b|\bbudget_tokens\b|\bthinking_budget\b|\bthinking_level\b|\bthinkingLevel\b/i;
 
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
 // model gets another model's signatures)? Only an HTTP 400 / invalid-request answer counts, and never an effort error.
@@ -816,7 +816,7 @@ export function stripReasoningFields(messages: readonly Message[]): { messages: 
   const out = messages.map((m): Message => {
     if (m.role !== "assistant") return m;
     const calls = m.tool_calls ?? [];
-    const hasReasoning = m.reasoning !== undefined || m.reasoning_content !== undefined || m.reasoning_details !== undefined;
+    const hasReasoning = m.reasoning !== undefined || m.reasoning_content !== undefined || m.reasoning_details !== undefined || m.native_reasoning !== undefined;
     const hasExtra = calls.some((c) => c.extra_content !== undefined);
     if (!hasReasoning && !hasExtra) return m;
     strippedCount++;

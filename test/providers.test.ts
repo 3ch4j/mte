@@ -309,7 +309,10 @@ describe("L1 contract basics", () => {
       name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions", reasoningFormat: "openai", requiresKey: true,
     });
     const byName = Object.fromEntries(PROVIDER_PRESETS.map((p) => [p.name, p]));
-    expect(Object.keys(byName)).toEqual(["commandcode", "openai", "openrouter", "deepseek", "gemini", "groq", "ollama", "lmstudio"]);
+    expect(Object.keys(byName)).toEqual([
+      "commandcode", "openai", "openrouter", "deepseek", "gemini", "groq", "ollama", "lmstudio",
+      "anthropic", "openai-responses", "gemini-native",
+    ]);
     expect(byName.openrouter!.reasoningFormat).toBe("openrouter");
     expect(byName.deepseek!.reasoningFormat).toBe("deepseek");
     expect(byName.ollama).toMatchObject({ requiresKey: false });
@@ -417,8 +420,9 @@ describe("L1 contract basics", () => {
   }, 40_000);
 
   test("the wizard asks every field and saves the answers (piped stdin)", async () => {
-    // preset/name <<enter>> name <<enter>> URL <<enter>> key <<enter>> header <<enter>> scheme <<enter>> format <<enter>> model
-    const r = await cliRun(["add"], "custom\ncustom-router\nhttps://api.example.com/v1\ntop-secret-key-123\nx-api-key\nToken\ndeepseek\nm-9\n");
+    // preset/name <<enter>> name <<enter>> URL <<enter>> key <<enter>> header <<enter>> scheme <<enter>> protocol <<enter>>
+    // format <<enter>> model
+    const r = await cliRun(["add"], "custom\ncustom-router\nhttps://api.example.com/v1\ntop-secret-key-123\nx-api-key\nToken\n\ndeepseek\nm-9\n");
     expect(r.code).toBe(0);
     const stored = (await loadProviders(storeFile())).store;
     expect(stored.active).toBe("custom-router");
@@ -449,6 +453,8 @@ describe("L1 contract basics", () => {
     await c.type("x-api-key\r");
     await c.wait(/auth scheme/);
     await c.type("Token\r");
+    await c.wait(/protocol \[chat-completions\]/);
+    await c.type("\r");
     await c.wait(/format \[openai\]/);
     await c.type("deepseek\r");
     await c.wait(/default model/);
@@ -662,7 +668,7 @@ describe("L2 format and framing", () => {
     const detail = plain(formatProviderDetail(store.providers[0]!, false));
     expect(detail.split("\n")).toEqual([
       "name: alpha", "baseUrl: https://api.example.com/v1", "apiKey: sk-B…6789", "authHeader: Authorization", "authScheme: Bearer",
-      "reasoningFormat: openai", "model: m-1",
+      "protocol: chat-completions", "reasoningFormat: openai", "model: m-1",
     ]);
     expect(plain(formatProviderDetail(profile({ name: "raw", baseUrl: "http://h/v1", authScheme: "" }), false))).toContain("authScheme: (none)");
     expect(plain(formatProviderDetail(profile({ name: "keyed", baseUrl: "http://h/v1", authHeader: "x-api-key", headers: { "X-Org": "acme" } }), false)))
@@ -898,9 +904,10 @@ describe("L3 errors and recovery", () => {
 
   test("interactive `mte providers edit` applies the typed format (B3)", async () => {
     writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: SECRET, reasoningFormat: "openai" })] });
-    // URL <<enter>> key <<enter>> auth header <<enter>> scheme <<enter>> format <<enter>> model <<enter>>. The order is the
-    // documented one; `edit` asks scheme and then format, and a keep-everything edit must still apply the typed format.
-    const r = await cliRun(["edit", "alpha"], "\n\n\n\ndeepseek\n\n");
+    // URL <<enter>> key <<enter>> auth header <<enter>> scheme <<enter>> protocol <<enter>> format <<enter>> model <<enter>>.
+    // The order is the documented one; `edit` asks scheme, protocol and then format (chat-completions only), and a
+    // keep-everything edit must still apply the typed format.
+    const r = await cliRun(["edit", "alpha"], "\n\n\n\n\ndeepseek\n\n");
     expect(r.code).toBe(0);
     const saved = (await loadProviders(storeFile())).store.providers[0]!;
     expect(saved.reasoningFormat).toBe("deepseek"); // the typed value, not undefined
@@ -908,8 +915,8 @@ describe("L3 errors and recovery", () => {
     expect(saved.baseUrl).toBe("http://h/v1");
     // A bad format is refused with the field's own message and nothing is written.
     const before = readFileSync(storeFile(), "utf8");
-    // format is the fifth answer (URL, key, auth header, scheme, format); readline's line queue needs the blank lines too
-    const bad = await cliRun(["edit", "alpha"], "\n\n\n\nnope\n\n");
+    // format is the sixth answer (URL, key, auth header, scheme, protocol, format); readline's line queue needs the blanks too
+    const bad = await cliRun(["edit", "alpha"], "\n\n\n\n\nnope\n\n");
     expect(bad.code).toBe(1);
     expect(bad.err).toContain(`invalid format "nope" (use openai, deepseek, openrouter)`);
     expect(readFileSync(storeFile(), "utf8")).toBe(before);
@@ -1357,7 +1364,7 @@ describe("L4 real-world edges", () => {
     expect(plain(s.raw())).not.toContain("provider: alpha");
     // The edit form: every field Enter keeps, so the profile is saved back with its own baseUrl (the `saved` router).
     await s.type("/providers edit alpha\r");
-    for (const prompt of [/Base URL \(alpha\)/, /API key/, /Auth header/, /Auth scheme/, /Reasoning format/, /Default model/]) {
+    for (const prompt of [/Base URL \(alpha\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/]) {
       await s.wait(prompt);
       await s.type("\r");
     }
@@ -1426,6 +1433,8 @@ describe("L4 real-world edges", () => {
     // The scheme field shows the saved value; CLEAR it and press Enter — an empty Enter must still keep "", not turn it into unset.
     await s.type("\x7f\x7f\x7f\x7f\x7f\r");
     await Bun.sleep(300);
+    await s.type("\r"); // protocol picker: Enter keeps chat-completions
+    await Bun.sleep(250);
     await s.type("\r"); // format picker: Enter keeps the highlighted format
     await Bun.sleep(250);
     await s.type("\r"); // model: Enter keeps
@@ -1465,7 +1474,7 @@ describe("L4 real-world edges", () => {
     const s = tty(cfg);
     await s.wait(/\?2026\?|mte · |env-model · /);
     await s.type("/providers add ollama\r");
-    for (const prompt of [/Base URL \(ollama\)/, /API key/, /Auth header/, /Auth scheme/, /Reasoning format/, /Default model/]) {
+    for (const prompt of [/Base URL \(ollama\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/]) {
       await s.wait(prompt);
       await s.type("\r"); // every field keeps its preset value
     }

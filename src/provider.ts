@@ -1,11 +1,24 @@
-// Streaming OpenAI-compatible /chat/completions. See docs/architecture.md §1 and docs/plan-reasoning.md §6-§7.
-import { buildAuthHeaders } from "./providers.ts";
+// Streaming provider transport. See docs/architecture.md §1 and docs/plan-native-endpoints.md.
+// `chat-completions` is the original OpenAI-compatible wire; `anthropic`, `responses` and `gemini` are native adapters.
+import { streamAnthropic } from "./adapters/anthropic.ts";
+import { streamGemini } from "./adapters/gemini.ts";
+import { streamResponses } from "./adapters/responses.ts";
+import { DEFAULT_PROTOCOL, buildAuthHeaders, type Protocol } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
 
-const emptyCall = (): ToolCall => ({ id: "", type: "function", function: { name: "", arguments: "" } });
+export const emptyCall = (): ToolCall => ({ id: "", type: "function", function: { name: "", arguments: "" } });
+
+export type NativeProtocol = Exclude<Protocol, "chat-completions">;
+
+// Opaque, protocol-scoped vendor reasoning: input items, thinking blocks with signatures, thought parts. It is replayed
+// verbatim only by the protocol that produced it; a mid-session switch ignores foreign blocks instead of corrupting them.
+export type NativeReasoning = {
+  protocol: NativeProtocol;
+  blocks: unknown[];
+};
 
 // The reasoning fields are opaque vendor data. The agent pushes the provider's message into history as it is, so whatever
 // arrives here is echoed on the next request; keeping the shape exact is what keeps a tool loop alive.
@@ -16,6 +29,7 @@ export type AssistantMessage = {
   reasoning_content?: string; // DeepSeek, vLLM
   reasoning?: string; // OpenRouter, vLLM
   reasoning_details?: Detail[]; // OpenRouter
+  native_reasoning?: NativeReasoning; // anthropic / responses / gemini
 };
 
 export type Message =
@@ -37,14 +51,42 @@ export type Usage = {
   cached_tokens?: number;
 };
 
+export type ProviderEvent =
+  | { type: "text"; delta: string }
+  | { type: "done"; message: AssistantMessage; finishReason: string | null; usage?: Usage };
+
 export type Provider = (
   messages: Message[],
   tools: ToolSchema[],
   signal: AbortSignal,
-) => AsyncGenerator<
-  | { type: "text"; delta: string }
-  | { type: "done"; message: AssistantMessage; finishReason: string | null; usage?: Usage }
->;
+) => AsyncGenerator<ProviderEvent>;
+
+// The live config every adapter reads on each request. `protocol`, the auth fields and the effort are read there, so a
+// `/providers use` or `/thinking` takes effect on the next request without rebuilding the provider.
+export type ProviderConfig = {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  protocol?: Protocol;
+  idleTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  reasoningFormat?: Format; // shape of the chat-completions body; env-only
+  reasoningEffort?: Effort; // live: /thinking writes this on cfg
+  authHeader?: string;
+  authScheme?: string;
+  extraHeaders?: Record<string, string>;
+};
+
+// The timers every protocol shares: connect bounds the wait for headers, idle bounds silence mid-stream, and after the
+// finish marker only a short drain is needed for the usage chunk.
+export type Transport = { idleMs: number; connectMs: number; drainMs: number };
+
+export function transportOf(cfg: { idleTimeoutMs?: number; connectTimeoutMs?: number }): Transport {
+  const idleMs = cfg.idleTimeoutMs ?? 120_000;
+  const connectMs = cfg.connectTimeoutMs ?? idleMs;
+  const drainMs = idleMs > 0 ? Math.min(DRAIN_MS, idleMs) : DRAIN_MS;
+  return { idleMs, connectMs, drainMs };
+}
 
 // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
 // schema answer 400 too). So the hint names only what mte itself ADDED to this request, as a POSSIBLE cause, and
@@ -67,17 +109,32 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
   return ` (the reasoning level may be the cause: sent format ${format}, level ${level}; ${levels}. Try ${drop})`;
 }
 
-const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
+export const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
 // what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
 // hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
-const httpError = (status: number, body: string, hint: string): Error => {
+export const httpError = (status: number, body: string, hint: string): Error => {
   const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string };
   err.status = status;
   err.body = clip(body, 4_000);
   return err;
 };
+
+// A native 400 hint names only what mte ADDED for that protocol, and stays silent at `default`/unset (nothing was added).
+export function nativeReasoningHint(protocol: NativeProtocol, level: Effort | undefined): string {
+  if (!level || level === "default") return "";
+  const drop = "try /thinking default to send no field";
+  if (protocol === "anthropic") {
+    const sent = level === "none" ? "thinking: { type: disabled }" : `thinking: { type: adaptive } + output_config.effort "${level}"`;
+    return ` (the thinking config may be the cause: sent ${sent}; ${drop})`;
+  }
+  if (protocol === "responses") {
+    return ` (the reasoning effort may be the cause: sent reasoning.effort "${level}"; ${drop})`;
+  }
+  const sent = level === "none" ? "thinkingConfig.thinkingBudget 0" : "thinkingConfig.thinkingLevel";
+  return ` (the thinking config may be the cause: sent ${sent}; ${drop})`;
+}
 
 const DRAIN_MS = 2_000; // after the finish_reason, how long to keep reading for the usage chunk / [DONE]
 export const MAX_TOKENS = 64_000; // hard output ceiling (covers reasoning + answer on modern models; raise when models upgrade)
@@ -88,7 +145,7 @@ const arm = (ms: number, f: () => void) => (ms > 0 && Number.isFinite(ms) ? setT
 // Yields complete lines across network chunks; flushes the unterminated tail at EOF.
 // `nextTimer` arms the stall watchdog before each read (it runs only while waiting on the network); when it fires,
 // `stalled` is aborted and the stream just ends. The caller decides whether the cut-off tail is usable.
-async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer | undefined, stalled: AbortSignal) {
+export async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer | undefined, stalled: AbortSignal) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -112,13 +169,74 @@ async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer |
   if (buf) yield buf;
 }
 
+// One streaming POST with the shared timeout/watchdog/error machinery. Every protocol calls this, so an HTTP failure,
+// a stalled body, a slow prefill and a user abort behave identically on all four wires. `hint` is appended only to a 400.
+export type SseConnection = {
+  body: ReadableStream<Uint8Array>;
+  idle: AbortController;
+  idleError: (ms: number) => Error;
+  watch: (ms: number) => Timer | undefined;
+  idleMs: number;
+  drainMs: number;
+};
+
+export async function openSse(opts: {
+  url: string;
+  headers: Record<string, string>;
+  body: unknown;
+  signal: AbortSignal;
+  transport: Transport;
+  hint?: string;
+}): Promise<SseConnection> {
+  const { idleMs, connectMs, drainMs } = opts.transport;
+  // Stalled network: abort our own fetch. A user abort still comes through `signal`.
+  const idle = new AbortController();
+  const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
+  const watch = (ms: number) => arm(ms, () => idle.abort());
+  const connect = watch(connectMs);
+  const res = await fetch(opts.url, {
+    method: "POST",
+    headers: opts.headers,
+    body: JSON.stringify(opts.body),
+    signal: AbortSignal.any([opts.signal, idle.signal]),
+  }).catch((e) => {
+    throw idle.signal.aborted ? idleError(connectMs) : e;
+  }).finally(() => clearTimeout(connect));
+  if (!res.ok) {
+    const t = watch(idleMs); // an error body that never ends must not hang the run either
+    const text = await res.text().catch((e) => {
+      if (idle.signal.aborted) return "(error body stalled or unreadable)";
+      throw e;
+    }).finally(() => clearTimeout(t));
+    throw httpError(res.status, text, res.status === 400 ? (opts.hint ?? "") : "");
+  }
+  if (!res.body) throw new Error("Stream closed with no data");
+  return { body: res.body, idle, idleError, watch, idleMs, drainMs };
+}
+
+// The shared end-of-stream diagnosis for the native adapters: a stall after the finish marker is normal, a stall (or EOF)
+// before it is an error, and a body that was never SSE names what it really was. `ended` means the protocol's own
+// completion event arrived; `what` names it in the cut-off line.
+export function endStreamCheck(conn: SseConnection, ended: boolean, sawData: boolean, raw: string, what: string): void {
+  if (ended) return;
+  if (conn.idle.signal.aborted) throw conn.idleError(conn.idleMs);
+  if (sawData) throw new Error(`Stream ended before ${what} (cut off)`);
+  const text = raw.trim();
+  throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
+}
+
 // The model list lives beside the chat endpoint: `/models` on the same base path, with the query string kept
 // (`?api-version=...`). A base URL that already names an endpoint loses it first, so `/v1/chat/completions` gives
 // `/v1/models` and not `/v1/chat/completions/models`.
 export function modelsUrl(baseUrl: string): string {
   const u = new URL(baseUrl);
   let path = u.pathname.replace(/\/+$/, "");
-  if (path.endsWith("/chat/completions")) path = path.slice(0, -"/chat/completions".length).replace(/\/+$/, "");
+  for (const endpoint of ["/chat/completions", "/responses", "/messages"]) {
+    if (path.endsWith(endpoint)) {
+      path = path.slice(0, -endpoint.length).replace(/\/+$/, "");
+      break;
+    }
+  }
   if (!path.endsWith("/models")) path += "/models";
   u.pathname = path.startsWith("/") ? path : `/${path}`;
   return u.toString();
@@ -138,6 +256,43 @@ export function completionsUrl(baseUrl: string): string {
   return u.toString();
 }
 
+// The native endpoints follow the same rule as completionsUrl: drop ONE trailing endpoint name, append the protocol's own,
+// keep subpaths and the query string, and never put the key in the URL.
+export function responsesUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  let path = u.pathname.replace(/\/+$/, "");
+  for (const endpoint of ["/responses", "/chat/completions"]) {
+    if (path.endsWith(endpoint)) {
+      path = path.slice(0, -endpoint.length).replace(/\/+$/, "");
+      break;
+    }
+  }
+  if (!path.endsWith("/responses")) path += "/responses";
+  u.pathname = path.startsWith("/") ? path : `/${path}`;
+  return u.toString();
+}
+
+export function anthropicMessagesUrl(baseUrl: string): string {
+  const u = new URL(baseUrl);
+  let path = u.pathname.replace(/\/+$/, "");
+  if (path.endsWith("/messages")) path = path.slice(0, -"/messages".length).replace(/\/+$/, "");
+  if (!path.endsWith("/messages")) path += "/messages";
+  u.pathname = path.startsWith("/") ? path : `/${path}`;
+  return u.toString();
+}
+
+export function geminiStreamUrl(baseUrl: string, model: string): string {
+  const u = new URL(baseUrl);
+  let path = u.pathname.replace(/\/+$/, "");
+  // Strip one trailing `/models` or `/models/<id>` from the configured base URL: the model argument supplies it next.
+  path = path.replace(/\/models(?:\/[^/]+)?$/, "").replace(/\/+$/, "");
+  const cleanModel = model.trim().replace(/^models\//, "");
+  path += `/models/${encodeURIComponent(cleanModel)}:streamGenerateContent`;
+  u.pathname = path.startsWith("/") ? path : `/${path}`;
+  u.searchParams.set("alt", "sse");
+  return u.toString();
+}
+
 // One item of GET /models, read by the field names the family of routers each uses, in ONE fixed priority order (the first
 // valid value wins). The output-limit fields (`max_tokens`, `max_output_tokens`, `max_completion_tokens`,
 // `output_token_limit`) are never read: they cap the answer, not the context.
@@ -148,6 +303,7 @@ const CONTEXT_WINDOW_FIELDS: ((item: Record<string, unknown>) => unknown)[] = [
   (i) => i.max_context_length, // LM Studio, custom routers
   (i) => i.max_input_tokens, // LiteLLM, Anthropic-compat
   (i) => i.input_token_limit, // Gemini / Google OpenAI-compat
+  (i) => i.inputTokenLimit, // Gemini native /v1beta/models
   (i) => (isObj(i.top_provider) ? i.top_provider.context_length : undefined), // OpenRouter nested fallback
   (i) => (isObj(i.limits) ? i.limits.context : undefined), // aggregator gateways
   (i) => (isObj(i.meta) ? i.meta.n_ctx_train : undefined), // llama.cpp /v1/models
@@ -178,13 +334,26 @@ export function extractContextWindow(item: unknown): number | undefined {
 // query/fragment and without its trailing `/`s, so `"/v1/chat/completions/"`, `"/v1/chat/completions?api-version=1"` and
 // `" /CHAT/COMPLETIONS "` all match. An array with no string entry (e.g. `[{ path: "/chat/completions" }]`) is a schema this
 // filter cannot read, so it restricts nothing: dropping every model of such a router would empty the whole list.
-export function supportsChatCompletions(item: unknown): boolean {
+export function supportsProtocolEndpoint(item: unknown, protocol: Protocol = DEFAULT_PROTOCOL): boolean {
   if (!isObj(item)) return false;
   const list = item.supported_endpoints;
   if (!Array.isArray(list) || list.length === 0) return true;
   const paths = list.filter((e): e is string => typeof e === "string");
   if (paths.length === 0) return true;
-  return paths.some((p) => p.trim().toLowerCase().split(/[?#]/, 1)[0]?.replace(/\/+$/, "").endsWith("/chat/completions"));
+  const match = (path: string) => {
+    const clean = path.trim().toLowerCase().split(/[?#]/, 1)[0]?.replace(/\/+$/, "") ?? "";
+    if (protocol === "chat-completions") return clean.endsWith("/chat/completions");
+    if (protocol === "responses") return clean.endsWith("/responses");
+    if (protocol === "anthropic") return clean.endsWith("/messages");
+    return clean.endsWith("/generatecontent") || clean.endsWith("/streamgeneratecontent")
+      || clean.endsWith(":generatecontent") || clean.endsWith(":streamgeneratecontent");
+  };
+  return paths.some(match);
+}
+
+// Backward-compatible name: chat-completions is the historical protocol this filter was written for.
+export function supportsChatCompletions(item: unknown): boolean {
+  return supportsProtocolEndpoint(item, "chat-completions");
 }
 
 const msgOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -226,20 +395,23 @@ async function modelsPage(url: string, headers: Record<string, string>, signal: 
   }
 }
 
-// Every model the router lists that this route can chat with, in the router's order. No page or item count is capped: a router
-// with 2,000 models returns 2,000. An item whose `supported_endpoints` excludes `/chat/completions` is skipped (see
-// `supportsChatCompletions`): `/model` never offers a model that would answer 400. Pagination follows `has_more: true` with
-// `last_id`, `next_cursor` or `next_page` until the router says there is no more; a repeated URL/cursor is an error instead of
-// a loop. Duplicates across pages keep their first place.
+// Every model the router lists that this protocol can use, in the router's order. No page or item count is capped: a router
+// with 2,000 models returns 2,000. An item whose `supported_endpoints` excludes the protocol's endpoint is skipped
+// (`supportsProtocolEndpoint`): `/model` never offers a model that would answer 400. Pagination follows `has_more: true`
+// with `last_id`, `next_cursor` or `next_page` (or Gemini's `nextPageToken`) until the router says there is no more; a
+// repeated URL/cursor is an error instead of a loop. Duplicates across pages keep their first place.
 export async function listModels(
   cfg: {
     baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number;
     authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string>;
   },
   signal?: AbortSignal,
+  protocol: Protocol = DEFAULT_PROTOCOL,
 ): Promise<ModelInfo[]> {
   const timeoutMs = cfg.connectTimeoutMs ?? cfg.idleTimeoutMs ?? 30_000;
-  const headers: Record<string, string> = buildAuthHeaders(cfg, { Accept: "application/json" });
+  // Anthropic's /v1/models requires its version header; a profile header of the same name still wins.
+  const defaults: Record<string, string> = { Accept: "application/json", ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}) };
+  const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
   const redact = (s: string) => (cfg.apiKey ? s.split(cfg.apiKey).join("[redacted]") : s); // whatever header carried it
   try {
     const models: ModelInfo[] = [];
@@ -252,13 +424,26 @@ export async function listModels(
       if (seenUrls.has(url)) throw new Error(`pagination looped at ${url}`);
       seenUrls.add(url);
       const page = await modelsPage(url, headers, signal, timeoutMs);
-      const data = Array.isArray(page) ? page : Array.isArray(page?.data) ? page.data : undefined;
-      if (!data) throw new Error("response has no model list (expected { data: [...] } or an array)");
+      const native = protocol === "gemini" && Array.isArray(page?.models) ? page.models : undefined;
+      const data = Array.isArray(page) ? page : native ?? (Array.isArray(page?.data) ? page.data : undefined);
+      if (!data) {
+        throw new Error(protocol === "gemini"
+          ? "response has no model list (expected { models: [...] }, { data: [...] } or an array)"
+          : "response has no model list (expected { data: [...] } or an array)");
+      }
       for (const item of data) {
-        const id = typeof item?.id === "string" ? item.id.trim() : "";
+        const rawId = protocol === "gemini" && typeof item?.name === "string" ? item.name : typeof item?.id === "string" ? item.id : "";
+        const id = protocol === "gemini" ? rawId.trim().replace(/^models\//, "") : rawId.trim();
         if (!id || seenIds.has(id)) continue;
-        // Filtered BEFORE the id is marked seen: a `/messages`-only entry never hides a chat-capable one of the same id later.
-        if (!supportsChatCompletions(item)) continue;
+        // Filtered BEFORE the id is marked seen: an endpoint-only entry never hides a usable model of the same id later.
+        if (!supportsProtocolEndpoint(item, protocol)) continue;
+        // Google's native catalog says which generation methods a model supports: a model that cannot generateContent is
+        // an embedding/image model, not something `/model` can chat with.
+        if (protocol === "gemini" && Array.isArray(item?.supportedGenerationMethods) && item.supportedGenerationMethods.length) {
+          // Only a real string array is a restriction this filter can read; a mixed/odd shape restricts nothing.
+          if (item.supportedGenerationMethods.every((m: unknown) => typeof m === "string")
+            && !item.supportedGenerationMethods.includes("generateContent")) continue;
+        }
         seenIds.add(id);
         const ownedBy = typeof item?.owned_by === "string" && item.owned_by ? item.owned_by : undefined;
         const contextWindow = extractContextWindow(item);
@@ -267,6 +452,23 @@ export async function listModels(
           ...(ownedBy && { ownedBy }),
           ...(contextWindow !== undefined && { contextWindow }),
         });
+      }
+      if (protocol === "gemini" && typeof page?.nextPageToken === "string" && page.nextPageToken !== "") {
+        const token = page.nextPageToken;
+        // A token is normally opaque, but the same guard as every other cursor applies if a router makes it URL-like: the
+        // key must never follow it to another origin.
+        if (urlLike(token)) {
+          const nextUrl = new URL(token, url);
+          if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") || nextUrl.origin !== baseOrigin) {
+            throw new Error(`pagination URL points to a different origin: ${nextUrl.toString()}`);
+          }
+        }
+        const u = new URL(url);
+        u.searchParams.set("pageToken", token);
+        const next = u.toString();
+        if (next === url) throw new Error(`pagination looped at ${url}`);
+        url = next;
+        continue;
       }
       if (page?.has_more !== true) break;
       const field = ["last_id", "next_cursor", "next_page"].find((k) => {
@@ -302,186 +504,190 @@ export async function listModels(
   }
 }
 
-export function createProvider(cfg: {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-  idleTimeoutMs?: number;
-  connectTimeoutMs?: number;
-  reasoningFormat?: Format; // shape of the body; env-only, so a session cannot switch it by accident
-  reasoningEffort?: Effort; // live: /thinking writes this on cfg and the NEXT request reads it (never cached here)
-  authHeader?: string; // where the key travels (default Authorization); live: /providers writes it on cfg
-  authScheme?: string; // default Bearer for Authorization, "" for any other header
-  extraHeaders?: Record<string, string>; // extra HTTP headers (a gateway key, an org id); live too
-}): Provider {
-  const idleMs = cfg.idleTimeoutMs ?? 120_000; // max silence mid-stream
-  const connectMs = cfg.connectTimeoutMs ?? idleMs; // max wait for the response headers (slow prefill)
-  const drainMs = idleMs > 0 ? Math.min(DRAIN_MS, idleMs) : DRAIN_MS;
+// Tool arguments are replayed by three native protocols that need a plain JSON object; empty or invalid JSON falls back
+// to `{}` instead of crashing a request (an array or a scalar is not a tool input either).
+export function parseToolArgs(args: string): Record<string, unknown> {
+  try {
+    const v = JSON.parse(args);
+    return isObj(v) ? v : {};
+  } catch {
+    return {};
+  }
+}
+
+// Every protocol synthesizes a missing tool id the same way; an empty id makes the next request get rejected. Dashes are
+// dropped so the id stays under the limits OpenAI/Azure enforce.
+export function finalizeToolCalls(calls: ToolCall[]): ToolCall[] {
+  const tool_calls = calls.filter(Boolean);
+  for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID().replaceAll("-", "")}`;
+  return tool_calls;
+}
+
+export function createProvider(cfg: ProviderConfig): Provider {
   return async function* (messages, tools, signal) {
     // A session may start without a model: it is chosen with /model, and a request before that must say so, not send "".
     if (!cfg.model.trim()) throw new Error("No model selected. Run /model to choose one.");
-    // Read on EVERY request: /providers switches the key, its header and the extra headers on the live cfg, and the next
-    // request must carry them. A profile with no key sends no auth header at all (a local router). `Content-Type` is a default,
-    // so an extra header of the same name replaces it whatever its case (two case-variant keys would reach the wire joined).
-    const headers: Record<string, string> = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
-    // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
-    // format. Anything bodyFor returns stays out of the body when the level is unset.
-    const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
-    const level = cfg.reasoningEffort;
-    const hasTools = tools.length > 0;
-    const body = {
-      model: cfg.model,
-      messages: outboundMessages(messages, format, level, hasTools),
-      ...(tools.length && { tools }), // some routers reject `tools: []`
-      max_tokens: MAX_TOKENS,
-      stream: true,
-      stream_options: { include_usage: true },
-      ...bodyFor(format, level),
-    };
-    // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
-    const placeholder = insertsPlaceholder(messages, format, level, hasTools);
-    // Stalled network: abort our own fetch. A user abort still comes through `signal`.
-    const idle = new AbortController();
-    const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
-    const watch = (ms: number) => arm(ms, () => idle.abort());
-    const connect = watch(connectMs);
-    const res = await fetch(completionsUrl(cfg.baseUrl), {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.any([signal, idle.signal]),
-    }).catch((e) => {
-      throw idle.signal.aborted ? idleError(connectMs) : e;
-    }).finally(() => clearTimeout(connect));
-    if (!res.ok) {
-      const t = watch(idleMs); // an error body that never ends must not hang the run either
-      const text = await res.text().catch((e) => {
-        if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
-        throw e;
-      }).finally(() => clearTimeout(t));
-      // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
-      // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE
-      // cause; it stays silent when nothing was added (level unset/`default` and no placeholder).
-      const hint = res.status === 400 ? reasoningHint(format, level, placeholder, hasTools) : "";
-      throw httpError(res.status, text, hint);
+    // Read on EVERY request: /providers switches the protocol, the key, its header and the extra headers on the live cfg.
+    const protocol = cfg.protocol ?? DEFAULT_PROTOCOL;
+    if (protocol === "anthropic") { yield* streamAnthropic(cfg, messages, tools, signal); return; }
+    if (protocol === "responses") { yield* streamResponses(cfg, messages, tools, signal); return; }
+    if (protocol === "gemini") { yield* streamGemini(cfg, messages, tools, signal); return; }
+    yield* streamChatCompletions(cfg, messages, tools, signal);
+  };
+}
+
+// The original OpenAI-compatible wire. Its behavior is intentionally unchanged when `protocol` is unset or
+// `chat-completions`: the native endpoints are separate adapters, not a rewrite of this path.
+async function* streamChatCompletions(
+  cfg: ProviderConfig,
+  messages: Message[],
+  tools: ToolSchema[],
+  signal: AbortSignal,
+): AsyncGenerator<ProviderEvent> {
+  // Read on EVERY request: /providers switches the key, its header and the extra headers on the live cfg, and the next
+  // request must carry them. A profile with no key sends no auth header at all (a local router). `Content-Type` is a default,
+  // so an extra header of the same name replaces it whatever its case (two case-variant keys would reach the wire joined).
+  const headers: Record<string, string> = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
+  // Read BOTH every request: the fragment must change the moment /thinking does, and the history rules depend on the
+  // format. Anything bodyFor returns stays out of the body when the level is unset.
+  const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
+  const level = cfg.reasoningEffort;
+  const hasTools = tools.length > 0;
+  const body = {
+    model: cfg.model,
+    messages: outboundMessages(messages, format, level, hasTools),
+    ...(tools.length && { tools }), // some routers reject `tools: []`
+    max_tokens: MAX_TOKENS,
+    stream: true,
+    stream_options: { include_usage: true },
+    ...bodyFor(format, level),
+  };
+  // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
+  const placeholder = insertsPlaceholder(messages, format, level, hasTools);
+  // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
+  // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE cause; it
+  // stays silent when nothing was added (level unset/`default` and no placeholder).
+  const conn = await openSse({
+    url: completionsUrl(cfg.baseUrl),
+    headers,
+    body,
+    signal,
+    transport: transportOf(cfg),
+    hint: reasoningHint(format, level, placeholder, hasTools),
+  });
+  const { idle, idleError, watch, idleMs, drainMs } = conn;
+
+  let content = "";
+  let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
+  let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
+  let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
+  const calls: ToolCall[] = []; // one call per slot: by delta index when the router sends one (may be sparse), else appended
+  let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
+  let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
+  let usage: Usage | undefined; // latest valid usage chunk; usage-only chunks have no choices
+  let sawData = false;
+  let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
+  for await (const line of lines(conn.body, () => watch(ended ? drainMs : idleMs), idle.signal)) {
+    if (!line.startsWith("data:")) {
+      // comments (`:`) and other SSE fields are framing, not a sign the body isn't SSE
+      if (!sawData && !/^(:|event:|id:|retry:)/.test(line) && raw.length < 200) raw += line + "\n";
+      continue;
     }
-    if (!res.body) throw new Error("Stream closed with no data");
+    const data = line.slice(5).trim();
+    if (!data) continue;
+    sawData = true;
+    if (data === "[DONE]") {
+      ended = true;
+      break;
+    }
 
-    let content = "";
-    let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
-    let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
-    let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
-    const calls: ToolCall[] = []; // one call per slot: by delta index when the router sends one (may be sparse), else appended
-    let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
-    let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
-    let usage: Usage | undefined; // latest valid usage chunk; usage-only chunks have no choices
-    let sawData = false;
-    let raw = ""; // non-SSE lines, kept for the error when the body isn't SSE at all
-    for await (const line of lines(res.body, () => watch(ended ? drainMs : idleMs), idle.signal)) {
-      if (!line.startsWith("data:")) {
-        // comments (`:`) and other SSE fields are framing, not a sign the body isn't SSE
-        if (!sawData && !/^(:|event:|id:|retry:)/.test(line) && raw.length < 200) raw += line + "\n";
-        continue;
-      }
-      const data = line.slice(5).trim();
-      if (!data) continue;
-      sawData = true;
-      if (data === "[DONE]") {
-        ended = true;
-        break;
-      }
+    let chunk: any;
+    try {
+      chunk = JSON.parse(data);
+    } catch {
+      if (idle.signal.aborted) break; // the stall cut this last line short: not a router bug
+      throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
+    }
+    if (chunk?.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
 
-      let chunk: any;
-      try {
-        chunk = JSON.parse(data);
-      } catch {
-        if (idle.signal.aborted) break; // the stall cut this last line short: not a router bug
-        throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
-      }
-      if (chunk?.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
-
-      // Usage arrives on its own chunk (choices: [], or no choices at all) AFTER finish_reason, so it is read before
-      // the delta is looked at. Only finite non-negative numbers count; a bad field invalidates the whole chunk.
-      const u = chunk?.usage;
-      if (u !== null && typeof u === "object") {
-        const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
-        const prompt = finite(u.prompt_tokens) ? u.prompt_tokens : undefined;
-        const completion = finite(u.completion_tokens) ? u.completion_tokens : undefined;
-        if (prompt !== undefined && completion !== undefined) {
-          const total = finite(u.total_tokens) ? u.total_tokens : undefined;
-          const cached = finite(u.prompt_tokens_details?.cached_tokens)
-            ? u.prompt_tokens_details.cached_tokens
-            : finite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : undefined;
-          usage = {
-            prompt_tokens: prompt,
-            completion_tokens: completion,
-            ...(total !== undefined && { total_tokens: total }),
-            ...(cached !== undefined && { cached_tokens: cached }),
-          };
-        }
-      }
-
-      const choice = chunk?.choices?.[0]; // usage-only chunks have no choices
-      if (choice?.finish_reason) {
-        ended = true;
-        finishReason = choice.finish_reason;
-      }
-      const delta = choice?.delta;
-      if (!delta) continue;
-      if (delta.content) {
-        content += delta.content;
-        yield { type: "text", delta: delta.content };
-      }
-      // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
-      if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content;
-      if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
-      if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
-      for (const t of delta.tool_calls ?? []) {
-        // An integer `index` picks the slot (the normal case). Without one (Gemini's compatible route sends none, some
-        // routers send null) the chunk extends the latest call, except that a non-empty id starts a new call when the
-        // latest has a different id, or has no id but already has a name and the chunk carries one too.
-        const indexed = Number.isInteger(t.index);
-        let call = indexed ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
-        if (!call || (!indexed && t.id && (call.id ? t.id !== call.id : call.function.name && t.function?.name))) {
-          call = emptyCall();
-          calls.push(call);
-        }
-        if (t.id) call.id = t.id;
-        if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
-        if (t.function?.arguments) call.function.arguments += t.function.arguments;
-        // recursive at every depth: a value already set is never replaced, a missing one is taken from a later fragment;
-        // arrays are leaves, and neither input is mutated
-        if (isObj(t.extra_content)) call.extra_content = isObj(call.extra_content) ? mergeExtraContent(call.extra_content, t.extra_content) : { ...t.extra_content };
+    // Usage arrives on its own chunk (choices: [], or no choices at all) AFTER finish_reason, so it is read before
+    // the delta is looked at. Only finite non-negative numbers count; a bad field invalidates the whole chunk.
+    const u = chunk?.usage;
+    if (u !== null && typeof u === "object") {
+      const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+      const prompt = finite(u.prompt_tokens) ? u.prompt_tokens : undefined;
+      const completion = finite(u.completion_tokens) ? u.completion_tokens : undefined;
+      if (prompt !== undefined && completion !== undefined) {
+        const total = finite(u.total_tokens) ? u.total_tokens : undefined;
+        const cached = finite(u.prompt_tokens_details?.cached_tokens)
+          ? u.prompt_tokens_details.cached_tokens
+          : finite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : undefined;
+        usage = {
+          prompt_tokens: prompt,
+          completion_tokens: completion,
+          ...(total !== undefined && { total_tokens: total }),
+          ...(cached !== undefined && { cached_tokens: cached }),
+        };
       }
     }
 
-    // A stall after the finish_reason is a normal end (some routers never send [DONE] or close); before it, an error.
-    if (!ended) {
-      if (idle.signal.aborted) throw idleError(idleMs);
-      if (sawData) throw new Error("Stream ended before [DONE] or a finish_reason (cut off)");
-      const text = raw.trim();
-      throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
+    const choice = chunk?.choices?.[0]; // usage-only chunks have no choices
+    if (choice?.finish_reason) {
+      ended = true;
+      finishReason = choice.finish_reason;
     }
+    const delta = choice?.delta;
+    if (!delta) continue;
+    if (delta.content) {
+      content += delta.content;
+      yield { type: "text", delta: delta.content };
+    }
+    // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
+    if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content;
+    if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
+    if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
+    for (const t of delta.tool_calls ?? []) {
+      // An integer `index` picks the slot (the normal case). Without one (Gemini's compatible route sends none, some
+      // routers send null) the chunk extends the latest call, except that a non-empty id starts a new call when the
+      // latest has a different id, or has no id but already has a name and the chunk carries one too.
+      const indexed = Number.isInteger(t.index);
+      let call = indexed ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
+      if (!call || (!indexed && t.id && (call.id ? t.id !== call.id : call.function.name && t.function?.name))) {
+        call = emptyCall();
+        calls.push(call);
+      }
+      if (t.id) call.id = t.id;
+      if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
+      if (t.function?.arguments) call.function.arguments += t.function.arguments;
+      // recursive at every depth: a value already set is never replaced, a missing one is taken from a later fragment;
+      // arrays are leaves, and neither input is mutated
+      if (isObj(t.extra_content)) call.extra_content = isObj(call.extra_content) ? mergeExtraContent(call.extra_content, t.extra_content) : { ...t.extra_content };
+    }
+  }
 
-    const tool_calls = calls.filter(Boolean);
-    // an empty tool_call_id makes the next request get rejected; only empty ids are replaced, with unique ones
-    // (dashes dropped: OpenAI/Azure reject ids over 40 chars)
-    for (const c of tool_calls) c.id ||= `call_${crypto.randomUUID().replaceAll("-", "")}`;
-    // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
-    // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
-    // is renumbered and kept even when empty.
-    yield {
-      type: "done",
-      message: {
-        role: "assistant",
-        content: content || (tool_calls.length ? null : ""),
-        ...(tool_calls.length && { tool_calls }),
-        ...(reasoningContent && { reasoning_content: reasoningContent }),
-        ...(reasoning && { reasoning }),
-        ...(details && { reasoning_details: renumberDetails(details) }),
-      },
-      finishReason,
-      ...(usage && { usage }),
-    };
+  // A stall after the finish_reason is a normal end (some routers never send [DONE] or close); before it, an error.
+  if (!ended) {
+    if (idle.signal.aborted) throw idleError(idleMs);
+    if (sawData) throw new Error("Stream ended before [DONE] or a finish_reason (cut off)");
+    const text = raw.trim();
+    throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
+  }
+
+  const tool_calls = finalizeToolCalls(calls);
+  // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
+  // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
+  // is renumbered and kept even when empty.
+  yield {
+    type: "done",
+    message: {
+      role: "assistant",
+      content: content || (tool_calls.length ? null : ""),
+      ...(tool_calls.length && { tool_calls }),
+      ...(reasoningContent && { reasoning_content: reasoningContent }),
+      ...(reasoning && { reasoning }),
+      ...(details && { reasoning_details: renumberDetails(details) }),
+    },
+    finishReason,
+    ...(usage && { usage }),
   };
 }
