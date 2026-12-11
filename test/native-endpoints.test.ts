@@ -558,7 +558,7 @@ describe("L3 errors and recovery", () => {
     for (const e of [
       new Error("HTTP 400: invalid_request_error: budget_tokens is not supported for this model"),
       new Error("HTTP 400: invalid_request_error: thinking.budget_tokens is not supported"),
-      new Error("HTTP 400: invalid_request_error: thinkingBudget is not supported"),
+      new Error("HTTP 400: invalid_request_error: thinking is enabled but thinkingBudget is not supported"),
       new Error("HTTP 400: thinking_budget must be positive"),
       new Error("HTTP 400: thinkingLevel is invalid"),
       new Error("HTTP 400: output_config.effort is not supported"),
