@@ -7,7 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/index.ts";
-import { isContextOverflowError, isReasoningRejectError, stripReasoningFields } from "../src/context.ts";
+import { estimateMessageTokens, isContextOverflowError, isReasoningRejectError, stripReasoningFields } from "../src/context.ts";
 import {
   anthropicMessagesUrl, completionsUrl, createProvider, geminiStreamUrl, listModels, modelsUrl, responsesUrl,
   supportsChatCompletions, supportsProtocolEndpoint, type Message, type ToolSchema,
@@ -761,6 +761,165 @@ describe("L4 real-world edges", () => {
       try { await listModels({ baseUrl: s.base, apiKey: "sk-SECRET-123" }, undefined, protocol); } catch (e) { err = e; }
       expect(String(err.message)).toContain("[redacted]");
       expect(String(err.message)).not.toContain("sk-SECRET-123");
+    }
+  });
+});
+
+// =====================================================================================================================
+// Adversarial regressions: request bodies and the SSE reader must survive what real routers and edited transcripts send.
+describe("L4 regression: native endpoint hardening", () => {
+  test("Anthropic drops blank text blocks (and a whitespace system) instead of an uncacheable request", async () => {
+    const s = servePieces(anthropicText("ok"));
+    await run("anthropic", {
+      base: s.base,
+      messages: [
+        { role: "system", content: "   " },
+        { role: "user", content: "" },
+        { role: "assistant", content: null, tool_calls: [{ id: "t1", type: "function", function: { name: "read", arguments: "{}" } }] },
+        { role: "tool", tool_call_id: "t1", content: "result" },
+        { role: "user", content: "" },
+      ],
+    });
+    const body = s.captures[0]!.body;
+    expect(body).not.toHaveProperty("system");
+    expect(body.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: " " }] },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "read", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "result", cache_control: { type: "ephemeral" } }] },
+    ]);
+
+    // A standalone empty turn stays a turn, but its blank text never carries the cache breakpoint.
+    await run("anthropic", {
+      base: s.base,
+      messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "answer" }, { role: "user", content: "  " }],
+    });
+    const messages = s.captures[1]!.body.messages;
+    expect(messages.at(-1)).toEqual({ role: "user", content: [{ type: "text", text: " " }] });
+    expect(JSON.stringify(messages)).not.toContain("cache_control");
+  });
+
+  test("Anthropic recovers an open thinking block and a tool_use input when content_block_stop never arrives", async () => {
+    const s = servePieces([
+      event("message_start", { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } }),
+      event("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+      event("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "plan" } }),
+      event("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig" } }),
+      event("content_block_start", { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "t1", name: "read", input: { path: "x" } } }),
+      event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } }),
+      event("message_stop", { type: "message_stop" }),
+    ]);
+    const { done } = await run("anthropic", { base: s.base });
+    expect(done.message.tool_calls).toEqual([{ id: "t1", type: "function", function: { name: "read", arguments: '{"path":"x"}' } }]);
+    expect(done.message.native_reasoning.blocks).toEqual([{ type: "thinking", thinking: "plan", signature: "sig" }]);
+  });
+
+  test("Anthropic opens a truncated assistant history with a user turn", async () => {
+    const s = servePieces(anthropicText("ok"));
+    await run("anthropic", { base: s.base, messages: [{ role: "assistant", content: "orphan" }, { role: "user", content: "hi" }] });
+    expect(s.captures[0]!.body.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: " " }] },
+      { role: "assistant", content: [{ type: "text", text: "orphan" }] },
+      { role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
+    ]);
+  });
+
+  test("a non-array native reasoning block list is ignored instead of crashing the request", async () => {
+    const a = servePieces(anthropicText("ok"));
+    const aRun = await run("anthropic", {
+      base: a.base,
+      messages: [...user, { role: "assistant", content: "answer", native_reasoning: { protocol: "anthropic", blocks: {} as any } }],
+    });
+    expect(aRun.error).toBeUndefined();
+    expect(a.captures[0]!.body.messages.at(-1)).toEqual({ role: "assistant", content: [{ type: "text", text: "answer" }] });
+
+    const r = servePieces(responsesText("ok"));
+    const rRun = await run("responses", {
+      base: r.base,
+      messages: [...user, { role: "assistant", content: "answer", native_reasoning: { protocol: "responses", blocks: {} as any } }],
+    });
+    expect(rRun.error).toBeUndefined();
+    expect(r.captures[0]!.body.input).toEqual([
+      { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] },
+    ]);
+  });
+
+  test("Responses keeps output_item.added arguments separate from the deltas, and falls back when nothing follows", async () => {
+    const deltas = servePieces([
+      event("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "fc", type: "function_call", call_id: "c", name: "read", arguments: '{"a":1}' } }),
+      event("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc", delta: '{"a":' }),
+      event("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc", delta: "1}" }),
+      event("response.completed", { type: "response.completed", response: {} }),
+    ]);
+    const one = await run("responses", { base: deltas.base });
+    expect(one.done.message.tool_calls[0].function.arguments).toBe('{"a":1}');
+
+    const addedOnly = servePieces([
+      event("response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "fc", type: "function_call", call_id: "c", name: "read", arguments: '{"a":1}' } }),
+      event("response.completed", { type: "response.completed", response: {} }),
+    ]);
+    const two = await run("responses", { base: addedOnly.base });
+    expect(two.done.message.tool_calls[0].function.arguments).toBe('{"a":1}');
+  });
+
+  test("Responses appends every output_item.done message when no text delta arrived", async () => {
+    const s = servePieces([
+      event("response.output_item.done", { type: "response.output_item.done", output_index: 0, item: { id: "m1", type: "message", content: [{ type: "output_text", text: "one" }] } }),
+      event("response.output_item.done", { type: "response.output_item.done", output_index: 1, item: { id: "m2", type: "message", content: [{ type: "output_text", text: "two" }] } }),
+      event("response.completed", { type: "response.completed", response: {} }),
+    ]);
+    const { texts, done } = await run("responses", { base: s.base });
+    expect(texts).toEqual(["one", "two"]);
+    expect(done.message.content).toBe("onetwo");
+  });
+
+  test("response.incomplete with an empty reason still maps to length", async () => {
+    const s = servePieces([event("response.incomplete", { type: "response.incomplete", response: { incomplete_details: { reason: "" } } })]);
+    const { done } = await run("responses", { base: s.base });
+    expect(done.finishReason).toBe("length");
+  });
+
+  test("estimateMessageTokens counts native_reasoning", () => {
+    const base = estimateMessageTokens({ role: "assistant", content: null });
+    const big = "x".repeat(4_000);
+    const withNative = estimateMessageTokens({
+      role: "assistant", content: null,
+      native_reasoning: { protocol: "anthropic", blocks: [{ type: "thinking", thinking: big, signature: "sig" }] },
+    });
+    expect(withNative - base).toBeGreaterThan(500);
+  });
+
+  test("modelsUrl treats the /models suffix case-insensitively", () => {
+    expect(modelsUrl("https://h/v1/MODELS")).toBe("https://h/v1/MODELS");
+    expect(modelsUrl("https://h/v1/Models?x=1")).toBe("https://h/v1/Models?x=1");
+    expect(modelsUrl("https://h/v1/chat/completions")).toBe("https://h/v1/models");
+  });
+
+  test("streaming network and body errors redact the key on every protocol", async () => {
+    const key = "sk-network-secret";
+    const original = globalThis.fetch;
+    globalThis.fetch = (() => Promise.reject(new TypeError(`proxy rejected https://router.invalid/v1?key=${key}`))) as unknown as typeof fetch;
+    try {
+      for (const protocol of ["chat-completions", "responses", "anthropic", "gemini"] as const) {
+        const { error } = await run(protocol, { base: "https://router.invalid/v1", apiKey: key });
+        expect(String(error.message)).toContain("[redacted]");
+        expect(String(error.message)).not.toContain(key);
+      }
+    } finally {
+      globalThis.fetch = original;
+    }
+
+    for (const protocol of ["chat-completions", "responses", "anthropic", "gemini"] as const) {
+      const http = servePieces([`invalid key ${key}`], { status: 401 });
+      const { error } = await run(protocol, { base: http.base, apiKey: key });
+      expect(String(error.message)).toContain("[redacted]");
+      expect(String(error.message)).not.toContain(key);
+      expect(String(error.body ?? "")).not.toContain(key);
+
+      const html = servePieces([`<html>invalid key ${key}</html>`], { contentType: "text/html" });
+      const { error: bodyError } = await run(protocol, { base: html.base, apiKey: key });
+      expect(String(bodyError.message)).toContain("[redacted]");
+      expect(String(bodyError.message)).not.toContain(key);
     }
   });
 });

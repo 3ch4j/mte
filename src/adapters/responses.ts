@@ -33,9 +33,11 @@ function translate(messages: Message[], tools: ToolSchema[]): { instructions: st
       continue;
     }
     if (m.role !== "assistant") continue;
-    // Reasoning items must precede the assistant message and function calls they belong to.
+    // Reasoning items must precede the assistant message and function calls they belong to. A transcript validator passes
+    // unknown fields through untouched, so a corrupted block list is not a list to iterate.
+    const nativeBlocks = Array.isArray(m.native_reasoning?.blocks) ? m.native_reasoning.blocks : [];
     if (m.native_reasoning?.protocol === "responses") {
-      for (const raw of m.native_reasoning.blocks) {
+      for (const raw of nativeBlocks) {
         if (!isObj(raw)) continue;
         const { status: _status, ...clean } = raw; // a stored item from an older turn may still carry the transient status
         input.push(clean);
@@ -80,9 +82,11 @@ export async function* streamResponses(
     signal,
     transport: transportOf(cfg),
     hint: nativeReasoningHint("responses", cfg.reasoningEffort),
+    apiKey: cfg.apiKey,
   });
 
   let content = "";
+  let sawTextDelta = false;
   let event = "";
   let sawData = false;
   let raw = "";
@@ -94,6 +98,8 @@ export async function* streamResponses(
   const calls: ToolCall[] = [];
   const byIndex = new Map<number, ToolCall>();
   const byItemId = new Map<string, ToolCall>();
+  // `output_item.added` may already carry the whole call: keep it separately so the argument deltas are not appended to it.
+  const initialArguments = new Map<ToolCall, string>();
 
   const findCall = (index: unknown, itemId: unknown): ToolCall | undefined => {
     if (Number.isInteger(index) && byIndex.has(index as number)) return byIndex.get(index as number);
@@ -129,7 +135,7 @@ export async function* streamResponses(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
+      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
     }
     const type = event || (typeof chunk?.type === "string" ? chunk.type : "");
     event = "";
@@ -138,6 +144,7 @@ export async function* streamResponses(
         const d = chunk?.delta;
         if (typeof d === "string" && d) {
           content += d;
+          sawTextDelta = true;
           yield { type: "text", delta: d };
         }
         break;
@@ -148,7 +155,7 @@ export async function* streamResponses(
         const call = emptyCall();
         call.id = typeof item.call_id === "string" ? item.call_id : "";
         call.function.name = typeof item.name === "string" ? item.name : "";
-        if (typeof item.arguments === "string") call.function.arguments = item.arguments;
+        if (typeof item.arguments === "string" && item.arguments) initialArguments.set(call, item.arguments);
         registerCall(call, chunk?.output_index, item.id);
         break;
       }
@@ -170,7 +177,8 @@ export async function* streamResponses(
           const call = findCall(chunk?.output_index, item.id) ?? registerCall(emptyCall(), chunk?.output_index, item.id);
           if (!call.id && typeof item.call_id === "string") call.id = item.call_id;
           if (!call.function.name && typeof item.name === "string") call.function.name = item.name;
-          if (!call.function.arguments && typeof item.arguments === "string") call.function.arguments = item.arguments;
+          // `done` is final: replace what the deltas produced. A missing/empty value falls back to the added initial below.
+          if (typeof item.arguments === "string" && item.arguments) call.function.arguments = item.arguments;
         } else if (item.type === "reasoning") {
           const encrypted = typeof item.encrypted_content === "string" && item.encrypted_content !== "";
           const summary = Array.isArray(item.summary) && item.summary.length > 0;
@@ -183,6 +191,15 @@ export async function* streamResponses(
               nativeBlocks.push(clean);
             }
           }
+        } else if (item.type === "message" && !sawTextDelta) {
+          // Some routers send the whole message only in the done event: take it once, never on top of the deltas. A router
+          // may also split one answer across several message items, so each done text is appended.
+          const parts = Array.isArray(item.content) ? item.content : [];
+          const text = parts.map((p: unknown) => (isObj(p) && p.type === "output_text" && typeof p.text === "string" ? p.text : "")).join("");
+          if (text) {
+            content += text;
+            yield { type: "text", delta: text };
+          }
         }
         break;
       }
@@ -191,7 +208,7 @@ export async function* streamResponses(
         const response = isObj(chunk?.response) ? chunk.response : {};
         if (type === "response.incomplete") {
           const reason = response.incomplete_details?.reason;
-          finishReason = reason === "max_output_tokens" ? "length" : typeof reason === "string" && reason ? reason : "incomplete";
+          finishReason = reason === "max_output_tokens" ? "length" : typeof reason === "string" && reason ? reason : "length";
         } else {
           finishReason = calls.length ? "tool_calls" : "stop";
         }
@@ -217,13 +234,15 @@ export async function* streamResponses(
       }
       case "response.failed":
       case "error":
-        throw new Error(`Provider error: ${clip(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk))}`);
+        throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk)))}`);
       default:
         break; // unknown event: forward compatible, never throw
     }
   }
 
   endStreamCheck(conn, ended, sawData, raw, "response.completed");
+  // The added item's opening arguments are a fallback only: a delta or `.done` that produced the final text wins.
+  for (const [call, initial] of initialArguments) if (!call.function.arguments) call.function.arguments = initial;
   const tool_calls = finalizeToolCalls(calls);
   yield {
     type: "done",

@@ -124,6 +124,7 @@ export async function* streamGemini(
     signal,
     transport: transportOf(cfg),
     hint: nativeReasoningHint("gemini", cfg.reasoningEffort),
+    apiKey: cfg.apiKey,
   });
 
   let content = "";
@@ -156,9 +157,9 @@ export async function* streamGemini(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
+      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
     }
-    if (chunk?.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
+    if (chunk?.error) throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk.error)))}`);
 
     const u = chunk?.usageMetadata;
     if (isObj(u)) {

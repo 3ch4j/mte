@@ -71,6 +71,12 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   for (const m of messages) {
     if (m.role === "system") continue;
     if (m.role === "user") {
+      // Anthropic rejects an empty text block, and one carrying cache_control even as whitespace. A standalone empty turn
+      // keeps its place with a space; after tool results it is dropped, because that user turn already exists.
+      if (!m.content.trim()) {
+        if (turns.at(-1)?.role !== "user") pushTurn(turns, "user", [{ type: "text", text: " " }]);
+        continue;
+      }
       pushTurn(turns, "user", [{ type: "text", text: m.content }]);
       continue;
     }
@@ -81,8 +87,10 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
     if (m.role !== "assistant") continue;
     const blocks: Block[] = [];
     const native = m.native_reasoning;
+    // A transcript validator passes unknown fields through untouched, so a corrupted block list is not a list to iterate.
+    const nativeBlocks = Array.isArray(native?.blocks) ? native.blocks : [];
     if (native?.protocol === "anthropic") {
-      for (const raw of native.blocks) {
+      for (const raw of nativeBlocks) {
         if (!isObj(raw)) continue;
         if (raw.type === "thinking") {
           // A thinking block without its signature is rejected; a future shape is kept verbatim only when it has one.
@@ -98,11 +106,16 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
     }
     if (blocks.length) pushTurn(turns, "assistant", blocks);
   }
+  // A truncated history may open on an assistant turn; Anthropic requires the first turn to be `user`.
+  if (turns[0]?.role === "assistant") turns.unshift({ role: "user", content: [{ type: "text", text: " " }] });
   // Breakpoint 3: the last content block of the LAST user turn. This is one cache breakpoint, after system + last tool.
+  // A blank text block is not cacheable: Anthropic rejects one that carries cache_control.
   for (let i = turns.length - 1; i >= 0; i--) {
     if (turns[i]!.role !== "user") continue;
     const content = turns[i]!.content;
-    if (content.length) content[content.length - 1] = { ...content[content.length - 1], cache_control: { type: "ephemeral" } };
+    const last = content[content.length - 1];
+    const blank = last?.type === "text" && typeof last.text === "string" && !last.text.trim();
+    if (last && !blank) content[content.length - 1] = { ...last, cache_control: { type: "ephemeral" } };
     break;
   }
   return {
@@ -131,7 +144,7 @@ export async function* streamAnthropic(
     model: cfg.model,
     stream: true,
     max_tokens: MAX_TOKENS,
-    ...(system ? { system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] } : {}),
+    ...(system.trim() ? { system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] } : {}),
     ...(mappedTools.length ? { tools: mappedTools } : {}),
     messages: turns,
     ...thinkingFields(cfg.reasoningEffort),
@@ -144,6 +157,7 @@ export async function* streamAnthropic(
     signal,
     transport: transportOf(cfg),
     hint: nativeReasoningHint("anthropic", cfg.reasoningEffort),
+    apiKey: cfg.apiKey,
   });
 
   let content = "";
@@ -169,6 +183,24 @@ export async function* streamAnthropic(
     arguments: string;
   };
   const slots = new Map<number, Slot>();
+
+  const finishSlot = (slot: Slot): void => {
+    if (slot.type === "tool_use") {
+      const call = emptyCall();
+      call.id = slot.id;
+      call.function.name = slot.name;
+      // A zero-argument tool call may stream no input_json_delta at all (or only empty deltas). Keep the stored arguments
+      // valid JSON so a later protocol switch to responses/chat-completions replays "{}" and not "". A proxy that omits
+      // content_block_stop still leaves the initial `input` in the start block: fall back to it.
+      const initial = isObj(slot.start.input) && Object.keys(slot.start.input).length ? JSON.stringify(slot.start.input) : "{}";
+      call.function.arguments = slot.arguments || initial;
+      calls.push(call);
+    } else if (slot.type === "thinking") {
+      if (slot.signature) nativeBlocks.push({ ...slot.start, type: "thinking", thinking: slot.thinking, signature: slot.signature });
+    } else if (slot.type === "redacted_thinking") {
+      nativeBlocks.push({ ...slot.start, type: "redacted_thinking" });
+    }
+  };
 
   const absorbUsage = (u: unknown): void => {
     if (!isObj(u)) return;
@@ -198,12 +230,12 @@ export async function* streamAnthropic(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
+      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
     }
     const type = event || (typeof chunk?.type === "string" ? chunk.type : "");
     event = "";
     if (chunk?.type === "error" || type === "error") {
-      throw new Error(`Provider error: ${clip(JSON.stringify(chunk?.error ?? chunk))}`);
+      throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk?.error ?? chunk)))}`);
     }
     switch (type) {
       case "message_start":
@@ -256,19 +288,7 @@ export async function* streamAnthropic(
         const slot = slots.get(index);
         if (!slot) break;
         slots.delete(index);
-        if (slot.type === "tool_use") {
-          const call = emptyCall();
-          call.id = slot.id;
-          call.function.name = slot.name;
-          // A zero-argument tool call may stream no input_json_delta at all (or only empty deltas). Keep the stored
-          // arguments valid JSON so a later protocol switch to responses/chat-completions replays "{}" and not "".
-          call.function.arguments = slot.arguments || "{}";
-          calls.push(call);
-        } else if (slot.type === "thinking") {
-          if (slot.signature) nativeBlocks.push({ ...slot.start, type: "thinking", thinking: slot.thinking, signature: slot.signature });
-        } else if (slot.type === "redacted_thinking") {
-          nativeBlocks.push({ ...slot.start, type: "redacted_thinking" });
-        }
+        finishSlot(slot);
         break;
       }
       case "message_delta": {
@@ -286,6 +306,10 @@ export async function* streamAnthropic(
   }
 
   endStreamCheck(conn, ended, sawData, raw, "message_stop");
+
+  // A proxy may omit content_block_stop: flush the open signed thinking blocks and a tool_use's initial input before done.
+  for (const slot of slots.values()) finishSlot(slot);
+  slots.clear();
 
   const tool_calls = finalizeToolCalls(calls);
   const prompt = inputTokens === undefined ? undefined : inputTokens + (cacheCreate ?? 0) + (cacheRead ?? 0);
