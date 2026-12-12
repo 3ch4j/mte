@@ -3,7 +3,7 @@
 // never a hardcoded budget table, so a new model works without a code edit.
 import {
   MAX_TOKENS, anthropicMessagesUrl, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, parseToolArgs, transportOf,
+  nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -149,7 +149,8 @@ export async function* streamAnthropic(
     ...(mappedTools.length ? { tools: mappedTools } : {}),
     messages: turns,
   };
-  applyExtraBody(body, cfg.extraBody);
+  const owned = ownedBodyFor("anthropic");
+  applyExtraBody(body, cfg.extraBody, owned);
   Object.assign(body, thinkingFields(cfg.reasoningEffort));
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json", "anthropic-version": "2023-06-01" });
   const conn = await openSse({
@@ -158,7 +159,7 @@ export async function* streamAnthropic(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("anthropic", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders),
+    hint: nativeReasoningHint("anthropic", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
   });
 

@@ -82,14 +82,22 @@ const httpUrl = (s: string) => {
   return u !== null && (u.protocol === "http:" || u.protocol === "https:");
 };
 
-// The request keys mte owns in POST /chat/completions: an extra body cannot replace them, so a router-specific tweak never
-// changes the protocol mte speaks. Exported as an array (the style of FORMATS/EFFORTS) with a `has` helper, so callers can
-// iterate or test membership directly. They live here, beside the profile validator that uses them, so the dependency stays
-// one-way (`provider.ts -> providers.ts`); `provider.ts` re-exports both names for existing callers.
+// The request keys mte owns: an extra body cannot replace them, so a router-specific tweak never changes the protocol mte
+// speaks or overwrites its system prompt / history. Exported as arrays (the style of FORMATS/EFFORTS) with a `has` helper.
+// They live here, beside the profile validator that uses them, so the dependency stays one-way (`provider.ts -> providers.ts`);
+// `provider.ts` re-exports `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody`.
 const OWNED_BODY_NAMES = ["model", "messages", "tools", "stream"] as const;
-export const OWNED_BODY: readonly string[] & { has(key: string): boolean } = Object.assign([...OWNED_BODY_NAMES], {
-  has: (key: string) => (OWNED_BODY_NAMES as readonly string[]).includes(key),
-});
+const makeOwned = (names: readonly string[]): readonly string[] & { has(key: string): boolean } =>
+  Object.assign([...names], { has: (key: string) => names.includes(key) });
+export const OWNED_BODY = makeOwned(OWNED_BODY_NAMES);
+const OWNED_BY_PROTOCOL: Record<Protocol, readonly string[] & { has(key: string): boolean }> = {
+  "chat-completions": OWNED_BODY,
+  anthropic: makeOwned([...OWNED_BODY_NAMES, "system"]),
+  responses: makeOwned([...OWNED_BODY_NAMES, "input", "store", "instructions"]),
+  gemini: makeOwned([...OWNED_BODY_NAMES, "contents", "systemInstruction"]),
+};
+export const ownedBodyFor = (protocol?: Protocol): readonly string[] & { has(key: string): boolean } =>
+  OWNED_BY_PROTOCOL[protocol ?? DEFAULT_PROTOCOL];
 
 // A body override is a top-level JSON object. `null` is a real value (it deletes that key), so only an EMPTY object is dropped.
 // A literal `{ __proto__: ... }` changes the prototype instead of creating an own key; rejecting a non-plain prototype is
@@ -101,13 +109,14 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => {
 };
 
 // Names only in the error: a value may carry a key or a prompt fragment that must not reach the terminal.
-export function validateExtraBody(value: unknown, label = "EXTRA_BODY"): string | undefined {
+export function validateExtraBody(value: unknown, label = "EXTRA_BODY", protocol?: Protocol): string | undefined {
   if (value === undefined) return undefined;
   if (!isPlainObject(value)) return `${label} must be a JSON object`;
+  const owned = ownedBodyFor(protocol);
   for (const k of Object.keys(value)) {
     const shown = JSON.stringify(k); // quoted and escaped, so a control character cannot split the one-line error
     if (k === "__proto__" || k === "") return `${label} key ${shown} is not allowed`;
-    if (OWNED_BODY.has(k)) return `${label} cannot set ${shown}: mte sets it on every request`;
+    if (owned.has(k)) return `${label} cannot set ${shown}: mte sets it on every request`;
   }
   return undefined;
 }
@@ -143,7 +152,7 @@ export function validateProfile(p: ProviderProfile): string | undefined {
     }
   }
   if (p.extraBody !== undefined) {
-    const err = validateExtraBody(p.extraBody, "extraBody");
+    const err = validateExtraBody(p.extraBody, "extraBody", p.protocol);
     if (err) return err;
   }
   if (typeof p.reasoningFormat !== "string" || !isFormat(p.reasoningFormat)) return `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;

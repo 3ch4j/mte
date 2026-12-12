@@ -26,7 +26,7 @@ Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow
 - Deep merge. The body merge is top-level (shallow) only.
 - Schema checks of router-specific fields (e.g. OpenRouter's `provider` object). The router validates them.
 - Per-provider branches (`if openrouter …`). The feature is provider-agnostic.
-- Responses API, Anthropic and Gemini native APIs, retry or backoff.
+- Retry or backoff.
 - Any change to `src/reasoning.ts` (formats, replay rules).
 - Showing extras in the banner, status line, `/thinking`, or debug output.
 - Translating `max_tokens` to `max_completion_tokens`, or any other field translation.
@@ -84,7 +84,8 @@ Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow
   3. `bodyFor(format, level)`, only when `/thinking` level is set (not `default`). It wins its own keys. At level `default` it adds nothing, so `extraBody` controls `reasoning_effort`, `reasoning`, or `thinking`.
 - Shallow merge: a nested object replaces the whole value of its top-level key.
 - `null` drops the key from the body (e.g. `stream_options: null` or `max_tokens: null`). A `null` for a key not present in the body sends nothing. Note: dropping `stream_options` stops usage chunks, so `src/context.ts` falls back to estimates.
-- Owned keys `model`, `messages`, `tools`, and `stream` are rejected at startup / profile validation. `createProvider` also skips them defensively so a direct call cannot override them.
+- Owned keys `model`, `messages`, `tools`, and `stream` (plus protocol-specific owned keys: `system` on `anthropic`; `input`, `store`, `instructions` on `responses`; `contents`, `systemInstruction` on `gemini`) are rejected upfront per protocol at startup / profile validation (`ownedBodyFor(protocol)`). Every adapter also skips them defensively so a direct call cannot override them.
+- Native endpoints (`anthropic`, `responses`, `gemini`, merged from #51/#52): all four protocols share `buildAuthHeaders`, `applyExtraBody`, and `extraSettingsHint`. On `gemini`, `extraBody` remains a strict shallow top-level merge; when `/thinking` is active (not `default`), `thinkingConfig` is overlaid onto `body.generationConfig` so `/thinking` still wins.
 - Keys `__proto__` and `""` are rejected (using `Object.prototype.hasOwnProperty` / `Object.keys` / `Object.entries` + raw JSON check for `"__proto__"` so prototype assignment never silently swallows the key).
 - Values can be any JSON. Nested objects and Unicode pass through unchanged.
 - `cleanProfile()` in `src/providers.ts` keeps `extraBody` whenever it has at least one own key (preserving keys whose value is `null`!) and omits `extraBody` when empty/undefined.

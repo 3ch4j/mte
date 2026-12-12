@@ -5,12 +5,12 @@ import { streamGemini } from "./adapters/gemini.ts";
 import { streamResponses } from "./adapters/responses.ts";
 import {
   DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
-  buildAuthHeaders, shownName, validateExtraBody, type Protocol,
+  buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
-// `OWNED_BODY` and `validateExtraBody` live in `providers.ts` (the profile validator shares them), so the dependency stays
-// one-way. They are re-exported here, unchanged, for every existing import of this module.
-export { OWNED_BODY, validateExtraBody };
+// `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody` live in `providers.ts` (the profile validator shares them), so the
+// dependency stays one-way. They are re-exported here, unchanged, for every existing import of this module.
+export { OWNED_BODY, ownedBodyFor, validateExtraBody };
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
@@ -173,7 +173,7 @@ export const EXTRA_BODY_JSON_HINT = '(expected a JSON object like {"top_p":0.9})
 
 // The .env / --config form of the body override: one line of JSON, never echoed back. `label` and `hint` are overridden by
 // the profile forms (the TUI prompt and the `--extra-body` flag), which are not .env values.
-export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hint = ENV_JSON_HINT): Record<string, unknown> {
+export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hint = ENV_JSON_HINT, protocol?: Protocol): Record<string, unknown> {
   const text = raw?.trim() ?? "";
   if (!text) return {};
   let value: unknown;
@@ -182,7 +182,7 @@ export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hi
   } catch {
     throw new Error(`${label} is not valid JSON ${hint}`);
   }
-  const err = validateExtraBody(value, label);
+  const err = validateExtraBody(value, label, protocol);
   if (err) throw new Error(err);
   return value as Record<string, unknown>;
 }

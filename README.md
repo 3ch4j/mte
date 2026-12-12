@@ -42,9 +42,11 @@ EXTRA_HEADERS='{"X-Org":"acme","api-key":"k-123"}'
 EXTRA_BODY='{"top_p":0.9,"max_tokens":8192,"provider":{"order":["anthropic"],"allow_fallbacks":false}}'
 ```
 
-`EXTRA_BODY` is a shallow merge into the request body; a `null` value deletes a default (`stream_options: null`), while
-`model`, `messages`, `tools` and `stream` stay owned by mte. Use single quotes around the JSON (an unquoted `#` starts a comment;
-write `\u0027` or use backticks for a `'` inside a value).
+`EXTRA_BODY` is a shallow merge into the request body across all four protocols (`chat-completions`, `responses`, `anthropic`,
+`gemini`); a `null` value deletes a default (`stream_options: null`, `max_tokens: null`, `max_output_tokens: null`,
+`generationConfig: null`), while `model`, `messages`, `tools` and `stream` (plus `system` on `anthropic`, `input`/`store`/
+`instructions` on `responses`, and `contents`/`systemInstruction` on `gemini`) stay owned by mte. Use single quotes around the
+JSON (an unquoted `#` starts a comment; write `\u0027` or use backticks for a `'` inside a value).
 
 A named profile stores the same override with `mte providers edit <name> --extra-body '<json>'` (`""` or `{}` clears it), or
 `mte providers add <preset-or-name> --url <url> --key <key> --extra-body '<json>'` for a new one (a preset supplies the URL, and

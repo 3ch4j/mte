@@ -2,8 +2,8 @@
 // Strictly stateless: `store: false` and the full `input` every turn, because mte mutates local history (/undo, /compact,
 // /resume, live transcript edits). Encrypted reasoning items are opaque and replayed only to this same protocol.
 import {
-  MAX_TOKENS, OWNED_BODY, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, responsesUrl, transportOf,
+  MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
+  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -58,10 +58,6 @@ function translate(messages: Message[], tools: ToolSchema[]): { instructions: st
 
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
-// Responses owns `input` (the translated history) and `store` (stateless invariant: local history is the source of truth)
-// in addition to the shared protocol keys.
-const OWNED_RESPONSES: ReadonlySet<string> = new Set([...OWNED_BODY, "input", "store"]);
-
 export async function* streamResponses(
   cfg: ProviderConfig,
   messages: Message[],
@@ -78,7 +74,8 @@ export async function* streamResponses(
     ...(mappedTools.length ? { tools: mappedTools } : {}),
     input,
   };
-  applyExtraBody(body, cfg.extraBody, OWNED_RESPONSES);
+  const owned = ownedBodyFor("responses");
+  applyExtraBody(body, cfg.extraBody, owned);
   Object.assign(body, thinkingFields(cfg.reasoningEffort));
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
@@ -87,7 +84,7 @@ export async function* streamResponses(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("responses", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, OWNED_RESPONSES),
+    hint: nativeReasoningHint("responses", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
   });
 

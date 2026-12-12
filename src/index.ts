@@ -80,7 +80,7 @@ export function loadConfig(env: Env) {
   if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
   // Router-specific extras exist only in this mode: a profile-driven session takes them from the profile, never from .env.
   const extraHeaders = parseExtraHeaders(env.EXTRA_HEADERS);
-  const extraBody = parseExtraBody(env.EXTRA_BODY);
+  const extraBody = parseExtraBody(env.EXTRA_BODY, "EXTRA_BODY", undefined, protocol);
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
@@ -1178,7 +1178,7 @@ async function main() {
       if (text === "{}" || text.toLowerCase() === "clear") { delete draft.extraBody; break; }
       try {
         // A TUI answer is not a .env value: the JSON hint must not tell the user to quote it (a typed quote is part of the value).
-        const parsed = parseExtraBody(text, "extraBody", EXTRA_BODY_JSON_HINT);
+        const parsed = parseExtraBody(text, "extraBody", EXTRA_BODY_JSON_HINT, draft.protocol);
         if (Object.keys(parsed).length) draft.extraBody = parsed; else delete draft.extraBody;
         break;
       } catch (e) {
@@ -2686,7 +2686,7 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
     const headers = headerFlags(f.header);
     if (f.header !== undefined) profile.headers = headers;
     if (f["extra-body"] !== undefined) {
-      const extraBody = parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT);
+      const extraBody = parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, profile.protocol);
       if (Object.keys(extraBody).length) profile.extraBody = extraBody; else delete profile.extraBody;
     }
     if (f.model !== undefined) profile.model = f.model;
@@ -2799,7 +2799,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
       ...(f["auth-header"] !== undefined && { authHeader: f["auth-header"] }),
       ...(f["auth-scheme"] !== undefined && { authScheme: f["auth-scheme"] }),
       ...(headers !== undefined && { headers }),
-      ...(f["extra-body"] !== undefined && { extraBody: parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT) }),
+      ...(f["extra-body"] !== undefined && { extraBody: parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, protocol ?? base.protocol) }),
       ...(f.format !== undefined && { format: f.format }),
       ...(f.model !== undefined && { model: f.model }),
     });

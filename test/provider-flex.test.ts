@@ -592,7 +592,7 @@ describe("L4 real-world edges", () => {
 });
 
 // =====================================================================================================================
-describe("L3/L4 provider extras edge cases", () => {
+describe("L4 provider extras edge cases", () => {
   test("profile mode ignores malformed .env EXTRA_HEADERS/EXTRA_BODY instead of throwing", () => {
     const p = profileOf({ name: "alpha", baseUrl: "http://h/v1", headers: { "X-Prof": "1" }, extraBody: { profBody: true } });
     const cfg = loadProfileConfig({
@@ -705,7 +705,7 @@ describe("L3/L4 provider extras edge cases", () => {
 });
 
 // =====================================================================================================================
-describe("L1/L3 CLI and /providers live switch", () => {
+describe("L1 CLI and /providers live switch", () => {
   function cli(home: string, args: string[]) {
     const r = Bun.spawnSync([process.execPath, "--no-env-file", ENTRY, "providers", ...args], {
       cwd: home, env: minimalEnv(home), stdin: "ignore", stdout: "pipe", stderr: "pipe",
@@ -1020,28 +1020,32 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     expect(r.reqs[0]!.headers.get("x-api-key")).toBe("k-anth");
     expect(r.reqs[0]!.body.temperature).toBe(0.3);
     expect(r.reqs[0]!.body.max_tokens).toBe(4096);
-    expect("system" in r.reqs[0]!.body).toBe(false);
+    expect(r.reqs[0]!.body.system).toEqual([{ type: "text", text: "sys", cache_control: { type: "ephemeral" } }]);
     expect(r.reqs[0]!.body.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
     expect(r.reqs[0]!.body.model).toBe("claude");
     expect(r.reqs[0]!.body.stream).toBe(true);
     expect(r.reqs[0]!.body.messages).toHaveLength(1);
+
+    // null drops non-owned defaults like max_tokens.
+    await runWith({ extraBody: { max_tokens: null }, reasoningEffort: "default" });
+    expect("max_tokens" in r.reqs[1]!.body).toBe(false);
 
     // Active /thinking wins over extraBody.thinking and output_config.
     await runWith({
       extraBody: { thinking: { type: "disabled" }, output_config: { effort: "low" } },
       reasoningEffort: "high",
     });
-    expect(r.reqs[1]!.body.thinking).toEqual({ type: "adaptive" });
-    expect(r.reqs[1]!.body.output_config).toEqual({ effort: "high" });
+    expect(r.reqs[2]!.body.thinking).toEqual({ type: "adaptive" });
+    expect(r.reqs[2]!.body.output_config).toEqual({ effort: "high" });
 
-    // HTTP 400 names-only hint, no leaked values, err.body stays raw.
+    // HTTP 400 names-only hint, omits owned key `system`, no leaked values, err.body stays raw.
     const bad = nativeRouter(anthropicSse, { status: 400, errorBody: '{"error":"invalid_param"}' });
     let err: any;
     try {
       const p = createProvider({
         baseUrl: bad.url, apiKey: "", model: "claude", protocol: "anthropic",
         extraHeaders: { "X-Tag": "SECRET-HDR-VAL" },
-        extraBody: { service_tier: "SECRET-BODY-VAL" },
+        extraBody: { system: "ignored", service_tier: "SECRET-BODY-VAL" },
       });
       for await (const _ of p(msgs, [], new AbortController().signal)) {}
     } catch (e) { err = e; }
@@ -1049,11 +1053,12 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     expect(err.body).toBe('{"error":"invalid_param"}');
     expect(err.message).toContain("extraBody keys service_tier");
     expect(err.message).toContain("extraHeaders names X-Tag");
+    expect(err.message).not.toContain("system");
     expect(err.message).not.toContain("SECRET-HDR-VAL");
     expect(err.message).not.toContain("SECRET-BODY-VAL");
   });
 
-  test("responses: extraHeaders, extraBody merge, null drop, input/store owned, thinking precedence, 400 hint", async () => {
+  test("responses: extraHeaders, extraBody merge, null drop, input/store/instructions owned, thinking precedence, 400 hint", async () => {
     const r = nativeRouter(responsesSse);
     const msgs: Message[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
     const runWith = async (over: Partial<Parameters<typeof createProvider>[0]>) => {
@@ -1078,28 +1083,32 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     expect(r.reqs[0]!.headers.get("openai-organization")).toBe("org-123");
     expect(r.reqs[0]!.body.service_tier).toBe("priority");
     expect(r.reqs[0]!.body.max_output_tokens).toBe(2048);
-    expect("instructions" in r.reqs[0]!.body).toBe(false);
+    expect(r.reqs[0]!.body.instructions).toBe("sys");
     expect(r.reqs[0]!.body.reasoning).toEqual({ effort: "low" });
     expect(r.reqs[0]!.body.model).toBe("o3");
     expect(r.reqs[0]!.body.store).toBe(false);
     expect(r.reqs[0]!.body.stream).toBe(true);
     expect(Array.isArray(r.reqs[0]!.body.input)).toBe(true);
 
+    // null drops non-owned defaults like max_output_tokens.
+    await runWith({ extraBody: { max_output_tokens: null }, reasoningEffort: "default" });
+    expect("max_output_tokens" in r.reqs[1]!.body).toBe(false);
+
     // Active /thinking wins over extraBody.reasoning.
     await runWith({
       extraBody: { reasoning: { effort: "low" } },
       reasoningEffort: "high",
     });
-    expect(r.reqs[1]!.body.reasoning).toEqual({ effort: "high" });
-    expect(r.reqs[1]!.body.include).toEqual(["reasoning.encrypted_content"]);
+    expect(r.reqs[2]!.body.reasoning).toEqual({ effort: "high" });
+    expect(r.reqs[2]!.body.include).toEqual(["reasoning.encrypted_content"]);
 
-    // HTTP 400 hint omits owned keys (input, store) and never leaks values.
+    // HTTP 400 hint omits owned keys (input, store, instructions) and never leaks values.
     const bad = nativeRouter(responsesSse, { status: 400, errorBody: '{"error":"bad_resp"}' });
     let err: any;
     try {
       const p = createProvider({
         baseUrl: bad.url, apiKey: "", model: "o3", protocol: "responses",
-        extraBody: { input: "ignored", store: true, truncation: "SECRET-TRUNC" },
+        extraBody: { input: "ignored", store: true, instructions: "ignored", truncation: "SECRET-TRUNC" },
       });
       for await (const _ of p(msgs, [], new AbortController().signal)) {}
     } catch (e) { err = e; }
@@ -1108,10 +1117,11 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     expect(err.message).toContain("extraBody keys truncation");
     expect(err.message).not.toContain("input");
     expect(err.message).not.toContain("store");
+    expect(err.message).not.toContain("instructions");
     expect(err.message).not.toContain("SECRET-TRUNC");
   });
 
-  test("gemini: extraHeaders, extraBody merge, null drop, contents owned, thinking precedence, 400 hint", async () => {
+  test("gemini: extraHeaders, extraBody merge, null drop, contents/systemInstruction owned, thinking precedence, 400 hint", async () => {
     const r = nativeRouter(geminiSse);
     const msgs: Message[] = [{ role: "system", content: "sys" }, { role: "user", content: "hi" }];
     const runWith = async (over: Partial<Parameters<typeof createProvider>[0]>) => {
@@ -1133,7 +1143,7 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     expect(r.reqs[0]!.headers.get("x-goog-api-key")).toBe("k-gem");
     expect(r.reqs[0]!.body.safetySettings).toEqual([{ category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }]);
     expect(r.reqs[0]!.body.generationConfig).toEqual({ temperature: 0.2, thinkingConfig: { thinkingBudget: 512 } });
-    expect("systemInstruction" in r.reqs[0]!.body).toBe(false);
+    expect(r.reqs[0]!.body.systemInstruction).toEqual({ parts: [{ text: "sys" }] });
     expect(r.reqs[0]!.body.contents).toHaveLength(1);
 
     // Active /thinking wins thinkingConfig even when extraBody overrides or nulls generationConfig.
@@ -1152,14 +1162,14 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     });
     expect(r.reqs[2]!.body.generationConfig).toEqual({ thinkingConfig: { thinkingBudget: 0 } });
 
-    // HTTP 400 hint omits owned key `contents` and never leaks values.
+    // HTTP 400 hint omits owned keys `contents` and `systemInstruction` and never leaks values.
     const bad = nativeRouter(geminiSse, { status: 400, errorBody: '{"error":"bad_gem"}' });
     let err: any;
     try {
       const p = createProvider({
         baseUrl: bad.url, apiKey: "", model: "gemini-2.5-pro", protocol: "gemini",
         extraHeaders: { "X-Custom": "SECRET-GEM-HDR" },
-        extraBody: { contents: [], cachedContent: "SECRET-CACHE-ID" },
+        extraBody: { contents: [], systemInstruction: "ignored", cachedContent: "SECRET-CACHE-ID" },
       });
       for await (const _ of p(msgs, [], new AbortController().signal)) {}
     } catch (e) { err = e; }
@@ -1168,7 +1178,35 @@ describe("L4 native protocols: extraHeaders, extraBody, owned keys, thinking pre
     expect(err.message).toContain("extraBody keys cachedContent");
     expect(err.message).toContain("extraHeaders names X-Custom");
     expect(err.message).not.toContain("contents");
+    expect(err.message).not.toContain("systemInstruction");
     expect(err.message).not.toContain("SECRET-GEM-HDR");
     expect(err.message).not.toContain("SECRET-CACHE-ID");
+  });
+
+  test("upfront per-protocol owned-key rejection in loadConfig and validateProfile", () => {
+    // Anthropic rejects `system`; Responses rejects `input`, `store`, `instructions`; Gemini rejects `contents`, `systemInstruction`.
+    expect(() => loadConfig(envOf({ API_PROTOCOL: "anthropic", EXTRA_BODY: '{"system":"hijack"}' }))).toThrow(
+      'EXTRA_BODY cannot set "system": mte sets it on every request',
+    );
+    for (const k of ["input", "store", "instructions"]) {
+      expect(() => loadConfig(envOf({ API_PROTOCOL: "responses", EXTRA_BODY: JSON.stringify({ [k]: "x" }) }))).toThrow(
+        `EXTRA_BODY cannot set "${k}": mte sets it on every request`,
+      );
+    }
+    for (const k of ["contents", "systemInstruction"]) {
+      expect(() => loadConfig(envOf({ API_PROTOCOL: "gemini", EXTRA_BODY: JSON.stringify({ [k]: "x" }) }))).toThrow(
+        `EXTRA_BODY cannot set "${k}": mte sets it on every request`,
+      );
+    }
+    // Same rules in validateProfile(p), and values are never echoed.
+    expect(validateProfile(profileOf({ name: "a", baseUrl: "http://localhost:9/v1", protocol: "anthropic", extraBody: { system: "SECRET" } })))
+      .toBe('extraBody cannot set "system": mte sets it on every request');
+    expect(validateProfile(profileOf({ name: "r", baseUrl: "http://localhost:9/v1", protocol: "responses", extraBody: { store: true } })))
+      .toBe('extraBody cannot set "store": mte sets it on every request');
+    expect(validateProfile(profileOf({ name: "g", baseUrl: "http://localhost:9/v1", protocol: "gemini", extraBody: { systemInstruction: "SECRET" } })))
+      .toBe('extraBody cannot set "systemInstruction": mte sets it on every request');
+    // On chat-completions, those keys are not owned and remain allowed.
+    expect(loadConfig(envOf({ EXTRA_BODY: '{"store":false,"system":"ok"}' })).extraBody).toEqual({ store: false, system: "ok" });
+    expect(validateProfile(profileOf({ name: "c", baseUrl: "http://localhost:9/v1", extraBody: { store: false } }))).toBeUndefined();
   });
 });

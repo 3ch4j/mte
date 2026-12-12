@@ -144,8 +144,9 @@ type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal)
   across all four protocols as `defaults → extraBody → thinking/reasoning`: a `null` value deletes that default key
   (`stream_options`, `max_tokens`, `max_output_tokens`, `generationConfig`, etc.), the protocol's active `/thinking` level
   still wins its own keys (including `generationConfig.thinkingConfig` on Gemini), and `model`, `messages`, `tools`, `stream`
-  stay owned by mte (rejected at parse/validation and skipped defensively; `responses` also guards `input` and `store`, and
-  `gemini` also guards `contents`). `__proto__` and `""` keys are refused. Errors are one line naming the variable/field and
+  stay owned by mte (plus `system` on `anthropic`, `input`/`store`/`instructions` on `responses`, and `contents`/
+  `systemInstruction` on `gemini` — rejected upfront per protocol by `ownedBodyFor(protocol)` in `loadConfig`,
+  `validateProfile`, CLI/TUI, and skipped defensively in every adapter). `__proto__` and `""` keys are refused. Errors are one line naming the variable/field and
   at most the key/header, never a value and never the JSON parser's message; the `.env` values are documented with single
   quotes (an unquoted `#` truncates, `\u0027` or backticks handle a `'` inside a value). `mte providers add/edit --extra-body <json>`
   sets it (`""`/`{}` clears on edit), `mte providers show` prints key names only, and the `/providers` TUI add/edit forms ask
