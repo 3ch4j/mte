@@ -127,8 +127,13 @@ function lineSession(entry: string, home: string, cwd: string, flags: string[] =
       if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output:\n${out}\nstderr:\n${err}`);
     }
   };
+  const waitFrom = async (from: number, re: RegExp, ms = 15_000) => {
+    for (const t0 = Date.now(); !re.test(out.slice(from)); await Bun.sleep(25)) {
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output:\n${out}\nstderr:\n${err}`);
+    }
+  };
   return {
-    proc, waitFor,
+    proc, waitFor, waitFrom,
     get out() { return out; },
     get err() { return err; },
     send: (s: string) => { proc.stdin.write(`${s}\n`); proc.stdin.flush(); },
@@ -787,6 +792,7 @@ describe("L1 CLI and /providers live switch", () => {
       mark = out.length;
       send("hello\r");
       await waitChats(b.chats, 1);
+      await waitFor(/› /, mark);
       expect(b.chats[0]!.headers.get("x-alpha")).toBeNull();
       expect(b.chats[0]!.body.alphaOnly).toBeUndefined();
       expect(b.chats[0]!.body.stream_options).toEqual({ include_usage: true });
@@ -794,9 +800,11 @@ describe("L1 CLI and /providers live switch", () => {
       mark = out.length;
       send("/providers use alpha\r");
       await waitFor(/provider: alpha/, mark);
+      await waitFor(/› /, mark);
       mark = out.length;
       send("again\r");
       await waitChats(a.chats, 1);
+      await waitFor(/› /, mark);
       const last = a.chats.at(-1)!;
       expect(last.headers.get("x-alpha")).toBe("yes");
       expect(last.body.alphaOnly).toBe(true);
@@ -865,15 +873,21 @@ describe("L1 CLI and /providers live switch", () => {
       EXTRA_HEADERS: '{"X-Env":"yes"}', EXTRA_BODY: '{"envOnly":true}',
     });
     const s = lineSession(entry, home, cwd);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/› /);
+    let mark = s.out.length;
     s.send("hello");
     await waitChats(a, 1);
+    await s.waitFrom(mark, /› /);
     expect(a.chats[0]!.headers.get("x-env")).toBe("yes");
     expect(a.chats[0]!.body.envOnly).toBe(true);
+    mark = s.out.length;
     s.send("/providers use beta");
-    await s.waitFor(/provider: beta/);
+    await s.waitFrom(mark, /provider: beta/);
+    await s.waitFrom(mark, /› /);
+    mark = s.out.length;
     s.send("hello");
     await waitChats(b, 1);
+    await s.waitFrom(mark, /› /);
     expect(b.chats[0]!.headers.get("x-env")).toBeNull();
     expect(b.chats[0]!.body.envOnly).toBeUndefined();
     expect(b.chats[0]!.body.stream_options).toEqual({ include_usage: true }); // the deleted default is back
