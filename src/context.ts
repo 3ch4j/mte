@@ -110,6 +110,7 @@ export function estimateMessageTokens(msg: Message): number {
   if (msg.reasoning) n += estimateTextTokens(msg.reasoning);
   if (msg.reasoning_content) n += estimateTextTokens(msg.reasoning_content);
   if (msg.reasoning_details) n += estimateTextTokens(JSON.stringify(msg.reasoning_details));
+  if (msg.native_reasoning) n += estimateTextTokens(JSON.stringify(msg.native_reasoning));
   return n;
 }
 

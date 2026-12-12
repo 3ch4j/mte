@@ -111,6 +111,25 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
 
 export const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
+// The key travels in a header, and a router may echo it back: a 401 body, a non-SSE 200 page, an SSE `error` event, a proxy
+// rejecting the URL. Every error text mte builds from router/transport prose passes through this, so the key never reaches
+// `err.message`, `err.body`, the CLI or a spilled log. An empty key is left alone (`"".split` would explode) and the key is
+// opaque, so this is a plain replace. A key is a TOKEN, not a substring: replacing `k` inside `deepseek` (a 1-char key, a
+// word the router really wrote) would corrupt the router's own words and the classifiers that read `err.body`.
+const TOKEN_CHAR = /[A-Za-z0-9]/;
+export const redactSecret = (text: string, apiKey?: string): string => {
+  if (!apiKey) return text;
+  let out = "";
+  let from = 0;
+  for (let at = text.indexOf(apiKey); at !== -1; at = text.indexOf(apiKey, from)) {
+    const end = at + apiKey.length;
+    const standalone = (at === 0 || !TOKEN_CHAR.test(text[at - 1]!)) && (end === text.length || !TOKEN_CHAR.test(text[end]!));
+    out += text.slice(from, at) + (standalone ? "[redacted]" : apiKey);
+    from = end;
+  }
+  return out + text.slice(from);
+};
+
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
 // what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
 // hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
@@ -176,6 +195,7 @@ export type SseConnection = {
   idle: AbortController;
   idleError: (ms: number) => Error;
   watch: (ms: number) => Timer | undefined;
+  redact: (text: string) => string; // the configured key, removed from every error text built from router prose
   idleMs: number;
   drainMs: number;
 };
@@ -186,6 +206,7 @@ export async function openSse(opts: {
   body: unknown;
   signal: AbortSignal;
   transport: Transport;
+  apiKey?: string; // redacted from `err.message`/`err.body`; a router that echoes it must not leak it
   hint?: string;
 }): Promise<SseConnection> {
   const { idleMs, connectMs, drainMs } = opts.transport;
@@ -200,18 +221,21 @@ export async function openSse(opts: {
     body: JSON.stringify(opts.body),
     signal: AbortSignal.any([opts.signal, idle.signal]),
   }).catch((e) => {
-    throw idle.signal.aborted ? idleError(connectMs) : e;
+    if (idle.signal.aborted) throw idleError(connectMs);
+    if (opts.signal.aborted) throw e; // a user abort is not a router/proxy error to rebuild
+    throw new Error(redactSecret(e instanceof Error ? e.message : String(e), opts.apiKey));
   }).finally(() => clearTimeout(connect));
   if (!res.ok) {
     const t = watch(idleMs); // an error body that never ends must not hang the run either
-    const text = await res.text().catch((e) => {
-      if (idle.signal.aborted) return "(error body stalled or unreadable)";
+    const raw = await res.text().catch((e) => {
+      if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
       throw e;
     }).finally(() => clearTimeout(t));
+    const text = redactSecret(raw, opts.apiKey); // before the hint and `httpError`: neither may carry the key
     throw httpError(res.status, text, res.status === 400 ? (opts.hint ?? "") : "");
   }
   if (!res.body) throw new Error("Stream closed with no data");
-  return { body: res.body, idle, idleError, watch, idleMs, drainMs };
+  return { body: res.body, idle, idleError, watch, redact: (text) => redactSecret(text, opts.apiKey), idleMs, drainMs };
 }
 
 // The shared end-of-stream diagnosis for the native adapters: a stall after the finish marker is normal, a stall (or EOF)
@@ -221,7 +245,7 @@ export function endStreamCheck(conn: SseConnection, ended: boolean, sawData: boo
   if (ended) return;
   if (conn.idle.signal.aborted) throw conn.idleError(conn.idleMs);
   if (sawData) throw new Error(`Stream ended before ${what} (cut off)`);
-  const text = raw.trim();
+  const text = conn.redact(raw.trim()); // a non-SSE page may echo the key back
   throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
 }
 
@@ -237,7 +261,7 @@ export function modelsUrl(baseUrl: string): string {
       break;
     }
   }
-  if (!path.endsWith("/models")) path += "/models";
+  if (!path.toLowerCase().endsWith("/models")) path += "/models";
   u.pathname = path.startsWith("/") ? path : `/${path}`;
   return u.toString();
 }
@@ -574,6 +598,7 @@ async function* streamChatCompletions(
     signal,
     transport: transportOf(cfg),
     hint: reasoningHint(format, level, placeholder, hasTools),
+    apiKey: cfg.apiKey,
   });
   const { idle, idleError, watch, idleMs, drainMs } = conn;
 
@@ -606,9 +631,9 @@ async function* streamChatCompletions(
       chunk = JSON.parse(data);
     } catch {
       if (idle.signal.aborted) break; // the stall cut this last line short: not a router bug
-      throw new Error(`Bad JSON in stream: ${clip(data, 200)}`);
+      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
     }
-    if (chunk?.error) throw new Error(`Provider error: ${clip(JSON.stringify(chunk.error))}`);
+    if (chunk?.error) throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk.error)))}`);
 
     // Usage arrives on its own chunk (choices: [], or no choices at all) AFTER finish_reason, so it is read before
     // the delta is looked at. Only finite non-negative numbers count; a bad field invalidates the whole chunk.
@@ -669,7 +694,7 @@ async function* streamChatCompletions(
   if (!ended) {
     if (idle.signal.aborted) throw idleError(idleMs);
     if (sawData) throw new Error("Stream ended before [DONE] or a finish_reason (cut off)");
-    const text = raw.trim();
+    const text = conn.redact(raw.trim()); // a non-SSE page may echo the key back
     throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
   }
 
