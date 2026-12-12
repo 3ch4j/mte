@@ -20,6 +20,7 @@ export type ProviderProfile = {
   authHeader?: string; // default "Authorization" (e.g. x-api-key, api-key)
   authScheme?: string; // default "Bearer" when authHeader is Authorization, "" otherwise
   headers?: Record<string, string>; // extra HTTP headers (gateway/version/referer headers)
+  extraBody?: Record<string, unknown>; // extra top-level request-body keys; null deletes a default key
   reasoningFormat: Format; // still persisted for schema v1; unused on the wire by native protocols
   model?: string; // optional per-provider default model
 };
@@ -69,15 +70,60 @@ export const isValidProviderName = (name: string): boolean => NAME.test(name);
 
 // A key or a header value that Bun's Headers can transmit: printable ASCII plus tab. CR and LF are refused (header injection),
 // and so is anything else (a non-ASCII key a router would receive mangled). Nothing about the key's PREFIX is assumed.
-const TRANSMITTABLE = /^[\x09\x20-\x7e]*$/;
-const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // RFC 9110 token
-const FORBIDDEN_HEADERS = new Set(["content-length", "transfer-encoding"]); // Bun's fetch owns these; setting them breaks the request
-const isHeaderName = (s: string) => HEADER_NAME.test(s) && !FORBIDDEN_HEADERS.has(s.toLowerCase());
+export const TRANSMITTABLE = /^[\x09\x20-\x7e]*$/;
+export const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // RFC 9110 token
+export const FORBIDDEN_HEADERS = new Set(["content-length", "transfer-encoding"]); // Bun's fetch owns these; setting them breaks the request
+// `__proto__` is a valid RFC 9110 token, but assigning that own key sets the object's prototype instead of a header. The
+// profile validator and `parseExtraHeaders` must refuse it for the same reason.
+const isHeaderName = (s: string) => HEADER_NAME.test(s) && s !== "__proto__" && !FORBIDDEN_HEADERS.has(s.toLowerCase());
 
 const httpUrl = (s: string) => {
   const u = URL.parse(s);
   return u !== null && (u.protocol === "http:" || u.protocol === "https:");
 };
+
+// The request keys mte owns: an extra body cannot replace them, so a router-specific tweak never changes the protocol mte
+// speaks or overwrites its system prompt / history. Exported as arrays (the style of FORMATS/EFFORTS) with a `has` helper.
+// They live here, beside the profile validator that uses them, so the dependency stays one-way (`provider.ts -> providers.ts`);
+// `provider.ts` re-exports `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody`.
+const OWNED_BODY_NAMES = ["model", "messages", "tools", "stream"] as const;
+const makeOwned = (names: readonly string[]): readonly string[] & { has(key: string): boolean } =>
+  Object.assign([...names], { has: (key: string) => names.includes(key) });
+export const OWNED_BODY = makeOwned(OWNED_BODY_NAMES);
+const OWNED_BY_PROTOCOL: Record<Protocol, readonly string[] & { has(key: string): boolean }> = {
+  "chat-completions": OWNED_BODY,
+  anthropic: makeOwned([...OWNED_BODY_NAMES, "system"]),
+  responses: makeOwned([...OWNED_BODY_NAMES, "input", "store", "instructions"]),
+  gemini: makeOwned([...OWNED_BODY_NAMES, "contents", "systemInstruction"]),
+};
+export const ownedBodyFor = (protocol?: Protocol): readonly string[] & { has(key: string): boolean } =>
+  OWNED_BY_PROTOCOL[protocol ?? DEFAULT_PROTOCOL];
+
+// A body override is a top-level JSON object. `null` is a real value (it deletes that key), so only an EMPTY object is dropped.
+// A literal `{ __proto__: ... }` changes the prototype instead of creating an own key; rejecting a non-plain prototype is
+// what catches that form, while JSON.parse (which creates an own `__proto__` key) is caught by the key walk below.
+const isPlainObject = (v: unknown): v is Record<string, unknown> => {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+
+// Names only in the error: a value may carry a key or a prompt fragment that must not reach the terminal.
+export function validateExtraBody(value: unknown, label = "EXTRA_BODY", protocol?: Protocol): string | undefined {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value)) return `${label} must be a JSON object`;
+  const owned = ownedBodyFor(protocol);
+  for (const k of Object.keys(value)) {
+    const shown = JSON.stringify(k); // quoted and escaped, so a control character cannot split the one-line error
+    if (k === "__proto__" || k === "") return `${label} key ${shown} is not allowed`;
+    if (owned.has(k)) return `${label} cannot set ${shown}: mte sets it on every request`;
+  }
+  return undefined;
+}
+
+// A name as ONE line: JSON escapes every control character, so a newline or ANSI sequence in a hand-edited key cannot break
+// the line or reach the terminal raw. Values are never shown this way, only key/header names.
+export const shownName = (name: string) => JSON.stringify(name).slice(1, -1);
 
 // One line naming the first bad field, or undefined when the profile is usable. Never includes the apiKey in the message.
 export function validateProfile(p: ProviderProfile): string | undefined {
@@ -89,7 +135,7 @@ export function validateProfile(p: ProviderProfile): string | undefined {
     return `invalid protocol "${String(p.protocol)}" (use chat-completions, responses, anthropic or gemini)`;
   }
   if (p.authHeader !== undefined && (typeof p.authHeader !== "string" || !isHeaderName(p.authHeader))) {
-    return `invalid authHeader "${String(p.authHeader)}" (must be a valid HTTP header name, not Content-Length or Transfer-Encoding)`;
+    return `invalid authHeader "${String(p.authHeader)}" (must be a valid HTTP header name, not Content-Length, Transfer-Encoding or "__proto__")`;
   }
   if (p.authScheme !== undefined && (typeof p.authScheme !== "string" || !TRANSMITTABLE.test(p.authScheme))) {
     return "invalid authScheme (must be plain ASCII without CR or LF)";
@@ -98,12 +144,16 @@ export function validateProfile(p: ProviderProfile): string | undefined {
     if (typeof p.headers !== "object" || p.headers === null || Array.isArray(p.headers)) return "invalid headers (must be an object of header names to values)";
     const seen = new Set<string>();
     for (const [k, v] of Object.entries(p.headers)) {
-      if (!isHeaderName(k)) return `invalid header name "${k}" (not Content-Length or Transfer-Encoding)`;
+      if (!isHeaderName(k)) return `invalid header name "${k}" (not Content-Length, Transfer-Encoding or "__proto__")`;
       const lower = k.toLowerCase();
       if (seen.has(lower)) return `duplicate header "${k}" (header names are case-insensitive)`;
       seen.add(lower);
       if (typeof v !== "string" || !TRANSMITTABLE.test(v)) return `invalid value for header "${k}" (must be plain ASCII without CR or LF)`;
     }
+  }
+  if (p.extraBody !== undefined) {
+    const err = validateExtraBody(p.extraBody, "extraBody", p.protocol);
+    if (err) return err;
   }
   if (typeof p.reasoningFormat !== "string" || !isFormat(p.reasoningFormat)) return `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;
   if (p.model !== undefined && (typeof p.model !== "string" || /[\r\n]/.test(p.model))) return "invalid model (must be one line)";
@@ -224,6 +274,8 @@ function cleanProfile(p: ProviderProfile): ProviderProfile {
     ...(p.authHeader ? { authHeader: p.authHeader } : {}),
     ...(p.authScheme !== undefined ? { authScheme: p.authScheme } : {}),
     ...(p.headers && Object.keys(p.headers).length ? { headers: { ...p.headers } } : {}),
+    // Keys with a `null` value are information too (they delete a default body key), so only an EMPTY object is dropped.
+    ...(p.extraBody && Object.keys(p.extraBody).length ? { extraBody: { ...p.extraBody } } : {}),
     reasoningFormat: p.reasoningFormat,
     ...(p.model ? { model: p.model } : {}),
   };

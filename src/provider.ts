@@ -3,8 +3,14 @@
 import { streamAnthropic } from "./adapters/anthropic.ts";
 import { streamGemini } from "./adapters/gemini.ts";
 import { streamResponses } from "./adapters/responses.ts";
-import { DEFAULT_PROTOCOL, buildAuthHeaders, type Protocol } from "./providers.ts";
+import {
+  DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
+  buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
+} from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+// `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody` live in `providers.ts` (the profile validator shares them), so the
+// dependency stays one-way. They are re-exported here, unchanged, for every existing import of this module.
+export { OWNED_BODY, ownedBodyFor, validateExtraBody };
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
 export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
@@ -75,6 +81,7 @@ export type ProviderConfig = {
   authHeader?: string;
   authScheme?: string;
   extraHeaders?: Record<string, string>;
+  extraBody?: Record<string, unknown>; // extra top-level body keys; null deletes a default key; live too
 };
 
 // The timers every protocol shares: connect bounds the wait for headers, idle bounds silence mid-stream, and after the
@@ -157,6 +164,88 @@ export function nativeReasoningHint(protocol: NativeProtocol, level: Effort | un
 
 const DRAIN_MS = 2_000; // after the finish_reason, how long to keep reading for the usage chunk / [DONE]
 export const MAX_TOKENS = 64_000; // hard output ceiling (covers reasoning + answer on modern models; raise when models upgrade)
+
+// The hint after "is not valid JSON". The .env form needs the quoting note (its value is shell-quoted JSON); the TUI and the
+// CLI flag must NOT repeat it, because a shell quote typed into a prompt or passed as one argument is part of the value and
+// makes the parse fail. Both forms keep the parser's own message out of the error (it may quote the input).
+const ENV_JSON_HINT = "(quote the value with single quotes, see .env.example)";
+export const EXTRA_BODY_JSON_HINT = '(expected a JSON object like {"top_p":0.9})';
+
+// The .env / --config form of the body override: one line of JSON, never echoed back. `label` and `hint` are overridden by
+// the profile forms (the TUI prompt and the `--extra-body` flag), which are not .env values.
+export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hint = ENV_JSON_HINT, protocol?: Protocol): Record<string, unknown> {
+  const text = raw?.trim() ?? "";
+  if (!text) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`${label} is not valid JSON ${hint}`);
+  }
+  const err = validateExtraBody(value, label, protocol);
+  if (err) throw new Error(err);
+  return value as Record<string, unknown>;
+}
+
+// The .env / --config header form. Same rules as a profile's `headers`: an RFC 9110 token, a value Bun can transmit, no header
+// the HTTP client owns, and no two names that differ only by case.
+export function parseExtraHeaders(raw: string | undefined): Record<string, string> {
+  const text = raw?.trim() ?? "";
+  if (!text) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error("EXTRA_HEADERS is not valid JSON (quote the value with single quotes, see .env.example)");
+  }
+  if (!isObj(value)) throw new Error("EXTRA_HEADERS must be a JSON object of header names and string values");
+  const out: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const [k, v] of Object.entries(value)) {
+    // `__proto__` is a valid token but an own-property assignment would silently set the prototype instead of the header.
+    // The name goes through JSON.stringify so a control character can never turn the one-line error into two.
+    const shown = JSON.stringify(k);
+    if (k === "__proto__" || !HEADER_NAME.test(k)) throw new Error(`EXTRA_HEADERS name ${shown} is not a valid HTTP header name`);
+    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(`EXTRA_HEADERS cannot set ${shown}: the HTTP client sets it`);
+    const lower = k.toLowerCase();
+    if (seen.has(lower)) throw new Error(`EXTRA_HEADERS sets ${shown} more than once`);
+    seen.add(lower);
+    if (typeof v !== "string") throw new Error(`EXTRA_HEADERS value for ${shown} must be a string`);
+    if (!TRANSMITTABLE.test(v)) throw new Error(`EXTRA_HEADERS value for ${shown} must be plain ASCII text`);
+    out[k] = v;
+  }
+  return out;
+}
+
+// Shallow merge, in place, so `null` can DELETE a default (stream_options, max_tokens, max_output_tokens, generationConfig...).
+// Owned keys are skipped even when a direct caller bypassed validation: the protocol keys stay mte's.
+export function applyExtraBody(
+  body: Record<string, unknown>,
+  extraBody: Record<string, unknown> | undefined,
+  owned: { has(key: string): boolean } = OWNED_BODY,
+): void {
+  for (const [k, v] of Object.entries(extraBody ?? {})) {
+    if (k === "" || k === "__proto__" || owned.has(k)) continue;
+    if (v === null) delete body[k]; else body[k] = v;
+  }
+}
+
+// Names only, never values: a 400 may be caused by a setting mte did not add for the user, and an API key or prompt fragment
+// can live in either place. Silent when nothing was set, and called only for a 400.
+export function extraSettingsHint(
+  extraBody: Record<string, unknown> | undefined,
+  extraHeaders: Record<string, string> | undefined,
+  owned: { has(key: string): boolean } = OWNED_BODY,
+): string {
+  const bodyKeys = Object.keys(extraBody ?? {}).filter((k) => k !== "" && k !== "__proto__" && !owned.has(k)).map(shownName);
+  const headerNames = Object.keys(extraHeaders ?? {}).map(shownName);
+  if (!bodyKeys.length && !headerNames.length) return "";
+  const parts = [
+    ...(bodyKeys.length ? [`extraBody keys ${bodyKeys.join(", ")}`] : []),
+    ...(headerNames.length ? [`extraHeaders names ${headerNames.join(", ")}`] : []),
+  ];
+  return ` (extra settings may be the cause: ${parts.join("; ")})`;
+}
 const MAX_TIMER = 2 ** 31 - 1;
 // <= 0 or non-finite means no timer; above setTimeout's limit it would fire at once, so clamp.
 const arm = (ms: number, f: () => void) => (ms > 0 && Number.isFinite(ms) ? setTimeout(f, Math.min(ms, MAX_TIMER)) : undefined);
@@ -577,15 +666,16 @@ async function* streamChatCompletions(
   const format = cfg.reasoningFormat ?? DEFAULT_FORMAT;
   const level = cfg.reasoningEffort;
   const hasTools = tools.length > 0;
-  const body = {
+  const body: Record<string, unknown> = {
     model: cfg.model,
     messages: outboundMessages(messages, format, level, hasTools),
     ...(tools.length && { tools }), // some routers reject `tools: []`
     max_tokens: MAX_TOKENS,
     stream: true,
     stream_options: { include_usage: true },
-    ...bodyFor(format, level),
   };
+  applyExtraBody(body, cfg.extraBody);
+  Object.assign(body, bodyFor(format, level));
   // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
   const placeholder = insertsPlaceholder(messages, format, level, hasTools);
   // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
@@ -597,7 +687,7 @@ async function* streamChatCompletions(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: reasoningHint(format, level, placeholder, hasTools),
+    hint: reasoningHint(format, level, placeholder, hasTools) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders),
     apiKey: cfg.apiKey,
   });
   const { idle, idleError, watch, idleMs, drainMs } = conn;

@@ -1384,7 +1384,7 @@ describe("L4 real-world edges", () => {
     expect(plain(s.raw())).not.toContain("provider: alpha");
     // The edit form: every field Enter keeps, so the profile is saved back with its own baseUrl (the `saved` router).
     await s.type("/providers edit alpha\r");
-    for (const prompt of [/Base URL \(alpha\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/]) {
+    for (const prompt of [/Base URL \(alpha\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/, /Extra body JSON/]) {
       await s.wait(prompt);
       await s.type("\r");
     }
@@ -1458,6 +1458,8 @@ describe("L4 real-world edges", () => {
     await s.type("\r"); // format picker: Enter keeps the highlighted format
     await Bun.sleep(250);
     await s.type("\r"); // model: Enter keeps
+    await Bun.sleep(250);
+    await s.type("\r"); // extra body JSON: Enter keeps the saved keys
     await Bun.sleep(400);
     // The saved scheme is still "" and the wire still carries the raw key.
     const saved = (await loadProviders(storeFile())).store.providers[0]!;
@@ -1494,7 +1496,7 @@ describe("L4 real-world edges", () => {
     const s = tty(cfg);
     await s.wait(/\?2026\?|mte · |env-model · /);
     await s.type("/providers add ollama\r");
-    for (const prompt of [/Base URL \(ollama\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/]) {
+    for (const prompt of [/Base URL \(ollama\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/, /Extra body JSON/]) {
       await s.wait(prompt);
       await s.type("\r"); // every field keeps its preset value
     }

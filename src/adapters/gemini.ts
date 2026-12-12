@@ -1,8 +1,9 @@
 // Google Gemini native (`POST /v1beta/models/<model>:streamGenerateContent?alt=sse`). See docs/plan-native-endpoints.md §3.7.
 // Level-based thinking (`thinkingLevel`), schema sanitizing for v1beta, and opaque thought/thoughtSignature replay.
 import {
-  MAX_TOKENS, clip, emptyCall, endStreamCheck, finalizeToolCalls, geminiStreamUrl, lines, nativeReasoningHint, openSse,
-  parseToolArgs, transportOf, type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
+  MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls,
+  geminiStreamUrl, lines, nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, transportOf,
+  type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
 import { isObj, type Effort } from "../reasoning.ts";
@@ -107,15 +108,21 @@ export async function* streamGemini(
 ): AsyncGenerator<ProviderEvent> {
   const { system, contents, declarations } = translate(messages, tools);
   const thinking = thinkingConfig(cfg.reasoningEffort);
-  const body = {
+  const body: Record<string, unknown> = {
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     ...(declarations.length ? { tools: [{ functionDeclarations: declarations }] } : {}),
     contents,
-    generationConfig: {
-      maxOutputTokens: MAX_TOKENS,
-      ...(thinking && { thinkingConfig: thinking }),
-    },
+    generationConfig: { maxOutputTokens: MAX_TOKENS },
   };
+  const owned = ownedBodyFor("gemini");
+  applyExtraBody(body, cfg.extraBody, owned);
+  // Active `/thinking` wins `thinkingConfig` even when `extraBody` replaced or nulled `generationConfig`.
+  if (thinking) {
+    body.generationConfig = {
+      ...(isObj(body.generationConfig) ? body.generationConfig : {}),
+      thinkingConfig: thinking,
+    };
+  }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
     url: geminiStreamUrl(cfg.baseUrl, cfg.model),
@@ -123,7 +130,7 @@ export async function* streamGemini(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("gemini", cfg.reasoningEffort),
+    hint: nativeReasoningHint("gemini", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
   });
 

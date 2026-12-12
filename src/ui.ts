@@ -8,7 +8,7 @@ import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
-import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
+import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
 import { EFFORTS } from "./reasoning.ts";
 import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
@@ -595,5 +595,9 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
   ];
   const headers = Object.entries(p.headers ?? {});
   if (headers.length) rows.push(`headers: ${headers.map(([k, v]) => `${clean(k)}: ${clean(v)}`).join(", ")}`);
+  // Keys only: an extra body value may carry a key or a prompt fragment and is never printed. The name goes through
+  // `shownName` first, so a newline in a hand-edited key cannot forge an extra row.
+  const extraBody = Object.keys(p.extraBody ?? {});
+  if (extraBody.length) rows.push(`extraBody: ${extraBody.map((k) => clean(shownName(k))).join(", ")}`);
   return rows.map((r) => (color ? theme.dim(r, color) : r)).join("\n");
 }

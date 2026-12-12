@@ -2,7 +2,8 @@
 // Strictly stateless: `store: false` and the full `input` every turn, because mte mutates local history (/undo, /compact,
 // /resume, live transcript edits). Encrypted reasoning items are opaque and replayed only to this same protocol.
 import {
-  MAX_TOKENS, clip, emptyCall, endStreamCheck, finalizeToolCalls, lines, nativeReasoningHint, openSse, responsesUrl, transportOf,
+  MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
+  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -64,7 +65,7 @@ export async function* streamResponses(
   signal: AbortSignal,
 ): AsyncGenerator<ProviderEvent> {
   const { instructions, input, tools: mappedTools } = translate(messages, tools);
-  const body = {
+  const body: Record<string, unknown> = {
     model: cfg.model,
     stream: true,
     store: false, // stateless: local history is the source of truth
@@ -72,8 +73,10 @@ export async function* streamResponses(
     ...(instructions ? { instructions } : {}),
     ...(mappedTools.length ? { tools: mappedTools } : {}),
     input,
-    ...thinkingFields(cfg.reasoningEffort),
   };
+  const owned = ownedBodyFor("responses");
+  applyExtraBody(body, cfg.extraBody, owned);
+  Object.assign(body, thinkingFields(cfg.reasoningEffort));
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
     url: responsesUrl(cfg.baseUrl),
@@ -81,7 +84,7 @@ export async function* streamResponses(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("responses", cfg.reasoningEffort),
+    hint: nativeReasoningHint("responses", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
   });
 

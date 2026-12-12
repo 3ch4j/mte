@@ -18,7 +18,7 @@ import {
   searchMemory, type MemoryScope,
 } from "./memory.ts";
 import { createMarkdownStream } from "./md.ts";
-import { createProvider, listModels, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
+import { EXTRA_BODY_JSON_HINT, createProvider, listModels, parseExtraBody, parseExtraHeaders, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, emptyStore, getActiveProvider, hostOf, isProtocol, isValidProviderName, loadProviders,
   maskApiKey, presetByName, protocolOf, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
@@ -78,12 +78,17 @@ export function loadConfig(env: Env) {
   // REASONING_FORMAT picks the SHAPE of the body (env-only in .env mode: a session cannot switch it by accident).
   const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
   if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${FORMATS.join(", ")} (got "${reasoningFormat}")`);
+  // Router-specific extras exist only in this mode: a profile-driven session takes them from the profile, never from .env.
+  const extraHeaders = parseExtraHeaders(env.EXTRA_HEADERS);
+  const extraBody = parseExtraBody(env.EXTRA_BODY, "EXTRA_BODY", undefined, protocol);
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
     model: env.MODEL?.trim() ?? "", // optional: /model, or the startup picker, chooses one
     protocol,
     reasoningFormat,
+    ...(Object.keys(extraHeaders).length && { extraHeaders }),
+    ...(Object.keys(extraBody).length && { extraBody }),
     ...settingsOf(env),
   };
 }
@@ -115,7 +120,12 @@ function settingsOf(env: Env) {
 
 // The live config the provider reads on every request. `/providers` rewrites the auth fields and the format in place, exactly
 // as `/model` and `/thinking` rewrite `model` and `reasoningEffort`, so a running agent needs no rebuilt provider.
-export type Config = ReturnType<typeof loadConfig> & { authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string> };
+export type Config = ReturnType<typeof loadConfig> & {
+  authHeader?: string;
+  authScheme?: string;
+  extraHeaders?: Record<string, string>;
+  extraBody?: Record<string, unknown>;
+};
 
 // One model id, resolved against the router's list. A cache key is usually the exact id, but a router may list
 // `deepseek/deepseek-v4.1-flash` while the user typed (or a profile saved) `deepseek-v4.1-flash`: the id's own suffix after `/`
@@ -160,6 +170,7 @@ export function loadProfileConfig(env: Env, profile: ProviderProfile): Config {
     ...(profile.authHeader && { authHeader: profile.authHeader }),
     ...(profile.authScheme !== undefined && { authScheme: profile.authScheme }),
     ...(profile.headers && Object.keys(profile.headers).length && { extraHeaders: { ...profile.headers } }),
+    ...(profile.extraBody && Object.keys(profile.extraBody).length && { extraBody: { ...profile.extraBody } }),
     ...settingsOf(env),
   };
 }
@@ -408,6 +419,7 @@ function parseProviderArgs(argv: string[]) {
         "auth-scheme": { type: "string" },
         header: { type: "string", multiple: true },
         protocol: { type: "string" },
+        "extra-body": { type: "string" },
         format: { type: "string" },
         model: { type: "string" },
         use: { type: "boolean" },
@@ -425,8 +437,8 @@ const PROVIDERS_USAGE = [
   "usage: mte providers [list | presets | show [name] | use <name>]",
   "       mte providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]",
   "                                  [--header <k:v>] [--protocol <chat-completions|responses|anthropic|gemini>]",
-  "                                  [--format <openai|deepseek|openrouter>] [--model <m>] [--use]",
-  "       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--protocol …] [--format …] [--model …]",
+  "                                  [--extra-body <json>] [--format <openai|deepseek|openrouter>] [--model <m>] [--use]",
+  "       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--protocol …] [--extra-body <json>] [--format …] [--model …]",
   "       mte providers remove <name> [--yes]",
 ].join("\n");
 
@@ -565,7 +577,10 @@ function protocolFlag(raw: string | undefined): Protocol | undefined {
 // (`""` means a raw key with no `Bearer ` prefix, so it must not be turned back into `undefined`).
 function withFields(
   p: ProviderProfile,
-  f: { baseUrl?: string; apiKey?: string; protocol?: Protocol; authHeader?: string; authScheme?: string; headers?: Record<string, string>; format?: Format; model?: string },
+  f: {
+    baseUrl?: string; apiKey?: string; protocol?: Protocol; authHeader?: string; authScheme?: string;
+    headers?: Record<string, string>; extraBody?: Record<string, unknown>; format?: Format; model?: string;
+  },
 ): ProviderProfile | string {
   const next: ProviderProfile = { ...p };
   if (f.baseUrl !== undefined) next.baseUrl = f.baseUrl;
@@ -574,6 +589,8 @@ function withFields(
   if (f.authHeader !== undefined) { if (f.authHeader) next.authHeader = f.authHeader; else delete next.authHeader; }
   if (f.authScheme !== undefined) next.authScheme = f.authScheme;
   if (f.headers !== undefined) { if (Object.keys(f.headers).length) next.headers = f.headers; else delete next.headers; }
+  // `{}` (or `--extra-body ""`) is the clear; keys whose value is `null` are kept, because they DELETE a default body key.
+  if (f.extraBody !== undefined) { if (Object.keys(f.extraBody).length) next.extraBody = f.extraBody; else delete next.extraBody; }
   if (f.format !== undefined) next.reasoningFormat = f.format;
   if (f.model !== undefined) { if (f.model) next.model = f.model; else delete next.model; }
   const err = validateProfile(next);
@@ -1045,6 +1062,7 @@ async function main() {
     if (profile.authHeader) cfg.authHeader = profile.authHeader; else delete cfg.authHeader;
     if (profile.authScheme !== undefined) cfg.authScheme = profile.authScheme; else delete cfg.authScheme;
     if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers }; else delete cfg.extraHeaders;
+    if (profile.extraBody && Object.keys(profile.extraBody).length) cfg.extraBody = { ...profile.extraBody }; else delete cfg.extraBody;
     cfg.reasoningFormat = profile.reasoningFormat;
     activeProvider = profile;
     mode = "profile"; // from now on `/model` saves into the profile, even in a session that started from the .env
@@ -1146,6 +1164,27 @@ async function main() {
     const model = await term.prompt({ title: "Default model (Enter for none)", initial: draft.model ?? "", placeholder: "e.g. gpt-4o-mini" });
     if (model === undefined) return undefined;
     if (model.trim()) draft.model = model.trim(); else delete draft.model;
+    // Optional JSON object. On edit, Enter keeps the saved keys and `{}`/`clear` removes them; on add, Enter skips. A bad value
+    // re-asks with the one-line error (names only: the error never carries the JSON text back).
+    for (;;) {
+      const raw = await term.prompt({
+        title: mode === "edit" ? "Extra body JSON (Enter keeps current; {} clears)" : "Extra body JSON (optional; Enter skips)",
+        initial: "",
+        placeholder: '{"top_p":0.9}',
+      });
+      if (raw === undefined) return undefined;
+      const text = raw.trim();
+      if (!text) break;
+      if (text === "{}" || text.toLowerCase() === "clear") { delete draft.extraBody; break; }
+      try {
+        // A TUI answer is not a .env value: the JSON hint must not tell the user to quote it (a typed quote is part of the value).
+        const parsed = parseExtraBody(text, "extraBody", EXTRA_BODY_JSON_HINT, draft.protocol);
+        if (Object.keys(parsed).length) draft.extraBody = parsed; else delete draft.extraBody;
+        break;
+      } catch (e) {
+        print(`${clean(errText(e))}\n`);
+      }
+    }
     const err = validateProfile(draft);
     if (err) { print(`${clean(err)}\n`); return undefined; }
     return draft;
@@ -2634,7 +2673,7 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
   const name = preset?.name ?? arg ?? "";
   if (name && !isValidProviderName(name)) throw new Error(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)`);
   // The flags that make an add fully non-interactive. `--key ""` is the explicit "no key" (a local router) and is not a prompt.
-  const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined || protocol !== undefined);
+  const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined || protocol !== undefined || f["extra-body"] !== undefined);
   let profile: ProviderProfile;
   if (flagged) {
     // `--key` is user input like a pasted answer: a copy that carried a space must not become an Authorization header the
@@ -2646,6 +2685,10 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
     if (f["auth-scheme"] !== undefined) profile.authScheme = f["auth-scheme"];
     const headers = headerFlags(f.header);
     if (f.header !== undefined) profile.headers = headers;
+    if (f["extra-body"] !== undefined) {
+      const extraBody = parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, profile.protocol);
+      if (Object.keys(extraBody).length) profile.extraBody = extraBody; else delete profile.extraBody;
+    }
     if (f.model !== undefined) profile.model = f.model;
     if (profile.authHeader === "") delete profile.authHeader;
     if (profile.headers && !Object.keys(profile.headers).length) delete profile.headers;
@@ -2745,7 +2788,8 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
   const base = store.providers.find((x) => x.name === target);
   if (!base) throw new Error(`no provider "${target}" (see \`mte providers list\`)`);
   const headers = f.header === undefined ? undefined : headerFlags(f.header);
-  const flagMode = f.url !== undefined || f.key !== undefined || protocol !== undefined || f["auth-header"] !== undefined || f["auth-scheme"] !== undefined || headers !== undefined || f.format !== undefined || f.model !== undefined;
+  const flagMode = f.url !== undefined || f.key !== undefined || protocol !== undefined || f["auth-header"] !== undefined
+    || f["auth-scheme"] !== undefined || headers !== undefined || f["extra-body"] !== undefined || f.format !== undefined || f.model !== undefined;
   let profile: ProviderProfile;
   if (flagMode) {
     const next = withFields(base, {
@@ -2755,6 +2799,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
       ...(f["auth-header"] !== undefined && { authHeader: f["auth-header"] }),
       ...(f["auth-scheme"] !== undefined && { authScheme: f["auth-scheme"] }),
       ...(headers !== undefined && { headers }),
+      ...(f["extra-body"] !== undefined && { extraBody: parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, protocol ?? base.protocol) }),
       ...(f.format !== undefined && { format: f.format }),
       ...(f.model !== undefined && { model: f.model }),
     });
