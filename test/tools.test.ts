@@ -44,7 +44,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe("L1 contract basics", () => {
   test("registers exactly read, edit, write, shell, search, glob, web, memory with OpenAI-ready schemas", () => {
-    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "glob", "memory", "read", "search", "shell", "web", "write"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["edit", "glob", "memory", "read", "search", "shell", "skill", "subagent", "task", "web", "write"]);
     for (const t of tools) {
       expect(t.description.length).toBeGreaterThan(10);
       expect((t.parameters as any).type).toBe("object");

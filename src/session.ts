@@ -5,6 +5,7 @@ import { realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { Message, Usage } from "./provider.ts";
+import { validateTaskList, type TaskItem } from "./tasks.ts";
 import { cutAt, isInside, spawnTool } from "./tools/guard.ts";
 
 export type GitSnapshot = {
@@ -19,6 +20,7 @@ export type SessionEntry =
   | { id: string; parentId: string; ts: string; type: "checkpoint"; turn: number; git?: GitSnapshot }
   | { id: string; parentId: string; ts: string; type: "compaction"; summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }
   | { id: string; parentId: string; ts: string; type: "transcript"; messages: Message[]; tokensBefore: number; tokensAfter: number }
+  | { id: string; parentId: string; ts: string; type: "tasks"; tasks: TaskItem[] }
   | { id: string; parentId: string; ts: string; type: "head"; targetId: string; reason: "undo" | "resume" };
 
 export type SessionStore = {
@@ -31,8 +33,10 @@ export type SessionStore = {
   appendCheckpoint(turn: number, git?: GitSnapshot): Promise<SessionEntry>;
   appendCompaction(data: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }): Promise<SessionEntry>;
   appendTranscript(data: { messages: Message[]; tokensBefore: number; tokensAfter: number }): Promise<SessionEntry>;
+  appendTasks(tasks: TaskItem[]): Promise<SessionEntry>;
   moveHead(targetId: string, reason: "undo" | "resume"): Promise<SessionEntry>;
   activeLineage(): SessionEntry[];
+  activeTasks(): TaskItem[];
   lastTurnCheckpoint(): { checkpoint: Extract<SessionEntry, { type: "checkpoint" }>; parentBeforeTurn: string } | undefined;
 };
 
@@ -129,11 +133,22 @@ function makeStore(path: string, cwd: string, initial: SessionEntry[]): SessionS
     appendCheckpoint: (turn, git) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "checkpoint", turn, ...(git && { git }) })),
     appendCompaction: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "compaction", ...data })),
     appendTranscript: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "transcript", ...data })),
+    appendTasks: (tasks) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "tasks", tasks })),
     moveHead: (targetId, reason) => {
       if (!byId.has(targetId)) throw new Error(`cannot move head: no entry "${targetId}" in this session`);
       return appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "head", targetId, reason }));
     },
     activeLineage: lineage,
+    activeTasks() {
+      const line = lineage();
+      for (let i = line.length - 1; i >= 0; i--) {
+        const e = line[i]!;
+        if (e.type !== "tasks") continue;
+        const valid = validateTaskList(e.tasks);
+        if (valid !== undefined) return valid; // a corrupt tasks entry is skipped like an unknown entry
+      }
+      return [];
+    },
     lastTurnCheckpoint() {
       const line = lineage();
       for (let i = line.length - 1; i >= 0; i--) {

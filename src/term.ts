@@ -385,6 +385,7 @@ function statusLine(o: {
   cols: number; frame: number; model: string; cwd: string; home?: string; effort?: string;
   branch?: string; late?: boolean; activity?: string; activityInStatus?: boolean; color: boolean;
   context?: { used: number; limit: number };
+  plan?: boolean; tasks?: { done: number; total: number };
 }) {
   const cols = Math.max(1, o.cols);
   if (o.late) {
@@ -405,6 +406,7 @@ function statusLine(o: {
   }
   const segs: { text: string; accent?: boolean; tone?: "warn" | "error" }[] = [];
   if (cols >= 20) segs.push(model ? { text: model } : { text: "(no model)", tone: "warn" });
+  if (cols >= 20 && o.plan) segs.push({ text: "[PLAN]", accent: true });
   if (cols >= 30 && o.effort && o.effort !== "default") {
     const e = flat(clean(o.effort));
     if (e) segs.push({ text: e, accent: true });
@@ -413,6 +415,9 @@ function statusLine(o: {
     let p = flat(clean(displayPath(o.cwd, o.home)));
     if (o.branch) p += ` (${flat(clean(o.branch))})`;
     if (p) segs.push({ text: p });
+  }
+  if (cols >= 30 && o.tasks && o.tasks.total > 0) {
+    segs.push({ text: `tasks ${o.tasks.done}/${o.tasks.total}` });
   }
   if (cols >= 55 && o.context) {
     const used = Math.max(0, Math.round(o.context.used));
@@ -738,6 +743,7 @@ export function renderBar(
     cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string; home?: string;
     activity?: string; effort?: string; branch?: string; color?: boolean;
     context?: { used: number; limit: number };
+    plan?: boolean; tasks?: { done: number; total: number };
     approval?: { question: string; tool: string; alwaysable: boolean; selected: number };
     picker?: PickRequest;
     prompt?: { req: PromptRequest; state: PromptState };
@@ -790,6 +796,7 @@ export function renderBar(
   lines.push(statusLine({
     cols, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, effort: o.effort,
     branch: o.branch, activity: o.activity, activityInStatus, color, context: o.context,
+    plan: o.plan, tasks: o.tasks,
   }));
   return { lines, cursor, memo };
 }
@@ -808,6 +815,8 @@ export type Term = {
   setEffort(level: string): void;
   setBranch(branch?: string): void;
   setContext(ctx?: { used: number; limit: number }): void;
+  setPlan(active: boolean): void;
+  setTasks(tasks?: { done: number; total: number }): void;
   ask(q: string | undefined): void;
   askChoice(req: ChoiceRequest, signal: AbortSignal): Promise<Approval>;
   pick(req: PickRequest): Promise<string | undefined>;
@@ -831,6 +840,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   let effort = "";
   let branch: string | undefined;
   let context: { used: number; limit: number } | undefined; // the status row's context meter
+  let plan = false; // /plan mode badge
+  let tasks: { done: number; total: number } | undefined; // task progress badge
   let activity: string | undefined; // the transient activity row's label (undefined: no row while busy)
   let frame = 0;
   // The active approval selector: its draft is stashed, the cursor hidden, and every key below is consumed here.
@@ -877,7 +888,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
   // The one memo: the last bar lines and the layout they came from. Closing drops it, so a 1 MB draft is not kept (§7c).
   let memo: {
     text: string; cursor: number; ask: string | undefined; cols: number; rows: number; busy: boolean; frame: number;
-    activity: string | undefined; effort: string; branch: string | undefined; context: string; approval: string;
+    activity: string | undefined; effort: string; branch: string | undefined; context: string; plan: string; tasks: string; approval: string;
     lines: string[]; at: { row: number; col: number }; bar: BarMemo | undefined;
   } | undefined;
   let closed = false;
@@ -912,15 +923,17 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     // The bar is rendered only when something it shows changed: a shimmer frame alone rewrites its one row (drawStatus), so a
     // 1 MB draft is not re-laid out ten times a second. The layout memo inside is still reused.
     const contextKey = context ? `${context.used}/${context.limit}` : "";
-    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame && memo.activity === activity && memo.effort === effort && memo.branch === branch && memo.context === contextKey && memo.approval === approvalKey)) {
-      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home, activity, effort, branch, context, approval, picker: pickView, prompt: promptView }, memo?.bar);
-      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, activity, effort, branch, context: contextKey, approval: approvalKey, lines: out.lines, at: out.cursor, bar: out.memo };
+    const tasksKey = tasks ? `${tasks.done}/${tasks.total}` : "";
+    const planKey = plan ? "1" : "0";
+    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame && memo.activity === activity && memo.effort === effort && memo.branch === branch && memo.context === contextKey && memo.plan === planKey && memo.tasks === tasksKey && memo.approval === approvalKey)) {
+      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home, activity, effort, branch, context, plan, tasks, approval, picker: pickView, prompt: promptView }, memo?.bar);
+      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, activity, effort, branch, context: contextKey, plan: planKey, tasks: tasksKey, approval: approvalKey, lines: out.lines, at: out.cursor, bar: out.memo };
     }
     const m = memo!;
     const activityInStatus = Boolean(busy && activity && !approval && !pickView && !promptView && rows < 6);
     const lines = [...m.lines.slice(0, -1), statusLine({
       cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
-      activity, activityInStatus, color, context,
+      activity, activityInStatus, color, context, plan, tasks,
     })];
     return { lines, at: m.at, cols, rows };
   }
@@ -981,7 +994,7 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
       ? theme.shimmer(clip(flat(clean(activity)), Math.max(1, cols - width(theme.ACTIVITY_MARK))), frame, color)
       : statusLine({
           cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
-          activity, activityInStatus: true, color, context,
+          activity, activityInStatus: true, color, context, plan, tasks,
         });
     let s = "";
     const delta = target - cur.row;
@@ -1664,6 +1677,8 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     setEffort: (level: string) => { effort = level; draw(); },
     setBranch: (b?: string) => { branch = b || undefined; draw(); },
     setContext: (c?: { used: number; limit: number }) => { context = c; draw(); },
+    setPlan: (active: boolean) => { plan = active; draw(); },
+    setTasks: (t?: { done: number; total: number }) => { tasks = t; draw(); },
     askChoice,
     pick,
     prompt: promptLine,

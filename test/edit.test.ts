@@ -55,7 +55,7 @@ const call = (name: string, args: object | string) => ({ id: "c1", type: "functi
 
 describe("L1 contract basics", () => {
   test("registered between read and write: read, edit, write, shell, search, glob, web, memory", () => {
-    expect(tools.map((t: any) => t.name)).toEqual(["read", "edit", "write", "shell", "search", "glob", "web", "memory"]);
+    expect(tools.map((t: any) => t.name)).toEqual(["read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent"]);
   });
 
   test("schema: three required string parameters", () => {

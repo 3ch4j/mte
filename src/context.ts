@@ -126,6 +126,7 @@ export type ContextTracker = {
   recordUsage(usage: Usage, messageCountAtCall: number): void;
   setLimit(contextWindow: number): void;
   setSoftCap(softCap: number | null | undefined): void;
+  setSystem(system: string): void;
   reset(): void;
 };
 
@@ -141,9 +142,10 @@ export function createContextTracker(opts: { contextWindow: number; system?: str
   // count still describes the conversation, only the percentage it is measured against moves.
   let limit = opts.contextWindow;
   let softCap: number | null | undefined;
+  let systemText = opts.system;
   return {
     status(messages: readonly Message[], fp?: UsageFingerprint): ContextStatus {
-      let used = estimateMessagesTokens(messages, opts.system);
+      let used = estimateMessagesTokens(messages, systemText);
       let source: "usage" | "estimate" = "estimate";
       let cachedTokens: number | undefined;
       let cacheHitRate: number | undefined;
@@ -190,6 +192,11 @@ export function createContextTracker(opts: { contextWindow: number; system?: str
     // the same way `undefined` is: an invalid cap must not silently become a tiny one.
     setSoftCap(next: number | null | undefined): void {
       softCap = next === null ? null : isPositiveInt(next) ? next : undefined;
+    },
+    setSystem(next: string): void {
+      if (next === systemText) return;
+      systemText = next;
+      last = undefined; // a rebuilt system prompt invalidates the previous usage estimate
     },
     reset(): void {
       last = undefined;

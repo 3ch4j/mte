@@ -18,7 +18,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model" | "thinking" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -58,6 +58,25 @@ export function routeInput(line: string, running: boolean): Input | null {
   }
   const compact = t.match(/^\/compact(?:\s+(.+))?$/);
   if (compact) return { kind: "command", name: "compact", args: (compact[1] ?? "").trim() };
+  // Step 6a: /tasks [clear] and /plan [on|off]. A bad /plan argument is still a command so the handler prints usage.
+  if (t === "/tasks" || t === "/tasks clear") return { kind: "command", name: "tasks", args: t === "/tasks" ? "" : "clear" };
+  const plan = t.match(/^\/plan(?:\s+(\S+))?$/);
+  if (plan) return { kind: "command", name: "plan", args: plan[1] ?? "" };
+  // Step 6b: /skills [list | reload | read <name>] and /skill <name> [args].
+  if (t === "/skills" || t === "/skills list" || t === "/skills reload") {
+    return { kind: "command", name: "skills", args: t === "/skills" ? "" : t.slice("/skills ".length) };
+  }
+  const skillsRead = t.match(/^\/skills read (\S+)$/);
+  if (skillsRead) return { kind: "command", name: "skills", args: `read ${skillsRead[1]}` };
+  const skillCmd = t.match(/^\/skill(?:\s+([\s\S]+))?$/);
+  if (skillCmd) return { kind: "command", name: "skill", args: (skillCmd[1] ?? "").trim() };
+  // Step 6c: /mcp [list | reconnect [server]] and /plugins [list | reload].
+  if (t === "/mcp" || t === "/mcp list") return { kind: "command", name: "mcp", args: t === "/mcp" ? "" : "list" };
+  if (t === "/mcp reconnect") return { kind: "command", name: "mcp", args: "reconnect" };
+  const mcpReconnect = t.match(/^\/mcp reconnect (\S+)$/);
+  if (mcpReconnect) return { kind: "command", name: "mcp", args: `reconnect ${mcpReconnect[1]}` };
+  if (t === "/plugins" || t === "/plugins list") return { kind: "command", name: "plugins", args: t === "/plugins" ? "" : "list" };
+  if (t === "/plugins reload") return { kind: "command", name: "plugins", args: "reload" };
   const remember = t.match(/^\/remember(?:\s+(.+))?$/);
   if (remember) return { kind: "command", name: "remember", args: (remember[1] ?? "").trim() };
   if (t === "/memory" || t === "/memory list") return { kind: "command", name: "memory", args: t === "/memory" ? "" : "list" };

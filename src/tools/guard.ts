@@ -3,6 +3,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { access, chmod, constants, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { TaskBridge } from "../tasks.ts";
 
 export type ToolCtx = {
   cwd: string;
@@ -11,6 +12,9 @@ export type ToolCtx = {
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
   allowedReadDirs?: string[]; // real directories outside cwd that read() may read (the session's .live/)
   allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (the live transcript.json)
+  tasks?: TaskBridge; // step 6a: the live task list bridge (task tool)
+  onSkillsChanged?: () => void | Promise<void>; // step 6b: called after skill save/delete so the live registry refreshes
+  runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner owned by the session
 };
 
 // Extra places a path tool may touch outside cwd. Reads name whole directories; writes name exact files only.
@@ -23,10 +27,25 @@ export type Tool = {
   name: string;
   description: string;
   parameters: object; // JSON Schema
-  dangerous?: boolean; // needs approve() before it runs
+  dangerous?: boolean | ((args: any) => boolean); // needs approve() before it runs; a function decides per call (e.g. subagent profile)
+  requiresApproval?: boolean | ((args: any) => boolean); // optional override of the approval rule (default derived from dangerous)
+  readOnlyAllowed?: boolean | ((args: any) => boolean); // optional explicit /plan gate override (false = blocked in /plan)
   alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
   run(args: any, ctx: ToolCtx): Promise<string>;
 };
+
+// Whether a call needs approval / is blocked by /plan mode. Conditional dangerous functions decide from the call arguments.
+export function isToolDangerous(tool: Pick<Tool, "dangerous">, args: any): boolean {
+  const d = tool.dangerous;
+  if (typeof d === "function") {
+    try {
+      return Boolean(d(args));
+    } catch {
+      return true; // fail closed: a broken predicate must not let a dangerous call run unchecked
+    }
+  }
+  return Boolean(d);
+}
 
 // Every child process gets its env from here. Bun.spawn's default env is a startup snapshot that ignores
 // `delete process.env.X`, and index.ts deletes the API key there; a copy of the live env keeps it out of children.

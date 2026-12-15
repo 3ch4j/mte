@@ -5,9 +5,12 @@ import type { Tool } from "./guard.ts";
 import { memory } from "./memory.ts";
 import { read } from "./read.ts";
 import { search } from "./search.ts";
+import { subagent } from "./subagent.ts";
+import { task } from "./task.ts";
 import { shell } from "./shell.ts";
+import { skill } from "./skill.ts";
 import { web } from "./web.ts";
 import { write } from "./write.ts";
 
-export { clip, MAX_RESULT, resolveIn, type Tool } from "./guard.ts";
-export const tools: Tool[] = [read, edit, write, shell, search, glob, web, memory];
+export { clip, isToolDangerous, MAX_RESULT, resolveIn, type Tool } from "./guard.ts";
+export const tools: Tool[] = [read, edit, write, shell, search, glob, web, memory, task, skill, subagent];
