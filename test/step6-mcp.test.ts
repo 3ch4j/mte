@@ -784,14 +784,50 @@ describe("L4 real-world edges", () => {
     expect(warnings.join("\n")).toContain('unknown MCP server "nope"');
   });
 
+  test("overlapping reconnects keep exactly one live child (no leaked connection)", async () => {
+    const fake = fakeServer("overlap", { tools: [toolDesc("one"), toolDesc("pid")] });
+    const pidFile = join(caseRoot, "overlap.pid");
+    writeGlobal({ overlap: fake.config });
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 5000 }));
+    expect(m.tools().map((t) => t.name)).toEqual(["mcp__overlap__one", "mcp__overlap__pid"]);
+
+    fake.setState({ initDelayMs: 400, pidFile });
+    let pids: number[] = [];
+    try {
+      await Promise.all([m.reconnect("overlap"), m.reconnect("overlap")]);
+      pids = readFileSync(pidFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(Number)
+        .filter((p) => Number.isFinite(p) && p > 0);
+      expect(pids).toHaveLength(2);
+      const currentPid = Number(await tool(m, "mcp__overlap__pid").run({}, ctx()));
+      expect(pids).toContain(currentPid);
+      for (const pid of pids) {
+        if (pid === currentPid) continue;
+        await waitDead(pid, 2500);
+        expect(alive(pid)).toBe(false);
+      }
+    } finally {
+      for (const pid of pids) {
+        if (alive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+    }
+  });
+
   test("close during an in-flight reconnect kills the newly spawned child (no orphan)", async () => {
     const fake = fakeServer("race", { tools: [toolDesc("one")] });
     const pidFile = join(caseRoot, "reconnect.pid");
+    const initDelayMs = 5000;
     writeGlobal({ race: fake.config });
-    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 3000 }));
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 10_000 }));
     expect(m.tools().map((t) => t.name)).toEqual(["mcp__race__one"]);
 
-    fake.setState({ initDelayMs: 800, pidFile });
+    fake.setState({ initDelayMs, pidFile });
     let newPid = 0;
     try {
       const reconnect = m.reconnect();
@@ -808,9 +844,13 @@ describe("L4 real-world edges", () => {
       }
       expect(newPid).toBeGreaterThan(0);
       expect(alive(newPid)).toBe(true);
+      const started = Date.now();
       await m.close();
+      const closeMs = Date.now() - started;
+      expect(closeMs).toBeLessThan(1500);
+      expect(closeMs).toBeLessThan(initDelayMs);
+      expect(alive(newPid)).toBe(false);
       await reconnect;
-      await waitDead(newPid, 2500);
       expect(alive(newPid)).toBe(false);
       expect(m.tools()).toEqual([]);
     } finally {
