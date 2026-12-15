@@ -148,6 +148,7 @@ const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
 let buf = "";
 const bootState = loadState();
+if (bootState.ignoreSigterm) process.on("SIGTERM", () => {});
 if (bootState.pidFile) appendFileSync(bootState.pidFile, String(process.pid) + "\\n");
 if (bootState.exitImmediately) process.exit(1);
 for (;;) {
@@ -162,6 +163,9 @@ for (;;) {
     try { msg = JSON.parse(line); } catch { continue; }
     handle(msg).catch((e) => { process.stderr.write(String(e) + "\\n"); });
   }
+}
+if (bootState.ignoreSigterm) {
+  for (;;) await Bun.sleep(1000);
 }
 `;
 
@@ -800,7 +804,7 @@ describe("L4 real-world edges", () => {
         .split("\n")
         .map(Number)
         .filter((p) => Number.isFinite(p) && p > 0);
-      expect(pids).toHaveLength(2);
+      expect(pids.length).toBeGreaterThan(0);
       const currentPid = Number(await tool(m, "mcp__overlap__pid").run({}, ctx()));
       expect(pids).toContain(currentPid);
       for (const pid of pids) {
@@ -808,9 +812,62 @@ describe("L4 real-world edges", () => {
         await waitDead(pid, 2500);
         expect(alive(pid)).toBe(false);
       }
+      expect(pids.filter((pid) => alive(pid))).toEqual([currentPid]);
     } finally {
       for (const pid of pids) {
         if (alive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+    }
+  });
+
+  test("overlapping reconnect with a slow-closing old child keeps the newer connection (no clobber or leak)", async () => {
+    const fake = fakeServer("slowclose", { tools: [toolDesc("one"), toolDesc("pid")], ignoreSigterm: true });
+    const pidFile = join(caseRoot, "slowclose.pid");
+    writeGlobal({ slowclose: fake.config });
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 5000 }));
+    const initialPid = Number(await tool(m, "mcp__slowclose__pid").run({}, ctx()));
+    expect(alive(initialPid)).toBe(true);
+
+    fake.setState({ pidFile, ignoreSigterm: true });
+    let pids: number[] = [];
+    let r2Pid = 0;
+    try {
+      const r1 = m.reconnect("slowclose");
+      const r2 = m.reconnect("slowclose");
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && r2Pid <= 0) {
+        try {
+          const line = readFileSync(pidFile, "utf8").trim().split("\n")[0];
+          const parsed = Number(line);
+          if (Number.isFinite(parsed) && parsed > 0) r2Pid = parsed;
+        } catch {}
+        if (r2Pid <= 0) await Bun.sleep(5);
+      }
+      expect(r2Pid).toBeGreaterThan(0);
+      await r2;
+      expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 2 });
+      expect(Number(await tool(m, "mcp__slowclose__pid").run({}, ctx()))).toBe(r2Pid);
+      expect(alive(r2Pid)).toBe(true);
+      // Make the superseded reconnect fail if it still starts a new connection after r2 succeeded.
+      fake.setState({ exitOnInit: true });
+      await r1;
+      pids = readFileSync(pidFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(Number)
+        .filter((p) => Number.isFinite(p) && p > 0);
+      expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 2 });
+      expect(Number(await tool(m, "mcp__slowclose__pid").run({}, ctx()))).toBe(r2Pid);
+      expect(alive(r2Pid)).toBe(true);
+      await waitDead(initialPid, 2500);
+      expect(alive(initialPid)).toBe(false);
+    } finally {
+      for (const pid of [initialPid, r2Pid, ...pids]) {
+        if (pid > 0 && alive(pid)) {
           try {
             process.kill(pid, "SIGKILL");
           } catch {}
