@@ -170,6 +170,57 @@ describe("L1 E2E tasks, plan mode and skills", () => {
     await s2.exit();
     expect(await s.exit()).toBe(0);
   }, 40_000);
+
+  test("skill slash invocation keeps the TUI user card compact while sending the expanded body", async () => {
+    mkdirSync(join(home, ".mte", "skills", "review"), { recursive: true });
+    writeFileSync(
+      join(home, ".mte", "skills", "review", "SKILL.md"),
+      "---\nname: review\ndescription: Review code\n---\nBODY_TOKEN line1\nReview $ARGUMENTS\n",
+    );
+    const r = fakeRouter([{ text: "first done" }, { text: "second done" }]);
+    routers.push(r);
+    writeFileSync(cfgFile, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
+    const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "xterm-256color" };
+    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
+    let raw = "";
+    const dec = new TextDecoder();
+    const proc = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "..", "src", "index.ts"), "--config", cfgFile], {
+      cwd: dir,
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      terminal: { cols: 100, rows: 30, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
+    } as any);
+    procs.push(proc);
+    const plain = (text: string) => Bun.stripANSI(text);
+    const waitPlain = async (re: RegExp, from = 0, ms = 15_000) => {
+      for (const t0 = Date.now(); !re.test(plain(raw.slice(from))); await Bun.sleep(20)) {
+        if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; out:\n${plain(raw.slice(from))}`);
+      }
+    };
+    await waitPlain(/mte · /);
+    const t = (proc as any).terminal as { write(s: string): void };
+    t.write("/review hello\r");
+    await waitPlain(/first done/);
+    const firstRaw = plain(raw);
+    expect(firstRaw).toContain("┃ /review hello");
+    expect(firstRaw).not.toContain("BODY_TOKEN");
+    expect(firstRaw).not.toContain("[Skill: review]");
+    expect(r.bodies[0].messages.at(-1).content).toContain("[Skill: review]\n\nBODY_TOKEN line1\nReview hello");
+
+    const mark = raw.length;
+    t.write("/skill review again\r");
+    await waitPlain(/second done/, mark);
+    const secondRaw = plain(raw.slice(mark));
+    expect(secondRaw).toContain("┃ /skill review again");
+    expect(secondRaw).not.toContain("BODY_TOKEN");
+    expect(secondRaw).not.toContain("[Skill: review]");
+    expect(r.bodies[1].messages.at(-1).content).toContain("[Skill: review]\n\nBODY_TOKEN line1\nReview again");
+
+    t.write("/exit\r");
+    expect(await Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")])).toBe(0);
+  }, 30_000);
 });
 
 describe("L2 E2E plugins and MCP", () => {

@@ -147,7 +147,9 @@ const handle = async (msg) => {
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
 let buf = "";
-if (loadState().exitImmediately) process.exit(1);
+const bootState = loadState();
+if (bootState.pidFile) appendFileSync(bootState.pidFile, String(process.pid) + "\\n");
+if (bootState.exitImmediately) process.exit(1);
 for (;;) {
   const r = await reader.read();
   if (r.done) break;
@@ -780,6 +782,44 @@ describe("L4 real-world edges", () => {
     const m2 = track(await createMcpManager({ cwd, home, allowProject: false, timeoutMs: 3000, onWarning: (w) => warnings.push(w) }));
     await m2.reconnect("nope");
     expect(warnings.join("\n")).toContain('unknown MCP server "nope"');
+  });
+
+  test("close during an in-flight reconnect kills the newly spawned child (no orphan)", async () => {
+    const fake = fakeServer("race", { tools: [toolDesc("one")] });
+    const pidFile = join(caseRoot, "reconnect.pid");
+    writeGlobal({ race: fake.config });
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 3000 }));
+    expect(m.tools().map((t) => t.name)).toEqual(["mcp__race__one"]);
+
+    fake.setState({ initDelayMs: 800, pidFile });
+    let newPid = 0;
+    try {
+      const reconnect = m.reconnect();
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        try {
+          const line = readFileSync(pidFile, "utf8").trim().split("\n").at(-1);
+          if (line) {
+            newPid = Number(line);
+            if (newPid > 0) break;
+          }
+        } catch {}
+        await Bun.sleep(10);
+      }
+      expect(newPid).toBeGreaterThan(0);
+      expect(alive(newPid)).toBe(true);
+      await m.close();
+      await reconnect;
+      await waitDead(newPid, 2500);
+      expect(alive(newPid)).toBe(false);
+      expect(m.tools()).toEqual([]);
+    } finally {
+      if (newPid > 0 && alive(newPid)) {
+        try {
+          process.kill(newPid, "SIGKILL");
+        } catch {}
+      }
+    }
   });
 
   test("sanitized name collisions get unique suffixes and never shadow built-ins", async () => {

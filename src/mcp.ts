@@ -999,6 +999,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   let closed = false;
 
   const connectState = async (state: ManagerServerState): Promise<void> => {
+    if (closed) return;
     if (state.loaded.disabled) {
       state.status = "disabled";
       state.error = undefined;
@@ -1008,10 +1009,15 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     state.error = undefined;
     try {
       const conn = await openConnection(state.loaded, { cwd, timeoutMs: opts.timeoutMs });
+      if (closed) {
+        await conn.close().catch(() => {});
+        return;
+      }
       state.conn = conn;
       state.status = "connected";
       state.error = undefined;
     } catch (e) {
+      if (closed) return;
       state.conn = undefined;
       state.status = "error";
       const text = maskSecrets(errText(e), state.loaded.secrets);
