@@ -158,6 +158,7 @@ async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]):
     }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
+      if (entry.name === ".git" || entry.name === "node_modules" || entry.name.startsWith(".")) continue;
       const rel = relBase === "" ? entry.name : `${relBase}/${entry.name}`;
       if (relBase === "" && entry.name === "SKILL.md") continue;
       const abs = join(dir, entry.name);

@@ -70,7 +70,9 @@ export const skill: Tool = {
       if (!entry) throw new Error(`unknown skill "${name}"`);
       const file = optStr(args, "file");
       if (file !== undefined) return await readSkillFile(entry, file, ctx.protectedPaths);
-      return await readSkill(entry);
+      const body = await readSkill(entry);
+      if (entry.files.length === 0) return body;
+      return `${body}\n\n---\nCompanion files:\n${entry.files.map((f) => `- ${f}`).join("\n")}`;
     }
 
     if (action === "save") {
