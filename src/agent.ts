@@ -1,8 +1,9 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { ContextStatus } from "./context.ts";
-import { exactRealPath, foldPath, realTargetIn } from "./tools/guard.ts";
-import { clip, MAX_RESULT, type Tool } from "./tools/index.ts";
+import { exactRealPath, foldPath, isToolDangerous, realTargetIn, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { clip, MAX_RESULT } from "./tools/index.ts";
+import type { TaskBridge, TaskItem } from "./tasks.ts";
 
 export type AgentEvent =
   | { type: "text"; delta: string }
@@ -11,6 +12,10 @@ export type AgentEvent =
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
   | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip" | "transcript_sync" | "transcript_rollback"; before: number; after: number; chunks?: number; warning?: string }
+  | { type: "tasks"; tasks: TaskItem[] }
+  | { type: "subagent_start"; id: string; profile: "research" | "worker"; model: string; task: string }
+  | { type: "subagent_tool"; id: string; call: ToolCall; phase: "start" | "end"; error?: boolean }
+  | { type: "subagent_end"; id: string; profile: "research" | "worker"; turns: number; error?: string }
   | { type: "error"; error: unknown }
   | { type: "end" };
 
@@ -45,9 +50,9 @@ function orAbort<T, F>(signal: AbortSignal, p: Promise<T> | T, fallback: F): Pro
 
 export function createAgent(o: {
   provider: Provider;
-  tools: Tool[];
+  tools: Tool[] | (() => Tool[]);
   cwd: string;
-  system?: string;
+  system?: string | (() => string);
   maxTurns?: number;
   env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
@@ -76,15 +81,30 @@ export function createAgent(o: {
   spillOutput?: (toolName: string, callIndex: number, turn: number, fullOutput: string) => Promise<string | undefined>;
   onUsage?: (usage: Usage, messageCount: number) => ContextStatus | undefined;
   onMessage?: (message: Message, usage?: Usage) => void | Promise<void>; // persistence hook (session JSONL)
+  readOnlyMode?: () => boolean; // step 6a: /plan fail-closed gate checked before approve() and every bypass
+  tasks?: TaskBridge; // step 6a: shared by the task tool and the session
+  onSkillsChanged?: () => void | Promise<void>; // step 6b: live skill registry refreshed after save/delete
+  runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
 }): Agent {
   const messages: Message[] = [];
   const maxTurns = o.maxTurns ?? 50;
   const now = o.now ?? Date.now;
-  const byName = new Map(o.tools.map((t) => [t.name, t]));
-  const schemas = o.tools.map((t) => ({ type: "function" as const, function: { name: t.name, description: t.description, parameters: t.parameters } }));
+  let byName = new Map<string, Tool>();
+  let schemas: { type: "function"; function: { name: string; description: string; parameters: object } }[] = [];
   const always = new Set<string>(); // dangerous tools the user approved for the whole session (never one that is not alwaysable)
+  // Dynamic registry (step 6c): /mcp reconnect and /plugins reload replace active tools without recreating the agent.
+  // A removed or replaced tool (same name, new implementation) loses its session-wide "always" approval: reloading a
+  // trusted plugin/MCP server must not carry an old approval over to new code.
+  const refreshTools = () => {
+    const list = typeof o.tools === "function" ? o.tools() : o.tools;
+    const next = new Map(list.map((t) => [t.name, t]));
+    for (const [name, prev] of byName) if (next.get(name) !== prev) always.delete(name);
+    byName = next;
+    schemas = list.map((t) => ({ type: "function" as const, function: { name: t.name, description: t.description, parameters: t.parameters } }));
+  };
+  refreshTools();
   const steers: string[] = [];
   const followUps: string[] = [];
   let running: AbortController | undefined;
@@ -177,6 +197,26 @@ export function createAgent(o: {
       return [`Error: arguments are not valid JSON (${errText(e)}). Send the call again with valid JSON.`, true];
     }
     if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
+    // /plan is fail-closed: a dangerous tool (per call, via conditional dangerous) is blocked before approve(), "always"
+    // and the transcript auto-approve bypass. The tool_call still gets its paired role:"tool" result below.
+    const dangerous = isToolDangerous(tool, args);
+    if (o.readOnlyMode?.()) {
+      const ro = tool.readOnlyAllowed;
+      const allowedInPlan = typeof ro === "function" ? (() => { try { return Boolean(ro(args)); } catch { return false; } })() : ro;
+      if (dangerous || allowedInPlan === false) {
+        return [`Error: tool "${tool.name}" is blocked in plan (read-only) mode. Tell the user when ready to exit /plan mode.`, true];
+      }
+    }
+    const needsApproval = tool.requiresApproval === undefined
+      ? dangerous
+      : (() => {
+          if (typeof tool.requiresApproval !== "function") return Boolean(tool.requiresApproval);
+          try {
+            return Boolean(tool.requiresApproval(args));
+          } catch {
+            return true; // fail closed: a broken predicate asks the user instead of silently bypassing approval
+          }
+        })();
     // The live transcript is the only write that skips the prompt: only when the REAL target is exactly an auto-approve file.
     // Every failure (a bad path, a link pointing elsewhere) falls through to the normal approve(), so a broken check can only
     // ask one more question, never write more.
@@ -192,7 +232,7 @@ export function createAgent(o: {
           }
         })()
       : false;
-    if (tool.dangerous && !always.has(tool.name) && !bypass) {
+    if (needsApproval && !always.has(tool.name) && !bypass) {
       let answer: Approval;
       try {
         // Ctrl+C at the prompt: the UI gets the signal to tear it down, and the wait ends with the run even if it never answers.
@@ -216,6 +256,9 @@ export function createAgent(o: {
         protectedPaths: o.protectedPaths,
         allowedReadDirs: o.allowedReadDirs?.(),
         allowedWritePaths: o.allowedWritePaths?.(),
+        tasks: o.tasks,
+        onSkillsChanged: o.onSkillsChanged,
+        runSubagent: o.runSubagent,
       }));
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
       if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
@@ -233,6 +276,7 @@ export function createAgent(o: {
     const runStart = now();
     for (let turn = 0; ; turn++) {
       if (turn >= maxTurns) return error(new Error(`stopped after ${maxTurns} turns (maxTurns reached)`));
+      refreshTools(); // tools may have changed since the last request (/mcp reconnect, /plugins reload)
 
       // Context hook: prune first, compact if still heavy. Returning a new array replaces the live history in place.
       if (o.beforeModelCall) {
@@ -252,7 +296,8 @@ export function createAgent(o: {
         reply = undefined;
         finishReason = null;
         usage = undefined;
-        const sent: Message[] = o.system ? [{ role: "system", content: o.system }, ...messages] : [...messages];
+        const sys = typeof o.system === "function" ? o.system() : o.system;
+        const sent: Message[] = sys ? [{ role: "system", content: sys }, ...messages] : [...messages];
         // The meter rides on a shallow copy of the last message only, right before the request: `messages` (and therefore
         // session.jsonl and transcript.json) never sees it, and every earlier element stays the stored object.
         if (o.formatContextMeter) {

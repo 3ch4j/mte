@@ -1,7 +1,7 @@
 #!/usr/bin/env -S bun --no-env-file
 // Entry point: mte config, setup wizard, REPL. See docs/architecture.md §8 (and §7c for the text it prints).
 // --no-env-file: Bun would otherwise load the project's .env (proxy, TLS and other variables) into our own process.
-import { accessSync, chmodSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, lstatSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
 import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -17,6 +17,7 @@ import {
   appendMemoryNote, deleteMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard, recallMemory,
   searchMemory, type MemoryScope,
 } from "./memory.ts";
+import { connectMcpServers, type McpManager } from "./mcp.ts";
 import { createMarkdownStream } from "./md.ts";
 import { EXTRA_BODY_JSON_HINT, createProvider, listModels, parseExtraBody, parseExtraHeaders, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
 import {
@@ -25,7 +26,12 @@ import {
   validateProfile, type Preset, type Protocol, type ProviderProfile, type ProvidersStore,
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Format } from "./reasoning.ts";
+import { loadPluginTools, pluginFiles, pluginsSummary, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
+import { discoverSkills, expandSkillPrompt, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
+import { runSubagent } from "./subagent.ts";
+import { formatTaskList, formatTasksForContext, writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
+import { isProjectTrusted, trustProject, trustedPath } from "./trust.ts";
 import {
   buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession, restoreGitSnapshot,
   type GitSnapshot, type SessionStore, type SessionSummary,
@@ -33,7 +39,7 @@ import {
 import * as theme from "./theme.ts";
 import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type TranscriptSync } from "./transcript.ts";
 import { tools } from "./tools/index.ts";
-import { childEnv, spawnTool, type Tool } from "./tools/guard.ts";
+import { childEnv, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
 import {
   clean, formatApprovalDetails, formatAsk, formatHeader, formatPresetList, formatProviderDetail, formatProviderList, formatThinking,
   formatToolActivity, formatToolGroup, formatUserCard, parseApproval, routeBlock, routeInput, type ToolRecord,
@@ -115,6 +121,7 @@ function settingsOf(env: Env) {
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
     reasoningEffort,
     tavilyApiKey: env.TAVILY_API_KEY?.trim() ?? "", // optional: without it only url mode works
+    subagentModel: env.SUBAGENT_MODEL?.trim() || undefined, // optional step 6d model override for subagents
   };
 }
 
@@ -607,6 +614,7 @@ async function main() {
   if (process.argv[2] === "providers") process.exit(await providersCli(process.argv.slice(3)));
   const flags = parseFlags();
   const cwd = process.cwd(); // the one working directory: the agent's tools, the write approval and the banner all use it
+  const configHome = homedir();
   const gitCheck = checkGit(cwd); // runs while config loads; raced against 2 s before the first prompt (a slow git must not hold it up)
   // readline is created only where a line is really read: the wizard, or the line mode. It swallows a half-typed line when it
   // is closed, so in TUI mode it must not exist while the config loads: those bytes belong to the bar (see reader() below).
@@ -709,6 +717,42 @@ async function main() {
   let previousSummary: string | undefined;
   let turn = 0;
   let sessionWarned = false;
+  // Step 6a: /plan read-only mode and the live task list bridge (persisted to session JSONL + .live/tasks.json).
+  let planMode = false;
+  let currentTasks: TaskItem[] = [];
+  const taskBridge: TaskBridge = {
+    get: () => currentTasks,
+    async set(next) {
+      currentTasks = next;
+      if (session) await session.appendTasks(next).catch(warnSession);
+      const root = liveRoot();
+      if (root) await writeTasksMirror(root, next);
+      try { agent?.emit({ type: "tasks", tasks: next }); } catch {}
+    },
+  };
+  // Step 6b/6c state: live skills registry (frozen system prompt until /clear//resume), plugin tools and MCP manager.
+  let skillList: SkillEntry[] = [];
+  let skillWarnings: SkillWarning[] = [];
+  let pluginState: PluginLoadResult = { tools: [], files: [], warnings: [], skippedProject: false };
+  let mcpManager: McpManager | undefined;
+  let mcpConfigEnv: Env = {};
+  let startupWarnings: string[] = [];
+  const refreshLiveSkills = async (): Promise<void> => {
+    const r = await discoverSkills(cwd, { home: configHome }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
+    skillList = r.skills;
+    skillWarnings = r.warnings;
+  };
+  const activeTools = (): Tool[] => {
+    const combined = [...tools, ...pluginState.tools, ...(mcpManager?.tools() ?? [])];
+    const seen = new Set<string>();
+    const out: Tool[] = [];
+    for (const t of combined) {
+      if (seen.has(t.name)) continue; // built-ins win; loaders already reject shadows, this is a final guard
+      seen.add(t.name);
+      out.push(t);
+    }
+    return out;
+  };
   // The turn's checkpoint is captured with the prompt but appended with the turn's first persisted message: a prompt that
   // is aborted or fails before any reply is retracted from the history, and the session must not keep a checkpoint for it.
   let pendingCheckpoint: { turn: number; git?: GitSnapshot } | undefined;
@@ -774,6 +818,33 @@ async function main() {
       case "usage":
         if (e.context) term?.setContext({ used: e.context.used, limit: e.context.limit });
         break;
+      case "tasks": {
+        currentTasks = e.tasks;
+        const counts = { done: e.tasks.filter((t) => t.status === "done").length, total: e.tasks.length };
+        term?.setTasks(counts.total > 0 ? counts : undefined);
+        break;
+      }
+      case "subagent_start": {
+        flushText();
+        flushTools();
+        const taskLine = clean(e.task).replace(/\s+/g, " ").trim();
+        section(theme.dim(`↳ subagent ${e.profile} (${clean(e.model)}): ${taskLine.length > 120 ? taskLine.slice(0, 119) + "…" : taskLine}`, color));
+        break;
+      }
+      case "subagent_tool": {
+        flushText();
+        flushTools();
+        const mark = e.phase === "start" ? "…" : e.error ? "✗" : "✓";
+        print(`  ${theme.dim(mark, color)} ${clean(formatToolActivity(e.call, cwd))}\n`);
+        break;
+      }
+      case "subagent_end": {
+        flushText();
+        flushTools();
+        const end = e.error ? ` — ${clean(e.error)}` : "";
+        print(`  ${theme.dim(`↳ subagent ${e.profile} ${e.error ? "failed" : "done"} (${e.turns} turn${e.turns === 1 ? "" : "s"})${end}`, color)}\n`);
+        break;
+      }
       case "context": {
         flushText();
         flushTools();
@@ -1772,41 +1843,141 @@ async function main() {
       .catch(warnSession);
   };
 
-  const system = await buildSystem(cwd).catch((e) => die(e, " (system prompt)"));
+  // ---- Step 6b/6c startup: config env for MCP, project trust gate, skills, plugins, parallel MCP connect. ----
+  try {
+    mcpConfigEnv = parseEnv(await Bun.file(envFile).text());
+  } catch {
+    mcpConfigEnv = {}; // no .env (provider profile only): no MCP config env, never process.env
+  }
+  const projectMcpPath = join(cwd, ".mte", "mcp.json");
+  let hasProjectMcp = false;
+  try {
+    const st = lstatSync(projectMcpPath);
+    if (st.isFile()) hasProjectMcp = true;
+    else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
+  } catch {
+    // missing project config is normal
+  }
+  const projectPluginList = (await pluginFiles(cwd, configHome)).filter((f) => f.scope === "project");
+  const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0;
+  let projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+  if (hasProjectArtifacts && !projectTrusted) {
+    if (process.stdin.isTTY && process.stdout.isTTY) {
+      let ans = "no";
+      try {
+        ans = (await ask("trust project plugins/MCP? [y/N] ", "no")).trim().toLowerCase();
+      } catch {
+        ans = "no";
+      }
+      if (ans === "y" || ans === "yes") {
+        try {
+          await trustProject(cwd, { home: configHome });
+          projectTrusted = true;
+        } catch (e) {
+          startupWarnings.push(`could not save project trust: ${errText(e)}`);
+        }
+      } else {
+        startupWarnings.push("untrusted project .mte config/plugins skipped (answer yes to trust)");
+      }
+    } else {
+      startupWarnings.push("untrusted project .mte config/plugins skipped (run mte interactively to trust)");
+    }
+  }
+  await refreshLiveSkills();
+  let system = await buildSystem(cwd, { home: configHome, skills: skillList }).catch((e) => die(e, " (system prompt)"));
   systemHash = sha256(system);
-  toolsHash = sha256(JSON.stringify(tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
+  pluginState = await loadPluginTools({
+    cwd,
+    home: configHome,
+    env: { ...mcpConfigEnv, HOME: configHome, USERPROFILE: configHome },
+    trusted: projectTrusted,
+    bustCache: false,
+  }).catch((e) => ({ tools: [], files: [], warnings: [`plugin load failed: ${errText(e)}`], skippedProject: false }));
+  for (const w of pluginState.warnings) {
+    if (!projectTrusted && /project plugin tools skipped/.test(w)) continue; // already named in the one startup warning
+    startupWarnings.push(w);
+  }
+  mcpManager = await connectMcpServers({
+    cwd,
+    home: configHome,
+    configEnv: mcpConfigEnv,
+    allowProject: projectTrusted,
+    onWarning: (w) => startupWarnings.push(w),
+  }).catch((e) => {
+    startupWarnings.push(`MCP startup failed: ${errText(e)}`);
+    return undefined;
+  });
+  for (const w of skillWarnings) startupWarnings.push(`skill ${w.path}: ${w.reason}`);
+  startupWarnings = [...new Set(startupWarnings)];
+  const computeToolsHash = () => sha256(JSON.stringify(activeTools().map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
+  toolsHash = computeToolsHash();
   tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
   session = await startSession();
-  agent = createAgent({
+  const agentOpts = {
     provider,
-    tools,
+    tools: activeTools,
     cwd,
-    system,
+    system: () => system,
     env: { TAVILY_API_KEY: cfg.tavilyApiKey },
     protectedPaths: [realOrResolve(envFile), providerFileReal()],
     allowedReadDirs: () => (transcriptSync ? [transcriptSync.liveDir] : undefined),
     allowedWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
     autoApproveWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
-    formatContextMeter: (messages, meta) => {
+    formatContextMeter: (messages: readonly Message[], meta?: { turn: number; maxTurns: number; elapsedMs: number }) => {
       if (!transcriptSync) return undefined;
       const st = tracker.status(messages, fingerprint());
       const budget = meta ? ` · turn ${meta.turn}/${meta.maxTurns} · elapsed ${fmtElapsed(meta.elapsedMs)}` : "";
       let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)}${budget} · transcript: ${transcriptSync.transcriptPath}]`;
+      if (planMode) line += " · mode: plan (read-only)";
       // The one-turn rollback note: the model must learn its edit was rejected, and why, in the request that follows.
       if (lastRollbackReason !== undefined) {
         line += ` · note: last transcript.json edit rolled back (${lastRollbackReason})`;
         lastRollbackReason = undefined;
       }
-      return line;
+      const tasksCtx = formatTasksForContext(currentTasks);
+      return tasksCtx ? `${line}\n${tasksCtx}` : line;
     },
     beforeModelCall,
     onUsage,
     onModelError,
     spillOutput,
     onMessage,
+    readOnlyMode: () => planMode,
+    tasks: taskBridge,
+    onSkillsChanged: refreshLiveSkills,
+    runSubagent: async (args: Record<string, unknown>, ctx: ToolCtx) => {
+      const profile = args.profile === "research" || args.profile === "worker" ? args.profile : undefined;
+      return runSubagent({
+        ...(profile !== undefined && { profile }),
+        task: typeof args.task === "string" ? args.task : "",
+        ...(typeof args.context === "string" && { context: args.context }),
+        ...(typeof args.model === "string" && { modelOverride: args.model }),
+        subagentModel: cfg.subagentModel,
+        activeModel: cfg.model,
+        ...(typeof args.max_turns === "number" && { maxTurns: args.max_turns }),
+        cwd,
+        tools: activeTools(),
+        providerFor: (model: string) => createProvider({ ...cfg, model }),
+        env: { TAVILY_API_KEY: cfg.tavilyApiKey, HOME: configHome, USERPROFILE: configHome },
+        protectedPaths: agentOpts.protectedPaths,
+        home: configHome,
+        liveDir: liveRoot(),
+        tasks: taskBridge,
+        onSkillsChanged: refreshLiveSkills,
+        signal: ctx.signal,
+        approve,
+        onEvent: (ev) => agent.emit(ev),
+      });
+    },
     approve,
     onEvent,
-  });
+  };
+  agentOpts.protectedPaths.push(
+    realOrResolve(join(configHome, ".mte", "mcp.json")),
+    realOrResolve(trustedPath(configHome)),
+    realOrResolve(join(cwd, ".mte", "mcp.json")),
+  );
+  agent = createAgent(agentOpts);
   await refreshTranscriptSync(); // the live transcript exists before the first prompt, even when it is still `[]`
 
   // A configured model in auto mode: ask the router once, in the background, so neither the header nor the first prompt
@@ -1822,6 +1993,7 @@ async function main() {
       bg.abort(); // a background /models that never answers must not hold the exit
       agent.abort();
       await Promise.race([last, Bun.sleep(2_000)]); // the agent gives a running tool ~1s to clean up; a wedged run must not hang the exit
+      if (mcpManager) await Promise.race([mcpManager.close().catch(() => {}), Bun.sleep(1_000)]); // no orphaned stdio children
       process.exit(exitCode);
     })());
   };
@@ -1907,6 +2079,7 @@ async function main() {
   // whether the .env or the saved profile won. `hostOf` is a host, never a path or a query that could carry a secret.
   if (activeProvider) out(`provider: ${clean(activeProvider.name)} (${clean(hostOf(cfg.baseUrl))})\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
+  for (const w of startupWarnings) out(`${theme.warn(`⚠ ${clean(w)}`, color)}\n`);
   if (!term) {
     if (!cfg.model.trim()) out(`${NO_MODEL}\n`);
     out("\n› ");
@@ -1975,6 +2148,23 @@ async function main() {
     }
   };
 
+  const startPrompt = async (text: string): Promise<boolean> => {
+    if (!cfg.model.trim()) { // the picker was skipped or cancelled: never send a request with an empty model
+      print(`${NO_MODEL}\n`);
+      if (!term) print("› ");
+      return false;
+    }
+    busy = true;
+    if (term) { // raw mode does not echo: the sent prompt goes back to the scroll area as a ┃ card
+      term.setBusy(true);
+      section(formatUserCard(text, Math.max(1, process.stdout.columns || 80), color));
+      term.setActivity("Thinking");
+    }
+    await checkpoint(); // the checkpoint's parent is the history BEFORE this turn: /undo returns there
+    last = agent.prompt(text);
+    return true;
+  };
+
   let eof = false; // stdin ended inside a gathered block: the block is still handled, then the loop ends
   while (!eof) {
     const r = await read();
@@ -2000,19 +2190,26 @@ async function main() {
     const m = routeBlock(block, busy);
     if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
-      if (!cfg.model.trim()) { // the picker was skipped or cancelled: never send a request with an empty model
-        print(`${NO_MODEL}\n`);
-        if (!term) print("› ");
-        continue;
+      let promptText = m.text;
+      // Step 6b: /<skill-name> [args] when it is not a built-in command (built-ins were already routed as commands).
+      if (!promptText.includes("\n")) {
+        const mSkill = /^\/([a-z0-9][a-z0-9_-]{0,63})(?:\s+([\s\S]*))?$/.exec(promptText.trim());
+        if (mSkill) {
+          const entry = skillList.find((sk) => sk.name === mSkill[1]);
+          if (entry) {
+            try {
+              const body = await readSkill(entry);
+              promptText = expandSkillPrompt(entry, body, mSkill[2] ?? "");
+              print(`running skill ${entry.name}\n`);
+            } catch (e) {
+              print(`skill failed: ${clean(errText(e))}\n`);
+              if (!term) print("› ");
+              continue;
+            }
+          }
+        }
       }
-      busy = true;
-      if (term) { // raw mode does not echo: the sent prompt goes back to the scroll area as a ┃ card
-        term.setBusy(true);
-        section(formatUserCard(m.text, Math.max(1, process.stdout.columns || 80), color));
-        term.setActivity("Thinking");
-      }
-      await checkpoint(); // the checkpoint's parent is the history BEFORE this turn: /undo returns there
-      last = agent.prompt(m.text);
+      await startPrompt(promptText);
     } else if (m.kind === "steer") agent.steer(m.text);
     else if (m.kind === "followUp") agent.followUp(m.text);
     else {
@@ -2161,8 +2358,21 @@ async function main() {
           turn = 0;
           retracted = false;
           pendingCheckpoint = undefined;
+          planMode = false;
+          term?.setPlan(false);
+          currentTasks = [];
+          term?.setTasks(undefined);
+          await refreshLiveSkills();
+          try {
+            system = await buildSystem(cwd, { home: configHome, skills: skillList });
+            systemHash = sha256(system);
+          } catch (e) {
+            print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+          }
           session = await startSession();
           entryId = new WeakMap();
+          tracker.setSystem(system);
+          tracker.setSoftCap(softCap);
           tracker.reset();
           await refreshTranscriptSync(); // the new session's .live/ takes over at once; the old one is no longer readable
           // The meter stays: the limit still applies to the fresh history, so the row shows `0/<limit> (0%)` instead of
@@ -2197,6 +2407,10 @@ async function main() {
           const ctx = buildSessionContext(session.entries());
           agent.replaceMessages(ctx.messages);
           seat(ctx);
+          currentTasks = session.activeTasks();
+          term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
+          agent.emit({ type: "tasks", tasks: currentTasks });
+          { const root = liveRoot(); if (root) await writeTasksMirror(root, currentTasks); }
           await transcriptOut(agent.messages); // the live file follows the undone history
           if (lastTurn.checkpoint.git) {
             const r = await restoreGitSnapshot(cwd, lastTurn.checkpoint.git).catch((e) => ({ ok: false, restored: 0, removed: 0, reason: errText(e) }));
@@ -2258,8 +2472,21 @@ async function main() {
             retracted = false;
             pendingCheckpoint = undefined;
             agent.replaceMessages(ctx.messages);
+            await refreshLiveSkills();
+            try {
+              system = await buildSystem(cwd, { home: configHome, skills: skillList });
+              systemHash = sha256(system);
+            } catch (e) {
+              print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+            }
+            tracker.setSystem(system);
+            tracker.setSoftCap(softCap);
             seat(ctx);
+            currentTasks = loaded.activeTasks();
+            term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
+            agent.emit({ type: "tasks", tasks: currentTasks });
             await refreshTranscriptSync(); // the resumed session's .live/ replaces the previous one
+            { const root = liveRoot(); if (root) await writeTasksMirror(root, currentTasks); }
             const header = loaded.entries()[0];
             if (header?.type === "session" && header.git) {
               const now = await captureGitSnapshot(cwd).catch(() => undefined);
@@ -2272,6 +2499,183 @@ async function main() {
           } catch (e) {
             print(`resume failed: ${clean(errText(e))}\n`);
           }
+          break;
+        }
+        case "tasks": {
+          flushText();
+          flushTools();
+          if (m.args === "clear") {
+            await taskBridge.set([]);
+            print("tasks cleared\n");
+          } else {
+            print(`${formatTaskList(currentTasks)}\n`);
+          }
+          break;
+        }
+        case "plan": {
+          flushText();
+          flushTools();
+          const arg = m.args.trim().toLowerCase();
+          if (arg === "") planMode = !planMode;
+          else if (arg === "on") planMode = true;
+          else if (arg === "off") planMode = false;
+          else {
+            print("usage: /plan [on|off]\n");
+            break;
+          }
+          term?.setPlan(planMode);
+          print(planMode ? "plan mode: on (read-only)\n" : "plan mode: off\n");
+          break;
+        }
+        case "skills": {
+          flushText();
+          flushTools();
+          const arg = m.args.trim();
+          if (arg === "" || arg === "list") {
+            if (!skillList.length) print("no skills available\n");
+            else {
+              const builtins: Record<string, true> = {
+                exit: true, model: true, thinking: true, resume: true, context: true, clear: true, undo: true,
+                compact: true, remember: true, memory: true, providers: true, tasks: true, plan: true,
+                skills: true, skill: true, mcp: true, plugins: true,
+              };
+              const rows = skillList.map((sk) => {
+                const hint = sk.argumentHint ? ` ${sk.argumentHint}` : "";
+                const row = `- ${sk.name}${hint} [${sk.scope}]: ${sk.description}`;
+                return builtins[sk.name] === true ? `${row} (use /skill ${sk.name})` : row;
+              });
+              print(`${rows.join("\n")}\n`);
+            }
+            for (const w of skillWarnings) print(`⚠ skill ${clean(w.path)}: ${clean(w.reason)}\n`);
+            break;
+          }
+          if (arg === "reload") {
+            await refreshLiveSkills();
+            print(`skills reloaded (${skillList.length})\n`);
+            for (const w of skillWarnings) print(`⚠ skill ${clean(w.path)}: ${clean(w.reason)}\n`);
+            break;
+          }
+          if (arg.startsWith("read ")) {
+            const name = arg.slice("read ".length).trim();
+            const entry = skillList.find((sk) => sk.name === name);
+            if (!entry) {
+              print(`unknown skill "${clean(name)}" (see /skills list)\n`);
+              break;
+            }
+            try {
+              const body = await readSkill(entry);
+              print(clean(body).replace(/\n?$/, "\n"));
+            } catch (e) {
+              print(`skill failed: ${clean(errText(e))}\n`);
+            }
+            break;
+          }
+          break;
+        }
+        case "skill": {
+          flushText();
+          flushTools();
+          if (busy) {
+            refuseBusy("skill");
+            break;
+          }
+          const rest = m.args.trim();
+          if (!rest) {
+            print("usage: /skill <name> [args]\n");
+            break;
+          }
+          const sp = rest.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+          const name = sp?.[1] ?? "";
+          const skillArgs = sp?.[2] ?? "";
+          const entry = skillList.find((sk) => sk.name === name);
+          if (!entry) {
+            print(`unknown skill "${clean(name)}" (see /skills list)\n`);
+            break;
+          }
+          try {
+            const body = await readSkill(entry);
+            const expanded = expandSkillPrompt(entry, body, skillArgs);
+            print(`running skill ${entry.name}\n`);
+            await startPrompt(expanded);
+          } catch (e) {
+            print(`skill failed: ${clean(errText(e))}\n`);
+            if (!term) print("› ");
+          }
+          break;
+        }
+        case "mcp": {
+          flushText();
+          flushTools();
+          if (busy) {
+            refuseBusy("mcp");
+            break;
+          }
+          const arg = m.args.trim();
+          const statusLines = (only?: string) => {
+            const rows = (mcpManager?.servers() ?? []).filter((s) => !only || s.name === only);
+            if (!rows.length) return only ? `unknown MCP server "${clean(only)}"` : "no MCP servers configured";
+            return rows
+              .map((s) => {
+                const bits = [s.name, s.status, s.transport, `${s.toolCount} tool${s.toolCount === 1 ? "" : "s"}`];
+                if (s.error) bits.push(`error: ${clean(s.error)}`);
+                return bits.join(" · ");
+              })
+              .join("\n");
+          };
+          if (arg === "" || arg === "list") {
+            print(`${statusLines()}\n`);
+            break;
+          }
+          if (arg === "reconnect" || arg.startsWith("reconnect ")) {
+            const target = arg === "reconnect" ? undefined : arg.slice("reconnect ".length).trim();
+            if (!mcpManager) {
+              print(`${statusLines(target)}\n`);
+              break;
+            }
+            if (target && !mcpManager.servers().some((s) => s.name === target)) {
+              print(`unknown MCP server "${clean(target)}"\n`);
+              break;
+            }
+            const seenWarnings = mcpManager.warnings().length;
+            await mcpManager.reconnect(target);
+            for (const w of mcpManager.warnings().slice(seenWarnings)) print(`⚠ ${clean(w)}\n`);
+            toolsHash = computeToolsHash();
+            tracker.reset();
+            setMeter();
+            print(`${statusLines(target)}\n`);
+            break;
+          }
+          print("usage: /mcp [list | reconnect [server]]\n");
+          break;
+        }
+        case "plugins": {
+          flushText();
+          flushTools();
+          if (busy) {
+            refuseBusy("plugins");
+            break;
+          }
+          const arg = m.args.trim();
+          if (arg === "" || arg === "list") {
+            print(`${pluginsSummary(pluginState)}\n`);
+            break;
+          }
+          if (arg === "reload") {
+            const trusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+            pluginState = await loadPluginTools({
+              cwd,
+              home: configHome,
+              env: { ...mcpConfigEnv, HOME: configHome, USERPROFILE: configHome },
+              trusted,
+              bustCache: true,
+            }).catch((e) => ({ tools: [], files: [], warnings: [`plugin reload failed: ${errText(e)}`], skippedProject: false }));
+            toolsHash = computeToolsHash();
+            tracker.reset();
+            setMeter();
+            print(`${pluginsSummary(pluginState)}\n`);
+            break;
+          }
+          print("usage: /plugins [list | reload]\n");
           break;
         }
         case "compact": {
