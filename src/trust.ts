@@ -5,7 +5,7 @@ import { realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { replaceFile } from "./tools/guard.ts";
+import { realTarget, replaceFile } from "./tools/guard.ts";
 
 export type TrustEntry = {
   hash: string;
@@ -176,7 +176,8 @@ export async function saveTrustedStore(store: TrustStore, home?: string): Promis
     projects[key] = { hash: entry.hash, trustedAt: entry.trustedAt };
   }
   const data = JSON.stringify({ version: 1, projects }, null, 2) + "\n";
-  await writePrivate(trustedPath(home), data);
+  // Resolve the real target first (Windows 8.3 short paths, symlinked HOME): replaceFile's swap check compares real paths.
+  await writePrivate(realTarget(trustedPath(home)), data);
 }
 
 // Record the current content hash as trusted for cwd. Returns the stored entry.
