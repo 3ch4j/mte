@@ -54,6 +54,7 @@ beforeEach(() => {
   mkdirSync(dir, { recursive: true });
   mkdirSync(home, { recursive: true });
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
+  Bun.spawnSync(["git", "config", "core.autocrlf", "false"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.email", "t@example.com"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.name", "t"], { cwd: dir });
   cfgFile = join(root, "mte.env");

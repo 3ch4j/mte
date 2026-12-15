@@ -377,6 +377,7 @@ describe("L4 real-world edges", () => {
   });
 
   test("symlinks, directories and odd files in tools do not crash hashing or loading", async () => {
+    if (!POSIX) return;
     const outside = join(root, "outside.ts");
     writeFileSync(outside, singleTool("escaped", "bad"));
     const toolsDir = join(cwd, ".mte", "tools");
