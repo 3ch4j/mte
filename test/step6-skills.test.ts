@@ -423,6 +423,35 @@ describe("L3 errors, security and recovery", () => {
 });
 
 describe("L4 real-world edges", () => {
+  test("companion discovery skips .git, node_modules and dotfiles", async () => {
+    dirSkill("project", "clean", "---\ndescription: Clean\n---\nBody\n");
+    const dir = join(skillsRoot("project"), "clean");
+    write(join(dir, ".git", "config"), "git config");
+    write(join(dir, ".git", "objects", "aa"), "blob");
+    write(join(dir, "node_modules", "pkg", "index.js"), "module");
+    write(join(dir, ".env"), "SECRET=x");
+    write(join(dir, ".hidden"), "hidden");
+    write(join(dir, "sub", ".secret"), "secret");
+    write(join(dir, "sub", ".git"), "nested git");
+    write(join(dir, "sub", "node_modules", "x.js"), "nested module");
+    write(join(dir, "sub", "visible.txt"), "visible");
+
+    const entry = (await discoverSkills(cwd, { home })).skills.find((s) => s.name === "clean")!;
+    expect(entry.files).toEqual(["sub/visible.txt"]);
+  });
+
+  test("skill tool read appends the companion file list for directory skills", async () => {
+    dirSkill("project", "docs", "---\ndescription: Docs\n---\nMain body\n");
+    const dir = join(skillsRoot("project"), "docs");
+    write(join(dir, "ref.txt"), "reference");
+    write(join(dir, "guide", "intro.txt"), "intro");
+    write(join(dir, ".git", "config"), "ignored");
+
+    const out = await skillTool.run({ action: "read", name: "docs" }, makeCtx());
+    expect(out).toBe("Main body\n\n---\nCompanion files:\n- guide/intro.txt\n- ref.txt");
+    expect(out).not.toContain(".git");
+  });
+
   test("saveSkill positional form works and overwriting keeps companion files", async () => {
     const entry = await saveSkill(cwd, "notes", "First body", { description: "Notes skill", home });
     expect(entry.name).toBe("notes");

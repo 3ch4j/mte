@@ -560,56 +560,61 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     });
   };
 
-  const notify = async (method: string, params?: unknown): Promise<void> => {
+  const notify = async (method: string, params?: unknown, opts: McpRequestOpts = {}): Promise<void> => {
+    if (opts.signal?.aborted) throw new Error(`MCP request "${method}" aborted`);
     const msg: Record<string, unknown> = { jsonrpc: "2.0", method };
     if (params !== undefined) msg.params = params;
     await writeJson(msg);
   };
 
-  const close = async (): Promise<void> => {
-    if (closed) return;
+  let closePromise: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
     closed = true;
-    rejectAll(new Error(maskFn(`MCP server "${serverName}" closed`)));
-    try {
-      const ended = proc.stdin.end();
-      if (ended && typeof (ended as any).catch === "function") (ended as any).catch(() => {});
-    } catch {
-      // stdin already gone
-    }
-    const pid = proc.pid;
-    const signalTree = (sig: "SIGTERM" | "SIGKILL") => {
+    closePromise = (async () => {
+      rejectAll(new Error(maskFn(`MCP server "${serverName}" closed`)));
       try {
-        if (posix && pid) process.kill(-pid, sig);
-        else proc.kill(sig);
+        const ended = proc.stdin.end();
+        if (ended && typeof (ended as any).catch === "function") (ended as any).catch(() => {});
       } catch {
-        try {
-          proc.kill(sig);
-        } catch {
-          // already gone
-        }
+        // stdin already gone
       }
-    };
-    try {
-      outReader.cancel().catch(() => {});
-      errReader.cancel().catch(() => {});
-    } catch {
-      // reader already closed
-    }
-    if (proc.exitCode === null) {
-      signalTree("SIGTERM");
-      await Promise.race([proc.exited, Bun.sleep(200)]);
-    }
-    if (proc.exitCode === null) {
-      signalTree("SIGKILL");
-      await Promise.race([proc.exited, Bun.sleep(500)]);
-    }
-    try {
-      outReader.cancel().catch(() => {});
-      errReader.cancel().catch(() => {});
-    } catch {
-      // reader already closed
-    }
-    await Promise.race([Promise.allSettled([pumpOut, pumpErr]), Bun.sleep(100)]);
+      const pid = proc.pid;
+      const signalTree = (sig: "SIGTERM" | "SIGKILL") => {
+        try {
+          if (posix && pid) process.kill(-pid, sig);
+          else proc.kill(sig);
+        } catch {
+          try {
+            proc.kill(sig);
+          } catch {
+            // already gone
+          }
+        }
+      };
+      try {
+        outReader.cancel().catch(() => {});
+        errReader.cancel().catch(() => {});
+      } catch {
+        // reader already closed
+      }
+      if (proc.exitCode === null) {
+        signalTree("SIGTERM");
+        await Promise.race([proc.exited, Bun.sleep(200)]);
+      }
+      if (proc.exitCode === null) {
+        signalTree("SIGKILL");
+        await Promise.race([proc.exited, Bun.sleep(500)]);
+      }
+      try {
+        outReader.cancel().catch(() => {});
+        errReader.cancel().catch(() => {});
+      } catch {
+        // reader already closed
+      }
+      await Promise.race([Promise.allSettled([pumpOut, pumpErr]), Bun.sleep(100)]);
+    })();
+    return closePromise;
   };
 
   return { request, notify, close };
@@ -829,7 +834,17 @@ type InternalConnection = {
   close(): Promise<void>;
 };
 
-async function openConnection(server: LoadedMcpServer, opts: { cwd: string; timeoutMs?: number }): Promise<InternalConnection> {
+type OpenConnectionOpts = {
+  cwd: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onTransport?: (transport: InternalTransport) => void;
+  onTransportClosed?: (transport: InternalTransport) => void;
+};
+
+async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts): Promise<InternalConnection> {
+  const signal = opts.signal;
+  if (signal?.aborted) throw new Error(`MCP server "${server.name}" failed to connect: connection aborted`);
   const timeoutMs = server.config.timeoutMs ?? opts.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const remaining = (): number => {
@@ -841,6 +856,8 @@ async function openConnection(server: LoadedMcpServer, opts: { cwd: string; time
     server.transport === "http"
       ? createHttpTransport(server.name, server.config, server.secrets)
       : createStdioTransport(server.name, server.config, opts.cwd, server.secrets);
+  opts.onTransport?.(transport);
+  const requestOpts = (): McpRequestOpts => ({ timeoutMs: remaining(), signal });
   try {
     const initParams = (protocolVersion: string) => ({
       protocolVersion,
@@ -848,20 +865,20 @@ async function openConnection(server: LoadedMcpServer, opts: { cwd: string; time
       clientInfo: { name: "mte", version: "0.0.0" },
     });
     try {
-      await transport.request("initialize", initParams("2025-03-26"), { timeoutMs: remaining() });
+      await transport.request("initialize", initParams("2025-03-26"), requestOpts());
     } catch (e) {
       const message = errText(e);
       const protocolError = /protocol\s*version|unsupported.*version|version.*not.*support/i.test(message);
       if (!protocolError || /timed out|aborted/i.test(message)) throw e;
-      await transport.request("initialize", initParams("2024-11-05"), { timeoutMs: remaining() });
+      await transport.request("initialize", initParams("2024-11-05"), requestOpts());
     }
-    await transport.notify("notifications/initialized", undefined, { timeoutMs: remaining() });
+    await transport.notify("notifications/initialized", undefined, requestOpts());
     const rawTools: McpRemoteTool[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
     for (;;) {
       const params = cursor !== undefined ? { cursor } : {};
-      const result = await transport.request("tools/list", params, { timeoutMs: remaining() });
+      const result = await transport.request("tools/list", params, requestOpts());
       const r = isObj(result) ? result : {};
       if (Array.isArray(r.tools)) {
         for (const item of r.tools) {
@@ -889,6 +906,7 @@ async function openConnection(server: LoadedMcpServer, opts: { cwd: string; time
     };
   } catch (e) {
     await transport.close().catch(() => {});
+    opts.onTransportClosed?.(transport);
     const text = maskSecrets(errText(e), server.secrets);
     throw new Error(`MCP server "${server.name}" failed to connect: ${text}`);
   }
@@ -973,6 +991,7 @@ type ManagerServerState = {
   error?: string;
   toolCount: number;
   conn?: InternalConnection;
+  generation: number;
 };
 
 export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager> {
@@ -994,25 +1013,59 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     loaded: server,
     status: server.disabled ? "disabled" : "error",
     toolCount: 0,
+    generation: 0,
   }));
   let toolList: Tool[] = [];
   let closed = false;
+  let closePromise: Promise<void> | undefined;
+  const controller = new AbortController();
+  const transports = new Set<InternalTransport>();
+  const inflight = new Set<Promise<void>>();
 
   const connectState = async (state: ManagerServerState): Promise<void> => {
+    if (closed) return;
     if (state.loaded.disabled) {
       state.status = "disabled";
       state.error = undefined;
       state.toolCount = 0;
       return;
     }
+    const generation = ++state.generation;
     state.error = undefined;
     try {
-      const conn = await openConnection(state.loaded, { cwd, timeoutMs: opts.timeoutMs });
+      const conn = await openConnection(state.loaded, {
+        cwd,
+        timeoutMs: opts.timeoutMs,
+        signal: controller.signal,
+        onTransport: (transport) => {
+          transports.add(transport);
+        },
+        onTransportClosed: (transport) => {
+          transports.delete(transport);
+        },
+      });
+      if (closed || state.generation !== generation) {
+        await conn.close().catch(() => {});
+        transports.delete(conn.transport);
+        return;
+      }
+      const prev = state.conn;
       state.conn = conn;
       state.status = "connected";
       state.error = undefined;
+      if (prev) {
+        await prev.close().catch(() => {});
+        transports.delete(prev.transport);
+      }
     } catch (e) {
+      if (closed || state.generation !== generation) return;
+      const prev = state.conn;
       state.conn = undefined;
+      if (prev) {
+        await prev.close().catch(() => {});
+        transports.delete(prev.transport);
+      }
+      if (closed || state.generation !== generation) return;
       state.status = "error";
       const text = maskSecrets(errText(e), state.loaded.secrets);
       state.error = text;
@@ -1020,11 +1073,24 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     }
   };
 
+  const trackedConnect = (state: ManagerServerState): Promise<void> => {
+    const promise = connectState(state);
+    inflight.add(promise);
+    const clear = () => {
+      inflight.delete(promise);
+    };
+    promise.then(clear, clear);
+    return promise;
+  };
+
   const closeState = async (state: ManagerServerState): Promise<void> => {
     const conn = state.conn;
     state.conn = undefined;
     state.toolCount = 0;
-    if (conn) await conn.close().catch(() => {});
+    if (conn) {
+      await conn.close().catch(() => {});
+      transports.delete(conn.transport);
+    }
   };
 
   const rebuild = () => {
@@ -1040,7 +1106,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     toolList = out;
   };
 
-  await Promise.all(states.filter((s) => !s.loaded.disabled).map((s) => connectState(s)));
+  await Promise.all(states.filter((s) => !s.loaded.disabled).map(trackedConnect));
   rebuild();
 
   const manager: McpManager = {
@@ -1062,31 +1128,46 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
           return;
         }
         if (state.loaded.disabled) return;
+        const generation = ++state.generation;
         await closeState(state);
+        if (closed || state.generation !== generation) return;
         state.status = "error";
         state.error = undefined;
-        await connectState(state);
+        await trackedConnect(state);
       } else {
         const enabled = states.filter((s) => !s.loaded.disabled);
+        const generations = new Map(enabled.map((s) => [s, ++s.generation]));
         await Promise.all(enabled.map((s) => closeState(s)));
-        for (const s of enabled) {
+        if (closed) return;
+        const live = enabled.filter((s) => s.generation === generations.get(s));
+        for (const s of live) {
           s.status = "error";
           s.error = undefined;
         }
-        await Promise.all(enabled.map((s) => connectState(s)));
+        await Promise.all(live.map((s) => trackedConnect(s)));
+        if (closed) return;
       }
       rebuild();
     },
     close: async (): Promise<void> => {
-      if (closed) return;
+      if (closePromise) return closePromise;
       closed = true;
-      const conns = states.map((s) => s.conn).filter((c): c is InternalConnection => c !== undefined);
-      for (const state of states) {
-        state.conn = undefined;
-        state.toolCount = 0;
-      }
-      rebuild();
-      await Promise.all(conns.map((c) => c.close().catch(() => {})));
+      controller.abort();
+      closePromise = (async () => {
+        const conns = states.map((s) => s.conn).filter((c): c is InternalConnection => c !== undefined);
+        for (const state of states) {
+          state.generation += 1;
+          state.conn = undefined;
+          state.toolCount = 0;
+        }
+        rebuild();
+        for (const c of conns) transports.add(c.transport);
+        const closing = [...transports];
+        transports.clear();
+        await Promise.all(closing.map((t) => t.close().catch(() => {})));
+        await Promise.allSettled([...inflight]);
+      })();
+      return closePromise;
     },
     warnings: () => [...warnings],
   };

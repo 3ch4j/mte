@@ -147,7 +147,10 @@ const handle = async (msg) => {
 const reader = Bun.stdin.stream().getReader();
 const decoder = new TextDecoder();
 let buf = "";
-if (loadState().exitImmediately) process.exit(1);
+const bootState = loadState();
+if (bootState.ignoreSigterm) process.on("SIGTERM", () => {});
+if (bootState.pidFile) appendFileSync(bootState.pidFile, String(process.pid) + "\\n");
+if (bootState.exitImmediately) process.exit(1);
 for (;;) {
   const r = await reader.read();
   if (r.done) break;
@@ -160,6 +163,9 @@ for (;;) {
     try { msg = JSON.parse(line); } catch { continue; }
     handle(msg).catch((e) => { process.stderr.write(String(e) + "\\n"); });
   }
+}
+if (bootState.ignoreSigterm) {
+  for (;;) await Bun.sleep(1000);
 }
 `;
 
@@ -780,6 +786,137 @@ describe("L4 real-world edges", () => {
     const m2 = track(await createMcpManager({ cwd, home, allowProject: false, timeoutMs: 3000, onWarning: (w) => warnings.push(w) }));
     await m2.reconnect("nope");
     expect(warnings.join("\n")).toContain('unknown MCP server "nope"');
+  });
+
+  test("overlapping reconnects keep exactly one live child (no leaked connection)", async () => {
+    const fake = fakeServer("overlap", { tools: [toolDesc("one"), toolDesc("pid")] });
+    const pidFile = join(caseRoot, "overlap.pid");
+    writeGlobal({ overlap: fake.config });
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 5000 }));
+    expect(m.tools().map((t) => t.name)).toEqual(["mcp__overlap__one", "mcp__overlap__pid"]);
+
+    fake.setState({ initDelayMs: 400, pidFile });
+    let pids: number[] = [];
+    try {
+      await Promise.all([m.reconnect("overlap"), m.reconnect("overlap")]);
+      pids = readFileSync(pidFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(Number)
+        .filter((p) => Number.isFinite(p) && p > 0);
+      expect(pids.length).toBeGreaterThan(0);
+      const currentPid = Number(await tool(m, "mcp__overlap__pid").run({}, ctx()));
+      expect(pids).toContain(currentPid);
+      for (const pid of pids) {
+        if (pid === currentPid) continue;
+        await waitDead(pid, 2500);
+        expect(alive(pid)).toBe(false);
+      }
+      expect(pids.filter((pid) => alive(pid))).toEqual([currentPid]);
+    } finally {
+      for (const pid of pids) {
+        if (alive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+    }
+  });
+
+  test("overlapping reconnect with a slow-closing old child keeps the newer connection (no clobber or leak)", async () => {
+    const fake = fakeServer("slowclose", { tools: [toolDesc("one"), toolDesc("pid")], ignoreSigterm: true });
+    const pidFile = join(caseRoot, "slowclose.pid");
+    writeGlobal({ slowclose: fake.config });
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 5000 }));
+    const initialPid = Number(await tool(m, "mcp__slowclose__pid").run({}, ctx()));
+    expect(alive(initialPid)).toBe(true);
+
+    fake.setState({ pidFile, ignoreSigterm: true });
+    let pids: number[] = [];
+    let r2Pid = 0;
+    try {
+      const r1 = m.reconnect("slowclose");
+      const r2 = m.reconnect("slowclose");
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && r2Pid <= 0) {
+        try {
+          const line = readFileSync(pidFile, "utf8").trim().split("\n")[0];
+          const parsed = Number(line);
+          if (Number.isFinite(parsed) && parsed > 0) r2Pid = parsed;
+        } catch {}
+        if (r2Pid <= 0) await Bun.sleep(5);
+      }
+      expect(r2Pid).toBeGreaterThan(0);
+      await r2;
+      expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 2 });
+      expect(Number(await tool(m, "mcp__slowclose__pid").run({}, ctx()))).toBe(r2Pid);
+      expect(alive(r2Pid)).toBe(true);
+      // Make the superseded reconnect fail if it still starts a new connection after r2 succeeded.
+      fake.setState({ exitOnInit: true });
+      await r1;
+      pids = readFileSync(pidFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(Number)
+        .filter((p) => Number.isFinite(p) && p > 0);
+      expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 2 });
+      expect(Number(await tool(m, "mcp__slowclose__pid").run({}, ctx()))).toBe(r2Pid);
+      expect(alive(r2Pid)).toBe(true);
+      await waitDead(initialPid, 2500);
+      expect(alive(initialPid)).toBe(false);
+    } finally {
+      for (const pid of [initialPid, r2Pid, ...pids]) {
+        if (pid > 0 && alive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+    }
+  });
+
+  test("close during an in-flight reconnect kills the newly spawned child (no orphan)", async () => {
+    const fake = fakeServer("race", { tools: [toolDesc("one")] });
+    const pidFile = join(caseRoot, "reconnect.pid");
+    const initDelayMs = 5000;
+    writeGlobal({ race: fake.config });
+    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 10_000 }));
+    expect(m.tools().map((t) => t.name)).toEqual(["mcp__race__one"]);
+
+    fake.setState({ initDelayMs, pidFile });
+    let newPid = 0;
+    try {
+      const reconnect = m.reconnect();
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {
+        try {
+          const line = readFileSync(pidFile, "utf8").trim().split("\n").at(-1);
+          if (line) {
+            newPid = Number(line);
+            if (newPid > 0) break;
+          }
+        } catch {}
+        await Bun.sleep(10);
+      }
+      expect(newPid).toBeGreaterThan(0);
+      expect(alive(newPid)).toBe(true);
+      const started = Date.now();
+      await m.close();
+      const closeMs = Date.now() - started;
+      expect(closeMs).toBeLessThan(1500);
+      expect(closeMs).toBeLessThan(initDelayMs);
+      expect(alive(newPid)).toBe(false);
+      await reconnect;
+      expect(alive(newPid)).toBe(false);
+      expect(m.tools()).toEqual([]);
+    } finally {
+      if (newPid > 0 && alive(newPid)) {
+        try {
+          process.kill(newPid, "SIGKILL");
+        } catch {}
+      }
+    }
   });
 
   test("sanitized name collisions get unique suffixes and never shadow built-ins", async () => {

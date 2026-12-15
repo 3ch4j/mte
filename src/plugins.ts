@@ -128,7 +128,7 @@ function wrapTool(raw: any): Tool {
       const out = await raw.run(args, ctx);
       return clip(String(out ?? ""));
     } catch (e) {
-      return clip(`Error: ${errText(e)}`);
+      throw new Error(clip(errText(e)));
     }
   };
   const tool: Tool = {

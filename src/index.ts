@@ -2148,7 +2148,7 @@ async function main() {
     }
   };
 
-  const startPrompt = async (text: string): Promise<boolean> => {
+  const startPrompt = async (text: string, cardText?: string): Promise<boolean> => {
     if (!cfg.model.trim()) { // the picker was skipped or cancelled: never send a request with an empty model
       print(`${NO_MODEL}\n`);
       if (!term) print("› ");
@@ -2157,7 +2157,7 @@ async function main() {
     busy = true;
     if (term) { // raw mode does not echo: the sent prompt goes back to the scroll area as a ┃ card
       term.setBusy(true);
-      section(formatUserCard(text, Math.max(1, process.stdout.columns || 80), color));
+      section(formatUserCard(cardText ?? text, Math.max(1, process.stdout.columns || 80), color));
       term.setActivity("Thinking");
     }
     await checkpoint(); // the checkpoint's parent is the history BEFORE this turn: /undo returns there
@@ -2191,6 +2191,7 @@ async function main() {
     if (!m) { if (!busy && !term) print("› "); continue; } // a blank block: the prompt is shown again
     if (m.kind === "prompt") {
       let promptText = m.text;
+      let cardText: string | undefined;
       // Step 6b: /<skill-name> [args] when it is not a built-in command (built-ins were already routed as commands).
       if (!promptText.includes("\n")) {
         const mSkill = /^\/([a-z0-9][a-z0-9_-]{0,63})(?:\s+([\s\S]*))?$/.exec(promptText.trim());
@@ -2198,6 +2199,7 @@ async function main() {
           const entry = skillList.find((sk) => sk.name === mSkill[1]);
           if (entry) {
             try {
+              cardText = promptText.trim();
               const body = await readSkill(entry);
               promptText = expandSkillPrompt(entry, body, mSkill[2] ?? "");
               print(`running skill ${entry.name}\n`);
@@ -2209,7 +2211,7 @@ async function main() {
           }
         }
       }
-      await startPrompt(promptText);
+      await startPrompt(promptText, cardText);
     } else if (m.kind === "steer") agent.steer(m.text);
     else if (m.kind === "followUp") agent.followUp(m.text);
     else {
@@ -2596,7 +2598,7 @@ async function main() {
             const body = await readSkill(entry);
             const expanded = expandSkillPrompt(entry, body, skillArgs);
             print(`running skill ${entry.name}\n`);
-            await startPrompt(expanded);
+            await startPrompt(expanded, `/skill ${rest}`);
           } catch (e) {
             print(`skill failed: ${clean(errText(e))}\n`);
             if (!term) print("› ");

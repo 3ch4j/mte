@@ -34,6 +34,8 @@ import {
   trustProject,
   trustedPath,
 } from "../src/trust.ts";
+import { createAgent, type AgentEvent } from "../src/agent.ts";
+import type { AssistantMessage, Provider } from "../src/provider.ts";
 import type { Tool, ToolCtx } from "../src/tools/guard.ts";
 
 const POSIX = process.platform !== "win32";
@@ -217,7 +219,7 @@ describe("L2 format, validation and reload", () => {
     expect(byName.get("safe_plugin")!.dangerous).toBe(false);
     expect(byName.get("safe_plugin")!.requiresApproval).toBe(false);
     expect(byName.get("safe_plugin")!.alwaysable).toBe(false);
-    expect(await byName.get("throws")!.run({}, ctx())).toBe("Error: boom");
+    await expect(byName.get("throws")!.run({}, ctx())).rejects.toThrow("boom");
     const clipped = await byName.get("huge")!.run({}, ctx());
     expect(clipped.length).toBeLessThanOrEqual(30_000);
     expect(clipped).toContain("[clipped");
@@ -249,6 +251,51 @@ describe("L2 format, validation and reload", () => {
 });
 
 describe("L3 errors, security and recovery", () => {
+  test("a thrown plugin error reaches the agent as a failed tool_end (error: true)", async () => {
+    globalPlugin(
+      "throws.ts",
+      `export default {
+        name: "boom_tool", description: "throws", parameters: { type: "object", properties: {} }, dangerous: false,
+        run: async () => { throw new Error("plugin boom"); },
+      };`,
+    );
+    const res = await loadPluginTools({ cwd, home });
+    expect(res.warnings).toEqual([]);
+    expect(res.tools.map((t) => t.name)).toEqual(["boom_tool"]);
+
+    const turns: { text?: string; call?: { id: string; name: string } }[] = [
+      { call: { id: "c1", name: "boom_tool" } },
+      { text: "handled" },
+    ];
+    const provider: Provider = async function* () {
+      const turn = turns.shift();
+      if (!turn) throw new Error("unexpected provider call");
+      if (turn.text) yield { type: "text", delta: turn.text };
+      const message: AssistantMessage = turn.call
+        ? {
+            role: "assistant",
+            content: null,
+            tool_calls: [{ id: turn.call.id, type: "function", function: { name: turn.call.name, arguments: "{}" } }],
+          }
+        : { role: "assistant", content: turn.text ?? "" };
+      yield { type: "done", message, finishReason: turn.call ? "tool_calls" : "stop" };
+    };
+    const events: AgentEvent[] = [];
+    const agent = createAgent({
+      provider,
+      tools: res.tools,
+      cwd,
+      approve: async () => "yes",
+      onEvent: (e) => events.push(e),
+    });
+    await agent.prompt("run it");
+    const end = events.find((e) => e.type === "tool_end");
+    expect(end).toMatchObject({ type: "tool_end", error: true });
+    if (!end || end.type !== "tool_end") throw new Error("missing tool_end");
+    expect(end.result).toContain("Error: plugin boom");
+    expect(end.result).not.toContain("Error: Error:");
+  });
+
   test("untrusted project plugin files are never imported (top-level side effect never runs)", async () => {
     const marker = join(root, "never.marker");
     projectPlugin(
