@@ -1059,7 +1059,13 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
       }
     } catch (e) {
       if (closed || state.generation !== generation) return;
+      const prev = state.conn;
       state.conn = undefined;
+      if (prev) {
+        await prev.close().catch(() => {});
+        transports.delete(prev.transport);
+      }
+      if (closed || state.generation !== generation) return;
       state.status = "error";
       const text = maskSecrets(errText(e), state.loaded.secrets);
       state.error = text;
@@ -1078,7 +1084,6 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   };
 
   const closeState = async (state: ManagerServerState): Promise<void> => {
-    state.generation += 1;
     const conn = state.conn;
     state.conn = undefined;
     state.toolCount = 0;
@@ -1123,18 +1128,24 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
           return;
         }
         if (state.loaded.disabled) return;
+        const generation = ++state.generation;
         await closeState(state);
+        if (closed || state.generation !== generation) return;
         state.status = "error";
         state.error = undefined;
         await trackedConnect(state);
       } else {
         const enabled = states.filter((s) => !s.loaded.disabled);
+        const generations = new Map(enabled.map((s) => [s, ++s.generation]));
         await Promise.all(enabled.map((s) => closeState(s)));
-        for (const s of enabled) {
+        if (closed) return;
+        const live = enabled.filter((s) => s.generation === generations.get(s));
+        for (const s of live) {
           s.status = "error";
           s.error = undefined;
         }
-        await Promise.all(enabled.map(trackedConnect));
+        await Promise.all(live.map((s) => trackedConnect(s)));
+        if (closed) return;
       }
       rebuild();
     },
