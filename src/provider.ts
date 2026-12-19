@@ -696,7 +696,10 @@ async function* streamChatCompletions(
   let reasoning = ""; // delta.reasoning (OpenRouter, vLLM)
   let reasoningContent = ""; // delta.reasoning_content (DeepSeek)
   let details: Detail[] | undefined; // set once the stream SENDS the array, so [] is echoed
-  const calls: ToolCall[] = []; // one call per slot: by delta index when the router sends one (may be sparse), else appended
+  // Keep sparse wire indexes separate from output positions. A router may reuse an index for several calls.
+  const slots = new Map<number, { active: ToolCall; calls: Map<string, ToolCall> }>();
+  let latest = -1;
+  let nextIndex = 0;
   let ended = false; // saw [DONE] or a finish_reason; otherwise the stream was cut off
   let finishReason: string | null = null; // last non-empty finish_reason; null if the router only sent [DONE]
   let usage: Usage | undefined; // latest valid usage chunk; usage-only chunks have no choices
@@ -761,19 +764,35 @@ async function* streamChatCompletions(
     if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content;
     if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
     if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
-    for (const t of delta.tool_calls ?? []) {
-      // An integer `index` picks the slot (the normal case). Without one (Gemini's compatible route sends none, some
-      // routers send null) the chunk extends the latest call, except that a non-empty id starts a new call when the
-      // latest has a different id, or has no id but already has a name and the chunk carries one too.
-      const indexed = Number.isInteger(t.index);
-      let call = indexed ? (calls[t.index] ??= emptyCall()) : calls.at(-1);
-      if (!call || (!indexed && t.id && (call.id ? t.id !== call.id : call.function.name && t.function?.name))) {
-        call = emptyCall();
-        calls.push(call);
+    if (!Array.isArray(delta.tool_calls)) continue;
+    for (const t of delta.tool_calls) {
+      if (!isObj(t)) continue;
+      const id = typeof t.id === "string" ? t.id : "";
+      const fn = isObj(t.function) ? t.function : undefined;
+      const name = typeof fn?.name === "string" ? fn.name : "";
+      if (!id && !name && typeof fn?.arguments !== "string" && !isObj(t.extra_content)) continue;
+      const { index } = t;
+      const indexed = typeof index === "number" && Number.isInteger(index) && index >= 0 && index < 0xffffffff;
+      let key = indexed ? index : latest;
+      let slot = slots.get(key);
+      // Without a usable index, extend the latest call unless the fragment starts a new one.
+      if (!slot || (!indexed && id && (slot.active.id ? id !== slot.active.id : name && slot.active.function.name))) {
+        if (!indexed) key = nextIndex;
+        const call = emptyCall();
+        slot = { active: call, calls: new Map([[id, call]]) };
+        slots.set(key, slot);
+        nextIndex = Math.max(nextIndex, key + 1);
+      } else if (id && id !== slot.active.id) {
+        // An id can arrive late for the first fragment, or select a different call at this same index.
+        if (!slot.active.id) slot.calls.delete("");
+        else slot.active = slot.calls.get(id) ?? emptyCall();
+        slot.calls.set(id, slot.active);
       }
-      if (t.id) call.id = t.id;
-      if (t.function?.name) call.function.name = t.function.name; // routers repeat the name: overwrite
-      if (t.function?.arguments) call.function.arguments += t.function.arguments;
+      latest = key;
+      const call = slot.active;
+      if (id) call.id = id;
+      if (name) call.function.name = name; // routers repeat the name: overwrite
+      if (typeof fn?.arguments === "string") call.function.arguments += fn.arguments;
       // recursive at every depth: a value already set is never replaced, a missing one is taken from a later fragment;
       // arrays are leaves, and neither input is mutated
       if (isObj(t.extra_content)) call.extra_content = isObj(call.extra_content) ? mergeExtraContent(call.extra_content, t.extra_content) : { ...t.extra_content };
@@ -788,6 +807,7 @@ async function* streamChatCompletions(
     throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
   }
 
+  const calls = [...slots].sort(([a], [b]) => a - b).flatMap(([, slot]) => [...slot.calls.values()]);
   const tool_calls = finalizeToolCalls(calls);
   // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
   // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
