@@ -936,7 +936,7 @@ describe("L4 real-world edges (review fixes)", () => {
       await s.type("one" + ENTER);
       await s.waitScreen(/first answer/);
       await s.waitFor(() => idle(s), "idle");
-      await s.type(paste("l1\nl2\nl3\nl4\nl5"));
+      await s.type(paste("pasted-row-1\npasted-row-2\npasted-row-3\npasted-row-4\npasted-row-5"));
       await s.type(ENTER);
       await s.waitScreen(/second answer/);
       await s.waitFor(() => idle(s) && s.bar().input.startsWith("┃"), "idle with a 1-row bar");
@@ -950,7 +950,7 @@ describe("L4 real-world edges (review fixes)", () => {
       expect(worst).toBeLessThan(2); // at most one spacer row, never the 4 rows the bar gave back
       // ...and nothing left of the tall bar in between: no rule, no second copy of the pasted rows
       expect(L.slice(a, b).filter(isRule)).toEqual([]);
-      expect(L.filter((l) => l.includes("l1")).length).toBe(1);
+      expect(L.filter((l) => l.includes("pasted-row-1")).length).toBe(1);
       expect(b - a).toBeLessThanOrEqual(8); // answer, spacer, the 5 echoed rows, next answer
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
