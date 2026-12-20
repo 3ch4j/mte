@@ -63,6 +63,7 @@ export type Usage = {
 
 export type ProviderEvent =
   | { type: "text"; delta: string }
+  | { type: "reasoning"; delta: string }
   | { type: "done"; message: AssistantMessage; finishReason: string | null; usage?: Usage };
 
 export type Provider = (
@@ -829,10 +830,26 @@ async function* streamChatCompletions(
       content += delta.content;
       yield { type: "text", delta: delta.content };
     }
-    // Reasoning is collected, never yielded: it is not UI text, and `content` must stay the model's answer alone.
+    // Reasoning is accumulated verbatim for replay, and emitted separately for opt-in display with strict priority so
+    // gateways that mirror the same text across multiple fields never duplicate it.
     if (typeof delta.reasoning_content === "string") reasoningContent += delta.reasoning_content;
     if (typeof delta.reasoning === "string") reasoning += delta.reasoning;
     if (Array.isArray(delta.reasoning_details)) mergeReasoningDetails((details ??= []), delta.reasoning_details); // a non-array is dropped whole: echoing it back makes some routes answer 500
+    let displayReasoning = "";
+    if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+      displayReasoning = delta.reasoning_content;
+    } else if (typeof delta.reasoning === "string" && delta.reasoning) {
+      displayReasoning = delta.reasoning;
+    } else if (Array.isArray(delta.reasoning_details)) {
+      const parts: string[] = [];
+      for (const d of delta.reasoning_details) {
+        if (!isObj(d)) continue;
+        if (d.type === "reasoning.text" && typeof d.text === "string" && d.text) parts.push(d.text);
+        else if (d.type === "reasoning.summary" && typeof d.summary === "string" && d.summary) parts.push(d.summary);
+      }
+      displayReasoning = parts.join("");
+    }
+    if (displayReasoning) yield { type: "reasoning", delta: displayReasoning };
     for (const t of delta.tool_calls ?? []) {
       // An integer `index` picks the slot (the normal case). Without one (Gemini's compatible route sends none, some
       // routers send null) the chunk extends the latest call, except that a non-empty id starts a new call when the

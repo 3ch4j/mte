@@ -84,16 +84,84 @@ async function runRepl(
       NO_COLOR: "1",
       ...procEnv,
     },
-    stdin: new Blob([stdinText]),
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
   });
   procs.push(proc);
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+
+  let stdout = "";
+  let promptCount = 0;
+  let exited = false;
+  const waiters: Array<{ target: number; resolve: () => void }> = [];
+  const wake = () => {
+    for (let i = waiters.length - 1; i >= 0; i--) {
+      if (exited || promptCount >= waiters[i]!.target) {
+        waiters[i]!.resolve();
+        waiters.splice(i, 1);
+      }
+    }
+  };
+
+  const exitedPromise = proc.exited.then((code) => {
+    exited = true;
+    wake();
+    return code;
+  });
+  const stderrPromise = new Response(proc.stderr).text();
+
+  const reader = proc.stdout.getReader();
+  const decoder = new TextDecoder();
+  const readStdout = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+        promptCount = stdout.split("› ").length - 1;
+        wake();
+      }
+      stdout += decoder.decode();
+      promptCount = stdout.split("› ").length - 1;
+      wake();
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+
+  const waitForPrompt = (target: number) =>
+    new Promise<void>((resolve, reject) => {
+      if (exited || promptCount >= target) return resolve();
+      const timer = setTimeout(() => {
+        const idx = waiters.findIndex((w) => w.resolve === done);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error(`timed out waiting for prompt #${target} (saw ${promptCount}): ${stdout}`));
+      }, 10_000);
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      waiters.push({ target, resolve: done });
+    });
+
+  await waitForPrompt(1);
+  if (!exited) {
+    const lines = stdinText.split("\n").filter((l) => l.length > 0);
+    for (const line of lines) {
+      if (exited) break;
+      const next = promptCount + 1;
+      proc.stdin.write(line + "\n");
+      proc.stdin.flush();
+      if (line.trim() === "/exit") {
+        proc.stdin.end();
+        break;
+      }
+      await waitForPrompt(next);
+    }
+  }
+  try { proc.stdin.end(); } catch {}
+
+  const [, stderr, exitCode] = await Promise.all([readStdout, stderrPromise, exitedPromise]);
   return { stdout, stderr, exitCode };
 }
 

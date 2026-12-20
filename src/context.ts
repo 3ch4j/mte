@@ -514,7 +514,7 @@ async function distill(
   let done: AssistantMessage | undefined;
   for await (const ev of provider([{ role: "system", content: system }, { role: "user", content: input }], [], signal)) {
     if (ev.type === "text") text += ev.delta;
-    else done = ev.message;
+    else if (ev.type === "done") done = ev.message;
   }
   signal.throwIfAborted();
   const summary = (text || done?.content || "").trim();

@@ -42,8 +42,8 @@ import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type T
 import { tools } from "./tools/index.ts";
 import { childEnv, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
 import {
-  clean, formatApprovalDetails, formatAsk, formatHeader, formatPresetList, formatProviderDetail, formatProviderList, formatThinking,
-  formatToolActivity, formatToolGroup, formatUserCard, parseApproval, routeBlock, routeInput, type ToolRecord,
+  clean, createReasoningStream, formatApprovalDetails, formatAsk, formatHeader, formatPresetList, formatProviderDetail, formatProviderList, formatThinking,
+  formatToolActivity, formatToolGroup, formatUserCard, parseApproval, parseShowReasoning, routeBlock, routeInput, type ReasoningStream, type ToolRecord,
 } from "./ui.ts";
 import { createTerm, isTui, parseKeys, promptEdit, type PromptRequest, type PromptState, type Submission, type Term } from "./term.ts";
 
@@ -124,6 +124,7 @@ function settingsOf(env: Env) {
     retryBaseDelayMs: int("RETRY_BASE_MS", 0),
     retryMaxDelayMs: int("RETRY_MAX_MS", 0),
     reasoningEffort,
+    showReasoning: parseShowReasoning(env.SHOW_REASONING),
     tavilyApiKey: env.TAVILY_API_KEY?.trim() ?? "", // optional: without it only url mode works
     subagentModel: env.SUBAGENT_MODEL?.trim() || undefined, // optional step 6d model override for subagents
   };
@@ -674,11 +675,24 @@ async function main() {
   let crashed = false; // a crash closed the bar: output goes back to the terminal, and no prompt is printed under it
   let term: Term | undefined; // the pinned bar, once the config is read (TTY only)
   let md: ReturnType<typeof createMarkdownStream> | undefined; // the assistant's line-buffered Markdown stream
+  let showReasoning = cfg.showReasoning;
+  let reasoningStream: ReasoningStream | undefined;
   let batch: ToolRecord[] = []; // completed tools waiting for the next text/approval/end boundary (§7c grouping)
   const color = !process.env.NO_COLOR && Boolean(process.stdout.isTTY); // zero SGR on pipes; NO_COLOR wins everywhere
   // One blank row before a section. In a TTY there is no prompt line to end; in line mode a piped prompt (`› `) may still
   // be open, so that line is ended first and the blank row follows it.
   const lead = () => (term && !crashed ? "\n" : plainCol > 0 ? "\n\n" : "\n");
+  const writeStream = (s: string) => {
+    if (!s) return;
+    if (term && !crashed) term.write(s);
+    else out(s);
+  };
+  const flushReasoning = () => {
+    if (!reasoningStream?.active()) return;
+    const s = reasoningStream.flush();
+    reasoningStream = undefined;
+    writeStream(s);
+  };
   // The assistant's Markdown renders a whole line at a time; flush it before ANY other output, so a tool row or a prompt can
   // never land in the middle of a model sentence.
   const flushText = () => {
@@ -689,23 +703,27 @@ async function main() {
   };
   const print = (s: string) => {
     flushText();
+    flushReasoning();
     if (term && !crashed) term.write(s);
     else out(s);
   };
   const section = (s: string) => {
     flushText();
+    flushReasoning();
     print(`${lead()}${s}\n`);
   };
   // Consecutive completed tools are one compact block. It is held until the next text segment, approval, steer, error or the
   // end of the turn, so three tools in a row read as one group instead of three blocks.
   const flushTools = () => {
     if (!batch.length) return;
+    flushReasoning();
     const records = batch;
     batch = [];
     section(formatToolGroup(records, cwd, color));
   };
   const startText = () => {
     if (md) return;
+    flushReasoning();
     print(lead());
     md = createMarkdownStream({ color, cols: Math.max(1, process.stdout.columns || 80) });
   };
@@ -768,6 +786,7 @@ async function main() {
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
       flushText(); // a model sentence ends before the approval details, never after them
+      flushReasoning();
       flushTools(); // finished tools are one block above the question
       askAlways = tool.alwaysable !== false;
       askText = formatAsk(call, askAlways, cwd);
@@ -806,10 +825,25 @@ async function main() {
         section(theme.dim(msg, color));
         break;
       }
+      case "reasoning": {
+        if (retryShown) { term?.setActivity("Thinking"); retryShown = false; }
+        if (!showReasoning || !e.delta) break;
+        flushTools();
+        flushText();
+        const wasActive = Boolean(reasoningStream?.active());
+        const stream = (reasoningStream ??= createReasoningStream({ color }));
+        const chunk = stream.push(e.delta);
+        if (chunk) {
+          if (!wasActive) writeStream(lead());
+          writeStream(chunk);
+        }
+        break;
+      }
       case "text": {
         if (retryShown) { term?.setActivity("Thinking"); retryShown = false; }
         if (!e.delta) break; // an empty delta opens nothing
         flushTools(); // the text segment closes a tool group
+        flushReasoning();
         startText();
         out(md!.push(e.delta));
         break;
@@ -817,6 +851,7 @@ async function main() {
       case "user": // the prompt was typed by the user; a steer or follow-up is acknowledged when it enters the history
         if (e.via !== "prompt") {
           flushText();
+          flushReasoning();
           flushTools();
           section(theme.dim(`↳ ${e.via === "steer" ? "steer" : "follow-up"}: ${clean(e.text)}`, color));
         }
@@ -824,10 +859,12 @@ async function main() {
       case "tool_start":
         retryShown = false;
         flushText(); // the label replaces whatever sentence was streaming
+        flushReasoning();
         term?.setActivity(formatToolActivity(e.call, cwd));
         break;
       case "tool_end": // held for the group; the next non-tool event flushes it
         flushText();
+        flushReasoning();
         batch.push({ call: e.call, result: e.result, error: e.error });
         term?.setActivity("Thinking");
         break;
@@ -842,6 +879,7 @@ async function main() {
       }
       case "subagent_start": {
         flushText();
+        flushReasoning();
         flushTools();
         const taskLine = clean(e.task).replace(/\s+/g, " ").trim();
         section(theme.dim(`↳ subagent ${e.profile} (${clean(e.model)}): ${taskLine.length > 120 ? taskLine.slice(0, 119) + "…" : taskLine}`, color));
@@ -849,6 +887,7 @@ async function main() {
       }
       case "subagent_tool": {
         flushText();
+        flushReasoning();
         flushTools();
         const mark = e.phase === "start" ? "…" : e.error ? "✗" : "✓";
         print(`  ${theme.dim(mark, color)} ${clean(formatToolActivity(e.call, cwd))}\n`);
@@ -856,6 +895,7 @@ async function main() {
       }
       case "subagent_end": {
         flushText();
+        flushReasoning();
         flushTools();
         const end = e.error ? ` — ${clean(e.error)}` : "";
         print(`  ${theme.dim(`↳ subagent ${e.profile} ${e.error ? "failed" : "done"} (${e.turns} turn${e.turns === 1 ? "" : "s"})${end}`, color)}\n`);
@@ -863,6 +903,7 @@ async function main() {
       }
       case "context": {
         flushText();
+        flushReasoning();
         flushTools();
         if (e.action === "transcript_sync") {
           section(theme.dim(`context: synced transcript.json (${fmtTokens(e.before)} → ${fmtTokens(e.after)})`, color));
@@ -884,6 +925,7 @@ async function main() {
       }
       case "error": { // one line, no stack; in the TTY it belongs to the scroll area like everything else
         flushText();
+        flushReasoning();
         flushTools();
         const msg = theme.error(`Error: ${clean(errText(e.error).replace(/\s+/g, " "))}`, color);
         if (term && !crashed) section(msg);
@@ -895,6 +937,7 @@ async function main() {
       }
       case "end": {
         flushText();
+        flushReasoning();
         flushTools();
         retracted = !persistedThisTurn; // nothing of this run reached the session: /undo has no turn of its own to undo
         busy = false;
@@ -2366,6 +2409,24 @@ async function main() {
             break;
           }
           print(formatThinking(thinkingName, cfg.reasoningEffort) + "\n");
+          break;
+        }
+        case "reasoning": {
+          const opt = m.args.toLowerCase();
+          if (!opt) {
+            showReasoning = !showReasoning;
+            if (!showReasoning) flushReasoning();
+            print(`reasoning: ${showReasoning ? "shown" : "hidden"}\n`);
+          } else if (opt === "on" || opt === "show") {
+            showReasoning = true;
+            print("reasoning: shown\n");
+          } else if (opt === "off" || opt === "hide") {
+            showReasoning = false;
+            flushReasoning();
+            print("reasoning: hidden\n");
+          } else {
+            print(`reasoning: unknown option "${clean(m.args)}" (use on|off|show|hide)\n`);
+          }
           break;
         }
         case "clear": {

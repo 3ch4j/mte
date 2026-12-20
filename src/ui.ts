@@ -18,7 +18,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model" | "thinking" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking" | "reasoning" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -45,8 +45,8 @@ export function routeInput(line: string, running: boolean): Input | null {
   const cap = t.match(/^\/context cap(?:\s+(\S+))?$/);
   if (cap) return { kind: "command", name: "context", args: `cap${cap[1] ? ` ${cap[1]}` : ""}` };
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
-  const cmd = t.match(/^\/(model|thinking|resume|context)(?:\s+(\S+))?$/);
-  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "resume" | "context", args: cmd[2] ?? "" };
+  const cmd = t.match(/^\/(model|thinking|reasoning|resume|context)(?:\s+(\S+))?$/);
+  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context", args: cmd[2] ?? "" };
   // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove` (also alone); the name is the argument.
   // The alias is rewritten by the SAME single-space rule `remove` obeys (PROVIDERS_ARGS), never a looser `\s+`: `/providers rm\nalpha`
   // or `rm\talpha` must stay text exactly like `/providers remove\nalpha`, or the alias would be a second, laxer command grammar.
@@ -619,4 +619,67 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
   const extraBody = Object.keys(p.extraBody ?? {});
   if (extraBody.length) rows.push(`extraBody: ${extraBody.map((k) => clean(shownName(k))).join(", ")}`);
   return rows.map((r) => (color ? theme.dim(r, color) : r)).join("\n");
+}
+
+// Parse SHOW_REASONING from mte's .env. Empty/unset defaults to off.
+export function parseShowReasoning(raw: string | undefined): boolean {
+  const v = raw?.trim().toLowerCase() ?? "";
+  if (v === "" || v === "0" || v === "false" || v === "off" || v === "no") return false;
+  if (v === "1" || v === "true" || v === "on" || v === "yes") return true;
+  throw new Error(`SHOW_REASONING must be on/off (or true/false/1/0) (got "${raw!.trim()}")`);
+}
+
+export type ReasoningStream = {
+  push(delta: string): string;
+  flush(): string;
+  active(): boolean;
+};
+
+// Strip ANSI escape sequences (OSC, CSI, 2-byte ESC), normalize CR/CRLF to LF, and drop C0/C1 controls except \n and \t.
+const sanitizeReasoning = (s: string) =>
+  s
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+
+// Streaming renderer for opt-in model reasoning: header line + 2-space-indented dim lines, zero ANSI when color is off.
+export function createReasoningStream(opts: { color: boolean }): ReasoningStream {
+  const { color } = opts;
+  let isActive = false;
+  let buf = "";
+
+  const formatLine = (line: string) => (line ? `  ${theme.dim(line, color)}\n` : "  \n");
+
+  return {
+    push(delta: string): string {
+      const cleaned = sanitizeReasoning(delta);
+      if (!cleaned) return "";
+      let out = "";
+      if (!isActive) {
+        isActive = true;
+        out += `${theme.noColor(color) ? "thinking:" : theme.dim(theme.italic("thinking:", color), color)}\n`;
+      }
+      buf += cleaned;
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        out += formatLine(line);
+      }
+      return out;
+    },
+    flush(): string {
+      if (!isActive) return "";
+      const out = buf ? formatLine(buf) : "";
+      isActive = false;
+      buf = "";
+      return out;
+    },
+    active(): boolean {
+      return isActive;
+    },
+  };
 }

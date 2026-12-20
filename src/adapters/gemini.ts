@@ -185,9 +185,10 @@ export async function* streamGemini(
       const parts = Array.isArray(candidateContent?.parts) ? candidateContent.parts : [];
       for (const part of parts) {
         if (!isObj(part)) continue;
-        // Thought parts are native reasoning, never UI text.
+        // Thought parts are native reasoning, never UI text; emit non-empty text separately for opt-in display.
         if (part.thought === true) {
           nativeBlocks.push({ ...part });
+          if (typeof part.text === "string" && part.text) yield { type: "reasoning", delta: part.text };
           continue;
         }
         if (isObj(part.functionCall)) {

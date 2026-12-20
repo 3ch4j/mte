@@ -45,7 +45,7 @@ async function ask(provider: Provider, messages: readonly Message[], question: s
   let usage: Usage | undefined;
   for await (const ev of provider([...messages, { role: "user", content: question }], [], signal)) {
     if (ev.type === "text") answer += ev.delta;
-    else {
+    else if (ev.type === "done") {
       usage = ev.usage;
       if (!answer) answer = ev.message.content ?? "";
     }
@@ -720,7 +720,7 @@ async function cacheStability(ctx: SuiteContext): Promise<SuiteOutcome> {
     let reply = "";
     for await (const ev of ctx.provider([{ role: "system", content: system }, ...messages], [], ctx.signal)) {
       if (ev.type === "text") reply += ev.delta;
-      else usage = ev.usage;
+      else if (ev.type === "done") usage = ev.usage;
     }
     messages.push({ role: "assistant", content: reply || `turn ${turn + 1} done` });
     if (usage) {

@@ -99,6 +99,22 @@ export async function* streamResponses(
   let usage: Usage | undefined;
   const nativeBlocks: unknown[] = [];
   const reasoningSeen = new Set<string>();
+  const reasoningDeltaKeys = new Set<string>();
+  let sawAnonymousReasoningDelta = false;
+  const markReasoningDelta = (outputIndex: unknown, itemId: unknown) => {
+    const hasId = typeof itemId === "string" && itemId !== "";
+    const hasIdx = Number.isInteger(outputIndex);
+    if (hasId) reasoningDeltaKeys.add(`id:${itemId}`);
+    if (hasIdx) reasoningDeltaKeys.add(`idx:${outputIndex}`);
+    if (!hasId && !hasIdx) sawAnonymousReasoningDelta = true;
+  };
+  const sawReasoningDelta = (outputIndex: unknown, itemId: unknown): boolean => {
+    const hasId = typeof itemId === "string" && itemId !== "";
+    const hasIdx = Number.isInteger(outputIndex);
+    if (hasId && reasoningDeltaKeys.has(`id:${itemId}`)) return true;
+    if (hasIdx && reasoningDeltaKeys.has(`idx:${outputIndex}`)) return true;
+    return !hasId && !hasIdx && sawAnonymousReasoningDelta;
+  };
   const calls: ToolCall[] = [];
   const byIndex = new Map<number, ToolCall>();
   const byItemId = new Map<string, ToolCall>();
@@ -153,6 +169,15 @@ export async function* streamResponses(
         }
         break;
       }
+      case "response.reasoning_summary_text.delta":
+      case "response.reasoning_text.delta": {
+        const d = chunk?.delta;
+        if (typeof d === "string" && d) {
+          markReasoningDelta(chunk?.output_index, chunk?.item_id);
+          yield { type: "reasoning", delta: d };
+        }
+        break;
+      }
       case "response.output_item.added": {
         const item = isObj(chunk?.item) ? chunk.item : {};
         if (item.type !== "function_call") break;
@@ -194,6 +219,13 @@ export async function* streamResponses(
               const { status: _status, ...clean } = item; // status is transient stream state, not replay data
               nativeBlocks.push(clean);
             }
+          }
+          if (!sawReasoningDelta(chunk?.output_index, item.id) && Array.isArray(item.summary)) {
+            const parts = item.summary
+              .filter((p: unknown) => isObj(p) && p.type === "summary_text" && typeof p.text === "string" && p.text)
+              .map((p: any) => p.text as string);
+            const summaryText = parts.join("\n");
+            if (summaryText) yield { type: "reasoning", delta: summaryText };
           }
         } else if (item.type === "message" && !sawTextDelta) {
           // Some routers send the whole message only in the done event: take it once, never on top of the deltas. A router
