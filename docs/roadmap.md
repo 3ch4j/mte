@@ -124,10 +124,19 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `/providers` wizard/TUI/CLI `--protocol`, `list`/`show` protocol display, live protocol switch; native `reasoningFormat` hidden
 - [x] Tests: `L1`–`L4` offline fake HTTP/SSE servers + temp `HOME`, plus hidden holdout tests and mutation check
 
+## Step 6: Agent capabilities (`feat/step-6-capabilities`)
+
+> Plan: `docs/plan-step-6-capabilities.md`.
+
+- [x] `tasks.ts` + `tools/task.ts`: structured task tracking (`set`/`update`/`clear`), `/tasks [clear]`, JSONL persistence (`type: "tasks"`) + `.live/tasks.json` mirror, `/plan [on|off]` fail-closed read-only mode
+- [x] `skills.ts` + `tools/skill.ts`: dual-scope `SKILL.md` and `<name>.md` discovery (`~/.mte/skills/`, `<cwd>/.mte/skills/`), compact `# Available Skills` prompt catalog, `/<skill-name> [args]`, `/skill <name> [args]`, `/skills [list|reload|read <name>]`
+- [x] `plugins.ts` + `mcp.ts` + `trust.ts`: local Bun TS/JS plugin loader (`~/.mte/tools/`, `<cwd>/.mte/tools/`), zero-dep JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, Tools only, `mcp__<server>__<tool>`), SHA-256 project trust gate (`~/.mte/trusted.json`), `/plugins` & `/mcp` commands
+- [x] `subagent.ts` + `tools/subagent.ts`: sequential `research` (read-only, allowed in `/plan`) and `worker` (full tools, depth 1, blocked in `/plan`) subagents, `SUBAGENT_MODEL` / per-call `model` override, transcripts under `<session>.live/subagents/`
+- [x] Tests: `L1`–`L4` unit + E2E + review-finding regressions (`test/step6-*.test.ts`), offline under temp `HOME`
+
 ## Later (only when really needed)
 
 - Retry/backoff
 - Show reasoning
 - Ink or OpenTUI
-- Plugin tools loaded from a directory
 - Interactive `/tree` branch browser (the JSONL format already supports branches)

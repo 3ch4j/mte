@@ -4,17 +4,24 @@
 
 ```
 src/
-├── index.ts        # CLI: config, --setup wizard, REPL, git check, sessions/context wiring, /model /thinking /resume /clear /undo /compact /remember /memory /providers /exit, `mte providers` CLI
-├── agent.ts        # agent loop, tool execution, steering, follow-up, abort, persistence/context hooks
+├── index.ts        # CLI: config, --setup wizard, REPL, git check, sessions/context wiring, slash commands, `mte providers` CLI
+├── agent.ts        # agent loop, tool execution, steering, follow-up, abort, persistence/context hooks, read-only plan gate
 ├── provider.ts     # streaming transport + URL builders + GET /models for all 4 protocols; dispatch + chat-completions; `usage` on done
 ├── adapters/
 │   ├── anthropic.ts # native POST /v1/messages: cache_control, thinking replay, effort-based thinking
 │   ├── responses.ts # native POST /v1/responses: stateless input, encrypted reasoning replay
 │   └── gemini.ts    # native :streamGenerateContent: thoughtSignature replay, thinkingLevel, schema sanitizing
 ├── context.ts      # token estimation/usage tracking (fingerprint-validated), split-turn structured & chunked distillation, effective/session cap, overflow & reasoning-rejection classification
+├── transcript.ts   # editable live transcript (`transcript.json` + rollback + validation)
 ├── session.ts      # append-only tree JSONL sessions + shadow-index git snapshots
-├── memory.ts       # sharded project memory (~/.mte/memory/<encoded-cwd>/) + index.md
-├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md + memory index
+├── memory.ts       # dual-scope sharded memory (~/.mte/memory/<encoded-cwd>/ + _global/) + index.md
+├── tasks.ts        # structured task list state, formatting, and `.live/tasks.json` mirror
+├── skills.ts       # dual-scope `SKILL.md` / `<name>.md` discovery, frontmatter parsing, prompt expansion, CRUD
+├── trust.ts        # SHA-256 content-hash trust store (`~/.mte/trusted.json`) for project plugins & MCP servers
+├── plugins.ts      # local Bun TS/JS plugin tool loader (`~/.mte/tools/`, `<cwd>/.mte/tools/`)
+├── mcp.ts          # zero-dep JSON-RPC 2.0 MCP client (stdio + Streamable HTTP, MCP Tools only, reconnect/close lifecycle)
+├── subagent.ts     # sequential `research` / `worker` subagent runner + `.live/subagents/` transcripts
+├── prompt.ts       # buildSystem(): system.md + dynamic environment & AGENTS.md + memory & skills index
 ├── system.md       # fixed system prompt
 ├── providers.ts    # provider profiles: the ~/.mte/providers.json store, presets, validation, auth-header builder, masking, pure mutations
 ├── ui.ts           # functions for the UI (input routing, formatting, clean()); pure except write/edit target resolution (reads the file system)
@@ -22,7 +29,7 @@ src/
 ├── theme.ts        # monochrome fx-dark 256-color palette and activity shimmer helper (NO_COLOR aware)
 ├── term.ts         # TTY mode: bottom-pinned prompt bar (read keys, edit the line, draw the bar, activity row, approval selector, context meter); pure functions + one screen controller
 └── tools/
-    ├── index.ts    # registry (one array, 8 tools)
+    ├── index.ts    # registry (11 built-in tools + dynamic plugin/MCP tools)
     ├── guard.ts    # Tool type, resolveIn(), realTargetIn() (which also enforces the protected paths), replaceFile(), isInside(), isProtectedReal(), clip(), cutAt(), str(), int(), childEnv(), spawnTool(): leaf module, imports no tool
     ├── read.ts
     ├── edit.ts     # replace exactly one place (exact, unique match)
@@ -30,11 +37,15 @@ src/
     ├── shell.ts    # Bun Shell via `bun exec`
     ├── search.ts   # git grep
     ├── glob.ts     # glob file listing inside cwd (read-only)
-    ├── memory.ts   # list/read/save sharded project memory (sandboxed outside cwd)
+    ├── memory.ts   # list/read/save/update/delete/search/recall sharded memory (sandboxed outside cwd)
+    ├── task.ts     # set/update/clear session task list (auto-approved)
+    ├── skill.ts    # list/read/save/delete skills (auto-approved, sandboxed)
+    ├── subagent.ts # invoke sequential `research` or `worker` subagents (max depth 1)
     └── web.ts      # fetch a URL + Tavily search; SSRF guard, HTML → text
 
 scripts/
-└── eval-context.ts # opt-in live-router distillation/chunking benchmark (`bun run eval:context`)
+├── eval-context.ts # thin CLI entrypoint (`bun run eval:context`)
+└── eval/           # typed eval harness v2, synthetic suites, judge/baseline diff, JSON/HTML reports
 ```
 
 Principle: one file does one job, no needless classes/abstractions, no dependencies beyond Bun and git.
@@ -820,6 +831,17 @@ Strings that were already English (`model: …`, `Error: …`, `stdin closed: th
 mte is local-first: each person runs their own instance with their own key. A hosted deployment runs one user per instance, mounts a `0600` config and runs `mte --config /run/secrets/mte.env`; never bake the key into an image, CI or repo. V1 supports neither env-only platforms nor several users sharing one key/container.
 
 Known limits: the SSRF guard checks DNS before fetching, but Bun's fetch resolves DNS again, so DNS rebinding is still possible (closing it means speaking HTTP/TLS ourselves — out of V1). Later: `Bun.secrets` keychain, a `TAVILY_BASE_URL` for a search proxy, `TAVILY_API_KEY_FILE`.
+
+---
+
+## 9. Agent capabilities (Step 6)
+
+Full module contracts live in `docs/plan-step-6-capabilities.md`. Four cohesive, zero-dependency capabilities extend the core harness:
+
+- **Tasks & read-only plan mode (`tasks.ts`, `tools/task.ts`)**: structured task list (`pending` | `in_progress` | `done` | `blocked`, max 30) persisted in session JSONL (`type: "tasks"`) and mirrored to `<session>.live/tasks.json`, surviving `/resume` and compaction and rolling back on `/undo`. `/plan [on|off]` enables a fail-closed `readOnlyMode` check in `agent.ts` before `approve()` and before any `always` / `autoApproveWritePaths` bypass.
+- **Skills & custom slash commands (`skills.ts`, `tools/skill.ts`)**: dual-scope discovery under `~/.mte/skills/` and `<cwd>/.mte/skills/` supporting `<name>/SKILL.md` (with companion files, skipping `.git`, `node_modules`, and dotfiles) and single-file `<name>.md`. A compact `# Available Skills` index is frozen into the system prompt for KV-cache stability; skills run via `/<skill-name> [args]`, `/skill <name> [args]`, `/skills [list|reload|read <name>]`, or the auto-approved `skill` tool.
+- **Local plugin tools & zero-dep MCP client (`plugins.ts`, `mcp.ts`, `trust.ts`)**: loads local Bun TS/JS tool modules from `~/.mte/tools/` and `<cwd>/.mte/tools/`, and connects to JSON-RPC 2.0 MCP servers (`stdio` process groups and Streamable HTTP, MCP Tools only, exposed as `mcp__<server>__<tool>`). Project-local plugins and MCP configs are gated by a SHA-256 content-hash trust store (`~/.mte/trusted.json`); `/plugins` and `/mcp` inspect, trust, reload, or reconnect live, with generation-guarded reconnect/close lifecycle handling.
+- **Subagents (`subagent.ts`, `tools/subagent.ts`)**: synchronous, sequential subagent runs with built-in `research` (read-only, auto-approved, allowed in `/plan`) and `worker` (full tools excluding `subagent` for max depth 1, blocked in `/plan`, delegating mutating approvals to the user) profiles. Model resolution follows per-call `model` → `SUBAGENT_MODEL` → active session model; child transcripts are written under `<session>.live/subagents/`.
 
 ---
 

@@ -1,14 +1,15 @@
 # mte
 
-A lightweight terminal coding agent for **Mechatronics, Robotics, and AI**. Built with TypeScript on [Bun](https://bun.com) with zero external runtime dependencies beyond Bun and `git`, `mte` works with any OpenAI-compatible `/v1/chat/completions` endpoint (OpenRouter, LiteLLM, Ollama, 9router, OmniRoute, and custom gateways).
+A lightweight terminal coding agent for **Mechatronics, Robotics, and AI**. Built with TypeScript on [Bun](https://bun.com) with zero external runtime dependencies beyond Bun and `git`, `mte` supports four streaming protocols — OpenAI-compatible `/v1/chat/completions`, OpenAI `/v1/responses`, Anthropic `/v1/messages`, and Gemini `:streamGenerateContent` — across OpenRouter, LiteLLM, Ollama, 9router, OmniRoute, native APIs, and custom gateways.
 
 ## Highlights
 
-- **8 built-in tools**: `read`, `edit`, `write`, `shell` (Bun Shell bash syntax, cross-platform), `search` (`git grep`), `glob`, `web` (URL fetch + optional Tavily search), and `memory`.
-- **Safety by default**: working-directory sandbox (with protected config/provider files), user approval on mutating tools (`edit`, `write`, `shell`), and a built-in file-deletion guard in `shell`.
+- **11 built-in tools**: `read`, `edit`, `write`, `shell` (Bun Shell bash syntax, cross-platform), `search` (`git grep`), `glob`, `web` (URL fetch + optional Tavily search), `memory`, `task`, `skill`, and `subagent`.
+- **Safety by default**: working-directory sandbox (with protected config/provider/trust files), user approval on mutating tools (`edit`, `write`, `shell`), `/plan` fail-closed read-only mode, SHA-256 project trust gate for local plugins/MCP configs, and a built-in file-deletion guard in `shell`.
 - **Context resilience & live transcript**: auto-detected model context windows from `GET /models`, anti-context-rot soft cap, split-turn chunked compaction, reactive overflow/reasoning recovery, 30 KB tool-output spillover, ephemeral `[context: ... · turn N/M · elapsed Xs]` meter, and live editable `<session>.live/transcript.json`.
+- **Agent capabilities**: structured task tracking (`/tasks`) with `/plan` read-only mode, dual-scope skills (`~/.mte/skills/`, `<cwd>/.mte/skills/`) runnable as `/<skill-name>`, local Bun TS/JS plugins (`~/.mte/tools/`, `<cwd>/.mte/tools/`), built-in zero-dep MCP client (`stdio` + Streamable HTTP), and sequential `research`/`worker` subagents.
 - **Memory & sessions**: startup `AGENTS.md` (`~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`), dual-scope sharded memory (`project` + `_global`) with `search`/`recall`/CRUD, append-only JSONL sessions (`/resume`), and shadow-index git checkpoints (`/undo`).
-- **Multi-provider & reasoning**: named provider profiles in `~/.mte/providers.json` with custom auth headers and live switching, plus reasoning format (`openai`, `deepseek`, `openrouter`) and effort controls.
+- **Multi-provider & reasoning**: named provider profiles in `~/.mte/providers.json` with per-profile protocol, custom auth headers, `extraBody`, and live switching, plus reasoning format and effort controls.
 - **Interactive terminal UI**: streaming Markdown, live mid-turn steering, `>>` follow-up queue, and a bottom-pinned status/context bar.
 
 ## Quick start
@@ -62,6 +63,11 @@ extras: `profile.headers`/`profile.extraBody` are the only router-specific setti
 | `/thinking [level]` | Set reasoning effort (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`) |
 | `/context [limit\|auto\|cap <n>]` | Inspect or override the context window and soft compaction cap |
 | `/compact [focus]` | Manually compact conversation history |
+| `/plan [on\|off]` | Toggle fail-closed read-only plan mode |
+| `/tasks [clear]` | View or clear the active session task list |
+| `/skills [list\|reload\|read <name>]` / `/<skill>` | List, reload, inspect, or run a discovered skill |
+| `/plugins [list\|reload\|trust]` | Inspect, reload, or trust project-local plugin tools |
+| `/mcp [list\|reconnect\|trust]` | Inspect, reconnect, or trust MCP tool servers |
 | `/remember <note>` / `/memory ...` | Save, list, read, search, recall, or delete durable memory notes |
 | `/resume [id]` / `/undo` / `/clear` | Resume a past session, revert the last turn's file changes, or start fresh |
 | `>> <message>` | Queue a follow-up prompt while a turn is running (plain text steers mid-turn) |
