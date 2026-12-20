@@ -264,6 +264,8 @@ export async function* streamAnthropic(
         if (blockType === "text" && slot.text) {
           content += slot.text;
           yield { type: "text", delta: slot.text };
+        } else if (blockType === "thinking" && slot.thinking) {
+          yield { type: "reasoning", delta: slot.thinking };
         }
         break;
       }
@@ -282,6 +284,7 @@ export async function* streamAnthropic(
           slot.arguments += d.partial_json;
         } else if (slot.type === "thinking" && d.type === "thinking_delta" && typeof d.thinking === "string") {
           slot.thinking += d.thinking;
+          if (d.thinking) yield { type: "reasoning", delta: d.thinking };
         } else if (slot.type === "thinking" && d.type === "signature_delta" && typeof d.signature === "string") {
           slot.signature += d.signature;
         }

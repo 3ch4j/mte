@@ -159,7 +159,7 @@ export async function judgeQualitative(
     let final: string | undefined;
     for await (const ev of provider([{ role: "system", content: judgeSystem }, { role: "user", content: task }], [], signal)) {
       if (ev.type === "text") text += ev.delta;
-      else final = ev.message.content ?? undefined;
+      else if (ev.type === "done") final = ev.message.content ?? undefined;
     }
     return parseJudgeOutput(text || final || "");
   } catch (e) {

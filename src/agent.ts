@@ -7,6 +7,7 @@ import type { TaskBridge, TaskItem } from "./tasks.ts";
 
 export type AgentEvent =
   | { type: "text"; delta: string }
+  | { type: "reasoning"; delta: string }
   | { type: "tool_start"; call: ToolCall }
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
@@ -313,7 +314,9 @@ export function createAgent(o: {
         try {
           for await (const ev of o.provider(sent, schemas, signal)) {
             if (ev.type === "text") emit(ev);
-            else ({ message: reply, finishReason, usage } = ev);
+            else if (ev.type === "reasoning") {
+              if (ev.delta) emit(ev);
+            } else ({ message: reply, finishReason, usage } = ev);
           }
           break; // the stream ended normally
         } catch (e) {
