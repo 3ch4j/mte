@@ -901,7 +901,8 @@ describe("L4 regression: native endpoint hardening", () => {
     globalThis.fetch = (() => Promise.reject(new TypeError(`proxy rejected https://router.invalid/v1?key=${key}`))) as unknown as typeof fetch;
     try {
       for (const protocol of ["chat-completions", "responses", "anthropic", "gemini"] as const) {
-        const { error } = await run(protocol, { base: "https://router.invalid/v1", apiKey: key });
+        // One attempt per protocol: this test pins redaction on the network-error path, not retry timing.
+        const { error } = await run(protocol, { base: "https://router.invalid/v1", apiKey: key, cfg: { maxRetries: 0 } });
         expect(String(error.message)).toContain("[redacted]");
         expect(String(error.message)).not.toContain(key);
       }

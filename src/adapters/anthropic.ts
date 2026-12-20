@@ -3,7 +3,7 @@
 // never a hardcoded budget table, so a new model works without a code edit.
 import {
   MAX_TOKENS, anthropicMessagesUrl, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, transportOf,
+  nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, retryOf, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -161,6 +161,7 @@ export async function* streamAnthropic(
     transport: transportOf(cfg),
     hint: nativeReasoningHint("anthropic", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
+    retry: retryOf(cfg),
   });
 
   let content = "";

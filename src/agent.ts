@@ -12,6 +12,7 @@ export type AgentEvent =
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
   | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip" | "transcript_sync" | "transcript_rollback"; before: number; after: number; chunks?: number; warning?: string }
+  | { type: "retry"; attempt: number; maxRetries: number; delayMs: number; status?: number; reason: string }
   | { type: "tasks"; tasks: TaskItem[] }
   | { type: "subagent_start"; id: string; profile: "research" | "worker"; model: string; task: string }
   | { type: "subagent_tool"; id: string; call: ToolCall; phase: "start" | "end"; error?: boolean }

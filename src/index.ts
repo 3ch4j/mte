@@ -26,6 +26,7 @@ import {
   validateProfile, type Preset, type Protocol, type ProviderProfile, type ProvidersStore,
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Format } from "./reasoning.ts";
+import type { RetryInfo } from "./retry.ts";
 import { loadPluginTools, pluginFiles, pluginsSummary, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
 import { discoverSkills, expandSkillPrompt, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
@@ -119,6 +120,9 @@ function settingsOf(env: Env) {
     contextWindow: contextWindowOverride ?? DEFAULT_CONTEXT_WINDOW,
     idleTimeoutMs: int("IDLE_TIMEOUT_MS", 0), // 0 = no timer
     connectTimeoutMs: int("CONNECT_TIMEOUT_MS", 0),
+    maxRetries: int("MAX_RETRIES", 0),
+    retryBaseDelayMs: int("RETRY_BASE_MS", 0),
+    retryMaxDelayMs: int("RETRY_MAX_MS", 0),
     reasoningEffort,
     tavilyApiKey: env.TAVILY_API_KEY?.trim() ?? "", // optional: without it only url mode works
     subagentModel: env.SUBAGENT_MODEL?.trim() || undefined, // optional step 6d model override for subagents
@@ -132,6 +136,7 @@ export type Config = ReturnType<typeof loadConfig> & {
   authScheme?: string;
   extraHeaders?: Record<string, string>;
   extraBody?: Record<string, unknown>;
+  onRetry?: (info: RetryInfo) => void;
 };
 
 // One model id, resolved against the router's list. A cache key is usually the exact id, but a router may list
@@ -790,9 +795,19 @@ async function main() {
       if (signal.aborted) onAbort();
     });
 
+  let retryShown = false; // whether the bar's activity row currently shows a retry wait
   function onEvent(e: AgentEvent) {
     switch (e.type) {
+      case "retry": {
+        const wait = e.delayMs >= 1000 ? `${(e.delayMs / 1000).toFixed(1)}s` : `${e.delayMs}ms`;
+        const msg = `retrying (${e.attempt}/${e.maxRetries}) in ${wait} — ${clean(e.reason)}`;
+        retryShown = true;
+        term?.setActivity(msg);
+        section(theme.dim(msg, color));
+        break;
+      }
       case "text": {
+        if (retryShown) { term?.setActivity("Thinking"); retryShown = false; }
         if (!e.delta) break; // an empty delta opens nothing
         flushTools(); // the text segment closes a tool group
         startText();
@@ -807,6 +822,7 @@ async function main() {
         }
         break;
       case "tool_start":
+        retryShown = false;
         flushText(); // the label replaces whatever sentence was streaming
         term?.setActivity(formatToolActivity(e.call, cwd));
         break;
@@ -882,6 +898,7 @@ async function main() {
         flushTools();
         retracted = !persistedThisTurn; // nothing of this run reached the session: /undo has no turn of its own to undo
         busy = false;
+        retryShown = false;
         term?.setActivity(undefined);
         if (term) {
           term.setBusy(false);
@@ -1978,6 +1995,7 @@ async function main() {
     realOrResolve(join(cwd, ".mte", "mcp.json")),
   );
   agent = createAgent(agentOpts);
+  cfg.onRetry = (info) => agent.emit({ type: "retry", ...info });
   await refreshTranscriptSync(); // the live transcript exists before the first prompt, even when it is still `[]`
 
   // A configured model in auto mode: ask the router once, in the background, so neither the header nor the first prompt
