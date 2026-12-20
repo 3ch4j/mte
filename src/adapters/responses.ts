@@ -3,7 +3,7 @@
 // /resume, live transcript edits). Encrypted reasoning items are opaque and replayed only to this same protocol.
 import {
   MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, transportOf,
+  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, retryOf, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -86,6 +86,7 @@ export async function* streamResponses(
     transport: transportOf(cfg),
     hint: nativeReasoningHint("responses", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
+    retry: retryOf(cfg),
   });
 
   let content = "";

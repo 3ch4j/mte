@@ -8,6 +8,10 @@ import {
   buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+import {
+  DEFAULT_MAX_RETRIES, abortError, computeRetryDelay, isRetryableNetworkError, isRetryableStatus, parseRetryAfter, sleepAbortable,
+  type RetryConfig, type RetryInfo,
+} from "./retry.ts";
 // `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody` live in `providers.ts` (the profile validator shares them), so the
 // dependency stays one-way. They are re-exported here, unchanged, for every existing import of this module.
 export { OWNED_BODY, ownedBodyFor, validateExtraBody };
@@ -82,7 +86,28 @@ export type ProviderConfig = {
   authScheme?: string;
   extraHeaders?: Record<string, string>;
   extraBody?: Record<string, unknown>; // extra top-level body keys; null deletes a default key; live too
+  maxRetries?: number; // live: retries for transient failures (0 disables)
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  onRetry?: (info: RetryInfo) => void;
+  retrySleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  retryRandom?: () => number;
+  retryNow?: () => number;
 };
+
+// Read the retry settings from the live config at request time: a /providers switch or a test mutation takes effect on
+// the next request without rebuilding the provider.
+export function retryOf(cfg: ProviderConfig): RetryConfig & { onRetry?: (info: RetryInfo) => void } {
+  return {
+    maxRetries: cfg.maxRetries,
+    baseDelayMs: cfg.retryBaseDelayMs,
+    maxDelayMs: cfg.retryMaxDelayMs,
+    random: cfg.retryRandom,
+    sleep: cfg.retrySleep,
+    now: cfg.retryNow,
+    onRetry: cfg.onRetry,
+  };
+}
 
 // The timers every protocol shares: connect bounds the wait for headers, idle bounds silence mid-stream, and after the
 // finish marker only a short drain is needed for the usage chunk.
@@ -297,34 +322,80 @@ export async function openSse(opts: {
   transport: Transport;
   apiKey?: string; // redacted from `err.message`/`err.body`; a router that echoes it must not leak it
   hint?: string;
+  retry?: RetryConfig & { onRetry?: (info: RetryInfo) => void };
 }): Promise<SseConnection> {
   const { idleMs, connectMs, drainMs } = opts.transport;
-  // Stalled network: abort our own fetch. A user abort still comes through `signal`.
-  const idle = new AbortController();
-  const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
-  const watch = (ms: number) => arm(ms, () => idle.abort());
-  const connect = watch(connectMs);
-  const res = await fetch(opts.url, {
-    method: "POST",
-    headers: opts.headers,
-    body: JSON.stringify(opts.body),
-    signal: AbortSignal.any([opts.signal, idle.signal]),
-  }).catch((e) => {
-    if (idle.signal.aborted) throw idleError(connectMs);
-    if (opts.signal.aborted) throw e; // a user abort is not a router/proxy error to rebuild
-    throw new Error(redactSecret(e instanceof Error ? e.message : String(e), opts.apiKey));
-  }).finally(() => clearTimeout(connect));
-  if (!res.ok) {
-    const t = watch(idleMs); // an error body that never ends must not hang the run either
-    const raw = await res.text().catch((e) => {
-      if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
-      throw e;
-    }).finally(() => clearTimeout(t));
-    const text = redactSecret(raw, opts.apiKey); // before the hint and `httpError`: neither may carry the key
-    throw httpError(res.status, text, res.status === 400 ? (opts.hint ?? "") : "");
+  const rawMax = opts.retry?.maxRetries;
+  const maxRetries = rawMax === undefined
+    ? DEFAULT_MAX_RETRIES
+    : typeof rawMax === "number" && Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : 0;
+  const baseDelayMs = opts.retry?.baseDelayMs;
+  const maxDelayMs = opts.retry?.maxDelayMs;
+  const random = opts.retry?.random;
+  const sleep = opts.retry?.sleep ?? sleepAbortable;
+  const now = opts.retry?.now;
+  const onRetry = opts.retry?.onRetry;
+  const notify = (info: RetryInfo) => {
+    try {
+      onRetry?.(info);
+    } catch {}
+  };
+  for (let attempt = 0; ; attempt++) {
+    if (opts.signal.aborted) throw opts.signal.reason ?? abortError();
+    // Stalled network: abort our own fetch. A user abort still comes through `signal`. Fresh per attempt: a retry
+    // after a stalled error body must not inherit an already-aborted controller.
+    const idle = new AbortController();
+    const idleError = (ms: number) => new Error(`Stream idle: no data for ${ms}ms (stalled, timed out)`);
+    const watch = (ms: number) => arm(ms, () => idle.abort());
+    const connect = watch(connectMs);
+    let res: Response;
+    try {
+      res = await fetch(opts.url, {
+        method: "POST",
+        headers: opts.headers,
+        body: JSON.stringify(opts.body),
+        signal: AbortSignal.any([opts.signal, idle.signal]),
+      });
+    } catch (e) {
+      clearTimeout(connect);
+      if (idle.signal.aborted) throw idleError(connectMs);
+      if (opts.signal.aborted) throw e; // a user abort is not a router/proxy error to rebuild
+      const msg = redactSecret(e instanceof Error ? e.message : String(e), opts.apiKey);
+      if (attempt < maxRetries && isRetryableNetworkError(e)) {
+        const delayMs = computeRetryDelay(attempt + 1, { baseDelayMs, maxDelayMs, random });
+        notify({
+          attempt: attempt + 1,
+          maxRetries,
+          delayMs,
+          reason: clip(msg.replace(/\s+/g, " ").trim() || "network error", 120),
+        });
+        await sleep(delayMs, opts.signal);
+        continue;
+      }
+      throw new Error(msg);
+    }
+    clearTimeout(connect);
+    if (!res.ok) {
+      const t = watch(idleMs); // an error body that never ends must not hang the run either
+      const raw = await res.text().catch((e) => {
+        if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
+        throw e;
+      }).finally(() => clearTimeout(t));
+      if (opts.signal.aborted) throw opts.signal.reason ?? abortError(); // user abort: never retried
+      const text = redactSecret(raw, opts.apiKey); // before the hint and `httpError`: neither may carry the key
+      const err = httpError(res.status, text, res.status === 400 ? (opts.hint ?? "") : "");
+      if (attempt < maxRetries && isRetryableStatus(res.status)) {
+        const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), now);
+        const delayMs = computeRetryDelay(attempt + 1, { retryAfterMs, baseDelayMs, maxDelayMs, random });
+        notify({ attempt: attempt + 1, maxRetries, delayMs, status: res.status, reason: `HTTP ${res.status}` });
+        await sleep(delayMs, opts.signal);
+        continue;
+      }
+      throw err;
+    }
+    if (!res.body) throw new Error("Stream closed with no data");
+    return { body: res.body, idle, idleError, watch, redact: (text) => redactSecret(text, opts.apiKey), idleMs, drainMs };
   }
-  if (!res.body) throw new Error("Stream closed with no data");
-  return { body: res.body, idle, idleError, watch, redact: (text) => redactSecret(text, opts.apiKey), idleMs, drainMs };
 }
 
 // The shared end-of-stream diagnosis for the native adapters: a stall after the finish marker is normal, a stall (or EOF)
@@ -689,6 +760,7 @@ async function* streamChatCompletions(
     transport: transportOf(cfg),
     hint: reasoningHint(format, level, placeholder, hasTools) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders),
     apiKey: cfg.apiKey,
+    retry: retryOf(cfg),
   });
   const { idle, idleError, watch, idleMs, drainMs } = conn;
 

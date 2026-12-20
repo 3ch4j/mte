@@ -2,7 +2,7 @@
 // Level-based thinking (`thinkingLevel`), schema sanitizing for v1beta, and opaque thought/thoughtSignature replay.
 import {
   MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls,
-  geminiStreamUrl, lines, nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, transportOf,
+  geminiStreamUrl, lines, nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, retryOf, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -132,6 +132,7 @@ export async function* streamGemini(
     transport: transportOf(cfg),
     hint: nativeReasoningHint("gemini", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
+    retry: retryOf(cfg),
   });
 
   let content = "";

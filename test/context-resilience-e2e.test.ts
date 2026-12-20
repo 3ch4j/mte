@@ -193,7 +193,7 @@ describe("L3 context-resilience e2e: reactive recovery", () => {
       if (n === 1) return new Response("rate limit exceeded; please reduce the length of the messages", { status: 429 });
       return sse({ text: "never" });
     });
-    const s = await repl(url, {});
+    const s = await repl(url, { MAX_RETRIES: "0" });
     await s.sendAnd("go", /Error: HTTP 429/, 20_000);
     expect(bodies).toHaveLength(1); // no distillation request, no retry
     expect(s.out).not.toContain("compacted");
