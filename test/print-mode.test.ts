@@ -297,7 +297,7 @@ describe("L2 format and framing", () => {
       const res = await runMte(["--config", cfg, "-p", "--json", "read note.txt"]);
       expect(res.code).toBe(0);
       const events = parseNdjson(res.stdout);
-      expect(events.some((e) => e.type === "tool_start" && e.call?.name === "read")).toBe(true);
+      expect(events.some((e) => e.type === "tool_start" && e.call?.function?.name === "read")).toBe(true);
       expect(events.some((e) => e.type === "tool_end" && e.error === false && String(e.result).includes("alpha-beta"))).toBe(true);
       expect(events.some((e) => e.type === "text" && e.delta === "Read alpha-beta.")).toBe(true);
       expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "Read alpha-beta.", exitCode: 0 });
