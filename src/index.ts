@@ -28,6 +28,7 @@ import {
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Format } from "./reasoning.ts";
 import type { RetryInfo } from "./retry.ts";
 import { loadPluginTools, pluginFiles, pluginsSummary, type PluginLoadResult } from "./plugins.ts";
+import { USAGE, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
 import { buildSystem } from "./prompt.ts";
 import { discoverSkills, expandSkillPrompt, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
 import { runSubagent } from "./subagent.ts";
@@ -406,17 +407,6 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
   return fail("the model name cannot be quoted safely");
 }
 
-// Strict: an unknown flag or a missing value must stop here, never fall through to the default config or the wizard.
-function parseFlags() {
-  try {
-    const { values } = parseArgs({ options: { config: { type: "string" }, setup: { type: "boolean" } }, strict: true });
-    if (values.config === "") throw new Error("Option '--config' needs a file path");
-    return values;
-  } catch (e) {
-    return die(e);
-  }
-}
-
 // `mte providers <sub> …`: every flag takes one value. The subcommand itself is read from argv before this, so `mte providers`
 // with no subcommand is `list`, not an unknown flag.
 function parseProviderArgs(argv: string[]) {
@@ -476,8 +466,13 @@ const profileSaved = (p: ProviderProfile) => `saved provider "${clean(p.name)}" 
 
 // Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
-export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: Ask) {
+export async function resolveConfig(
+  flags: { config?: string; setup?: boolean },
+  ask: Ask,
+  opts?: { nonInteractive?: boolean; onWarning?: (msg: string) => void },
+) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
+  const warn = opts?.onWarning ?? ((msg: string) => out(`⚠ ${msg}\n`));
   try {
     // only ENOENT means "no file yet"; EACCES, ENOTDIR, ELOOP... are the real error and go to die() as they are
     const st = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
@@ -523,12 +518,12 @@ export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: A
     try {
       store = await loadProviders(pp);
     } catch (e) {
-      out(`⚠ ${clean(errText(e))}\n`);
+      warn(clean(errText(e)));
       store = { store: emptyStore(), exists: true };
     }
     // The mode warning belongs to the file, not to the session's router: a store readable by other users is reported whether or not
     // a profile is active, or a saved key would sit unannounced in a world-readable file.
-    if (store.warning) out(`⚠ ${store.warning}\n`);
+    if (store.warning) warn(store.warning);
     const active = getActiveProvider(store.store);
     if (active) {
       const env = st ? parseEnv(await Bun.file(envFile).text()) : {};
@@ -539,10 +534,12 @@ export async function resolveConfig(flags: ReturnType<typeof parseFlags>, ask: A
     // by the .env (`mode: "env"`): the store is only there to be listed and switched to later.
     if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
     // Neither an active profile nor a .env: the first-run wizard writes the .env, and a profile added later takes precedence.
+    if (opts?.nonInteractive) throw new Error("config file not found; use --setup to create it or configure a provider profile");
     ensureWritable(envFile);
     await setup(envFile, ask);
     return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
   } catch (e) {
+    if (opts?.nonInteractive) throw new Error(`${errText(e)} (${envFile})`);
     return die(e, ` (${envFile})`);
   }
 }
@@ -618,9 +615,29 @@ const isHttp = (s: string) => {
 async function main() {
   // `mte providers …` is its own command: it manages the store and exits, and never starts a session.
   if (process.argv[2] === "providers") process.exit(await providersCli(process.argv.slice(3)));
-  const flags = parseFlags();
+  let flags;
+  try {
+    flags = parseCliFlags();
+  } catch (e) {
+    console.error(`Error: ${clean(errText(e))}`);
+    process.exit(2);
+  }
+  if (flags.help) {
+    process.stdout.write(`${USAGE}\n`);
+    process.exit(0);
+  }
   const cwd = process.cwd(); // the one working directory: the agent's tools, the write approval and the banner all use it
   const configHome = homedir();
+  if (flags.print) {
+    let prompt: string;
+    try {
+      prompt = await resolvePrintPrompt(flags.positionals, process.stdin, Boolean(process.stdin.isTTY));
+    } catch (e) {
+      console.error(`Error: ${clean(errText(e))}`);
+      process.exit(2);
+    }
+    process.exit(await runPrintMode({ flags, prompt, cwd, home: configHome, resolveConfig }));
+  }
   const gitCheck = checkGit(cwd); // runs while config loads; raced against 2 s before the first prompt (a slow git must not hold it up)
   // readline is created only where a line is really read: the wizard, or the line mode. It swallows a half-typed line when it
   // is closed, so in TUI mode it must not exist while the config loads: those bytes belong to the bar (see reader() below).
