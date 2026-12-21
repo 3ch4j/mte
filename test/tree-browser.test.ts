@@ -539,6 +539,7 @@ describe("L4 real-world edges", () => {
           prompt_tokens_details: { cached_tokens: 25000 },
         },
       },
+      { text: "turn2-ok" },
       { status: 400, errorMessage: "bad request" },
     ]);
     routers.push(r);
@@ -548,20 +549,20 @@ describe("L4 real-world edges", () => {
     const ctxBefore = await s.sendAnd("/context", /cache: 50%/);
     expect(ctxBefore).toContain("cache: 50%");
 
+    await s.sendAnd("second turn", /turn2-ok/);
+
     const list = await s.sendAnd("/tree", /switch branch with \/tree <id>/);
-    const userId = list.split("\n").find((l) => l.includes("user: first turn"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
-    const replyId = list.split("\n").find((l) => l.includes("assistant: turn1-ok"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+    const reply1Id = list.split("\n").find((l) => l.includes("assistant: turn1-ok"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
 
     // Trigger a non-retryable 400 so mte sets retracted = true
     await s.sendAnd("failing turn", /bad request[\s\S]*\n› /);
 
-    // Switch to first user entry (same prefix length 1 as last usage record): seat(ctx) must reset tracker
-    await s.sendAnd(`/tree ${userId}`, new RegExp(`switched to ${userId}`));
+    // Switch directly to turn1 reply (same 2-message prefix [u1, a1] as last usage record): seat(ctx) must reset tracker
+    await s.sendAnd(`/tree ${reply1Id}`, new RegExp(`switched to ${reply1Id}`));
     const ctxAfter = await s.sendAnd("/context", /context: /);
     expect(ctxAfter).not.toContain("cache: 50%");
 
-    // Switch back to turn1 reply and run /undo: retracted must be cleared
-    await s.sendAnd(`/tree ${replyId}`, new RegExp(`switched to ${replyId}`));
+    // Run /undo right after switching: retracted must be cleared
     const undoOut = await s.sendAnd("/undo", /undid last turn|nothing to undo/);
     expect(undoOut).toContain("undid last turn");
     expect(undoOut).not.toContain("nothing to undo");
