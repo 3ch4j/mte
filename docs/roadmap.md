@@ -139,4 +139,4 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] Retry/backoff (PR #57, `docs/plan-provider-retry.md`)
 - [x] Show reasoning (PR #59, `docs/plan-show-reasoning.md`)
 - Ink or OpenTUI
-- Interactive `/tree` branch browser (the JSONL format already supports branches)
+- [x] Interactive `/tree` branch browser (PR #60, `docs/plan-tree-browser.md`)
