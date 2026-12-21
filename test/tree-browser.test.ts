@@ -1,0 +1,390 @@
+// Coordinator black-box tests for interactive `/tree` branch browser (docs/plan-tree-browser.md).
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildSessionContext, buildSessionTree, createSession, loadSession, type SessionEntry } from "../src/session.ts";
+import { formatTreeLine, routeBlock, routeInput } from "../src/ui.ts";
+import { withoutMeter } from "./meter.ts";
+
+type Reply = { text: string; gate?: Promise<void> };
+function fakeRouter(replies: Reply[]) {
+  const bodies: unknown[] = [];
+  let n = 0;
+  const server = Bun.serve({
+    port: 0,
+    async fetch(req) {
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
+      bodies.push(await req.json());
+      const rep = replies[n++] ?? { text: "unexpected" };
+      const chunks: string[] = [];
+      if (rep.text) chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: rep.text } }] })}\n\n`);
+      chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      chunks.push("data: [DONE]\n\n");
+      return new Response(new ReadableStream({
+        start(c) {
+          const enc = new TextEncoder();
+          const send = () => {
+            for (const ch of chunks) c.enqueue(enc.encode(ch));
+            c.close();
+          };
+          if (rep.gate) void rep.gate.then(send);
+          else send();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
+}
+
+const procs: { kill(): void }[] = [];
+const routers: { stop(): void }[] = [];
+let root: string;
+let dir: string;
+let home: string;
+
+beforeEach(() => {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-tree-browser-")));
+  dir = join(root, "project");
+  home = join(root, "home");
+  mkdirSync(dir, { recursive: true });
+  mkdirSync(home, { recursive: true });
+  Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
+  Bun.spawnSync(["git", "config", "core.autocrlf", "false"], { cwd: dir });
+});
+
+afterEach(() => {
+  for (const p of procs.splice(0)) try { p.kill(); } catch {}
+  for (const r of routers.splice(0)) try { r.stop(); } catch {}
+  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+});
+
+async function repl(url: string, extra: Record<string, string> = {}) {
+  const cfg = join(root, "mte.env");
+  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
+  for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
+  const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
+    cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  procs.push(proc);
+  let out = "";
+  const dec = new TextDecoder();
+  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
+  (async () => { for await (const c of proc.stderr) out += dec.decode(c, { stream: true }); })();
+  for (const t0 = Date.now(); !/\n› /.test(out); await Bun.sleep(20)) {
+    if (Date.now() - t0 > 15_000) throw new Error(`timed out waiting for startup prompt; stdout:\n${out}`);
+  }
+  const send = (line: string) => { proc.stdin.write(line + "\n"); proc.stdin.flush(); };
+  const sendAnd = async (line: string, done: RegExp, ms = 10_000) => {
+    const mark = out.length;
+    send(line);
+    for (const t0 = Date.now(); !done.test(out.slice(mark)); await Bun.sleep(20)) {
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${done} after "${line}"; output:\n${out.slice(mark)}`);
+    }
+    return out.slice(mark);
+  };
+  return {
+    send,
+    sendAnd,
+    exit: async () => {
+      proc.stdin.write("/exit\n"); proc.stdin.flush();
+      return Promise.race([proc.exited, Bun.sleep(5_000).then(() => `hung; tail:\n${out.slice(-800)}`)]);
+    },
+    get out() { return out; },
+  };
+}
+
+const userTexts = (body: unknown): (string | null)[] => {
+  if (typeof body !== "object" || body === null || !("messages" in body) || !Array.isArray(body.messages)) return [];
+  return body.messages
+    .filter((m): m is { role: string; content: string | null } => typeof m === "object" && m !== null && "role" in m && m.role === "user")
+    .map((m) => withoutMeter(m.content));
+};
+
+const mkSessionHeader = (id = "root000000000000", model = "gpt-test"): Extract<SessionEntry, { type: "session" }> => ({
+  id, parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: "/work", model,
+});
+
+describe("L1 contract basics", () => {
+  test("routeInput parses /tree and /tree <id>, leaves multi-word prose as prompt/steer", () => {
+    expect(routeInput("/tree", false)).toEqual({ kind: "command", name: "tree", args: "" });
+    expect(routeInput("/tree abc12345", false)).toEqual({ kind: "command", name: "tree", args: "abc12345" });
+    expect(routeInput("  /tree   deadbeef  ", false)).toEqual({ kind: "command", name: "tree", args: "deadbeef" });
+    expect(routeInput("/tree", true)).toEqual({ kind: "command", name: "tree", args: "" });
+    expect(routeInput("/tree is cool", false)).toEqual({ kind: "prompt", text: "/tree is cool" });
+    expect(routeInput("/tree a b", true)).toEqual({ kind: "steer", text: "/tree a b" });
+    expect(routeBlock(["/tree", "details"], false)).toEqual({ kind: "prompt", text: "/tree\ndetails" });
+  });
+
+  test("buildSessionTree builds linear and forked trees and excludes head markers", async () => {
+    const store = await createSession({ cwd: dir, model: "m1", home });
+    const u1 = await store.appendMessage({ role: "user", content: "first" });
+    const a1 = await store.appendMessage({ role: "assistant", content: "reply one" });
+    await store.moveHead(u1.id, "tree");
+    const a2 = await store.appendMessage({ role: "assistant", content: "reply two" });
+
+    const nodes = buildSessionTree(store.entries(), store.leafId());
+    expect(nodes.map((n) => n.id)).toEqual([store.id, u1.id, a1.id, a2.id]);
+    expect(nodes.every((n) => (n.type as string) !== "head")).toBe(true);
+
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    expect(byId.get(store.id)).toMatchObject({ depth: 0, prefix: "", isActive: true, isHead: false, children: 1 });
+    expect(byId.get(u1.id)).toMatchObject({ depth: 1, prefix: "└─ ", isActive: true, isHead: false, children: 2 });
+    expect(byId.get(a1.id)).toMatchObject({ depth: 2, prefix: "   ├─ ", isActive: false, isHead: false, children: 0 });
+    expect(byId.get(a2.id)).toMatchObject({ depth: 2, prefix: "   └─ ", isActive: true, isHead: true, children: 0 });
+  });
+
+  test("moveHead(id, 'tree') records reason 'tree' and updates leafId and activeLineage", async () => {
+    const store = await createSession({ cwd: dir, model: "m1", home });
+    const u1 = await store.appendMessage({ role: "user", content: "branch a" });
+    await store.appendMessage({ role: "assistant", content: "done a" });
+    const h = await store.moveHead(u1.id, "tree");
+    expect(h.type).toBe("head");
+    if (h.type === "head") expect(h.reason).toBe("tree");
+    expect(store.leafId()).toBe(u1.id);
+    expect(store.activeLineage().map((e) => e.id)).toEqual([store.id, u1.id]);
+
+    const reloaded = await loadSession(store.path);
+    expect(reloaded.leafId()).toBe(u1.id);
+  });
+});
+
+describe("L2 format and framing", () => {
+  test("multi-branch nesting computes box-drawing continuation bars accurately", () => {
+    const entries: SessionEntry[] = [
+      mkSessionHeader("s0"),
+      { id: "u1", parentId: "s0", ts: "t", type: "message", message: { role: "user", content: "start" } },
+      { id: "a1", parentId: "u1", ts: "t", type: "message", message: { role: "assistant", content: "left" } },
+      { id: "a1_c", parentId: "a1", ts: "t", type: "message", message: { role: "user", content: "left child" } },
+      { id: "a2", parentId: "u1", ts: "t", type: "message", message: { role: "assistant", content: "right" } },
+      { id: "a2_c", parentId: "a2", ts: "t", type: "message", message: { role: "user", content: "right child" } },
+    ];
+    const nodes = buildSessionTree(entries, "a1_c");
+    expect(nodes.map((n) => [n.id, n.depth, n.prefix, n.isActive, n.isHead])).toEqual([
+      ["s0", 0, "", true, false],
+      ["u1", 1, "└─ ", true, false],
+      ["a1", 2, "   ├─ ", true, false],
+      ["a1_c", 3, "   │  └─ ", true, true],
+      ["a2", 2, "   └─ ", false, false],
+      ["a2_c", 3, "      └─ ", false, false],
+    ]);
+  });
+
+  test("labels format every entry type cleanly and truncate long previews to <= 60 chars", () => {
+    const longText = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
+    const entries: SessionEntry[] = [
+      mkSessionHeader("s0000000", "claude-test"),
+      { id: "u1000000", parentId: "s0000000", ts: "t", type: "message", message: { role: "user", content: "  hello\n\tworld  " } },
+      { id: "u_long00", parentId: "u1000000", ts: "t", type: "message", message: { role: "user", content: longText } },
+      { id: "a_txt000", parentId: "u_long00", ts: "t", type: "message", message: { role: "assistant", content: "answer text" } },
+      {
+        id: "a_tc1000", parentId: "a_txt000", ts: "t", type: "message",
+        message: { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "read", arguments: "{}" } }] },
+      },
+      {
+        id: "a_tc2000", parentId: "a_tc1000", ts: "t", type: "message",
+        message: {
+          role: "assistant", content: "   ",
+          tool_calls: [
+            { id: "tc2", type: "function", function: { name: "read", arguments: "{}" } },
+            { id: "tc3", type: "function", function: { name: "edit", arguments: "{}" } },
+          ],
+        },
+      },
+      { id: "t1000000", parentId: "a_tc2000", ts: "t", type: "message", message: { role: "tool", tool_call_id: "tc2", content: "file content" } },
+      { id: "sys00000", parentId: "t1000000", ts: "t", type: "message", message: { role: "system", content: "note here" } },
+      { id: "cp100000", parentId: "sys00000", ts: "t", type: "checkpoint", turn: 2, git: { head: "a".repeat(40), tree: "b".repeat(40) } },
+      { id: "cp200000", parentId: "cp100000", ts: "t", type: "checkpoint", turn: 3 },
+      { id: "cmp00000", parentId: "cp200000", ts: "t", type: "compaction", summary: "s", firstKeptEntryId: null, tokensBefore: 9000, tokensAfter: 1200 },
+      { id: "tr100000", parentId: "cmp00000", ts: "t", type: "transcript", messages: [{ role: "user", content: "a" }, { role: "assistant", content: "b" }], tokensBefore: 500, tokensAfter: 300 },
+      {
+        id: "tsk00000", parentId: "tr100000", ts: "t", type: "tasks",
+        tasks: [
+          { id: "1", title: "one", status: "done" },
+          { id: "2", title: "two", status: "in_progress" },
+          { id: "3", title: "three", status: "done" },
+        ],
+      },
+    ];
+    const nodes = buildSessionTree(entries, "tsk00000");
+    const label = (id: string) => nodes.find((n) => n.id === id)!.label;
+    expect(label("s0000000")).toBe("session (claude-test)");
+    expect(label("u1000000")).toBe("user: hello world");
+    expect(label("u_long00").startsWith("user: ")).toBe(true);
+    expect(label("u_long00").slice("user: ".length).length).toBeLessThanOrEqual(60);
+    expect(label("u_long00").endsWith("…")).toBe(true);
+    expect(label("a_txt000")).toBe("assistant: answer text");
+    expect(label("a_tc1000")).toBe("assistant: [1 tool call: read]");
+    expect(label("a_tc2000")).toBe("assistant: [2 tool calls: read, edit]");
+    expect(label("t1000000")).toBe("tool (tc2): file content");
+    expect(label("sys00000")).toBe("system: note here");
+    expect(label("cp100000")).toBe("checkpoint #2 (git)");
+    expect(label("cp200000")).toBe("checkpoint #3");
+    expect(label("cmp00000")).toBe("compaction (9000→1200 tok)");
+    expect(label("tr100000")).toBe("transcript edit (2 msgs)");
+    expect(label("tsk00000")).toBe("tasks (2/3)");
+  });
+
+  test("formatTreeLine renders markers, current tag, 8-char id, and strips ANSI/control chars", () => {
+    const entries: SessionEntry[] = [
+      mkSessionHeader("root123456789012", "m"),
+      { id: "actv123456789012", parentId: "root123456789012", ts: "t", type: "message", message: { role: "user", content: "hi \x1b[31mred\x1b[0m\u202ebidi" } },
+      { id: "head123456789012", parentId: "actv123456789012", ts: "t", type: "message", message: { role: "assistant", content: "ok" } },
+      { id: "dead123456789012", parentId: "root123456789012", ts: "t", type: "message", message: { role: "user", content: "other" } },
+    ];
+    const nodes = buildSessionTree(entries, "head123456789012");
+    const lines = nodes.map(formatTreeLine);
+    expect(lines[0]).toBe("• root1234 session (m)");
+    expect(lines[1]).toContain("├─ • actv1234 user: hi ");
+    expect(lines[1]).not.toContain("\x1b");
+    expect(lines[1]).not.toContain("\u202e");
+    expect(lines[2]).toBe("│  └─ ● head1234 assistant: ok (current)");
+    expect(lines[3]).toBe("└─ ○ dead1234 user: other");
+  });
+});
+
+describe("L3 errors and recovery", () => {
+  test("moveHead rejects unknown IDs and head marker targets", async () => {
+    const store = await createSession({ cwd: dir, model: "m", home });
+    const u1 = await store.appendMessage({ role: "user", content: "hello" });
+    await store.appendMessage({ role: "assistant", content: "world" });
+    const h = await store.moveHead(u1.id, "tree");
+    expect(() => store.moveHead("nonexistent", "tree")).toThrow('cannot move head: no entry "nonexistent" in this session');
+    expect(() => store.moveHead(h.id, "tree")).toThrow(`cannot move head: entry "${h.id}" is a head marker`);
+  });
+
+  test("buildSessionTree handles dangling parentId and cycles without hanging", () => {
+    const entries: SessionEntry[] = [
+      mkSessionHeader("s0"),
+      { id: "orphan1", parentId: "missing_parent", ts: "t", type: "message", message: { role: "user", content: "orphan" } },
+      { id: "cycA", parentId: "cycB", ts: "t", type: "message", message: { role: "user", content: "a" } },
+      { id: "cycB", parentId: "cycA", ts: "t", type: "message", message: { role: "assistant", content: "b" } },
+      { id: "h1", parentId: "s0", ts: "t", type: "head", targetId: "cycA", reason: "tree" },
+    ];
+    const nodes = buildSessionTree(entries);
+    const ids = new Set(nodes.map((n) => n.id));
+    expect(ids.has("s0")).toBe(true);
+    expect(ids.has("orphan1")).toBe(true);
+    expect(nodes.find((n) => n.id === "orphan1")?.depth).toBe(0);
+    expect(nodes.length).toBeLessThanOrEqual(4);
+  });
+
+  test("REPL /tree reports unknown id, ambiguous prefix, and refuses while busy", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((res) => { release = res; });
+    const r = fakeRouter([{ text: "reply1" }, { text: "reply2", gate }]);
+    routers.push(r);
+    const s = await repl(r.url);
+    await s.sendAnd("first prompt", /reply1/);
+
+    const unknown = await s.sendAnd("/tree zzzzzzzz", /tree: no entry matches "zzzzzzzz"/);
+    expect(unknown).toContain('tree: no entry matches "zzzzzzzz"');
+
+    // Deterministic ambiguous prefix check: create a session with two colliding IDs and resume it.
+    const seed = await createSession({ cwd: dir, model: "fake-model", home });
+    const seedLines = [
+      JSON.stringify({ id: "deadbeef11111111", parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: dir, model: "fake-model" }),
+      JSON.stringify({ id: "aaaa111100000000", parentId: "deadbeef11111111", ts: "2026-01-01T00:00:01.000Z", type: "message", message: { role: "user", content: "first" } }),
+      JSON.stringify({ id: "aaaa222200000000", parentId: "aaaa111100000000", ts: "2026-01-01T00:00:02.000Z", type: "message", message: { role: "assistant", content: "second" } }),
+    ];
+    writeFileSync(seed.path, seedLines.join("\n") + "\n");
+    await s.sendAnd("/resume deadbeef11111111", /resumed session deadbeef/);
+    const amb = await s.sendAnd("/tree aaaa", /tree: entry id "aaaa" is ambiguous \(2 matches\)/);
+    expect(amb).toContain('tree: entry id "aaaa" is ambiguous (2 matches)');
+
+    // Also test sanitization in error message
+    const dirty = await s.sendAnd("/tree \x1b[31mbad", /tree: no entry matches/);
+    expect(dirty).not.toContain("\x1b[31m");
+
+    // Busy refusal
+    s.send("second prompt");
+    await Bun.sleep(150);
+    const busyOut = await s.sendAnd("/tree", /wait for the current turn|busy|cannot/i);
+    expect(busyOut).toMatch(/tree/i);
+    release();
+    await Bun.sleep(150);
+    await s.exit();
+  });
+});
+
+describe("L4 real-world edges", () => {
+  test("fork via /tree, send new message, switch back restores original branch and leaves no duplicate head on no-op", async () => {
+    const r = fakeRouter([{ text: "alpha-reply" }, { text: "beta-reply" }, { text: "gamma-reply" }]);
+    routers.push(r);
+    const s = await repl(r.url);
+    await s.sendAnd("alpha question", /alpha-reply/);
+
+    const list1 = await s.sendAnd("/tree", /switch branch with \/tree <id>/);
+    const userLine = list1.split("\n").find((l) => l.includes("user: alpha question"));
+    const replyLine = list1.split("\n").find((l) => l.includes("assistant: alpha-reply"));
+    expect(userLine).toBeTruthy();
+    expect(replyLine).toBeTruthy();
+    const userId = userLine!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+    const replyId = replyLine!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+
+    // No-op when switching to current head
+    const noop = await s.sendAnd(`/tree ${replyId}`, new RegExp(`already at ${replyId}`));
+    expect(noop).toContain(`already at ${replyId}`);
+
+    // Switch back to user message and fork a new reply
+    await s.sendAnd(`/tree ${userId}`, new RegExp(`switched to ${userId}`));
+    await s.sendAnd("beta question", /beta-reply/);
+    expect(userTexts(r.bodies[1])).toEqual(["alpha question\n\nbeta question"]);
+
+    const list2 = await s.sendAnd("/tree", /switch branch with \/tree <id>/);
+    expect(list2).toContain("alpha-reply");
+    expect(list2).toContain("beta-reply");
+
+    // Verify branching connector appears now that two branches exist
+    expect(list2).toMatch(/├─ /);
+    expect(list2).toMatch(/└─ /);
+
+    // Switch back to original alpha-reply branch
+    await s.sendAnd(`/tree ${replyId}`, new RegExp(`switched to ${replyId}`));
+    await s.sendAnd("gamma question", /gamma-reply/);
+    expect(userTexts(r.bodies[2])).toEqual(["alpha question", "gamma question"]);
+
+    // Verify live transcript.json matches switched branch
+    const sessionsDir = join(home, ".mte", "sessions");
+    const projectDirs = require("node:fs").readdirSync(sessionsDir);
+    const liveDirs = require("node:fs").readdirSync(join(sessionsDir, projectDirs[0]!)).filter((n: string) => n.endsWith(".live"));
+    expect(liveDirs.length).toBeGreaterThan(0);
+    const transcript = JSON.parse(readFileSync(join(sessionsDir, projectDirs[0]!, liveDirs[0]!, "transcript.json"), "utf8"));
+    const contents = transcript.map((m: { role: string; content?: string }) => `${m.role}:${withoutMeter(m.content ?? "")}`);
+    expect(contents).toContain("assistant:alpha-reply");
+    expect(contents).not.toContain("assistant:beta-reply");
+
+    await s.exit();
+  });
+
+  test("switching to an assistant message with unanswered tool_calls sanitizes orphaned calls", async () => {
+    const store = await createSession({ cwd: dir, model: "m", home });
+    await store.appendMessage({ role: "user", content: "do work" });
+    const aCall = await store.appendMessage({
+      role: "assistant",
+      content: "calling",
+      tool_calls: [{ id: "call_1", type: "function", function: { name: "read", arguments: "{}" } }],
+    });
+    await store.appendMessage({ role: "tool", tool_call_id: "call_1", content: "ok" });
+    await store.appendMessage({ role: "assistant", content: "all done" });
+
+    await store.moveHead(aCall.id, "tree");
+    const ctx = buildSessionContext(store.entries());
+    expect(ctx.messages).toEqual([{ role: "user", content: "do work" }]);
+  });
+
+  test("switching branches restores active tasks from the target branch lineage", async () => {
+    const store = await createSession({ cwd: dir, model: "m", home });
+    await store.appendMessage({ role: "user", content: "start" });
+    const tA = await store.appendTasks([{ id: "1", title: "branch A task", status: "in_progress" }]);
+    await store.moveHead(store.entries()[1]!.id, "tree");
+    const tB = await store.appendTasks([{ id: "2", title: "branch B task", status: "done" }]);
+
+    expect(store.activeTasks().map((t) => t.title)).toEqual(["branch B task"]);
+    await store.moveHead(tA.id, "tree");
+    expect(store.activeTasks().map((t) => t.title)).toEqual(["branch A task"]);
+    await store.moveHead(tB.id, "tree");
+    expect(store.activeTasks().map((t) => t.title)).toEqual(["branch B task"]);
+  });
+});
