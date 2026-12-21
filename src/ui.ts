@@ -10,6 +10,7 @@ import type { Approval } from "./agent.ts";
 import type { ToolCall } from "./provider.ts";
 import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
 import { EFFORTS } from "./reasoning.ts";
+import type { TreeNode } from "./session.ts";
 import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
 
@@ -18,7 +19,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model" | "thinking" | "reasoning" | "resume" | "context" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
+  | { kind: "command"; name: "exit" | "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -45,8 +46,8 @@ export function routeInput(line: string, running: boolean): Input | null {
   const cap = t.match(/^\/context cap(?:\s+(\S+))?$/);
   if (cap) return { kind: "command", name: "context", args: `cap${cap[1] ? ` ${cap[1]}` : ""}` };
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
-  const cmd = t.match(/^\/(model|thinking|reasoning|resume|context)(?:\s+(\S+))?$/);
-  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context", args: cmd[2] ?? "" };
+  const cmd = t.match(/^\/(model|thinking|reasoning|resume|context|tree)(?:\s+(\S+))?$/);
+  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context" | "tree", args: cmd[2] ?? "" };
   // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove` (also alone); the name is the argument.
   // The alias is rewritten by the SAME single-space rule `remove` obeys (PROVIDERS_ARGS), never a looser `\s+`: `/providers rm\nalpha`
   // or `rm\talpha` must stay text exactly like `/providers remove\nalpha`, or the alias would be a second, laxer command grammar.
@@ -116,6 +117,10 @@ export function formatThinking(format: string, effort: string): string {
     : "default (no field sent)";
   const level = effort === "default" ? unset : effort;
   return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
+}
+
+export function formatTreeLine(node: TreeNode): string {
+  return `${node.prefix}${node.isHead ? "● " : node.isActive ? "• " : "○ "}${node.id.slice(0, 8)} ${clean(node.label)}${node.isHead ? " (current)" : ""}`;
 }
 
 const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", edit: "path", search: "pattern", web: "url" };

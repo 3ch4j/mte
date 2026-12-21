@@ -34,8 +34,8 @@ import { runSubagent } from "./subagent.ts";
 import { formatTaskList, formatTasksForContext, writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { isProjectTrusted, trustProject, trustedPath } from "./trust.ts";
 import {
-  buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession, restoreGitSnapshot,
-  type GitSnapshot, type SessionStore, type SessionSummary,
+  buildSessionContext, buildSessionTree, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession, restoreGitSnapshot,
+  type GitSnapshot, type SessionStore, type SessionSummary, type TreeNode,
 } from "./session.ts";
 import * as theme from "./theme.ts";
 import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type TranscriptSync } from "./transcript.ts";
@@ -43,7 +43,7 @@ import { tools } from "./tools/index.ts";
 import { childEnv, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
 import {
   clean, createReasoningStream, formatApprovalDetails, formatAsk, formatHeader, formatPresetList, formatProviderDetail, formatProviderList, formatThinking,
-  formatToolActivity, formatToolGroup, formatUserCard, parseApproval, parseShowReasoning, routeBlock, routeInput, type ReasoningStream, type ToolRecord,
+  formatToolActivity, formatToolGroup, formatTreeLine, formatUserCard, parseApproval, parseShowReasoning, routeBlock, routeInput, type ReasoningStream, type ToolRecord,
 } from "./ui.ts";
 import { createTerm, isTui, parseKeys, promptEdit, type PromptRequest, type PromptState, type Submission, type Term } from "./term.ts";
 
@@ -2580,6 +2580,72 @@ async function main() {
           } catch (e) {
             print(`resume failed: ${clean(errText(e))}\n`);
           }
+          break;
+        }
+        case "tree": {
+          if (busy) {
+            refuseBusy("tree");
+            break;
+          }
+          if (!session) {
+            print("no active session\n");
+            break;
+          }
+          const nodes = buildSessionTree(session.entries(), session.leafId());
+          if (!nodes.length) {
+            print("session tree is empty\n");
+            break;
+          }
+          let target: TreeNode | undefined;
+          if (m.args) {
+            const exact = nodes.find((n) => n.id === m.args);
+            const matches = exact ? [exact] : nodes.filter((n) => n.id.startsWith(m.args));
+            if (!matches.length) {
+              print(`tree: no entry matches "${clean(m.args)}"\n`);
+              break;
+            }
+            if (matches.length > 1) {
+              print(`tree: entry id "${clean(m.args)}" is ambiguous (${matches.length} matches)\n`);
+              break;
+            }
+            target = matches[0]!;
+          } else if (term) {
+            const selected = Math.max(0, nodes.findIndex((n) => n.isHead));
+            const picked = await term.pick({
+              title: "Session tree",
+              items: nodes.map((n) => ({ value: n.id, label: formatTreeLine(n) })),
+              selected,
+              searchable: true,
+              hint: "↑/↓ move · type to filter · Enter switch · Esc cancel",
+            });
+            if (!picked) break;
+            target = nodes.find((n) => n.id === picked);
+          } else {
+            print(nodes.map(formatTreeLine).join("\n") + "\nswitch branch with /tree <id>\n");
+            break;
+          }
+          if (!target) break;
+          if (target.id === session.leafId()) {
+            print(`already at ${target.id.slice(0, 8)}\n`);
+            break;
+          }
+          try {
+            await session.moveHead(target.id, "tree");
+          } catch (e) {
+            print(`tree failed: ${clean(errText(e))}\n`);
+            break;
+          }
+          const ctx = buildSessionContext(session.entries());
+          retracted = false;
+          pendingCheckpoint = undefined;
+          agent.replaceMessages(ctx.messages);
+          seat(ctx);
+          currentTasks = session.activeTasks();
+          term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
+          agent.emit({ type: "tasks", tasks: currentTasks });
+          { const root = liveRoot(); if (root) await writeTasksMirror(root, currentTasks); }
+          await transcriptOut(agent.messages);
+          print(`switched to ${target.id.slice(0, 8)} (${ctx.messages.length} messages)\n`);
           break;
         }
         case "tasks": {

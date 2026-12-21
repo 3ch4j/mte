@@ -21,7 +21,20 @@ export type SessionEntry =
   | { id: string; parentId: string; ts: string; type: "compaction"; summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }
   | { id: string; parentId: string; ts: string; type: "transcript"; messages: Message[]; tokensBefore: number; tokensAfter: number }
   | { id: string; parentId: string; ts: string; type: "tasks"; tasks: TaskItem[] }
-  | { id: string; parentId: string; ts: string; type: "head"; targetId: string; reason: "undo" | "resume" };
+  | { id: string; parentId: string; ts: string; type: "head"; targetId: string; reason: "undo" | "resume" | "tree" };
+
+export type TreeNode = {
+  id: string;
+  parentId: string | null;
+  type: Exclude<SessionEntry["type"], "head">;
+  ts: string;
+  depth: number;
+  prefix: string;
+  label: string;
+  isActive: boolean;
+  isHead: boolean;
+  children: number;
+};
 
 export type SessionStore = {
   readonly id: string;
@@ -34,7 +47,7 @@ export type SessionStore = {
   appendCompaction(data: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }): Promise<SessionEntry>;
   appendTranscript(data: { messages: Message[]; tokensBefore: number; tokensAfter: number }): Promise<SessionEntry>;
   appendTasks(tasks: TaskItem[]): Promise<SessionEntry>;
-  moveHead(targetId: string, reason: "undo" | "resume"): Promise<SessionEntry>;
+  moveHead(targetId: string, reason: "undo" | "resume" | "tree"): Promise<SessionEntry>;
   activeLineage(): SessionEntry[];
   activeTasks(): TaskItem[];
   lastTurnCheckpoint(): { checkpoint: Extract<SessionEntry, { type: "checkpoint" }>; parentBeforeTurn: string } | undefined;
@@ -135,7 +148,9 @@ function makeStore(path: string, cwd: string, initial: SessionEntry[]): SessionS
     appendTranscript: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "transcript", ...data })),
     appendTasks: (tasks) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "tasks", tasks })),
     moveHead: (targetId, reason) => {
-      if (!byId.has(targetId)) throw new Error(`cannot move head: no entry "${targetId}" in this session`);
+      const target = byId.get(targetId);
+      if (!target) throw new Error(`cannot move head: no entry "${targetId}" in this session`);
+      if (target.type === "head") throw new Error(`cannot move head: entry "${targetId}" is a head marker`);
       return appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "head", targetId, reason }));
     },
     activeLineage: lineage,
@@ -321,6 +336,119 @@ export function buildSessionContext(entries: readonly SessionEntry[], leafId?: s
   let lastUsage: Usage | undefined;
   for (const e of body) if (e.usage) lastUsage = e.usage;
   return { messages, ...(latestSummary === undefined ? {} : { latestSummary }), ...(lastUsage && { lastUsage }) };
+}
+
+type NonHeadEntry = Exclude<SessionEntry, { type: "head" }>;
+
+const clipTreePreview = (raw: unknown): string => {
+  if (typeof raw !== "string") return "";
+  const s = raw.replace(/\s+/g, " ").trim();
+  return s.length > 60 ? s.slice(0, cutAt(s, 59)) + "…" : s;
+};
+
+const treeEntryLabel = (entry: NonHeadEntry): string => {
+  switch (entry.type) {
+    case "session":
+      return `session (${entry.model || "no model"})`;
+    case "message": {
+      const msg = entry.message;
+      if (msg.role === "user") return `user: ${clipTreePreview(msg.content) || "(empty)"}`;
+      if (msg.role === "assistant") {
+        const text = clipTreePreview(msg.content);
+        if (text) return `assistant: ${text}`;
+        if (msg.tool_calls?.length) {
+          const n = msg.tool_calls.length;
+          const names = clipTreePreview(msg.tool_calls.map((c) => c.function.name).join(", "));
+          return `assistant: [${n} tool call${n === 1 ? "" : "s"}: ${names}]`;
+        }
+        return "assistant: (empty)";
+      }
+      if (msg.role === "tool") return `tool (${msg.tool_call_id}): ${clipTreePreview(msg.content) || "(empty)"}`;
+      return `system: ${clipTreePreview(msg.content) || "(empty)"}`;
+    }
+    case "checkpoint":
+      return `checkpoint #${entry.turn}${entry.git ? " (git)" : ""}`;
+    case "compaction":
+      return `compaction (${entry.tokensBefore}→${entry.tokensAfter} tok)`;
+    case "transcript":
+      return `transcript edit (${entry.messages.length} msgs)`;
+    case "tasks": {
+      const list = Array.isArray(entry.tasks) ? entry.tasks : [];
+      const done = list.filter((t) => t?.status === "done").length;
+      return `tasks (${done}/${list.length})`;
+    }
+  }
+};
+
+export function buildSessionTree(entries: readonly SessionEntry[], activeLeafId?: string): TreeNode[] {
+  const byId = new Map(entries.map((e) => [e.id, e]));
+  const nonHead: NonHeadEntry[] = [];
+  const nonHeadById = new Map<string, NonHeadEntry>();
+  for (const e of entries) {
+    if (e.type === "head") continue;
+    nonHead.push(e);
+    nonHeadById.set(e.id, e);
+  }
+  const childrenByParent = new Map<string, NonHeadEntry[]>();
+  const roots: NonHeadEntry[] = [];
+  for (const e of nonHead) {
+    if (e.parentId !== null && nonHeadById.has(e.parentId)) {
+      let kids = childrenByParent.get(e.parentId);
+      if (!kids) {
+        kids = [];
+        childrenByParent.set(e.parentId, kids);
+      }
+      kids.push(e);
+    } else {
+      roots.push(e);
+    }
+  }
+
+  let headId = activeLeafId ?? leafOf(entries);
+  const seenHead = new Set<string>();
+  while (headId !== "" && !seenHead.has(headId)) {
+    seenHead.add(headId);
+    const cur = byId.get(headId);
+    if (!cur || cur.type !== "head") break;
+    headId = cur.targetId;
+  }
+
+  const activeSet = new Set<string>();
+  for (let cur = headId; cur !== "" && !activeSet.has(cur); ) {
+    const e = nonHeadById.get(cur);
+    if (!e) break;
+    activeSet.add(cur);
+    cur = e.parentId ?? "";
+  }
+
+  const out: TreeNode[] = [];
+  const visited = new Set<string>();
+  const visit = (entry: NonHeadEntry, depth: number, ancestorPrefix: string, isLast: boolean) => {
+    if (visited.has(entry.id)) return;
+    visited.add(entry.id);
+    const kids = childrenByParent.get(entry.id) ?? [];
+    const prefix = depth === 0 ? "" : `${ancestorPrefix}${isLast ? "└─ " : "├─ "}`;
+    out.push({
+      id: entry.id,
+      parentId: entry.parentId,
+      type: entry.type,
+      ts: entry.ts,
+      depth,
+      prefix,
+      label: treeEntryLabel(entry),
+      isActive: activeSet.has(entry.id),
+      isHead: entry.id === headId,
+      children: kids.length,
+    });
+    const nextAncestor = depth === 0 ? "" : `${ancestorPrefix}${isLast ? "   " : "│  "}`;
+    for (let i = 0; i < kids.length; i++) {
+      visit(kids[i]!, depth + 1, nextAncestor, i === kids.length - 1);
+    }
+  };
+  for (let i = 0; i < roots.length; i++) {
+    visit(roots[i]!, 0, "", i === roots.length - 1);
+  }
+  return out;
 }
 
 export async function listSessions(cwd: string, opts: { home?: string; limit?: number } = {}): Promise<SessionSummary[]> {
