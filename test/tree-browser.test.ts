@@ -1,13 +1,13 @@
 // Coordinator black-box tests for interactive `/tree` branch browser (docs/plan-tree-browser.md).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSessionContext, buildSessionTree, createSession, loadSession, type SessionEntry } from "../src/session.ts";
+import { buildSessionContext, buildSessionTree, createSession, encodeProjectPath, loadSession, type SessionEntry } from "../src/session.ts";
 import { formatTreeLine, routeBlock, routeInput } from "../src/ui.ts";
 import { withoutMeter } from "./meter.ts";
 
-type Reply = { text: string; gate?: Promise<void> };
+type Reply = { text?: string; gate?: Promise<void>; usage?: Record<string, unknown>; status?: number; errorMessage?: string };
 function fakeRouter(replies: Reply[]) {
   const bodies: unknown[] = [];
   let n = 0;
@@ -17,9 +17,16 @@ function fakeRouter(replies: Reply[]) {
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       bodies.push(await req.json());
       const rep = replies[n++] ?? { text: "unexpected" };
+      if (rep.status) {
+        return new Response(JSON.stringify({ error: { message: rep.errorMessage ?? "bad request" } }), {
+          status: rep.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
       const chunks: string[] = [];
       if (rep.text) chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: rep.text } }] })}\n\n`);
       chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
+      if (rep.usage) chunks.push(`data: ${JSON.stringify({ choices: [], usage: rep.usage })}\n\n`);
       chunks.push("data: [DONE]\n\n");
       return new Response(new ReadableStream({
         start(c) {
@@ -35,6 +42,48 @@ function fakeRouter(replies: Reply[]) {
     },
   });
   return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
+}
+
+const plain = (s: string) => Bun.stripANSI(s);
+
+function sessionJsonlPath() {
+  const pdir = join(home, ".mte", "sessions", encodeProjectPath(dir));
+  const files = readdirSync(pdir).filter((n) => n.endsWith(".jsonl"));
+  if (!files.length) throw new Error(`no session jsonl in ${pdir}`);
+  return join(pdir, files[0]!);
+}
+
+const sessionJsonlLineCount = () => readFileSync(sessionJsonlPath(), "utf8").split("\n").filter(Boolean).length;
+
+function tty(url: string, o: { cols?: number; rows?: number } = {}) {
+  const cfg = join(root, "mte.env");
+  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
+  const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "xterm-256color" };
+  for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
+  let raw = "";
+  const dec = new TextDecoder();
+  const proc = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
+    cwd: dir,
+    env,
+    terminal: { cols: o.cols ?? 160, rows: o.rows ?? 24, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
+  } as any);
+  procs.push(proc);
+  const t = (proc as any).terminal as { write(s: string): void };
+  const type = async (s: string) => { t.write(s); await Bun.sleep(45); };
+  const wait = async (re: RegExp, from = 0, ms = 12_000) => {
+    for (const t0 = Date.now(); !re.test(plain(raw.slice(from))); await Bun.sleep(25)) {
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; raw:\n${plain(raw.slice(from))}`);
+    }
+  };
+  return {
+    type,
+    wait,
+    raw: () => raw,
+    exit: async () => {
+      await type("/exit\r");
+      return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung" as const)]);
+    },
+  };
 }
 
 const procs: { kill(): void }[] = [];
@@ -148,6 +197,25 @@ describe("L1 contract basics", () => {
     const reloaded = await loadSession(store.path);
     expect(reloaded.leafId()).toBe(u1.id);
   });
+
+  test("buildSessionTree follows single and chained head markers passed as activeLeafId", () => {
+    const entries: SessionEntry[] = [
+      mkSessionHeader("s0"),
+      { id: "u1", parentId: "s0", ts: "t", type: "message", message: { role: "user", content: "first" } },
+      { id: "a1", parentId: "u1", ts: "t", type: "message", message: { role: "assistant", content: "old" } },
+      { id: "h1", parentId: "a1", ts: "t", type: "head", targetId: "u1", reason: "tree" },
+      { id: "h2", parentId: "h1", ts: "t", type: "head", targetId: "h1", reason: "undo" },
+    ];
+    const single = buildSessionTree(entries, "h1");
+    expect(single.find((n) => n.id === "u1")).toMatchObject({ isHead: true, isActive: true });
+    expect(single.find((n) => n.id === "s0")).toMatchObject({ isHead: false, isActive: true });
+    expect(single.find((n) => n.id === "a1")).toMatchObject({ isHead: false, isActive: false });
+
+    const chained = buildSessionTree(entries, "h2");
+    expect(chained.find((n) => n.id === "u1")).toMatchObject({ isHead: true, isActive: true });
+    expect(chained.find((n) => n.id === "s0")).toMatchObject({ isHead: false, isActive: true });
+    expect(chained.find((n) => n.id === "a1")).toMatchObject({ isHead: false, isActive: false });
+  });
 });
 
 describe("L2 format and framing", () => {
@@ -242,6 +310,46 @@ describe("L2 format and framing", () => {
     expect(lines[2]).toBe("│  └─ ● head1234 assistant: ok (current)");
     expect(lines[3]).toBe("└─ ○ dead1234 user: other");
   });
+
+  test("empty/corrupt labels and UTF-16 surrogate pair truncation boundaries", () => {
+    const fits = "a".repeat(58) + "🚀";
+    const cuts = "a".repeat(59) + "🚀";
+    const entries: SessionEntry[] = [
+      mkSessionHeader("s0", ""),
+      { id: "u_empty", parentId: "s0", ts: "t", type: "message", message: { role: "user", content: "   \n\t  " } },
+      { id: "a_empty", parentId: "u_empty", ts: "t", type: "message", message: { role: "assistant", content: "  " } },
+      { id: "t_empty", parentId: "a_empty", ts: "t", type: "message", message: { role: "tool", tool_call_id: "tc9", content: "" } },
+      { id: "sys_empty", parentId: "t_empty", ts: "t", type: "message", message: { role: "system", content: "\t" } },
+      { id: "tsk_bad", parentId: "sys_empty", ts: "t", type: "tasks", tasks: "bad" as any },
+      { id: "u_fit", parentId: "tsk_bad", ts: "t", type: "message", message: { role: "user", content: fits } },
+      { id: "u_cut", parentId: "u_fit", ts: "t", type: "message", message: { role: "user", content: cuts } },
+    ];
+    const nodes = buildSessionTree(entries, "u_cut");
+    const label = (id: string) => nodes.find((n) => n.id === id)!.label;
+    expect(label("s0")).toBe("session (no model)");
+    expect(label("u_empty")).toBe("user: (empty)");
+    expect(label("a_empty")).toBe("assistant: (empty)");
+    expect(label("t_empty")).toBe("tool (tc9): (empty)");
+    expect(label("sys_empty")).toBe("system: (empty)");
+    expect(label("tsk_bad")).toBe("tasks (0/0)");
+    expect(label("u_fit")).toBe(`user: ${fits}`);
+    expect(label("u_cut")).toBe(`user: ${"a".repeat(59)}…`);
+    expect(label("u_cut")).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  });
+
+  test("multi-root tree keeps depth-0 root child prefix free of stray continuation bars", () => {
+    const entries: SessionEntry[] = [
+      mkSessionHeader("r1"),
+      { id: "r1_c", parentId: "r1", ts: "t", type: "message", message: { role: "user", content: "child of root 1" } },
+      { id: "r2", parentId: null as any, ts: "t", type: "message", message: { role: "user", content: "root 2" } },
+    ];
+    const nodes = buildSessionTree(entries, "r2");
+    expect(nodes.map((n) => [n.id, n.depth, n.prefix])).toEqual([
+      ["r1", 0, ""],
+      ["r1_c", 1, "└─ "],
+      ["r2", 0, ""],
+    ]);
+  });
 });
 
 describe("L3 errors and recovery", () => {
@@ -323,12 +431,17 @@ describe("L4 real-world edges", () => {
     const userId = userLine!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
     const replyId = replyLine!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
 
-    // No-op when switching to current head
+    // No-op when switching to current head appends no redundant head entry
+    const linesBeforeNoop = sessionJsonlLineCount();
     const noop = await s.sendAnd(`/tree ${replyId}`, new RegExp(`already at ${replyId}`));
     expect(noop).toContain(`already at ${replyId}`);
+    expect(sessionJsonlLineCount()).toBe(linesBeforeNoop);
 
-    // Switch back to user message and fork a new reply
+    // Switch back to user message and fork a new reply; working-tree files stay untouched
+    const keepFile = join(dir, "keep.txt");
+    writeFileSync(keepFile, "keep-me\n");
     await s.sendAnd(`/tree ${userId}`, new RegExp(`switched to ${userId}`));
+    expect(readFileSync(keepFile, "utf8")).toBe("keep-me\n");
     await s.sendAnd("beta question", /beta-reply/);
     expect(userTexts(r.bodies[1])).toEqual(["alpha question\n\nbeta question"]);
 
@@ -400,6 +513,10 @@ describe("L4 real-world edges", () => {
     expect(after).toContain("branch A task");
     expect(after).not.toContain("branch B task");
 
+    const tasksMirrorPath = join(home, ".mte", "sessions", encodeProjectPath(dir), `${store.id}.live`, "tasks.json");
+    const tasksMirror = JSON.parse(readFileSync(tasksMirrorPath, "utf8")) as { version: number; tasks: { title: string }[] };
+    expect(tasksMirror.tasks.map((t) => t.title)).toEqual(["branch A task"]);
+
     const seed = await createSession({ cwd: dir, model: "fake-model", home });
     writeFileSync(seed.path, [
       JSON.stringify({ id: "abc", parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: dir, model: "fake-model" }),
@@ -410,4 +527,77 @@ describe("L4 real-world edges", () => {
     expect(exactOut).toContain("switched to abc (0 messages)");
     await s.exit();
   });
+
+  test("switching branches resets tracker via seat(ctx) and clears retracted flag", async () => {
+    const r = fakeRouter([
+      {
+        text: "turn1-ok",
+        usage: {
+          prompt_tokens: 50000,
+          completion_tokens: 100,
+          total_tokens: 50100,
+          prompt_tokens_details: { cached_tokens: 25000 },
+        },
+      },
+      { status: 400, errorMessage: "bad request" },
+    ]);
+    routers.push(r);
+    const s = await repl(r.url);
+    await s.sendAnd("first turn", /turn1-ok/);
+
+    const ctxBefore = await s.sendAnd("/context", /cache: 50%/);
+    expect(ctxBefore).toContain("cache: 50%");
+
+    const list = await s.sendAnd("/tree", /switch branch with \/tree <id>/);
+    const rootId = list.split("\n").find((l) => l.includes("session (fake-model)"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+    const replyId = list.split("\n").find((l) => l.includes("assistant: turn1-ok"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+
+    // Trigger a non-retryable 400 so mte sets retracted = true
+    await s.sendAnd("failing turn", /bad request[\s\S]*\n› /);
+
+    // Switch to root: seat(ctx) must reset tracker (drops cached usage readout)
+    await s.sendAnd(`/tree ${rootId}`, new RegExp(`switched to ${rootId}`));
+    const ctxAfter = await s.sendAnd("/context", /context: /);
+    expect(ctxAfter).not.toContain("cache: 50%");
+
+    // Switch back to turn1 reply and run /undo: retracted must be cleared
+    await s.sendAnd(`/tree ${replyId}`, new RegExp(`switched to ${replyId}`));
+    const undoOut = await s.sendAnd("/undo", /undid last turn|nothing to undo/);
+    expect(undoOut).toContain("undid last turn");
+    expect(undoOut).not.toContain("nothing to undo");
+
+    await s.exit();
+  });
+
+  test("interactive TTY /tree picker pre-selects current head, cancels on Esc, filters, and switches on Enter", async () => {
+    const r = fakeRouter([{ text: "alpha-reply" }]);
+    routers.push(r);
+    const s = tty(r.url);
+    await s.wait(/fake-model · /);
+    await s.type("alpha question\r");
+    await s.wait(/alpha-reply/);
+
+    const mark1 = s.raw().length;
+    await s.type("/tree\r");
+    await s.wait(/Session tree \(\d+\) · type to filter/, mark1);
+    expect(plain(s.raw().slice(mark1))).toMatch(/▸ .*?\(current\)/);
+
+    const linesBeforeEsc = sessionJsonlLineCount();
+    const markEsc = s.raw().length;
+    await s.type("\x1b");
+    await Bun.sleep(300);
+    expect(plain(s.raw().slice(markEsc))).not.toContain("switched to");
+    expect(sessionJsonlLineCount()).toBe(linesBeforeEsc);
+
+    const mark2 = s.raw().length;
+    await s.type("/tree\r");
+    await s.wait(/Session tree \(\d+\) · type to filter/, mark2);
+    const markFilter = s.raw().length;
+    await s.type("alpha question");
+    await s.wait(/Session tree \(1\//, markFilter);
+    await s.type("\r");
+    await s.wait(/switched to [0-9a-f]{8} \(1 messages\)/, markFilter);
+
+    expect(await s.exit()).toBe(0);
+  }, 30_000);
 });
