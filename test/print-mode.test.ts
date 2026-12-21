@@ -469,7 +469,7 @@ describe("L4 real-world edges", () => {
     expect(res.stderr).toMatch(/stdin exceeds maximum size/i);
   });
 
-  test("SIGTERM mid-stream aborts cleanly and exits 1", async () => {
+  test.skipIf(process.platform === "win32")("SIGTERM mid-stream aborts cleanly and exits 1", async () => { // no POSIX SIGTERM delivery on Windows
     const r = fakeRouter([{ hangMs: 20_000 }]);
     try {
       const cfg = writeEnv(r.url);
