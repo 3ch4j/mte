@@ -342,18 +342,19 @@ describe("L4 real-world edges", () => {
 
     // Switch back to original alpha-reply branch
     await s.sendAnd(`/tree ${replyId}`, new RegExp(`switched to ${replyId}`));
-    await s.sendAnd("gamma question", /gamma-reply/);
-    expect(userTexts(r.bodies[2])).toEqual(["alpha question", "gamma question"]);
 
-    // Verify live transcript.json matches switched branch
+    // Immediately verify live transcript.json matches switched branch BEFORE any new turn runs
     const sessionsDir = join(home, ".mte", "sessions");
     const projectDirs = require("node:fs").readdirSync(sessionsDir);
     const liveDirs = require("node:fs").readdirSync(join(sessionsDir, projectDirs[0]!)).filter((n: string) => n.endsWith(".live"));
     expect(liveDirs.length).toBeGreaterThan(0);
-    const transcript = JSON.parse(readFileSync(join(sessionsDir, projectDirs[0]!, liveDirs[0]!, "transcript.json"), "utf8"));
-    const contents = transcript.map((m: { role: string; content?: string }) => `${m.role}:${withoutMeter(m.content ?? "")}`);
-    expect(contents).toContain("assistant:alpha-reply");
-    expect(contents).not.toContain("assistant:beta-reply");
+    const transcriptNow = JSON.parse(readFileSync(join(sessionsDir, projectDirs[0]!, liveDirs[0]!, "transcript.json"), "utf8"));
+    const contentsNow = transcriptNow.map((m: { role: string; content?: string }) => `${m.role}:${withoutMeter(m.content ?? "")}`);
+    expect(contentsNow).toContain("assistant:alpha-reply");
+    expect(contentsNow).not.toContain("assistant:beta-reply");
+
+    await s.sendAnd("gamma question", /gamma-reply/);
+    expect(userTexts(r.bodies[2])).toEqual(["alpha question", "gamma question"]);
 
     await s.exit();
   });
@@ -374,7 +375,7 @@ describe("L4 real-world edges", () => {
     expect(ctx.messages).toEqual([{ role: "user", content: "do work" }]);
   });
 
-  test("switching branches restores active tasks from the target branch lineage", async () => {
+  test("switching branches restores active tasks in store, REPL /tasks, and .live/tasks.json", async () => {
     const store = await createSession({ cwd: dir, model: "m", home });
     await store.appendMessage({ role: "user", content: "start" });
     const tA = await store.appendTasks([{ id: "1", title: "branch A task", status: "in_progress" }]);
@@ -386,5 +387,27 @@ describe("L4 real-world edges", () => {
     expect(store.activeTasks().map((t) => t.title)).toEqual(["branch A task"]);
     await store.moveHead(tB.id, "tree");
     expect(store.activeTasks().map((t) => t.title)).toEqual(["branch B task"]);
+
+    // Verify REPL /tasks resyncs on /tree switch and exact ID beats prefix collision
+    const r = fakeRouter([]);
+    routers.push(r);
+    const s = await repl(r.url);
+    await s.sendAnd(`/resume ${store.id}`, new RegExp(`resumed session ${store.id.slice(0, 8)}`));
+    const before = await s.sendAnd("/tasks", /branch B task/);
+    expect(before).toContain("branch B task");
+    await s.sendAnd(`/tree ${tA.id}`, new RegExp(`switched to ${tA.id.slice(0, 8)}`));
+    const after = await s.sendAnd("/tasks", /branch A task/);
+    expect(after).toContain("branch A task");
+    expect(after).not.toContain("branch B task");
+
+    const seed = await createSession({ cwd: dir, model: "fake-model", home });
+    writeFileSync(seed.path, [
+      JSON.stringify({ id: "abc", parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: dir, model: "fake-model" }),
+      JSON.stringify({ id: "abcdef", parentId: "abc", ts: "2026-01-01T00:00:01.000Z", type: "message", message: { role: "user", content: "child" } }),
+    ].join("\n") + "\n");
+    await s.sendAnd("/resume abc", /resumed session abc/);
+    const exactOut = await s.sendAnd("/tree abc", /switched to abc \(0 messages\)/);
+    expect(exactOut).toContain("switched to abc (0 messages)");
+    await s.exit();
   });
 });
