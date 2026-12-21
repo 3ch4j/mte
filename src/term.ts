@@ -832,7 +832,14 @@ export const isTui = () =>
   process.env.NO_TUI !== "1";
 
 // The screen itself. Everything written here is one string per call: inline flow below committed output.
-export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void; onExit: () => void; onCtrlT?: () => void }): Term {
+export function createTerm(o: {
+  model: string;
+  cwd: string;
+  onCtrlC: () => void;
+  onExit: () => void;
+  onCtrlT?: () => void;
+  complete?: (text: string, cursor: number) => { text: string; cursor: number } | undefined;
+}): Term {
   let ed = initEditor();
   let askText: string | undefined;
   let busy = false;
@@ -1235,6 +1242,13 @@ export function createTerm(o: { model: string; cwd: string; onCtrlC: () => void;
     if (k.kind === "ctrlD") { // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
       if (!ed.text && !busy) o.onExit();
       return;
+    }
+    if (k.kind === "text" && k.text === "\t" && askText === undefined && o.complete) {
+      const done = o.complete(ed.text, ed.cursor);
+      if (done) {
+        ed = state(done.text, done.cursor, ed.history);
+        return;
+      }
     }
     const was = ed;
     const r = edit(ed, k);

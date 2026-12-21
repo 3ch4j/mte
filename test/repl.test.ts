@@ -43,7 +43,7 @@ describe("L1 contract basics", () => {
   test("routeInput: only /exit and /model are commands; any other '/' line is text for the model", () => {
     expect(routeInput("/tmp is full, clean it", false)).toEqual({ kind: "prompt", text: "/tmp is full, clean it" });
     expect(routeInput("/tmp is full, clean it", true)).toEqual({ kind: "steer", text: "/tmp is full, clean it" });
-    expect(routeInput("/help", false)).toEqual({ kind: "prompt", text: "/help" });
+    expect(routeInput("/nonexistent", false)).toEqual({ kind: "prompt", text: "/nonexistent" });
     expect(routeInput("/exits soon", false)).toEqual({ kind: "prompt", text: "/exits soon" });
   });
 

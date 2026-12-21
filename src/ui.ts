@@ -7,7 +7,7 @@
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
-import type { ToolCall } from "./provider.ts";
+import type { Message, ToolCall } from "./provider.ts";
 import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
 import { EFFORTS } from "./reasoning.ts";
 import type { TreeNode } from "./session.ts";
@@ -19,7 +19,7 @@ type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
+  | { kind: "command"; name: "exit" | "help" | "status" | "diff" | "export" | "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
@@ -41,13 +41,18 @@ const PROVIDERS_ARGS = /^(?:list|presets|show(?: \S+)?|use(?: \S+)?|add(?: \S+)?
 export function routeInput(line: string, running: boolean): Input | null {
   const t = line.trim();
   if (!t) return null;
-  if (t === "/exit" || t === "/clear" || t === "/undo") return { kind: "command", name: t.slice(1) as "exit" | "clear" | "undo", args: "" };
+  if (t === "/exit" || t === "/clear" || t === "/undo" || t === "/help" || t === "/status") {
+    return { kind: "command", name: t.slice(1) as "exit" | "clear" | "undo" | "help" | "status", args: "" };
+  }
+  if (t === "/diff" || t === "/diff --stat" || t === "/diff staged") {
+    return { kind: "command", name: "diff", args: t === "/diff" ? "" : t.slice("/diff ".length) };
+  }
   // `/context cap <token>`: the one two-token command (the session's anti-context-rot cap, plan-context-resilience §3.4).
   const cap = t.match(/^\/context cap(?:\s+(\S+))?$/);
   if (cap) return { kind: "command", name: "context", args: `cap${cap[1] ? ` ${cap[1]}` : ""}` };
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
-  const cmd = t.match(/^\/(model|thinking|reasoning|resume|context|tree)(?:\s+(\S+))?$/);
-  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context" | "tree", args: cmd[2] ?? "" };
+  const cmd = t.match(/^\/(model|thinking|reasoning|resume|context|tree|export)(?:\s+(\S+))?$/);
+  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "export", args: cmd[2] ?? "" };
   // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove` (also alone); the name is the argument.
   // The alias is rewritten by the SAME single-space rule `remove` obeys (PROVIDERS_ARGS), never a looser `\s+`: `/providers rm\nalpha`
   // or `rm\talpha` must stay text exactly like `/providers remove\nalpha`, or the alias would be a second, laxer command grammar.
@@ -123,7 +128,218 @@ export function formatTreeLine(node: TreeNode): string {
   return `${node.prefix}${node.isHead ? "● " : node.isActive ? "• " : "○ "}${node.id.slice(0, 8)} ${clean(node.label)}${node.isHead ? " (current)" : ""}`;
 }
 
-const KEY_ARG: Record<string, string> = { shell: "command", read: "path", write: "path", edit: "path", search: "pattern", web: "url" };
+export type StatusInfo = {
+  provider?: string;
+  protocol: string;
+  model: string;
+  thinking: string;
+  showReasoning: boolean;
+  contextUsed: string;
+  contextLimit: string;
+  contextPercent: number;
+  contextSource: string;
+  compactLimit: string;
+  softCap?: string;
+  cacheHitRate?: number;
+  sessionId?: string;
+  messageCount: number;
+  promptTokens: string;
+  completionTokens: string;
+  cachedTokens: string;
+  usageCalls: number;
+  planMode: boolean;
+  tasksDone: number;
+  tasksTotal: number;
+  skillsCount: number;
+  pluginsCount: number;
+  mcpCount: number;
+};
+
+export function formatHelp(): string {
+  return [
+    "Commands:",
+    "  Session:",
+    "    /help                              Show this command list",
+    "    /status                            Show session, provider, context, and capability status",
+    "    /resume [id]                       List/pick or resume a saved session",
+    "    /tree [id]                         Browse or switch session branches",
+    "    /export [path]                     Export the conversation to a Markdown file",
+    "    /undo                              Undo last turn (chat + git snapshot)",
+    "    /clear                             Start a fresh session",
+    "    /exit                              Quit mte",
+    "  Model & Provider:",
+    "    /model [name]                      Pick or switch the active model",
+    "    /providers [subcommand]            Manage named provider profiles",
+    "    /thinking [level]                  Set reasoning effort level",
+    "    /reasoning [on|off|show|hide]      Toggle live reasoning display",
+    "  Context & Memory:",
+    "    /context [limit|auto|cap <n|off>]  Inspect or override context window & soft cap",
+    "    /compact [focus]                   Manually compact conversation history",
+    "    /remember [global:] [topic:] <note>  Save a durable memory note",
+    "    /memory [list|read|search|recall|delete …]  Browse or edit memory notes",
+    "  Tools & Capabilities:",
+    "    /tasks [clear]                     View or clear the active task list",
+    "    /plan [on|off]                     Toggle fail-closed read-only plan mode",
+    "    /skills [list|reload|read <name>]  List, reload, or inspect skills",
+    "    /skill <name> [args]               Expand and run a skill (or /<skill-name>)",
+    "    /plugins [list|reload]             List or reload local plugin tools",
+    "    /mcp [list|reconnect [server]]     List or reconnect MCP servers",
+    "  Workspace:",
+    "    /diff [--stat|staged]              Show working tree or staged git diff",
+    "",
+    "Input & keys:",
+    "  >> <message>   Queue a follow-up prompt while a turn is running (plain text steers mid-turn)",
+    "  Ctrl+C         Cancel running turn/command (idle: exit)",
+    "  Ctrl+D         Exit when prompt is empty",
+    "  Ctrl+T         Cycle reasoning effort",
+    "  Alt+Enter      Insert a newline",
+  ].join("\n");
+}
+
+export function formatStatus(info: StatusInfo): string {
+  const providerLine = info.provider
+    ? `provider: ${clean(info.provider)} (${clean(info.protocol)})`
+    : `provider: env (${clean(info.protocol)})`;
+  const modelLine = `model:    ${clean(info.model || "(none)")}`;
+  const thinkingLine = `thinking: ${clean(info.thinking)} · reasoning ${info.showReasoning ? "shown" : "hidden"}`;
+  const cachePart = info.cacheHitRate !== undefined ? ` · cache hit ${Math.round(info.cacheHitRate * 100)}%` : "";
+  const capPart = info.softCap ? ` · cap ${info.softCap}` : "";
+  const contextLine = `context:  ${info.contextUsed}/${info.contextLimit} (${info.contextPercent}%) · source ${info.contextSource} · compact at ${info.compactLimit}${capPart}${cachePart}`;
+  const sessionPart = info.sessionId ? info.sessionId.slice(0, 8) : "(none)";
+  const usagePart = info.usageCalls > 0
+    ? ` · tokens ${info.promptTokens} in / ${info.completionTokens} out (${info.cachedTokens} cached, ${info.usageCalls} call${info.usageCalls === 1 ? "" : "s"})`
+    : "";
+  const sessionLine = `session:  ${sessionPart} · ${info.messageCount} messages${usagePart}`;
+  const modeLine = `mode:     ${info.planMode ? "plan (read-only)" : "normal"} · tasks ${info.tasksDone}/${info.tasksTotal} · skills ${info.skillsCount} · plugins ${info.pluginsCount} · mcp ${info.mcpCount}`;
+  return [providerLine, modelLine, thinkingLine, contextLine, sessionLine, modeLine].join("\n");
+}
+
+export const SLASH_COMMANDS = [
+  "/clear",
+  "/compact",
+  "/context",
+  "/diff",
+  "/exit",
+  "/export",
+  "/help",
+  "/mcp",
+  "/memory",
+  "/model",
+  "/plan",
+  "/plugins",
+  "/providers",
+  "/reasoning",
+  "/remember",
+  "/resume",
+  "/skill",
+  "/skills",
+  "/status",
+  "/tasks",
+  "/thinking",
+  "/tree",
+  "/undo",
+] as const;
+
+export const ARG_COMMANDS = new Set<string>([
+  "/model",
+  "/providers",
+  "/thinking",
+  "/reasoning",
+  "/context",
+  "/compact",
+  "/plan",
+  "/skills",
+  "/skill",
+  "/plugins",
+  "/mcp",
+  "/remember",
+  "/memory",
+  "/resume",
+  "/tree",
+  "/diff",
+  "/export",
+]);
+
+export function completeSlashCommand(
+  text: string,
+  cursor: number,
+  extraCommands: readonly string[] = [],
+): { text: string; cursor: number } | undefined {
+  if (!text.startsWith("/") || text.includes("\n") || cursor !== text.length || /\s/.test(text)) return undefined;
+  const set = new Set<string>(SLASH_COMMANDS);
+  for (const raw of extraCommands) {
+    const cmd = raw.startsWith("/") ? raw : `/${raw}`;
+    if (cmd.length > 1 && !/\s/.test(cmd)) set.add(cmd);
+  }
+  const matches = [...set].sort().filter((cmd) => cmd.startsWith(text));
+  if (matches.length === 0) return undefined;
+  if (matches.length === 1) {
+    const cmd = matches[0]!;
+    const next = ARG_COMMANDS.has(cmd) ? `${cmd} ` : cmd;
+    return { text: next, cursor: next.length };
+  }
+  let lcp = matches[0]!;
+  for (let i = 1; i < matches.length; i++) {
+    const cur = matches[i]!;
+    let j = 0;
+    while (j < lcp.length && j < cur.length && lcp[j] === cur[j]) j++;
+    lcp = lcp.slice(0, j);
+  }
+  return { text: lcp, cursor: lcp.length };
+}
+
+function mdFence(text: string): string {
+  let max = 2;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > max) max = m[0].length;
+  }
+  return "`".repeat(max + 1);
+}
+
+export function formatSessionMarkdown(
+  messages: readonly Message[],
+  meta: { sessionId?: string; model?: string; cwd?: string; exportedAt?: string } = {},
+): string {
+  const lines: string[] = ["# mte Session", ""];
+  const info: string[] = [];
+  if (meta.sessionId) info.push(`- Session: \`${meta.sessionId}\``);
+  if (meta.model) info.push(`- Model: \`${meta.model}\``);
+  if (meta.cwd) info.push(`- Directory: \`${meta.cwd}\``);
+  if (meta.exportedAt) info.push(`- Exported: ${meta.exportedAt}`);
+  if (info.length) lines.push(...info, "");
+  for (const msg of messages) {
+    if (msg.role === "user") {
+      lines.push("## User", "", msg.content, "");
+    } else if (msg.role === "assistant") {
+      lines.push("## Assistant", "");
+      if (msg.content) lines.push(msg.content, "");
+      if (msg.tool_calls?.length) {
+        for (const tc of msg.tool_calls) {
+          const fence = mdFence(tc.function.arguments);
+          lines.push(`### Tool call: \`${tc.function.name}\``, "", `${fence}json`, tc.function.arguments, fence, "");
+        }
+      }
+    } else if (msg.role === "tool") {
+      const fence = mdFence(msg.content);
+      lines.push("### Tool result", "", `${fence}text`, msg.content, fence, "");
+    }
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+const KEY_ARG: Record<string, string> = {
+  shell: "command",
+  read: "path",
+  write: "path",
+  edit: "path",
+  search: "pattern",
+  glob: "pattern",
+  web: "url",
+  memory: "action",
+  task: "action",
+  skill: "name",
+  subagent: "profile",
+};
 // Tools that change a file: their path is shown as the real target, and their approval lists the change rows (changeRows).
 const PATH_TOOLS = new Set(["write", "edit"]);
 

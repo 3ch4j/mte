@@ -14,6 +14,7 @@ export const edit: Tool = {
       path: { type: "string", description: "File path, relative to the working directory" },
       old_string: { type: "string", description: "Exact text to replace; must appear exactly once in the file" },
       new_string: { type: "string", description: "Replacement text; empty deletes old_string" },
+      replace_all: { type: "boolean", description: "Replace every non-overlapping occurrence of old_string instead of requiring a unique match (default false)" },
     },
     required: ["path", "old_string", "new_string"],
   },
@@ -21,6 +22,10 @@ export const edit: Tool = {
     const path = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
+    if (args.replace_all !== undefined && args.replace_all !== null && typeof args.replace_all !== "boolean") {
+      throw new Error(`argument "replace_all" must be a boolean`);
+    }
+    const replaceAll = args.replace_all === true;
     // JSON allows a lone surrogate ("\udE00"): it would match half of a real emoji's pair and be saved as U+FFFD.
     if (!oldS.isWellFormed()) throw new Error(`argument "old_string" is not valid UTF-16 text`);
     if (!newS.isWellFormed()) throw new Error(`argument "new_string" is not valid UTF-16 text`);
@@ -48,6 +53,15 @@ export const edit: Tool = {
     }
 
     // Every check has passed: only now may the file change. A second hit is searched from i + 1 so overlaps count ("aa" in "aaa").
+    if (replaceAll) {
+      const parts = text.split(oldS);
+      if (parts.length === 1) throw new Error(`old_string not found in ${path} (read the file and match its exact text, line endings included)`);
+      signal.throwIfAborted();
+      // join, not replaceAll: `$&` in new_string is literal text. replaceFile: temp file + rename.
+      await replaceFile(real, parts.join(newS));
+      const count = parts.length - 1;
+      return count === 1 ? `edited ${path}` : `edited ${path} (${count} replacements)`;
+    }
     const i = text.indexOf(oldS);
     if (i < 0) throw new Error(`old_string not found in ${path} (read the file and match its exact text, line endings included)`);
     if (text.indexOf(oldS, i + 1) >= 0) throw new Error(`old_string matches more than once in ${path}; include more surrounding text to make it unique`);

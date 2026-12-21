@@ -1,20 +1,44 @@
 import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
-import { int, isInside, isProtectedReal, resolveIn, str, type Tool } from "./guard.ts";
+import { int, isInside, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
 
 const DEFAULT_LIMIT = 200;
 const INSIDE_GIT = /(^|\/)\.git(\/|$)/; // a match inside a .git directory is repository plumbing, never a user file
+const HAS_DOT_SEGMENT = /(^|\/)\.[^/]+/;
+
+async function listGitFiles(targetReal: string, signal: AbortSignal): Promise<string[] | undefined> {
+  try {
+    const inside = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], {
+      cwd: targetReal, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
+    });
+    const [out, code] = await Promise.all([new Response(inside.stdout).text(), inside.exited]);
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    if (code !== 0 || out.trim() !== "true") return undefined;
+
+    const ls = spawnTool(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
+      cwd: targetReal, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
+    });
+    const [filesOut, lsCode] = await Promise.all([new Response(ls.stdout).text(), ls.exited]);
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    if (lsCode !== 0) return undefined;
+    return filesOut.split("\0").filter(Boolean);
+  } catch (e) {
+    if (signal.aborted) throw e;
+    return undefined;
+  }
+}
 
 export const glob: Tool = {
   name: "glob",
-  description: "List files matching a glob pattern in the working directory (read-only). Use instead of shell ls/find to discover files.",
+  description: "List files matching a glob pattern in the working directory (read-only). Respects .gitignore inside git repos unless include_ignored is true. Use instead of shell ls/find to discover files.",
   parameters: {
     type: "object",
     properties: {
       pattern: { type: "string", description: "Glob pattern relative to path (e.g. '**/*', 'src/**/*.ts', '*.urdf')" },
       path: { type: "string", description: "Subdirectory to search in, relative to working directory (default '.')" },
       limit: { type: "integer", minimum: 1, description: "Maximum number of file paths to return (default 200)" },
+      include_ignored: { type: "boolean", description: "Include git-ignored files (default false)" },
     },
     required: ["pattern"],
   },
@@ -27,6 +51,10 @@ export const glob: Tool = {
       throw new Error(`pattern must stay inside the working directory: ${pattern}`);
     }
     const limit = int(args, "limit", DEFAULT_LIMIT);
+    if (args.include_ignored !== undefined && args.include_ignored !== null && typeof args.include_ignored !== "boolean") {
+      throw new Error(`argument "include_ignored" must be a boolean`);
+    }
+    const includeIgnored = args.include_ignored === true;
     const where = args.path == null ? "." : str(args, "path");
     const target = resolveIn(cwd, where, protectedPaths); // refuses a directory outside cwd or the protected config
     const st = await stat(target).catch((e: unknown) => {
@@ -41,15 +69,37 @@ export const glob: Tool = {
     const root = realpathSync.native(cwd);
     const targetReal = realpathSync.native(target); // match root's canonical form (Windows 8.3 short paths, macOS /var -> /private/var)
     const results: string[] = [];
-    for await (const entry of new Bun.Glob(pattern).scan({ cwd: targetReal, dot: false, onlyFiles: true, followSymlinks: false })) {
-      signal.throwIfAborted();
-      if (INSIDE_GIT.test(entry.replaceAll("\\", "/"))) continue;
+    const seen = new Set<string>();
+    const addEntry = (entry: string) => {
+      const normalized = entry.replaceAll("\\", "/");
+      if (INSIDE_GIT.test(normalized)) return;
       const full = resolve(targetReal, entry);
       let real: string;
-      try { real = realpathSync.native(full); } catch { continue; } // a broken link is not a file to list
+      try { real = realpathSync.native(full); } catch { return; } // a broken link is not a file to list
       // A link that escapes cwd, or the mte config, is dropped silently: the list must not show or count protected paths.
-      if (!isInside(root, real) || isProtectedReal(real, protectedPaths)) continue;
-      results.push(relative(root, full).replaceAll(sep, "/"));
+      if (!isInside(root, real) || isProtectedReal(real, protectedPaths)) return;
+      const rel = relative(root, full).replaceAll(sep, "/");
+      if (seen.has(rel)) return;
+      seen.add(rel);
+      results.push(rel);
+    };
+
+    const gitFiles = includeIgnored ? undefined : await listGitFiles(targetReal, signal);
+    if (gitFiles) {
+      const matcher = new Bun.Glob(pattern.replaceAll("\\", "/"));
+      const patternAllowsDot = HAS_DOT_SEGMENT.test(pattern.replaceAll("\\", "/"));
+      for (const entry of gitFiles) {
+        signal.throwIfAborted();
+        const normalized = entry.replaceAll("\\", "/");
+        if (!patternAllowsDot && HAS_DOT_SEGMENT.test(normalized)) continue;
+        if (!matcher.match(normalized)) continue;
+        addEntry(entry);
+      }
+    } else {
+      for await (const entry of new Bun.Glob(pattern).scan({ cwd: targetReal, dot: false, onlyFiles: true, followSymlinks: false })) {
+        signal.throwIfAborted();
+        addEntry(entry);
+      }
     }
     results.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (!results.length) return "No files matched";

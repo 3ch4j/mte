@@ -490,6 +490,25 @@ export async function listSessions(cwd: string, opts: { home?: string; limit?: n
   return opts.limit === undefined ? out : out.slice(0, opts.limit);
 }
 
+export async function resolveSessionTarget(
+  cwd: string,
+  target: { continue?: boolean; resume?: string },
+  opts: { home?: string } = {},
+): Promise<SessionSummary> {
+  const sessions = await listSessions(cwd, opts);
+  if (target.continue) {
+    if (!sessions.length) throw new Error("no saved sessions for this project");
+    return sessions[0]!;
+  }
+  const id = (target.resume ?? "").trim();
+  if (!id) throw new Error("Option '--resume' needs a session id");
+  const exact = sessions.find((s) => s.id === id);
+  const matches = exact ? [exact] : sessions.filter((s) => s.id.startsWith(id));
+  if (!matches.length) throw new Error(`no session matches "${id}"`);
+  if (matches.length > 1) throw new Error(`session id "${id}" is ambiguous (${matches.length} matches)`);
+  return matches[0]!;
+}
+
 // All git children get the live env minus inherited GIT_* overrides, so a parent hook or a worktree env cannot point
 // them at another repository.
 const gitEnv = () => ({

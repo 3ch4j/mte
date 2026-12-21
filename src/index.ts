@@ -35,15 +35,15 @@ import { runSubagent } from "./subagent.ts";
 import { formatTaskList, formatTasksForContext, writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { isProjectTrusted, trustProject, trustedPath } from "./trust.ts";
 import {
-  buildSessionContext, buildSessionTree, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession, restoreGitSnapshot,
-  type GitSnapshot, type SessionStore, type SessionSummary, type TreeNode,
+  buildSessionContext, buildSessionTree, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession, resolveSessionTarget, restoreGitSnapshot,
+  type GitSnapshot, type SessionEntry, type SessionStore, type SessionSummary, type TreeNode,
 } from "./session.ts";
 import * as theme from "./theme.ts";
 import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type TranscriptSync } from "./transcript.ts";
 import { tools } from "./tools/index.ts";
-import { childEnv, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { childEnv, realTargetIn, replaceFile, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
 import {
-  clean, createReasoningStream, formatApprovalDetails, formatAsk, formatHeader, formatPresetList, formatProviderDetail, formatProviderList, formatThinking,
+  clean, completeSlashCommand, createReasoningStream, formatApprovalDetails, formatAsk, formatHeader, formatHelp, formatPresetList, formatProviderDetail, formatProviderList, formatSessionMarkdown, formatStatus, formatThinking,
   formatToolActivity, formatToolGroup, formatTreeLine, formatUserCard, parseApproval, parseShowReasoning, routeBlock, routeInput, type ReasoningStream, type ToolRecord,
 } from "./ui.ts";
 import { createTerm, isTui, parseKeys, promptEdit, type PromptRequest, type PromptState, type Submission, type Term } from "./term.ts";
@@ -1856,7 +1856,22 @@ async function main() {
     await transcriptOut(res.messages);
     return res.messages;
   };
+  let sessionUsage = { prompt: 0, completion: 0, cached: 0, calls: 0 };
+  const resetSessionUsage = () => {
+    sessionUsage = { prompt: 0, completion: 0, cached: 0, calls: 0 };
+  };
+  const addSessionUsage = (u: Usage) => {
+    sessionUsage.prompt += u.prompt_tokens;
+    sessionUsage.completion += u.completion_tokens;
+    sessionUsage.cached += u.cached_tokens ?? 0;
+    sessionUsage.calls += 1;
+  };
+  const hydrateSessionUsage = (entries: readonly SessionEntry[]) => {
+    resetSessionUsage();
+    for (const e of entries) if (e.type === "message" && e.usage) addSessionUsage(e.usage);
+  };
   const onUsage = (usage: Usage, count: number) => {
+    addSessionUsage(usage);
     // The record is tied to the exact prefix that produced it plus the request metadata: any later edit of that prefix (or a
     // /model switch) makes `status` fall back to its own estimate instead of the stale router count.
     tracker.recordUsage(usage, agent.messages.slice(0, count), fingerprint());
@@ -1989,7 +2004,33 @@ async function main() {
   const computeToolsHash = () => sha256(JSON.stringify(activeTools().map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
   toolsHash = computeToolsHash();
   tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
-  session = await startSession();
+  let startupResumed: { id: string; messageCount: number; headerGit?: { head: string; branch?: string } } | undefined;
+  let startupResumedMessages: Message[] | undefined;
+  if (flags.continue || flags.resume !== undefined) {
+    let loaded: SessionStore;
+    try {
+      const target = await resolveSessionTarget(cwd, { continue: flags.continue, resume: flags.resume }, { home: configHome });
+      loaded = await loadSession(target.path);
+    } catch (e) {
+      die(e);
+    }
+    const ctx = buildSessionContext(loaded!.entries());
+    session = loaded!;
+    startupResumedMessages = ctx.messages;
+    previousSummary = ctx.latestSummary;
+    currentTasks = loaded!.activeTasks();
+    hydrateSessionUsage(loaded!.activeLineage());
+    entryId = new WeakMap();
+    for (const e of loaded!.entries()) if (e.type === "message") entryId.set(e.message, e.id);
+    const header = loaded!.entries()[0];
+    startupResumed = {
+      id: loaded!.id,
+      messageCount: ctx.messages.length,
+      ...(header?.type === "session" && header.git && { headerGit: header.git }),
+    };
+  } else {
+    session = await startSession();
+  }
   const agentOpts = {
     provider,
     tools: activeTools,
@@ -2133,6 +2174,7 @@ async function main() {
         cfg.reasoningEffort = next;
         term?.setEffort(next);
       },
+      complete: (text, cursor) => completeSlashCommand(text, cursor, skillList.map((s) => `/${s.name}`)),
     }));
     out = (s) => t.write(s);
     process.stdin.resume(); // raw mode reads its own bytes; say so instead of relying on the listener alone
@@ -2158,6 +2200,21 @@ async function main() {
   if (activeProvider) out(`provider: ${clean(activeProvider.name)} (${clean(hostOf(cfg.baseUrl))})\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
   for (const w of startupWarnings) out(`${theme.warn(`⚠ ${clean(w)}`, color)}\n`);
+  if (startupResumed) {
+    if (startupResumedMessages?.length) agent.replaceMessages(startupResumedMessages);
+    term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
+    setMeter();
+    await refreshTranscriptSync();
+    { const root = liveRoot(); if (root) await writeTasksMirror(root, currentTasks); }
+    if (startupResumed.headerGit) {
+      const now = await captureGitSnapshot(cwd).catch(() => undefined);
+      if (!now || now.head !== startupResumed.headerGit.head || now.branch !== startupResumed.headerGit.branch) {
+        const cur = now ? clean(gitLabel(now)) : "not a git repository";
+        out(`${theme.warn(`⚠ Repo state changed since session was saved (saved: ${clean(gitLabel(startupResumed.headerGit))}, now: ${cur}). /undo will not overwrite newer commits.`, color)}\n`);
+      }
+    }
+    out(`resumed session ${startupResumed.id.slice(0, 8)} (${startupResumed.messageCount} messages)\n`);
+  }
   if (!term) {
     if (!cfg.model.trim()) out(`${NO_MODEL}\n`);
     out("\n› ");
@@ -2469,6 +2526,7 @@ async function main() {
           }
           session = await startSession();
           entryId = new WeakMap();
+          resetSessionUsage();
           tracker.setSystem(system);
           tracker.setSoftCap(softCap);
           tracker.reset();
@@ -2504,6 +2562,7 @@ async function main() {
           }
           const ctx = buildSessionContext(session.entries());
           agent.replaceMessages(ctx.messages);
+          hydrateSessionUsage(session.activeLineage());
           seat(ctx);
           currentTasks = session.activeTasks();
           term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
@@ -2570,6 +2629,7 @@ async function main() {
             retracted = false;
             pendingCheckpoint = undefined;
             agent.replaceMessages(ctx.messages);
+            hydrateSessionUsage(loaded.activeLineage());
             await refreshLiveSkills();
             try {
               system = await buildSystem(cwd, { home: configHome, skills: skillList });
@@ -2656,6 +2716,7 @@ async function main() {
           retracted = false;
           pendingCheckpoint = undefined;
           agent.replaceMessages(ctx.messages);
+          hydrateSessionUsage(session.activeLineage());
           seat(ctx);
           currentTasks = session.activeTasks();
           term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
@@ -3051,6 +3112,121 @@ async function main() {
             break;
           }
           print(usage);
+          break;
+        }
+        case "help": {
+          flushText();
+          flushTools();
+          print(`${formatHelp()}\n`);
+          break;
+        }
+        case "status": {
+          flushText();
+          flushTools();
+          const st = tracker.status(agent.messages, fingerprint());
+          print(`${formatStatus({
+            provider: activeProvider?.name,
+            protocol: cfg.protocol ?? DEFAULT_PROTOCOL,
+            model: cfg.model,
+            thinking: formatThinking(cfg.reasoningFormat, cfg.reasoningEffort).split("\n")[0]!.replace(/^thinking: /, ""),
+            showReasoning,
+            contextUsed: fmtTokens(st.used),
+            contextLimit: fmtTokens(st.limit),
+            contextPercent: st.percent,
+            contextSource,
+            compactLimit: fmtTokens(st.compactLimit),
+            softCap: softCap === null ? "off" : typeof softCap === "number" ? fmtTokens(softCap) : undefined,
+            cacheHitRate: st.cacheHitRate,
+            sessionId: session?.id,
+            messageCount: agent.messages.length,
+            promptTokens: fmtTokens(sessionUsage.prompt),
+            completionTokens: fmtTokens(sessionUsage.completion),
+            cachedTokens: fmtTokens(sessionUsage.cached),
+            usageCalls: sessionUsage.calls,
+            planMode,
+            tasksDone: currentTasks.filter((t) => t.status === "done").length,
+            tasksTotal: currentTasks.length,
+            skillsCount: skillList.length,
+            pluginsCount: pluginState.tools.length,
+            mcpCount: mcpManager?.servers().length ?? 0,
+          })}\n`);
+          break;
+        }
+        case "diff": {
+          flushText();
+          flushTools();
+          if (busy) {
+            refuseBusy("diff");
+            break;
+          }
+          const mode = m.args.trim();
+          const diffArgs = mode === "--stat" ? ["diff", "--stat"] : mode === "staged" ? ["diff", "--cached"] : ["diff"];
+          const ctl = new AbortController();
+          cmdAbort = ctl;
+          const timer = setTimeout(() => ctl.abort(), 5_000);
+          try {
+            const insideProc = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], {
+              cwd, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal: ctl.signal,
+            });
+            const [insideOut, insideCode] = await Promise.all([new Response(insideProc.stdout).text(), insideProc.exited]);
+            if (insideCode !== 0 || insideOut.trim() !== "true") {
+              print("diff: not a git repository\n");
+              break;
+            }
+            const proc = spawnTool(["git", ...diffArgs], {
+              cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal: ctl.signal,
+            });
+            const [diffOut, diffErr, diffCode] = await Promise.all([
+              new Response(proc.stdout).text(),
+              new Response(proc.stderr).text(),
+              proc.exited,
+            ]);
+            if (diffCode !== 0) {
+              print(`diff failed: ${clean(diffErr.trim() || `git exited ${diffCode}`)}\n`);
+              break;
+            }
+            if (!diffOut.trim()) {
+              print(mode === "staged" ? "no staged changes\n" : "working tree clean (no diff)\n");
+              break;
+            }
+            const DIFF_CAP = 64 * 1024;
+            if (diffOut.length > DIFF_CAP) {
+              print(`${clean(diffOut.slice(0, DIFF_CAP))}\n… [diff truncated at 64 KB]\n`);
+            } else {
+              print(`${clean(diffOut)}${diffOut.endsWith("\n") ? "" : "\n"}`);
+            }
+          } catch (e) {
+            print(`diff failed: ${clean(errText(e))}\n`);
+          } finally {
+            clearTimeout(timer);
+            cmdAbort = undefined;
+          }
+          break;
+        }
+        case "export": {
+          flushText();
+          flushTools();
+          if (busy) {
+            refuseBusy("export");
+            break;
+          }
+          if (!agent.messages.length) {
+            print("nothing to export (conversation is empty)\n");
+            break;
+          }
+          const targetRel = m.args || `mte-session-${(session?.id ?? "current").slice(0, 8)}.md`;
+          try {
+            const real = realTargetIn(cwd, targetRel, [realOrResolve(envFile), providerFileReal()]);
+            const md = formatSessionMarkdown(agent.messages, {
+              sessionId: session?.id,
+              model: cfg.model,
+              cwd,
+            });
+            await replaceFile(real, md);
+            print(`exported ${agent.messages.length} messages to ${clean(targetRel)}\n`);
+          } catch (e) {
+            print(`export failed: ${clean(errText(e))}\n`);
+          }
           break;
         }
         case "providers": {

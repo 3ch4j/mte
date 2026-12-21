@@ -22,7 +22,13 @@ export const read: Tool = {
     const offset = int(args, "offset", 1);
     const limit = int(args, "limit", MAX_LINES);
     const path = str(args, "path");
-    const text = await Bun.file(resolveIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs })).text(); // refuses the mte config before reading it
+    const real = resolveIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the mte config before reading it
+    const bytes = await Bun.file(real).bytes();
+    const probe = Math.min(bytes.length, 8192);
+    for (let i = 0; i < probe; i++) {
+      if (bytes[i] === 0) throw new Error(`binary file cannot be read as text: ${path} (${bytes.length} bytes)`);
+    }
+    const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
     const all = splitLines(text);
     if (offset === 1 && !all.length) return ""; // before the offset check: 1 > 0 would otherwise read as past the end
     if (offset > all.length) throw new Error(`offset ${offset} is past the end: the file has ${all.length} lines`);

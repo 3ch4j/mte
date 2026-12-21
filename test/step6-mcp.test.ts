@@ -216,10 +216,19 @@ const fail = async (p: Promise<unknown>): Promise<Error> => {
 const alive = (pid: number): boolean => {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const state = stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3);
+      if (state === "Z" || state === "X") return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 };
 const waitDead = async (pid: number, ms = 1500) => {
   const end = Date.now() + ms;

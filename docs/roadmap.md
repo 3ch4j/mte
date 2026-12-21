@@ -138,5 +138,9 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 - [x] Retry/backoff (PR #57, `docs/plan-provider-retry.md`)
 - [x] Show reasoning (PR #59, `docs/plan-show-reasoning.md`)
+- [x] Interactive `/tree` branch browser (PR #60, `docs/plan-tree-browser.md`)
+- [x] Headless print mode (`mte -p` / `--print`, PR #62, `docs/plan-print-mode.md`)
+- [x] CLI session continuation (`-c` / `--continue`, `-r` / `--resume <id>`)
+- [x] Core tool upgrades (`edit.replace_all`, `read` binary guard, `search` `ignore_case`/`glob`/`context`, `glob` `.gitignore` + `include_ignored`)
+- [x] REPL UX commands (`/help`, `/status`, `/diff [--stat|staged]`, `/export [path]`, slash-command Tab completion, `KEY_ARG` for all 11 tools)
 - Ink or OpenTUI
-- Interactive `/tree` branch browser (the JSONL format already supports branches)

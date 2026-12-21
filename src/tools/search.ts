@@ -1,8 +1,9 @@
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { cutAt, foldPath, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
+const MAX_CONTEXT = 10;
 
 // Real path (so the pathspec carries the filesystem's own case); a missing path is left as given.
 const real = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
@@ -17,17 +18,59 @@ export const search: Tool = {
     properties: {
       pattern: { type: "string", description: "Extended regular expression" },
       path: { type: "string", description: "Limit the search to this file or directory (relative to the working directory)" },
+      ignore_case: { type: "boolean", description: "Case-insensitive matching (default false)" },
+      glob: { type: "string", description: "Filter files by glob pattern (e.g. '*.ts', 'src/**/*.py')" },
+      context: { type: "integer", minimum: 0, maximum: MAX_CONTEXT, description: `Number of context lines before and after each match (0-${MAX_CONTEXT}, default 0)` },
     },
     required: ["pattern"],
   },
   async run(args, { cwd, signal, protectedPaths }) {
     const pattern = str(args, "pattern");
+    if (args.ignore_case !== undefined && args.ignore_case !== null && typeof args.ignore_case !== "boolean") {
+      throw new Error(`argument "ignore_case" must be a boolean`);
+    }
+    const ignoreCase = args.ignore_case === true;
+    let context = 0;
+    if (args.context !== undefined && args.context !== null) {
+      if (typeof args.context !== "number" || !Number.isInteger(args.context) || args.context < 0 || args.context > MAX_CONTEXT) {
+        throw new Error(`argument "context" must be an integer between 0 and ${MAX_CONTEXT}`);
+      }
+      context = args.context;
+    }
+    let globSpec: string | undefined;
+    if (args.glob !== undefined && args.glob !== null) {
+      const g = str(args, "glob");
+      if (!g.trim()) throw new Error("glob is empty");
+      if (g.startsWith("/") || g.startsWith("\\") || /^[A-Za-z]:/.test(g) || /(^|[\\/])\.\.([\\/]|$)/.test(g)) {
+        throw new Error(`glob must stay inside the working directory: ${g}`);
+      }
+      const norm = g.replaceAll("\\", "/");
+      globSpec = norm.includes("/") ? norm : `**/${norm}`;
+    }
     if (signal.aborted) throw new Error("search aborted"); // same message as an abort mid-flight
     // --no-index rejects absolute pathspecs, so pass the path relative to cwd; literal, so `[id].txt` is not a glob.
     const root = realpathSync.native(cwd);
-    const where = args.path == null ? "." : relative(root, real(resolveIn(cwd, str(args, "path"), protectedPaths))).replaceAll(sep, "/") || "."; // refuses the config as the requested path
+    const resolvedPath = args.path == null ? undefined : real(resolveIn(cwd, str(args, "path"), protectedPaths)); // refuses the config as the requested path
+    const where = resolvedPath === undefined ? "." : relative(root, resolvedPath).replaceAll(sep, "/") || ".";
+    let pathspec: string;
+    if (globSpec !== undefined) {
+      if (where !== ".") {
+        let isDir = false;
+        try { isDir = statSync(resolvedPath!).isDirectory(); } catch {}
+        if (!isDir) throw new Error("glob can only be used with a directory path");
+        pathspec = `:(glob)${where}/${globSpec}`;
+      } else {
+        pathspec = `:(glob)${globSpec}`;
+      }
+    } else {
+      pathspec = where === "." ? "." : `:(literal)${where}`;
+    }
     // -z: NUL after the file name, so odd names are never quoted/escaped. --no-color: a user's color=always must not break parsing.
-    const proc = spawnTool(["git", "grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E", "-e", pattern, "--", where === "." ? "." : `:(literal)${where}`], {
+    const grepArgs = ["git", "grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E"];
+    if (ignoreCase) grepArgs.push("-i");
+    if (context > 0) grepArgs.push("-C", String(context));
+    grepArgs.push("-e", pattern, "--", pathspec);
+    const proc = spawnTool(grepArgs, {
       cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
     });
     // git grep walks into links (Windows junctions, loops): keep only hits whose real path is their plain path, so no link was crossed.
@@ -50,15 +93,26 @@ export const search: Tool = {
     let skipped = 0;
     let size = 0; // chars kept, counting the newline each hit adds
     let cut = false; // stopped at the cap: git was killed by us, so its exit code says nothing
+    let pendingSep = false;
     const add = (rec: string) => {
+      if (context > 0 && rec === "--") {
+        if (hits.length > 0) pendingSep = true;
+        return;
+      }
       const i = rec.indexOf("\0"); // end of the file name
       if (i < 0) return;
       const hit = direct(rec.slice(0, i));
       if (hit === "protected") return; // no note: a count would let the model probe the config's contents
       if (hit === "link") { skipped++; return; }
       const line = rec.replace(/\r$/, "").replaceAll("\0", ":");
-      if (size + line.length + 1 > MAX_OUT) cut = true; // one broad pattern can match hundreds of MB; never buffer it all
+      const sepCost = pendingSep ? 3 : 0; // "--\n"
+      if (size + sepCost + line.length + 1 > MAX_OUT) cut = true; // one broad pattern can match hundreds of MB; never buffer it all
       else {
+        if (pendingSep) {
+          hits.push("--");
+          size += 3;
+          pendingSep = false;
+        }
         hits.push(line);
         size += line.length + 1;
       }

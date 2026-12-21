@@ -61,7 +61,7 @@ describe("L3 errors and recovery", () => {
     expect(routeInput("/clear", true)).toEqual({ kind: "command", name: "clear", args: "" });
     expect(routeInput("/compact focus", true)).toEqual({ kind: "command", name: "compact", args: "focus" });
     expect(routeInput("/undo that", true)).toEqual({ kind: "steer", text: "/undo that" });
-    expect(routeInput("/help", true)).toEqual({ kind: "steer", text: "/help" });
+    expect(routeInput("/nonexistent", true)).toEqual({ kind: "steer", text: "/nonexistent" });
   });
 
   test("an unknown or malformed memory form is text, and a bare remember is a usage request", () => {

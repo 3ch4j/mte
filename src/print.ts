@@ -15,7 +15,7 @@ import { buildSystem } from "./prompt.ts";
 import { createProvider, type Message, type ToolCall, type Usage } from "./provider.ts";
 import { providersPath } from "./providers.ts";
 import {
-  captureGitSnapshot, createSession, encodeProjectPath, type SessionStore,
+  buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, loadSession, resolveSessionTarget, type SessionStore,
 } from "./session.ts";
 import { discoverSkills, type SkillEntry, type SkillWarning } from "./skills.ts";
 import { runSubagent } from "./subagent.ts";
@@ -32,13 +32,15 @@ const MCP_CLOSE_TIMEOUT_MS = 1_000;
 const DENY_HINT = "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)";
 
 export const USAGE = [
-  "usage: mte [--config <file>] [--setup]",
+  "usage: mte [--config <file>] [--setup] [-c | -r <id>]",
   "       mte -p | --print [options] [prompt...]",
   "       mte providers [list | presets | show [name] | use <name> | add … | edit … | remove …]",
   "",
   "options:",
   "  --config <file>     Override config .env path",
   "  --setup             Run interactive setup wizard",
+  "  -c, --continue      Resume the most recent session for this project",
+  "  -r, --resume <id>   Resume a saved session by id or unique prefix",
   "  -p, --print         Run one non-interactive turn and exit",
   "  --model <name>      Override model for this invocation (requires --print)",
   "  --plan              Read-only plan mode; overrides --yes (requires --print)",
@@ -52,6 +54,8 @@ export const USAGE = [
 export type CliFlags = {
   config?: string;
   setup?: boolean;
+  continue?: boolean;
+  resume?: string;
   print?: boolean;
   model?: string;
   plan?: boolean;
@@ -86,6 +90,8 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
     options: {
       config: { type: "string" },
       setup: { type: "boolean" },
+      continue: { type: "boolean", short: "c" },
+      resume: { type: "string", short: "r" },
       print: { type: "boolean", short: "p" },
       model: { type: "string" },
       plan: { type: "boolean" },
@@ -102,6 +108,8 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
       help: true,
       config: values.config,
       setup: values.setup,
+      continue: values.continue,
+      resume: values.resume,
       print: values.print,
       model: values.model,
       plan: values.plan,
@@ -113,7 +121,11 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
   }
 
   if (values.config === "") throw new Error("Option '--config' needs a file path");
+  if (values.resume !== undefined && !values.resume.trim()) throw new Error("Option '--resume' needs a session id");
   if (values.model !== undefined && !values.model.trim()) throw new Error("Option '--model' needs a model name");
+  if (values.continue && values.resume !== undefined) throw new Error("--continue cannot be combined with --resume");
+  if ((values.continue || values.resume !== undefined) && values.setup) throw new Error("--continue/--resume cannot be combined with --setup");
+  if ((values.continue || values.resume !== undefined) && values["no-session"]) throw new Error("--continue/--resume cannot be combined with --no-session");
 
   let maxTurns: number | undefined;
   if (values["max-turns"] !== undefined) {
@@ -139,6 +151,8 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
   return {
     ...(values.config !== undefined && { config: values.config }),
     ...(values.setup && { setup: true }),
+    ...(values.continue && { continue: true }),
+    ...(values.resume !== undefined && { resume: values.resume.trim() }),
     ...(values.print && { print: true }),
     ...(values.model !== undefined && { model: values.model.trim() }),
     ...(values.plan && { plan: true }),
@@ -553,7 +567,18 @@ export async function runPrintMode(o: {
       }
     };
 
-    if (!flags.noSession) {
+    let resumedMessages: Message[] = [];
+    if (flags.continue || flags.resume !== undefined) {
+      const target = await resolveSessionTarget(cwd, { continue: flags.continue, resume: flags.resume }, { home });
+      session = await loadSession(target.path);
+      const ctx = buildSessionContext(session.entries());
+      resumedMessages = ctx.messages;
+      previousSummary = ctx.latestSummary;
+      currentTasks = session.activeTasks();
+      for (const e of session.entries()) if (e.type === "message") entryId.set(e.message, e.id);
+      const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+      pendingCheckpoint = { turn: 1, ...(snap && { git: snap }) };
+    } else if (!flags.noSession) {
       try {
         const snap = await captureGitSnapshot(cwd).catch(() => undefined);
         session = await createSession({
@@ -858,6 +883,11 @@ export async function runPrintMode(o: {
       onEvent,
     });
     agent = currentAgent;
+    if (resumedMessages.length) currentAgent.replaceMessages(resumedMessages);
+    if (flags.continue || flags.resume !== undefined) {
+      const root = liveRoot();
+      if (root) await writeTasksMirror(root, currentTasks);
+    }
 
     if (transcriptSync) await transcriptOut(currentAgent.messages);
     promptPromise = currentAgent.prompt(prompt);

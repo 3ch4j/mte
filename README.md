@@ -28,6 +28,9 @@ You can also manage named provider profiles from the CLI:
 ```sh
 mte --setup                   # re-run the setup wizard
 mte --config <file>           # use an alternate config file
+mte -c                        # continue the most recent session for this project
+mte -r <id>                   # resume a saved session by id or unique prefix
+mte -p "summarize this repo"  # run one non-interactive turn and exit (--json, --yes, --plan, --model, --max-turns, --no-session)
 mte providers list            # list saved provider profiles
 mte providers add openrouter  # add from a built-in preset
 mte providers use <name>      # switch active provider profile
@@ -61,15 +64,18 @@ extras: `profile.headers`/`profile.extraBody` are the only router-specific setti
 | `/model [name]` | Pick or switch the active model |
 | `/providers [subcommand]` | List, switch, add, edit, or remove provider profiles |
 | `/thinking [level]` | Set reasoning effort (`default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max`) |
+| `/reasoning [on\|off\|show\|hide]` | Toggle live reasoning display |
 | `/context [limit\|auto\|cap <n>]` | Inspect or override the context window and soft compaction cap |
 | `/compact [focus]` | Manually compact conversation history |
 | `/plan [on\|off]` | Toggle fail-closed read-only plan mode |
 | `/tasks [clear]` | View or clear the active session task list |
 | `/skills [list\|reload\|read <name>]` / `/<skill>` | List, reload, inspect, or run a discovered skill |
-| `/plugins [list\|reload\|trust]` | Inspect, reload, or trust project-local plugin tools |
-| `/mcp [list\|reconnect\|trust]` | Inspect, reconnect, or trust MCP tool servers |
+| `/plugins [list\|reload]` | List or reload local plugin tools |
+| `/mcp [list\|reconnect [server]]` | List or reconnect MCP tool servers |
 | `/remember <note>` / `/memory ...` | Save, list, read, search, recall, or delete durable memory notes |
-| `/resume [id]` / `/undo` / `/clear` | Resume a past session, revert the last turn's file changes, or start fresh |
+| `/resume [id]` / `/tree [id]` / `/export [path]` / `/undo` / `/clear` | Resume a session, browse/switch branches, export to Markdown, revert last turn, or start fresh |
+| `/diff [--stat\|staged]` | Show working tree or staged git diff |
+| `/status` / `/help` | Show session/provider/context status or list all commands (Tab completes `/commands` and skills) |
 | `>> <message>` | Queue a follow-up prompt while a turn is running (plain text steers mid-turn) |
 | `/exit` | Quit the session |
 
