@@ -313,7 +313,7 @@ describe("L2 format and framing", () => {
 
   test("empty/corrupt labels and UTF-16 surrogate pair truncation boundaries", () => {
     const fits = "a".repeat(58) + "🚀";
-    const cuts = "a".repeat(59) + "🚀";
+    const cuts = "a".repeat(58) + "🚀" + "b";
     const entries: SessionEntry[] = [
       mkSessionHeader("s0", ""),
       { id: "u_empty", parentId: "s0", ts: "t", type: "message", message: { role: "user", content: "   \n\t  " } },
@@ -333,7 +333,7 @@ describe("L2 format and framing", () => {
     expect(label("sys_empty")).toBe("system: (empty)");
     expect(label("tsk_bad")).toBe("tasks (0/0)");
     expect(label("u_fit")).toBe(`user: ${fits}`);
-    expect(label("u_cut")).toBe(`user: ${"a".repeat(59)}…`);
+    expect(label("u_cut")).toBe(`user: ${"a".repeat(58)}…`);
     expect(label("u_cut")).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
   });
 
@@ -549,14 +549,14 @@ describe("L4 real-world edges", () => {
     expect(ctxBefore).toContain("cache: 50%");
 
     const list = await s.sendAnd("/tree", /switch branch with \/tree <id>/);
-    const rootId = list.split("\n").find((l) => l.includes("session (fake-model)"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+    const userId = list.split("\n").find((l) => l.includes("user: first turn"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
     const replyId = list.split("\n").find((l) => l.includes("assistant: turn1-ok"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
 
     // Trigger a non-retryable 400 so mte sets retracted = true
     await s.sendAnd("failing turn", /bad request[\s\S]*\n› /);
 
-    // Switch to root: seat(ctx) must reset tracker (drops cached usage readout)
-    await s.sendAnd(`/tree ${rootId}`, new RegExp(`switched to ${rootId}`));
+    // Switch to first user entry (same prefix length 1 as last usage record): seat(ctx) must reset tracker
+    await s.sendAnd(`/tree ${userId}`, new RegExp(`switched to ${userId}`));
     const ctxAfter = await s.sendAnd("/context", /context: /);
     expect(ctxAfter).not.toContain("cache: 50%");
 
