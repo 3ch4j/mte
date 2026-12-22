@@ -57,25 +57,25 @@ async function withTerm(body: (t: any, out: () => string, resize: (cols: number,
 // the input rows of a borderless fx bar (all rows before the optional blank gap and status row)
 const inputs = (r: { lines: string[] }) => {
   const L = P(r);
-  const start = L[0]?.startsWith("⏺ ") ? 1 : 0;
+  const start = /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] /.test(L[0] ?? "") ? 1 : 0;
   const end = L.length >= 3 && L.at(-2) === "" ? L.length - 2 : L.length - 1;
   return L.slice(start, end);
 };
 
 describe("L1 contract basics", () => {
-  test("idle 80x24: borderless ┃ prompt, blank gap, status row; no ─ rules or state word", () => {
+  test("idle 80x24: borderless > prompt, blank gap, status row; no ─ rules or state word", () => {
     const L = P(bar("hi"));
     expect(L.length).toBe(3);
-    expect(L[0]).toBe("┃ hi");
+    expect(L[0]).toBe("> hi");
     expect(L[1]).toBe("");
     expect(L.join("\n")).not.toMatch(/rảnh|idle|running/);
   });
 
-  test("busy: a transient ⏺ activity row above the ┃ prompt, and the wave changes with the frame", () => {
+  test("busy: a transient spinner activity row above the > prompt, and the frame changes", () => {
     for (const frame of [0, 3, 9, 13]) {
       const r = bar("hi", { busy: true, frame, activity: "Thinking" });
-      expect(plain(r.lines[0]!)).toMatch(/^⏺ Thinking$/);
-      expect(plain(r.lines[1]!)).toBe("┃ hi");
+      expect(plain(r.lines[0]!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/);
+      expect(plain(r.lines[1]!)).toBe("> hi");
     }
     const saved = process.env.NO_COLOR;
     delete process.env.NO_COLOR; // the wave is a palette effect; this shell may run with NO_COLOR=1
@@ -171,9 +171,9 @@ describe("L2 format and framing", () => {
   });
 
   test("no rules + busy: the activity moves into the status row, with the model when it fits", () => {
-    expect(plain(bar("", { rows: 5, busy: true, frame: 1, activity: "Thinking" }).lines.at(-1)!)).toBe("⏺ Thinking · fake-model");
+    expect(plain(bar("", { rows: 5, busy: true, frame: 1, activity: "Thinking" }).lines.at(-1)!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking · fake-model$/);
     const s = plain(bar("", { rows: 4, cols: 15, busy: true, frame: 2, activity: "Thinking" }).lines.at(-1)!);
-    expect(s.trim()).toBe("⏺ Thinking");
+    expect(s.trim()).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/);
     // with rules, the activity row is above the top rule, never in the status row
     expect(plain(bar("", { busy: true, activity: "Thinking" }).lines.at(-1)!)).not.toContain("Thinking");
   });
@@ -224,7 +224,7 @@ describe("L2 format and framing", () => {
     expect(inputs(atEnd).join("")).toContain("abcdefgh"); // the text stays visible
     // one input row available (rows 6): the full row is shown, not an empty pending row, unless the cursor is past it
     const short = bar(t, { cols: 10, rows: 6 }, 3);
-    expect(inputs(short)[0]).toBe("┃ abcdefgh");
+    expect(inputs(short)[0]).toBe("> abcdefgh");
   });
 
   test("cursor before \\n at an exactly full row: different positions never share a cell", () => {
@@ -319,7 +319,7 @@ describe("L4 real-world edges", () => {
     const r = bar("hello world", { cols: 10, rows: 4, busy: true, activity: "Thinking" });
     expect(r.lines.length).toBe(2);
     for (const l of r.lines) expect(W(l)).toBeLessThanOrEqual(10);
-    expect(plain(r.lines[1]!)).toContain("⏺ Thinking");
+    expect(plain(r.lines[1]!)).toMatch(/[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking/);
   });
 
   test("IDE panel 60x10: two input rows max, scroll area keeps at least half the screen", () => {
@@ -328,11 +328,11 @@ describe("L4 real-world edges", () => {
     expect(10 - r.lines.length).toBeGreaterThanOrEqual(5);
   });
 
-  test("busy at 6+ rows but under 12 cols: activity is clipped above the ┃ input row", () => {
+  test("busy at 6+ rows but under 12 cols: activity is clipped above the > input row", () => {
     for (const cols of [6, 10, 11]) {
       const r = bar("", { cols, rows: 8, busy: true, frame: 2, activity: "Thinking" });
-      expect(plain(r.lines[1]!)).toBe("┃ ");
-      expect(plain(r.lines[0]!)).toContain("⏺");
+      expect(plain(r.lines[1]!)).toBe("> ");
+      expect(plain(r.lines[0]!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] /);
       expect(W(r.lines[0]!)).toBeLessThanOrEqual(cols);
     }
   });

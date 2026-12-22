@@ -36,10 +36,10 @@ const bar = (o: Partial<Parameters<typeof renderBar>[1]> = {}) =>
   renderBar(initEditor(), { cols: 80, rows: 24, busy: false, frame: 0, model: "deepseek-flash", cwd: "/home/a/proj", home: "/home/a", ...o });
 
 describe("L1 §7c bar", () => {
-  test("idle: borderless ┃ prompt, blank gap, left-aligned status (model · cwd), no state word", () => {
+  test("idle: borderless > prompt, blank gap, left-aligned status (model · cwd), no state word", () => {
     const { lines } = bar();
     expect(lines.length).toBe(3);
-    expect(plain(lines[0]!)).toBe("┃ ");
+    expect(plain(lines[0]!)).toBe("> ");
     expect(plain(lines[1]!)).toBe("");
     const st = plain(lines[2]!);
     expect(st.startsWith("deepseek-flash · ~/proj")).toBe(true);
@@ -47,12 +47,12 @@ describe("L1 §7c bar", () => {
     expect(st).not.toMatch(/idle|rảnh|running/);
   });
 
-  test("busy with an activity: one shimmer row above the ┃ input row; the bar gains exactly one row", () => {
+  test("busy with an activity: one spinner row above the > input row; the bar gains exactly one row", () => {
     const idle = bar({ busy: false });
     const busy = bar({ busy: true, activity: "Thinking", frame: 3 });
     expect(busy.lines.length).toBe(idle.lines.length + 1);
-    expect(plain(busy.lines[0]!)).toBe("⏺ Thinking");
-    expect(plain(busy.lines[1]!)).toBe("┃ ");
+    expect(plain(busy.lines[0]!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/);
+    expect(plain(busy.lines[1]!)).toBe("> ");
     expect(plain(busy.lines[2]!)).toBe("");
     expect(plain(busy.lines[3]!)).not.toContain("running");
   });
@@ -60,7 +60,7 @@ describe("L1 §7c bar", () => {
   test("busy without an activity word: no extra row and no running text", () => {
     const { lines } = bar({ busy: true, frame: 3 });
     expect(lines.length).toBe(3);
-    expect(plain(lines[0]!)).toBe("┃ ");
+    expect(plain(lines[0]!)).toBe("> ");
     expect(plain(lines.at(-1)!)).not.toMatch(/running|⠋/);
   });
 
@@ -84,11 +84,11 @@ describe("L1 §7c bar", () => {
   test("rows 4-5: activity moves to the status row; at 4 rows the blank gap drops", () => {
     const r5 = bar({ rows: 5, busy: true, frame: 0, activity: "Thinking", cwd: "/home/a/proj" });
     expect(r5.lines.length).toBe(3);
-    expect(plain(r5.lines.at(-1)!)).toMatch(/^⏺ Thinking · deepseek-flash$/);
-    expect(plain(bar({ rows: 5, busy: true, cols: 19, activity: "Thinking" }).lines.at(-1)!)).toBe("⏺ Thinking");
+    expect(plain(r5.lines.at(-1)!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking · deepseek-flash$/);
+    expect(plain(bar({ rows: 5, busy: true, cols: 19, activity: "Thinking" }).lines.at(-1)!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/);
     const r4 = bar({ rows: 4, busy: true, frame: 0, activity: "Thinking", cwd: "/home/a/proj" });
     expect(r4.lines.length).toBe(2);
-    expect(plain(r4.lines.at(-1)!)).toMatch(/^⏺ Thinking · deepseek-flash$/);
+    expect(plain(r4.lines.at(-1)!)).toMatch(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking · deepseek-flash$/);
   });
 
   test("home is shortened only at a path boundary", () => {
@@ -201,10 +201,10 @@ describe("L2 §7c block rows", () => {
 
 describe("L2 §7c input rows", () => {
   test("the empty wrap row after a full row is not shown when the cursor is elsewhere", () => {
-    // cols 4, draft `abcd`: row 0 `┃ ab`, row 1 `┃ cd` (full), plus a pending row 2. Cursor 2 is on row 1, not on the pending row.
+    // cols 4, draft `abcd`: row 0 `> ab`, row 1 `  cd` (full), plus a pending row 2. Cursor 2 is on row 1, not on the pending row.
     const out = renderBar({ text: "abcd", cursor: 2, history: [] }, { cols: 4, rows: 10, busy: false, frame: 0, model: "m", cwd: "/x" });
-    expect(plain(out.lines[0]!)).toBe("┃ ab");
-    expect(plain(out.lines[1]!)).toBe("┃ cd");
+    expect(plain(out.lines[0]!)).toBe("> ab");
+    expect(plain(out.lines[1]!)).toBe("  cd");
     expect(out.lines.slice(0, -2).some((l) => plain(l).trim() === "")).toBe(false); // input rows only
   });
 

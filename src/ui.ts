@@ -608,7 +608,7 @@ export function formatApproval(call: ToolCall, cwd: string): string {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// §7c `fx`-style formatters (colour-aware; every untrusted string is cleaned before a palette escape is added).
+// Simple categorized UI formatters (colour-aware; every untrusted string is cleaned before a palette escape is added).
 
 // Path with the home directory shortened to ~, only at a path boundary. Exported so term.ts's status row and the header
 // agree on exactly one rule.
@@ -620,18 +620,21 @@ export function displayPath(p: string, home?: string): string {
   return p;
 }
 
-// `mte · /model · /thinking · /exit`: the compact `fx`-style startup line (`mte` bold + italic + bright, hints dim).
-// Plain text when color is off.
+// `mte · <model> · <cwd> (<branch>)`: clean single-line startup header.
+// Plain text when color is off; truncated to `width` display columns with `…`.
 export function formatHeader(
-  _model: string, _cwd: string,
+  model: string, cwd: string,
   o: { home?: string; branch?: string; color?: boolean; width?: number } = {},
 ): string {
   const color = o.color ?? true;
-  const hints = " · /model · /thinking · /exit";
-  const plain = `mte${hints}`;
+  const safeModel = clean(model).replace(/\s+/g, " ").trim() || "(no model)";
+  const safeCwd = displayPath(clean(cwd).replace(/\s+/g, " ").trim(), o.home);
+  const safeBranch = o.branch ? clean(o.branch).replace(/\s+/g, " ").trim() : "";
+  const cwdPart = safeBranch ? `${safeCwd} (${safeBranch})` : safeCwd;
+  const rest = ` · ${safeModel} · ${cwdPart}`;
+  const plain = `mte${rest}`;
   const w = o.width && o.width > 0 ? Math.floor(o.width) : Infinity;
   if (Bun.stringWidth(plain) > w) {
-    // The header is ONE compact line; a narrow terminal cuts it with … rather than wrapping.
     let out = "";
     let used = 0;
     for (const g of BLOCK_SEG.segment(plain)) {
@@ -643,15 +646,21 @@ export function formatHeader(
     return theme.dim(`${out}…`, color);
   }
   if (theme.noColor(color)) return plain;
-  const brand = theme.paint(`${theme.palette.bold}${theme.palette.italic}${theme.palette.bright}`, "mte", color);
-  return `${brand}${theme.dim(hints, color)}`;
+  const brand = theme.paint(`${theme.palette.bold}${theme.palette.bright}`, "mte", color);
+  return `${brand}${theme.dim(rest, color)}`;
 }
 
-// A submitted prompt echoed into scrollback: wrapped to width - 2, every row carrying the bright ┃ rail.
+// A submitted prompt echoed into scrollback: `YOU` badge line + body rows wrapped to width - 2 with cyan `│ ` rail.
 export function formatUserCard(text: string, width: number, color = true): string {
   const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1) - 2);
-  const rail = theme.bright("┃ ", color);
-  return blockRows(clean(text), w).map((row) => rail + row).join("\n");
+  const header = theme.badge(theme.palette.user, "YOU", color);
+  const rail = theme.user("│ ", color);
+  return `${header}\n${blockRows(clean(text), w).map((row) => rail + row).join("\n")}`;
+}
+
+// The LLM response category badge emitted once before a streamed assistant reply.
+export function formatAssistantHeader(color = true): string {
+  return theme.badge(theme.palette.assistant, "LLM", color);
 }
 
 // The live activity label: a present participle plus the tool's main argument. One cleaned, collapsed line.
@@ -705,76 +714,103 @@ export function formatToolSummary(call: ToolCall, result: string, error: boolean
   return oneLine(label ? `${label} ` : `${name} `, argText(call, cwd));
 }
 
-// A shell result as one head/tail row: the first and last output line, nothing in between. Empty output has no row.
-function shellPreview(result: string): string | undefined {
+// Render a shell command and its bounded output preview as its own unmistakable `SHELL` block.
+export function formatShellBlock(command: string, result: string, error: boolean, color = true): string {
+  const badge = theme.badge(theme.palette.shell, "SHELL", color);
+  const cmdLine = oneLine("$ ", command);
+  const head = error
+    ? `${badge} ${theme.error("✗", color)} ${theme.shell(cmdLine, color)}`
+    : `${badge}  ${theme.shell(cmdLine, color)}`;
   const lines = result.replace(/\r\n?/g, "\n").split("\n");
   while (lines.length && !lines.at(-1)!.trim()) lines.pop();
   while (lines.length && !lines[0]!.trim()) lines.shift();
-  if (!lines.length) return undefined;
-  const first = shortLine(lines[0]!);
-  if (lines.length === 1) return first;
-  return `${first} … ${shortLine(lines.at(-1)!)}`;
+  if (!lines.length) return head;
+  const shown = lines.length > 5
+    ? [...lines.slice(0, 3).map(shortLine), `… (+${lines.length - 4} hidden lines)`, shortLine(lines.at(-1)!)]
+    : lines.map(shortLine);
+  const rail = error ? theme.error("│", color) : theme.shell("│", color);
+  const body = shown.map((l) => `  ${rail} ${error ? theme.error(l, color) : theme.dim(l, color)}`);
+  return `${head}\n${body.join("\n")}`;
 }
 
-// The detail row under a single tool: the error's first line (red) or a shell head/tail preview (dim).
-function toolDetail(r: ToolRecord, color: boolean): { text: string; error: boolean } | undefined {
-  if (r.error) {
-    const lines = clean(r.result).split("\n").map((l) => l.trim()).filter(Boolean);
-    if (!lines.length) return { text: "failed", error: true };
-    const first = shortLine(lines[0]!);
-    return { text: lines.length > 1 ? `${first} … ${shortLine(lines.at(-1)!)}` : first, error: true };
-  }
-  if (r.call.function.name === "shell") {
-    const p = shellPreview(r.result);
-    if (p) return { text: p, error: false };
-  }
-  return undefined;
+// The error detail row under a single non-shell tool.
+function toolErrorDetail(result: string): string {
+  const lines = clean(result).split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!lines.length) return "failed";
+  const first = shortLine(lines[0]!);
+  return lines.length > 1 ? `${first} … ${shortLine(lines.at(-1)!)}` : first;
 }
 
 export type ToolRecord = { call: ToolCall; result: string; error: boolean };
 
-// Completed tools as one compact scrollback block: `● <summary>` (+ one indented detail) for one tool, or `● N tools`
-// with ├/└ rows for several. `✗` marks a failed call even without colour. No background fill anywhere.
+// Completed tool calls as categorized scrollback blocks:
+// - `shell` calls ALWAYS emit their own `SHELL` block (never hidden inside `TOOLS (N)`).
+// - Consecutive non-shell calls group into `TOOL` (single) or `TOOLS (N)` (2+) preserving execution order.
 export function formatToolGroup(records: ToolRecord[], cwd = process.cwd(), color = true): string {
   if (!records.length) return "";
   const summary = (r: ToolRecord) => formatToolSummary(r.call, r.result, r.error, cwd);
-  if (records.length === 1) {
-    const r = records[0]!;
-    const mark = r.error ? theme.error("✗", color) : theme.accent("●", color);
-    let out = `${mark} ${summary(r)}`;
-    const d = toolDetail(r, color);
-    if (d) out += `\n  ${theme.dim("└", color)} ${d.error ? theme.error(d.text, color) : theme.dim(d.text, color)}`;
-    return out;
+  const segments: string[] = [];
+  let pending: ToolRecord[] = [];
+  const flushPending = () => {
+    if (!pending.length) return;
+    if (pending.length === 1) {
+      const r = pending[0]!;
+      const badge = theme.badge(theme.palette.tool, "TOOL", color);
+      let out = r.error
+        ? `${badge} ${theme.error("✗", color)} ${summary(r)}`
+        : `${badge}   ${summary(r)}`;
+      if (r.error) out += `\n  ${theme.dim("└", color)} ${theme.error(toolErrorDetail(r.result), color)}`;
+      segments.push(out);
+    } else {
+      const badge = theme.badge(theme.palette.tool, `TOOLS (${pending.length})`, color);
+      const rows = pending.map((r, i) => {
+        const tree = theme.dim(i === pending.length - 1 ? "└" : "├", color);
+        const fail = r.error ? `${theme.error("✗", color)} ` : "";
+        return `  ${tree} ${fail}${summary(r)}`;
+      });
+      segments.push(`${badge}\n${rows.join("\n")}`);
+    }
+    pending = [];
+  };
+  for (const r of records) {
+    if (r.call.function.name === "shell") {
+      flushPending();
+      const a = argsOf(r.call);
+      const cmd = typeof a?.command === "string" ? a.command : r.call.function.arguments;
+      segments.push(formatShellBlock(cmd, r.result, r.error, color));
+    } else {
+      pending.push(r);
+    }
   }
-  const rows = records.map((r, i) => {
-    const tree = theme.dim(i === records.length - 1 ? "└" : "├", color);
-    const fail = r.error ? `${theme.error("✗", color)} ` : "";
-    return `${tree} ${fail}${summary(r)}`;
-  });
-  return `${theme.accent("●", color)} ${records.length} tools\n${rows.join("\n")}`;
+  flushPending();
+  return segments.join("\n\n");
 }
 
-// The approval details in the scroll region: 2-space indented, no fill. shell: `$ <whole command>` (wrapped, up to 20
-// lines); write/edit: the real target then the change rows, + green / - red; other tools: the head, cleaned.
+// The approval details in the scroll region with clear category badges and zero background fill.
+// shell: `APPROVE SHELL` + wrapped command; write/edit: `APPROVE WRITE|EDIT` + target + colored diff;
+// other tools: `APPROVE TOOL` + cleaned summary.
 export function formatApprovalDetails(call: ToolCall, cwd = process.cwd(), color = true): string {
   const name = call.function.name;
   const a = argsOf(call);
   if (name === "shell" && typeof a?.command === "string") {
-    return wrap(a.command)
+    const header = theme.badge(theme.palette.shell, "APPROVE SHELL", color);
+    const lines = wrap(a.command)
       .split("\n")
-      .map((l, i) => (i === 0 ? `  ${theme.accent("$", color)} ${l}` : `  ${l}`))
-      .join("\n");
+      .map((l, i) => (i === 0 ? `  ${theme.shell("$", color)} ${l}` : `  ${l}`));
+    return [header, ...lines].join("\n");
   }
   if (PATH_TOOLS.has(name) && typeof a?.path === "string") {
+    const header = theme.badge(theme.palette.warn, `APPROVE ${name.toUpperCase()}`, color);
     const target = clean(writeTarget(a.path, cwd)).split("\n");
-    const head = [`  ${name} ${target[0]}`, ...target.slice(1).map((l) => `  ${l}`)];
+    const head = [`${header}  ${target[0]}`, ...target.slice(1).map((l) => `  ${l}`)];
     const rows = changeRows(name, a).map((line) => {
       const styled = line.startsWith("+ ") ? theme.diffAdd(line, color) : line.startsWith("- ") ? theme.diffDel(line, color) : theme.dim(line, color);
       return `  ${styled}`;
     });
     return [...head, ...rows].join("\n");
   }
-  return `  ${short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500)}`;
+  const header = theme.badge(theme.palette.tool, "APPROVE TOOL", color);
+  return `${header}  ${short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500)}`;
 }
 
 // `/providers list`: one row per saved profile, the active one marked, the key always masked (maskApiKey never returns the whole

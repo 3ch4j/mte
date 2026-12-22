@@ -336,7 +336,7 @@ describe("L2 format and framing", () => {
     const saved = process.env.NO_COLOR;
     delete process.env.NO_COLOR;
     try {
-      expect(status(900_000, 1_000_000, true)).toContain("\x1b[38;5;167m900k/1M (90%)"); // error at 90%
+      expect(status(900_000, 1_000_000, true)).toContain("\x1b[38;5;203m900k/1M (90%)"); // error at 90%
       expect(status(750_000, 1_000_000, true)).toContain("\x1b[38;5;220m750k/1M (75%)"); // warn at 75%
     } finally {
       if (saved !== undefined) process.env.NO_COLOR = saved;

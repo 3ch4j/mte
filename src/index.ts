@@ -43,7 +43,7 @@ import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type T
 import { tools } from "./tools/index.ts";
 import { childEnv, realTargetIn, replaceFile, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
 import {
-  clean, completeSlashCommand, createReasoningStream, formatApprovalDetails, formatAsk, formatHeader, formatHelp, formatPresetList, formatProviderDetail, formatProviderList, formatSessionMarkdown, formatStatus, formatThinking,
+  clean, completeSlashCommand, createReasoningStream, formatApprovalDetails, formatAsk, formatAssistantHeader, formatHeader, formatHelp, formatPresetList, formatProviderDetail, formatProviderList, formatSessionMarkdown, formatStatus, formatThinking,
   formatToolActivity, formatToolGroup, formatTreeLine, formatUserCard, parseApproval, parseShowReasoning, routeBlock, routeInput, type ReasoningStream, type ToolRecord,
 } from "./ui.ts";
 import { createTerm, isTui, parseKeys, promptEdit, type PromptRequest, type PromptState, type Submission, type Term } from "./term.ts";
@@ -741,7 +741,7 @@ async function main() {
   const startText = () => {
     if (md) return;
     flushReasoning();
-    print(lead());
+    print(`${lead()}${formatAssistantHeader(color)}\n`);
     md = createMarkdownStream({ color, cols: Math.max(1, process.stdout.columns || 80) });
   };
   let last: Promise<void> = Promise.resolve();

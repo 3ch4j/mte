@@ -88,7 +88,7 @@ describe("L4 real-world edges", () => {
     const warn = rawStatus(80, { used: 96_000, limit: 128_000 }, { color: true });
     expect(warn).toContain("\x1b[38;5;220m96k/128k (75%)");
     const error = rawStatus(80, { used: 115_200, limit: 128_000 }, { color: true });
-    expect(error).toContain("\x1b[38;5;167m115.2k/128k (90%)");
+    expect(error).toContain("\x1b[38;5;203m115.2k/128k (90%)");
     const dim = rawStatus(80, { used: 64_000, limit: 128_000 }, { color: true });
     expect(dim).toContain("\x1b[38;5;245m64k/128k (50%)");
   });

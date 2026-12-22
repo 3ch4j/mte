@@ -1208,7 +1208,7 @@ describe("L4 real-world edges", () => {
       await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/write \.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
+      expect(s.out).toMatch(/APPROVE WRITE  \.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
       expect(s.out).not.toContain("x".repeat(20)); // not the model's long prefix
       s.send("n");
       await s.waitFor(/declined/);
@@ -1242,7 +1242,7 @@ describe("L4 real-world edges", () => {
       await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/write \.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
+      expect(s.out).toMatch(/APPROVE WRITE  \.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
       expect(s.out).not.toContain("innocent"); // not the name of the link
       s.send("n");
       await s.waitFor(/declined/);
@@ -1380,7 +1380,7 @@ describe("L4 real-world edges (round 6)", () => {
       await s.waitFor(/\[y\]es \[n\]o/);
       s.send("y");
       await s.waitFor(/done/);
-      const line = s.out.split("\n").find((l) => /^  write /.test(l)) ?? ""; // §7c block head
+      const line = s.out.split("\n").find((l) => /^APPROVE WRITE  /.test(l)) ?? "";
       expect(line).toContain("landed.txt");
       expect(line).not.toContain("sub/..");
       await s.exit();
