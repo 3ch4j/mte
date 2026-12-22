@@ -219,16 +219,16 @@ const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/^mte · /m);
 const count = (hay: string, re: RegExp) => (hay.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
 
 describe("L1 contract basics", () => {
-  test("header is fx-style 'mte · /model · /thinking · /exit'; inline borderless bar: ┃ prompt, blank gap, status", async () => {
+  test("header shows 'mte · fake-model · <cwd>'; inline borderless bar: > prompt, blank gap, status", async () => {
     const r = router([]);
     const s = tty(r.url);
     await ready(s);
     await s.waitScreen(/^fake-model · /m);
     const L = s.lines();
-    expect(L[0]).toBe("mte · /model · /thinking · /exit");
+    expect(L[0]).toMatch(/^mte · fake-model · /);
     expect(s.text()).not.toMatch(/hello guys|localhost:/);
     expect(L[1]).toBe("");
-    expect(L[2]).toBe("┃");
+    expect(L[2]).toBe(">");
     expect(L[3]).toBe("");
     expect(L[4]).toMatch(/^fake-model · /);
     expect(Bun.stringWidth(L[4]!)).toBeLessThanOrEqual(80);
@@ -245,24 +245,24 @@ describe("L1 contract basics", () => {
     expect(s.text()).not.toContain("◆");
   });
 
-  test("busy: a transient ⏺ activity row above the ┃ input row; gone when idle again", async () => {
+  test("busy: a transient spinner activity row above the > input row; gone when idle again", async () => {
     const g = gate();
     const r = router([{ texts: ["done"], gate: g.p }]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
-    await s.waitScreen(/^⏺ Thinking$/m);
+    await s.waitScreen(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/m);
     const L = s.lines();
-    const act = L.indexOf("⏺ Thinking");
+    const act = L.findIndex((l) => /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/.test(l));
     expect(act).toBeGreaterThan(0);
-    expect(L[act + 1]).toBe("┃");
+    expect(L[act + 1]).toBe(">");
     expect(L.find((l) => l.startsWith("fake-model · "))).not.toContain("running");
     g.open();
     await s.waitScreen(/done$/m);
-    await s.waitFor(() => !s.lines().some((l) => l.startsWith("⏺ ")), "activity row gone after the turn");
+    await s.waitFor(() => !s.lines().some((l) => /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] /.test(l)), "activity row gone after the turn");
   });
 
-  test.skipIf(!POSIX)("a completed tool is one compact ● row, with no background fill", async () => {
+  test.skipIf(!POSIX)("a completed tool is one compact TOOL row, with no background fill", async () => {
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["done"] }]);
     const s = tty(r.url);
@@ -270,18 +270,18 @@ describe("L1 contract basics", () => {
     await s.type("read it\r");
     await s.waitScreen(/done$/m);
     const L = s.lines();
-    const h = L.findIndex((l) => l === "● Read a.txt");
+    const h = L.findIndex((l) => l === "TOOL   Read a.txt");
     expect(h).toBeGreaterThan(0);
     expect(L[h - 1]).toBe("");
     expect(s.raw()).not.toContain("48;5;236");
-    expect(s.raw()).not.toMatch(/● Read a\.txt {20,}/);
+    expect(s.raw()).not.toMatch(/TOOL   Read a\.txt {20,}/);
     for (let y = 0; y < L.length; y++) expect(s.bgAt(y, 0)).toBe(-1);
     expect(L[h + 1]).toBe("");
   });
 });
 
 describe("L2 format and framing", () => {
-  test.skipIf(!POSIX)("three tools in a row are one ● 3 tools group with ├/└ rows", async () => {
+  test.skipIf(!POSIX)("three tools in a row are one TOOLS (3) group with ├/└ rows", async () => {
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     writeFileSync(join(dir, "b.txt"), "beta\n");
     const r = router([
@@ -295,12 +295,12 @@ describe("L2 format and framing", () => {
     await s.type("go\r");
     await s.waitScreen(/done$/m);
     const L = s.lines();
-    const head = L.indexOf("● 3 tools");
+    const head = L.indexOf("TOOLS (3)");
     expect(head).toBeGreaterThan(0);
     expect(L[head - 1]).toBe("");
-    expect(L[head + 1]).toBe("├ Read a.txt");
-    expect(L[head + 2]).toBe("├ Searched beta");
-    expect(L[head + 3]).toBe("└ Read b.txt");
+    expect(L[head + 1]).toBe("  ├ Read a.txt");
+    expect(L[head + 2]).toBe("  ├ Searched beta");
+    expect(L[head + 3]).toBe("  └ Read b.txt");
     expect(L[head + 4]).toBe("");
     for (let y = head; y <= head + 3; y++) expect(s.bgAt(y, 5)).toBe(-1);
     expect(s.raw()).not.toContain("48;5;236");
@@ -313,7 +313,7 @@ describe("L2 format and framing", () => {
     await ready(s);
     await s.type("go\r");
     await s.waitScreen(/done$/m);
-    expect(s.lines()).toContain("● Read a.txt");
+    expect(s.lines()).toContain("TOOL   Read a.txt");
     expect(s.raw()).not.toContain("48;5;236");
     expect(s.raw()).not.toMatch(/\x1b\[38;5;\d+m/);
   });
@@ -326,7 +326,7 @@ describe("L2 format and framing", () => {
     await s.waitScreen(/Allow shell: printf/);
     await s.type("y"); // shell is dangerous: approve once
     await s.waitScreen(/done$/m);
-    await s.waitFor(() => s.text().includes("● Ran printf"), "the compact shell row");
+    await s.waitFor(() => s.text().includes("SHELL  $ printf"), "the compact shell row");
     const rows = s.lines().filter((l) => l.includes("www"));
     expect(rows.length).toBeLessThanOrEqual(4); // the summary line is separate; the preview wraps at the terminal width
     for (const l of rows) expect(Bun.stringWidth(l)).toBeLessThanOrEqual(60);
@@ -334,7 +334,7 @@ describe("L2 format and framing", () => {
   });
 
   test("a completed read row keeps its last character at the screen edge", async () => {
-    // "● Read " + 72 letters ending in Z = 80 columns: the terminal must keep the final Z
+    // "TOOL   Read " + 72 letters ending in Z = 85 columns: the terminal must keep the final Z
     const name = "q".repeat(71) + "Z.txt";
     writeFileSync(join(dir, name), "ok\n");
     const r = router([{ tool: { name: "read", args: { path: name } } }, { texts: ["done"] }]);
@@ -343,7 +343,7 @@ describe("L2 format and framing", () => {
     await s.type("go\r");
     await s.waitScreen(/done$/m);
     const L = s.lines();
-    expect(L.some((l) => l.startsWith("● Read q"))).toBe(true);
+    expect(L.some((l) => l.startsWith("TOOL   Read q"))).toBe(true);
     // the terminal wraps the wide row; the last character survives the wrap
     expect((s.text().match(/q/g) ?? []).length).toBeGreaterThanOrEqual(71);
     expect(s.text()).toContain("Z.");
@@ -387,12 +387,12 @@ describe("L3 errors and recovery", () => {
     L = s.lines();
     expect(L.filter((l) => l === "  $ echo hi").length).toBe(1);
     const h2 = L.indexOf("  $ echo hi");
-    expect(L.slice(h2 + 1).some((l) => l === "● Ran echo hi")).toBe(true);
-    expect(L.slice(h2 + 1).some((l) => l.startsWith("  └ hi"))).toBe(true);
+    expect(L.slice(h2 + 1).some((l) => l === "SHELL  $ echo hi")).toBe(true);
+    expect(L.slice(h2 + 1).some((l) => l.startsWith("  │ hi"))).toBe(true);
     expect(VN.test(s.text())).toBe(false);
   });
 
-  test("deny: the denial is a ✗ group row, details still shown once", async () => {
+  test("deny: the denial is a SHELL ✗ row, details still shown once", async () => {
     const r = router([{ tool: { name: "shell", args: { command: "rm -rf build" } } }, { texts: ["fine"] }]);
     const s = tty(r.url, { rows: 24 });
     await ready(s);
@@ -402,8 +402,8 @@ describe("L3 errors and recovery", () => {
     await s.waitScreen(/fine$/m);
     const L = s.lines();
     expect(L.filter((l) => l === "  $ rm -rf build").length).toBe(1);
-    expect(L.some((l) => /^✗ Ran rm -rf build$/.test(l))).toBe(true);
-    expect(L.some((l) => /^  └ .*denied/.test(l))).toBe(true);
+    expect(L.some((l) => /^SHELL ✗ \$ rm -rf build$/.test(l))).toBe(true);
+    expect(L.some((l) => /^  │ .*denied/.test(l))).toBe(true);
   });
 
   test.skipIf(!POSIX)("a write path with control bytes is shown escaped, never run as a terminal sequence", async () => {
@@ -414,7 +414,7 @@ describe("L3 errors and recovery", () => {
     await s.waitFor(() => s.text().includes("Allow write: "), "the approval question");
     expect(s.text()).toContain("\\x1b[2Jb.txt"); // visible text, not a control sequence
     expect(s.raw()).not.toContain("\x1b[2J"); // ED 2 never reached the terminal
-    expect(s.text()).toContain("mte · /model"); // an executed ED 2 would have wiped the header
+    expect(s.text()).toContain("mte · fake-model"); // an executed ED 2 would have wiped the header
     await s.type("n");
   });
 
@@ -426,19 +426,19 @@ describe("L3 errors and recovery", () => {
     await s.waitScreen(/Allow write: n\.txt\?  \[y\]es \[n\]o/);
     expect(s.text()).not.toContain("[a]lways");
     expect(s.text()).not.toContain("3. Always");
-    expect(s.text()).toContain("  write n.txt");
+    expect(s.text()).toContain("APPROVE WRITE  n.txt");
     await s.type("n");
     await s.waitScreen(/k$/m);
   });
 
-  test("broken JSON arguments: a ✗ group row, no question", async () => {
+  test("broken JSON arguments: a SHELL ✗ row, no question", async () => {
     const r = router([{ tool: { name: "shell", raw: "{bad json" } }, { texts: ["k"] }]);
     const s = tty(r.url, { rows: 24 });
     await ready(s);
     await s.type("go\r");
     await s.waitScreen(/k$/m);
     const L = s.lines();
-    const x = L.findIndex((l) => /^✗ /.test(l));
+    const x = L.findIndex((l) => /^SHELL ✗ /.test(l));
     expect(x).toBeGreaterThan(0);
     expect(s.text()).toContain("not valid JSON");
     expect(s.text()).not.toContain("Allow shell");
@@ -471,10 +471,10 @@ describe("L3 errors and recovery", () => {
     await wait("ok\n");
     proc.stdin.end();
     await proc.exited;
-    expect(out.startsWith("mte · /model · /thinking · /exit\n")).toBe(true);
-    expect(out).toContain("\n  $ echo hi\n");
-    expect(out).toContain("● Ran echo hi");
-    expect(out).toContain("  └ hi");
+    expect(out).toMatch(/^mte · fake-model · /);
+    expect(out).toContain("\nAPPROVE SHELL\n  $ echo hi\n");
+    expect(out).toContain("SHELL  $ echo hi");
+    expect(out).toContain("  │ hi");
     expect(out).not.toContain("\x1b[48;5;236m");
     expect(out).not.toMatch(/┌|cho phép/);
     expect(VN.test(out)).toBe(false);
@@ -488,7 +488,7 @@ describe("L3 errors and recovery", () => {
     await s.type("go\r");
     await s.waitFor(() => s.text().includes("Error: HTTP 500"), "the error line");
     const L = s.lines();
-    const res = L.findIndex((l) => l === "● Read f.txt");
+    const res = L.findIndex((l) => l === "TOOL   Read f.txt");
     const err = L.findIndex((l) => l.includes("Error: HTTP 500"));
     expect(res).toBeGreaterThan(-1);
     expect(err).toBe(res + 2); // one blank row between the group and the error, never two (§7c)
@@ -507,7 +507,7 @@ describe("L3 errors and recovery", () => {
     await wait(() => seen().includes("›"), "the prompt");
     t.write("go\r");
     await wait(() => seen().includes("Answer one."), "the answer");
-    expect(seen()).toContain("› \n\nAnswer one."); // the prompt line, one blank row, then the paragraph (§7c)
+    expect(seen()).toContain("› \n\nLLM\nAnswer one."); // the prompt line, one blank row, then LLM + paragraph
   });
 });
 
@@ -526,7 +526,7 @@ describe("L4 real-world edges", () => {
     const s = tty(r.url, { cols: 80, rows: 24, reflow: true });
     await ready(s);
     await s.type("draft text");
-    for (const [c, rr] of sizes) { s.resize(c, rr); await Bun.sleep(400); oneBar(s, /^┃ draft text$/); }
+    for (const [c, rr] of sizes) { s.resize(c, rr); await Bun.sleep(400); oneBar(s, /^> draft text$/); }
   });
 
   test.skipIf(!POSIX)("reflowing resize sequence while busy and while asking", async () => {
@@ -539,8 +539,8 @@ describe("L4 real-world edges", () => {
     for (const [c, rr] of sizes) {
       s.resize(c, rr);
       await Bun.sleep(400);
-      oneBar(s, /^┃ steer draft$/);
-      expect(s.lines().some((l) => /^⏺ /.test(l))).toBe(true); // the activity row survives the resize
+      oneBar(s, /^> steer draft$/);
+      expect(s.lines().some((l) => /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] /.test(l))).toBe(true); // the activity row survives the resize
     }
     await s.type(BS.repeat(11));
     g.open();
@@ -566,7 +566,7 @@ describe("L4 real-world edges", () => {
     s.resize(75, 24);
     await Bun.sleep(500);
     expect(count(s.raw().slice(from), /fake-model/g)).toBe(1); // one draw = status row painted once
-    oneBar(s, /^┃$/);
+    oneBar(s, /^>$/);
   });
 
   test("not a git repo: the English warning", async () => {
@@ -612,13 +612,13 @@ describe("L4 real-world edges", () => {
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
-    await s.waitScreen(/^⏺ Thinking$/m);
+    await s.waitScreen(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/m);
     await s.type("abc");
     await Bun.sleep(150);
     const from = s.raw().length;
     await Bun.sleep(600); // ~6 shimmer frames
     const ticks = s.raw().slice(from);
-    expect(ticks).toContain("⏺");
+    expect(ticks).toMatch(/[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
     expect(ticks).not.toContain("abc");
     expect(ticks).not.toContain("fake-model"); // the status row is not redrawn either
     g.open();
@@ -637,9 +637,9 @@ describe("L4 real-world edges", () => {
     await s.type("y");
     await s.waitScreen(/done$/m);
     const L2 = s.lines();
-    const h2 = L2.indexOf("● Ran echo hi");
+    const h2 = L2.indexOf("SHELL  $ echo hi");
     expect(h2).toBeGreaterThan(-1);
-    expect(L2[h2 + 1]).toBe("  └ hi");
+    expect(L2[h2 + 1]).toBe("  │ hi");
   });
 
   test.skipIf(!POSIX)("line mode on a terminal: the echo leaves exactly one blank row before a tool row", async () => {
@@ -648,9 +648,9 @@ describe("L4 real-world edges", () => {
     const s = tty(r.url, { rows: 24, env: { NO_TUI: "1" } });
     await s.waitScreen(/^›/m); // the prompt (the vt trims the trailing space)
     await s.type("go\r");
-    await s.waitScreen(/● Read f\.txt/m);
+    await s.waitScreen(/TOOL   Read f\.txt/m);
     const L = s.lines();
-    const block = L.findIndex((l) => l === "● Read f.txt");
+    const block = L.findIndex((l) => l === "TOOL   Read f.txt");
     expect(block).toBeGreaterThan(1);
     expect(L[block - 1]).toBe(""); // one blank row before the row (§7c)
     expect(L[block - 2]).toBe("› go"); // the terminal's own echo of the line, with no second blank row

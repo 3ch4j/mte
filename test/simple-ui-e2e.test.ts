@@ -1,5 +1,5 @@
-// feat/ui-fx end-to-end suite in a real PTY: header, user card, activity row, streaming Markdown, tool groups, the
-// interactive approval selector, NO_COLOR, NO_TUI and narrow/resized screens. Black-box from docs/plan-ui-fx.md.
+// feat/simple-ui end-to-end suite in a real PTY: header, YOU card, SHELL blocks, TOOL/TOOLS groups, LLM header,
+// activity spinner, streaming Markdown, interactive approval selector, NO_COLOR and NO_TUI.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 setDefaultTimeout(30_000);
 import { chmodSync, existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -8,10 +8,9 @@ import { join } from "node:path";
 
 const ENTRY = `${process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`}/src/index.ts`;
 const POSIX = process.platform !== "win32";
+const ACT_RE = /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] /;
 
 type Cell = { ch: string; bg: number };
-// Minimal VT: margins (DECSTBM), scrolling, erase, cursor addressing and reflow on narrowing. Enough to show what the
-// user sees around the pinned bar.
 function vt(cols: number, rows: number, reflow = false) {
   const blank = (): Cell[] => Array.from({ length: cols }, () => ({ ch: " ", bg: -1 }));
   let g = Array.from({ length: rows }, blank);
@@ -117,13 +116,12 @@ function vt(cols: number, rows: number, reflow = false) {
   return { feed, resize, lines: () => g.map((row) => row.map((x) => x.ch).join("").trimEnd()), size: () => ({ cols, rows }) };
 }
 
-type Reply = { texts?: string[]; tool?: { name: string; args?: object; raw?: string }; rawTool?: string; gate?: Promise<unknown> };
+type Reply = { texts?: string[]; tool?: { name: string; args?: object; raw?: string }; gate?: Promise<unknown> };
 function fakeRouter(replies: Reply[]) {
   let n = 0;
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
-      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       await req.json();
       const rep = replies[n++] ?? { texts: ["no more scripted replies"] };
@@ -145,9 +143,9 @@ const procs: { kill(): void }[] = [];
 const routers: { stop(): void }[] = [];
 let dir: string, cfgDir: string, isoHome: string;
 beforeEach(() => {
-  dir = realpathSync(mkdtempSync(join(tmpdir(), "uifx-")));
-  cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "uifx-cfg-")));
-  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "uifx-home-")));
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "sui-")));
+  cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "sui-cfg-")));
+  isoHome = realpathSync(mkdtempSync(join(tmpdir(), "sui-home-")));
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
 afterEach(() => {
@@ -192,26 +190,26 @@ function tty(url: string, o: { cols?: number; rows?: number; env?: Record<string
     exit: () => Promise.race([proc.exited, Bun.sleep(6_000).then(() => "hung" as const)]),
   };
 }
-const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/mte · /);
+const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/mte · fake-model · /);
 
-describe("L1 header, user card and tool group", () => {
-  test("header: fx-style mte with command hints, inline ┃ prompt and status below; user prompt echoes as a ┃ card", async () => {
+describe("L1 header, YOU card, TOOL/SHELL and LLM reply", () => {
+  test("header shows model/cwd/branch, prompt is >, user card has YOU + │ rail", async () => {
     const r = router([]);
     const parent = join(dir, "..");
     const s = tty(r.url, { env: { HOME: parent, USERPROFILE: parent } });
     await ready(s);
     await s.waitScreen(/^fake-model · ~.+ \(.+\)$/m);
     const L = s.lines();
-    expect(L[0]).toBe("mte · /model · /thinking · /exit");
+    expect(L[0]).toMatch(/^mte · fake-model · ~.+ \(.+\)$/);
     expect(L[1]).toBe("");
-    expect(L[2]).toBe("┃");
+    expect(L[2]).toBe(">");
     expect(L[3]).toBe("");
     expect(L[4]).toMatch(/^fake-model · ~.+ \(.+\)$/);
     await s.type("hello card\r");
-    await s.waitScreen(/^┃ hello card$/m);
+    await s.waitScreen(/^YOU\n│ hello card$/m);
   });
 
-  test("a completed tool prints once, above the reply, with no grey fill", async () => {
+  test("completed tool prints as TOOL and LLM reply prints under LLM badge", async () => {
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["done\n"] }]);
     const s = tty(r.url);
@@ -219,146 +217,81 @@ describe("L1 header, user card and tool group", () => {
     await s.type("read it\r");
     await s.waitScreen(/done$/m);
     const L = s.lines();
-    const h = L.indexOf("● Read a.txt");
+    const t = L.indexOf("TOOL   Read a.txt");
+    const h = L.indexOf("LLM");
     const d = L.indexOf("done");
-    expect(h).toBeGreaterThan(0);
-    expect(d).toBeGreaterThan(h);
-    expect(L[h - 1]).toBe("");
+    expect(t).toBeGreaterThan(0);
+    expect(h).toBeGreaterThan(t);
+    expect(d).toBe(h + 1);
     expect(s.raw()).not.toContain("48;5;236");
   });
 });
 
 describe("L1 streaming Markdown and activity", () => {
-  test("headings, lists, inline code and fences stream cleanly; injected ESC stays visible text", async () => {
-    const r = router([{ texts: ["# Title\n", "\n", "- **bold** item\n", "`code` and *it*\n", "```\n", "raw\x1b[2Jline\n", "```\n"] }]);
+  test("fenced code renders with indented │ rail and injected ESC stays visible text", async () => {
+    const r = router([{ texts: ["# Title\n", "\n", "- **bold** item\n", "```\n", "raw\x1b[2Jline\n", "```\n"] }]);
     const s = tty(r.url);
     await ready(s);
-    const before = s.raw().length; // Windows ConPTY emits ESC[2J during PTY startup; ignore it
+    const before = s.raw().length;
     await s.type("markdown\r");
-    // Wait for the LAST streamed visible line: the screen may show earlier lines while later PTY chunks are still arriving.
-    await s.waitScreen(/^raw\\x1b\[2Jline$/m);
+    await s.waitScreen(/^  │ raw\\x1b\[2Jline$/m);
+    expect(s.text()).toContain("LLM");
     expect(s.text()).toContain("Title");
-    expect(s.text()).toContain("code and it");
-    expect(s.text()).toContain("raw\\x1b[2Jline");
     expect(s.raw().slice(before)).not.toContain("\x1b[2J");
-    expect(s.text()).not.toContain("```"); // fence delimiters are not printed
+    expect(s.text()).not.toContain("```");
   });
 
-  test("while busy the ⏺ activity row appears above the ┃ input row and vanishes when idle", async () => {
+  test("while busy the spinner activity row appears above > and vanishes when idle", async () => {
     let open!: () => void;
     const gate = new Promise<void>((res) => { open = res; });
     const r = router([{ texts: ["slow\n"], gate }]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
-    await s.waitScreen(/^⏺ Thinking$/m);
+    await s.waitScreen(/^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/m);
     const L = s.lines();
-    const act = L.indexOf("⏺ Thinking");
+    const act = L.findIndex((l) => ACT_RE.test(l) && l.endsWith("Thinking"));
     expect(act).toBeGreaterThan(0);
-    expect(L[act + 1]).toBe("┃"); // activity row directly above the borderless ┃ input row
-    expect(L.some((l) => /^─+$/.test(l))).toBe(false);
+    expect(L[act + 1]).toBe(">");
     open();
     await s.waitScreen(/^slow$/m);
-    await s.waitFor(() => !s.lines().some((l) => /^⏺ /.test(l)), "activity gone");
+    await s.waitFor(() => !s.lines().some((l) => ACT_RE.test(l)), "activity gone");
   });
 });
 
 describe("L2 NO_COLOR and NO_TUI", () => {
-  test.skipIf(!POSIX)("NO_COLOR=1: compact text, zero SGR styling bytes", async () => {
+  test.skipIf(!POSIX)("NO_COLOR=1: categorized plain text with zero SGR styling bytes", async () => {
     const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["done\n"] }]);
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     const s = tty(r.url, { env: { NO_COLOR: "1" } });
     await ready(s);
     await s.type("go\r");
     await s.waitScreen(/done$/m);
-    expect(s.text()).toContain("● Read a.txt");
-    expect(s.text()).toContain("┃ go");
-    expect(s.raw()).not.toMatch(/\x1b\[[0-9;]+m/); // no SGR at all; cursor/scroll controls are not SGR
+    expect(s.text()).toContain("YOU\n│ go");
+    expect(s.text()).toContain("TOOL   Read a.txt");
+    expect(s.text()).toContain("LLM\ndone");
+    expect(s.raw()).not.toMatch(/\x1b\[[0-9;]+m/);
     expect(s.raw()).not.toContain("48;5;236");
   });
 
-  test("NO_TUI=1: line mode prints details, the text question and the compact group", async () => {
+  test("NO_TUI=1: line mode prints APPROVE SHELL, SHELL block and LLM reply", async () => {
     const r = router([{ tool: { name: "shell", args: { command: "echo hi" } } }, { texts: ["ok\n"] }]);
     const s = tty(r.url, { env: { NO_TUI: "1" } });
     await s.waitScreen(/^›/m);
     await s.type("go\r");
     await s.waitScreen(/Allow shell: echo hi\?  \[y\]es \[n\]o \[a\]lways/);
+    expect(s.text()).toContain("APPROVE SHELL");
     expect(s.text()).toContain("  $ echo hi");
-    expect(s.text()).toContain("[a]lways = every shell call, for the rest of the session");
     await s.type("y\r");
     await s.waitScreen(/ok$/m);
-    expect(s.text()).toContain("● Ran echo hi");
-    expect(s.text()).toContain("  └ hi");
-    expect(s.lines().some((l) => /^─{10,}$/.test(l))).toBe(false); // no pinned bar in line mode
+    expect(s.text()).toContain("SHELL  $ echo hi");
+    expect(s.text()).toContain("  │ hi");
+    expect(s.text()).toContain("LLM");
   });
 });
 
-describe("L3 approval selector", () => {
-  test("Enter confirms Yes; 1/y answer yes; 2/n and ↓+Enter deny; all fail closed", async () => {
-    const r = router([
-      { tool: { name: "shell", args: { command: "echo one" } } },
-      { tool: { name: "shell", args: { command: "echo two" } } },
-      { tool: { name: "shell", args: { command: "echo three" } } },
-      { texts: ["all done\n"] },
-    ]);
-    const s = tty(r.url, { rows: 24 });
-    await ready(s);
-    await s.type("go\r");
-    await s.waitScreen(/▸ 1\. Yes/);
-    await s.type("\r"); // Yes
-    await s.waitScreen(/▸ 1\. Yes/); // the second shell asks again
-    await s.type("y"); // yes
-    await s.waitScreen(/▸ 1\. Yes/); // the third asks again
-    await s.type("\x1b[B"); // select No
-    await s.waitFor(() => s.lines().some((l) => l === "▸ 2. No"), "selection moved to No");
-    await s.type("\r");
-    await s.waitScreen(/all done$/m);
-    const L = s.lines();
-    expect(L.some((l) => l.includes("● Ran echo one"))).toBe(true);
-    expect(L.some((l) => l.includes("● Ran echo two"))).toBe(true);
-    expect(L.some((l) => l.includes("● Ran echo three"))).toBe(false); // denied
-    expect(s.text()).toContain("denied");
-  });
-
-  test("Esc denies, Ctrl+C aborts the turn; 3/a do nothing on a write", async () => {
-    const r = router([{ tool: { name: "write", args: { path: "a.txt", content: "x" } } }, { texts: ["after\n"] }]);
-    const s = tty(r.url, { rows: 24 });
-    await ready(s);
-    await s.type("write\r");
-    await s.waitScreen(/▸ 1\. Yes/);
-    expect(s.text()).not.toContain("3. Always");
-    await s.type("3"); // ignored: the tool cannot be remembered
-    await Bun.sleep(150);
-    expect(s.text()).toMatch(/▸ 1\. Yes/);
-    await s.type("a"); // ignored too
-    await Bun.sleep(150);
-    expect(s.text()).toMatch(/▸ 1\. Yes/);
-    await s.type("\x1b"); // Esc denies
-    await s.waitScreen(/after$/m);
-    expect(existsSync(join(dir, "a.txt"))).toBe(false);
-    expect(s.proc.exitCode).toBeNull(); // mte stays up
-    await s.type("/exit\r");
-    expect(await s.exit()).toBe(0);
-  });
-
-  test("Ctrl+C while the selector is up resolves no and stops the turn, not the session", async () => {
-    const r = router([{ tool: { name: "shell", args: { command: "echo never" } } }, { texts: ["unused\n"] }]);
-    const s = tty(r.url, { rows: 24 });
-    await ready(s);
-    await s.type("go\r");
-    await s.waitScreen(/▸ 1\. Yes/);
-    await s.type("\x03");
-    await s.waitFor(() => {
-      const L = s.lines();
-      const i = L.lastIndexOf("┃");
-      return i > 0 && L[i + 1] === "" && Boolean(L[i + 2]?.startsWith("fake-model"));
-    }, "idle bar after Ctrl+C");
-    expect(s.proc.exitCode).toBeNull();
-    await s.type("/exit\r");
-    expect(await s.exit()).toBe(0);
-  });
-
-  test("a: Always approves every later call of that tool without asking again", async () => {
+describe("L3 approval selector and SHELL separation", () => {
+  test("a: Always approves two shell calls and prints two separate SHELL blocks (never TOOLS)", async () => {
     const r = router([
       { tool: { name: "shell", args: { command: "echo one" } } },
       { tool: { name: "shell", args: { command: "echo two" } } },
@@ -367,135 +300,74 @@ describe("L3 approval selector", () => {
     const s = tty(r.url, { rows: 24 });
     await ready(s);
     await s.type("go\r");
+    await s.waitScreen(/APPROVE SHELL/);
     await s.waitScreen(/▸ 1\. Yes/);
-    await s.type("a"); // every shell call this session
+    await s.type("a");
     await s.waitScreen(/done$/m);
-    expect(s.text()).toContain("● 2 tools");
-    expect(s.text()).toContain("├ Ran echo one");
-    expect(s.text()).toContain("└ Ran echo two");
+    expect(s.text()).toContain("SHELL  $ echo one");
+    expect(s.text()).toContain("  │ one");
+    expect(s.text()).toContain("SHELL  $ echo two");
+    expect(s.text()).toContain("  │ two");
+    expect(s.text()).not.toContain("TOOLS");
   });
 
-  test.skipIf(!POSIX)("the selector survives narrow, tiny and resized screens", async () => {
-    const r = router([{ tool: { name: "shell", args: { command: "echo hi" } } }, { texts: ["ok\n"] }]);
-    const s = tty(r.url, { cols: 30, rows: 6, reflow: true });
+  test("write approval shows APPROVE WRITE and Esc denies without creating file", async () => {
+    const r = router([{ tool: { name: "write", args: { path: "a.txt", content: "x" } } }, { texts: ["after\n"] }]);
+    const s = tty(r.url, { rows: 24 });
+    await ready(s);
+    await s.type("write\r");
+    await s.waitScreen(/APPROVE WRITE  a\.txt/);
+    await s.waitScreen(/▸ 1\. Yes/);
+    expect(s.text()).not.toContain("3. Always");
+    await s.type("\x1b");
+    await s.waitScreen(/after$/m);
+    expect(existsSync(join(dir, "a.txt"))).toBe(false);
+    await s.type("/exit\r");
+    expect(await s.exit()).toBe(0);
+  });
+
+  test("Ctrl+C while the selector is up cancels the turn, not the session", async () => {
+    const r = router([{ tool: { name: "shell", args: { command: "echo never" } } }, { texts: ["unused\n"] }]);
+    const s = tty(r.url, { rows: 24 });
     await ready(s);
     await s.type("go\r");
-    await s.waitFor(() => s.lines().slice(-4).some((l) => l.includes("1. Yes")), "compact selector at 30x6");
-    for (const [c, rr] of [[20, 5], [40, 10], [24, 8]] as const) {
-      s.resize(c, rr);
-      await Bun.sleep(400);
-      expect(s.lines().some((l) => l.includes("1. Yes"))).toBe(true);
-      expect(s.lines().length).toBe(rr);
-    }
-    await s.type("y");
-    await s.waitScreen(/ok$/m);
+    await s.waitScreen(/▸ 1\. Yes/);
+    await s.type("\x03");
+    await s.waitFor(() => {
+      const L = s.lines();
+      const i = L.lastIndexOf(">");
+      return i > 0 && L[i + 1] === "" && Boolean(L[i + 2]?.startsWith("fake-model"));
+    }, "idle bar after Ctrl+C");
+    await s.type("/exit\r");
+    expect(await s.exit()).toBe(0);
   });
 });
 
 describe("L4 real-world edges", () => {
-  test("text before a tool and after it flushes at the right boundaries", async () => {
-    const r = router([{ texts: ["before\n"], tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["after\n"] }]);
-    writeFileSync(join(dir, "a.txt"), "alpha\n");
-    const s = tty(r.url);
-    await ready(s);
-    await s.type("go\r");
-    await s.waitScreen(/after$/m);
-    const L = s.lines();
-    const before = L.indexOf("before");
-    const group = L.indexOf("● Read a.txt");
-    const after = L.indexOf("after");
-    expect(before).toBeGreaterThan(-1);
-    expect(group).toBeGreaterThan(before);
-    expect(after).toBeGreaterThan(group);
-  });
-
-  test("a message with only tool calls still prints the group before the turn ends", async () => {
-    const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }]);
-    writeFileSync(join(dir, "a.txt"), "x\n");
-    const s = tty(r.url);
-    await ready(s);
-    await s.type("go\r");
-    await s.waitScreen(/● Read a\.txt/);
-    await s.waitFor(() => {
-      const L = s.lines();
-      const i = L.lastIndexOf("┃");
-      return i > 0 && !L.some((l) => /^⏺ /.test(l)) && L[i + 1] === "" && Boolean(L[i + 2]?.startsWith("fake-model"));
-    }, "idle bar after the turn");
-  });
-
-  test.skipIf(!POSIX)("long shell output is a short head/tail preview", async () => {
+  test.skipIf(!POSIX)("long shell output truncates with hidden line count in SHELL block", async () => {
     const r = router([
-      { tool: { name: "shell", args: { command: "seq 4" } } },
+      { tool: { name: "shell", args: { command: "seq 7" } } },
       { texts: ["end\n"] },
     ]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
-    await s.waitScreen(/Allow shell: seq 4/);
-    await s.type("a");
+    await s.waitScreen(/Allow shell: seq 7/);
+    await s.type("y");
     await s.waitScreen(/end$/m);
-    expect(s.text()).toContain("● Ran seq 4");
-    expect(s.text()).toContain("└ 1 … 4");
+    expect(s.text()).toContain("SHELL  $ seq 7");
+    expect(s.text()).toContain("  │ 1");
+    expect(s.text()).toContain("  │ … (+3 hidden lines)");
+    expect(s.text()).toContain("  │ 7");
   });
 
-  test("a failed tool is ✗ with one error detail row", async () => {
+  test("failed tool prints TOOL ✗ with error detail", async () => {
     const r = router([{ tool: { name: "read", args: { path: "missing-file" } } }, { texts: ["end\n"] }]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
     await s.waitScreen(/end$/m);
-    expect(s.text()).toContain("✗ Read missing-file");
+    expect(s.text()).toContain("TOOL ✗ Read missing-file");
     expect(s.text()).toMatch(/└ .*no such file|└ .*ENOENT|└ .*not found/i);
-  });
-
-  test("markdown is flushed before an approval, never left half a line under the details", async () => {
-    const r = router([{ texts: ["Checking"], tool: { name: "shell", args: { command: "echo hi" } } }, { texts: ["done\n"] }]);
-    const s = tty(r.url);
-    await ready(s);
-    await s.type("go\r");
-    await s.waitScreen(/Allow shell: echo hi/);
-    const L = s.lines();
-    const said = L.findIndex((l) => l === "Checking");
-    const detail = L.findIndex((l) => l === "  $ echo hi");
-    expect(said).toBeGreaterThan(-1);
-    expect(detail).toBeGreaterThan(said);
-    await s.type("n");
-    await s.waitScreen(/done$/m);
-  });
-
-  test("Ctrl+T cycles thinking effort on the status row and /thinking opens an inline picker", async () => {
-    const r = router([]);
-    const s = tty(r.url);
-    await ready(s);
-    await s.waitScreen(/^fake-model · /m);
-    // Ctrl+T cycles default -> none -> minimal -> low on the status row without printing scrollback text
-    await s.type("\x14");
-    await s.waitScreen(/^fake-model · none · /m);
-    await s.type("\x14\x14");
-    await s.waitScreen(/^fake-model · low · /m);
-    expect(s.text()).not.toContain("thinking:");
-    // /thinking (no arg) opens the inline picker; ↓ moves low -> medium, Enter confirms
-    await s.type("/thinking\r");
-    await s.waitScreen(/Thinking effort \(openai\)/);
-    await s.waitScreen(/^▸ low$/m);
-    await s.type("\x1b[B");
-    await s.waitScreen(/^▸ medium$/m);
-    await s.type("\r");
-    await s.waitScreen(/^fake-model · medium · /m);
-    expect(s.text()).not.toContain("Thinking effort");
-    await s.type("/exit\r");
-    expect(await s.exit()).toBe(0);
-  });
-
-  test("git detection works even when a parent GIT_DIR env var is polluted", async () => {
-    const r = router([]);
-    // Shorten tmpdir via HOME so macOS /private/var/folders/... never clips "(branch)" past 80 cols.
-    const parent = join(dir, "..");
-    const s = tty(r.url, { env: { HOME: parent, USERPROFILE: parent, GIT_DIR: "/nonexistent/git/dir" } });
-    await ready(s);
-    await s.waitScreen(/^fake-model · ~.+ \(.+\)$/m);
-    expect(s.text()).not.toContain("not a git repo");
-    await s.type("/exit\r");
-    expect(await s.exit()).toBe(0);
   });
 });

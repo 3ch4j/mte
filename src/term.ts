@@ -735,7 +735,7 @@ function pickerRows(p: PickRequest, cols: number, room: number, color: boolean):
   return rows;
 }
 
-// Borderless `fx`-style bar: [activity], input rows (`┃ ` rail) or approval/picker selector, [blank gap], status row.
+// Simple categorized prompt bar: [activity], input rows (`> ` / `  `) or approval/picker selector, [blank gap], status row.
 // `rows` is the whole screen; lines.length never exceeds rows - 2, so the bar and its gap above always fit on screen.
 export function renderBar(
   s: Editor,
@@ -760,10 +760,10 @@ export function renderBar(
   const maxInBase = Math.min(5, Math.max(1, Math.floor(rows / 4))); // §7c ladder: 24→5, 10→2, 6–7→1, 4–5→1
   const room = Math.max(1, rows - 2 - (activityRow ? 1 : 0) - (gap ? 1 : 0) - 1);
   const maxIn = Math.min(maxInBase, room);
-  // §7c: the question is cut to cols - 4 so the answer still fits on its row (legacy inline question; the selector below
-  // is the §7c TUI path). Normal input uses the bright `┃ ` rail on every row, matching formatUserCard.
-  const prefix = clip(o.ask !== undefined ? flat(clean(o.ask)) : "┃ ", o.ask !== undefined ? Math.max(1, cols - 4) : cols);
-  const pad = o.ask !== undefined ? " ".repeat(Math.min(2, cols - 1)) : prefix;
+  // The question is cut to cols - 4 so the answer still fits on its row (legacy inline question; the selector below
+  // is the TUI path). Normal input uses cyan `> ` on row 0 and `  ` on continuation rows (2 columns each).
+  const prefix = clip(o.ask !== undefined ? flat(clean(o.ask)) : "> ", o.ask !== undefined ? Math.max(1, cols - 4) : cols);
+  const pad = " ".repeat(Math.min(2, cols - 1));
   const lines: string[] = [];
   if (activityRow) lines.push(theme.shimmer(clip(flat(clean(o.activity!)), Math.max(1, cols - width(theme.ACTIVITY_MARK))), o.frame, color));
   let cursor: { row: number; col: number };
@@ -787,7 +787,7 @@ export function renderBar(
     const g = p.g;
     const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
     const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
-    const head = (i: number) => (o.ask === undefined ? theme.bright(i === 0 ? prefix : pad, color) : i === 0 ? prefix : pad);
+    const head = (i: number) => (o.ask === undefined ? (i === 0 ? theme.user(prefix, color) : pad) : i === 0 ? prefix : pad);
     for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, head(i)));
     cursor = { row: (activityRow ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) };
     memo = p.memo;

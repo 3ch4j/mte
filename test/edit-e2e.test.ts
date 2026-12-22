@@ -82,7 +82,7 @@ describe("L4 real-world edges (e2e): edit through the real harness", () => {
       ["y"],
     );
     expect(bodies[0].tools.map((t: any) => t.function.name)).toContain("edit");
-    expect(out).toContain("edit app.ts\n");
+    expect(out).toContain("APPROVE EDIT  app.ts\n");
     expect(out).toContain("- const count = 1;");
     expect(out).toContain("+ const count = 2;");
     expect(out).toContain("Allow edit: app.ts?  [y]es [n]o ");

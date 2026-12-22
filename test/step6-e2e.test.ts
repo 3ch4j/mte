@@ -204,7 +204,7 @@ describe("L1 E2E tasks, plan mode and skills", () => {
     t.write("/review hello\r");
     await waitPlain(/first done/);
     const firstRaw = plain(raw);
-    expect(firstRaw).toContain("┃ /review hello");
+    expect(firstRaw).toContain("│ /review hello");
     expect(firstRaw).not.toContain("BODY_TOKEN");
     expect(firstRaw).not.toContain("[Skill: review]");
     expect(r.bodies[0].messages.at(-1).content).toContain("[Skill: review]\n\nBODY_TOKEN line1\nReview hello");
@@ -213,7 +213,7 @@ describe("L1 E2E tasks, plan mode and skills", () => {
     t.write("/skill review again\r");
     await waitPlain(/second done/, mark);
     const secondRaw = plain(raw.slice(mark));
-    expect(secondRaw).toContain("┃ /skill review again");
+    expect(secondRaw).toContain("│ /skill review again");
     expect(secondRaw).not.toContain("BODY_TOKEN");
     expect(secondRaw).not.toContain("[Skill: review]");
     expect(r.bodies[1].messages.at(-1).content).toContain("[Skill: review]\n\nBODY_TOKEN line1\nReview again");

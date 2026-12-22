@@ -78,7 +78,7 @@ export function renderMarkdownLine(
   const text = clean(line);
   if (o.inCode) {
     if (o.fence ? closesFence(text, o.fence) : opensFence(text)) return { text: "", code: false, skip: true }; // closing fence
-    return { text: bright(text, color), code: true, fence: o.fence };
+    return { text: `  ${dim("│", color)} ${bright(text, color)}`, code: true, fence: o.fence };
   }
   const fence = opensFence(text);
   if (fence) return { text: "", code: true, skip: true, fence }; // opening fence
