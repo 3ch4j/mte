@@ -459,13 +459,13 @@ describe("L2 format and framing (reasoning_details merge)", () => {
     expect(out[1]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "", signature: "S2", index: 0 }]);
   });
 
-  test("OpenRouter replay sanitize dedupes two turns by text first, as the SDK does, even with different signatures", () => {
+  test("OpenRouter replay sanitize keys signed text by signature first so distinct signed turns both survive (#19)", () => {
     const out = sanitizeReasoningForReplay([
       { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "abc", signature: "S1" }] },
       { role: "assistant", reasoning_details: [{ type: "reasoning.text", text: "abc", signature: "S2" }] },
     ]);
     expect(out[0]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "abc", signature: "S1", index: 0 }]);
-    expect(out[1]!.reasoning_details).toEqual([]); // same non-empty text: the SDK keeps only the first block
+    expect(out[1]!.reasoning_details as Detail[]).toEqual([{ type: "reasoning.text", text: "abc", signature: "S2", index: 0 }]);
   });
 
   test("OpenRouter replay sanitize drops a summary whose summary is the empty string", () => {
