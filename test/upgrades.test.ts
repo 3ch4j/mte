@@ -89,16 +89,43 @@ async function runReplLines(envFile: string, commands: string[], extraArgs: stri
   const p = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, ...extraArgs], {
     cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
-  for (const cmd of commands) {
-    p.stdin.write(`${cmd}\n`);
+  let stdout = "";
+  const reader = p.stdout.getReader();
+  const dec = new TextDecoder();
+  let waiters: (() => void)[] = [];
+  const notify = () => { const w = waiters; waiters = []; for (const f of w) f(); };
+  const reading = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        stdout += dec.decode(value, { stream: true });
+        notify();
+      }
+      stdout += dec.decode();
+    } finally {
+      notify();
+    }
+  })();
+  const waitForPrompt = async (minPrompts: number) => {
+    const deadline = Date.now() + 15_000;
+    while (stdout.split("› ").length - 1 < minPrompts && Date.now() < deadline) {
+      await Promise.race([
+        new Promise<void>((r) => waiters.push(r)),
+        Bun.sleep(50),
+      ]);
+    }
+  };
+  for (let i = 0; i < commands.length; i++) {
+    await waitForPrompt(i + 1);
+    p.stdin.write(`${commands[i]}\n`);
     p.stdin.flush();
-    await Bun.sleep(150);
   }
   p.stdin.end();
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(p.stdout).text(),
+  const [stderr, code] = await Promise.all([
     new Response(p.stderr).text(),
     p.exited,
+    reading,
   ]);
   return { stdout, stderr, code };
 }
