@@ -188,12 +188,10 @@ export function parseKeys(text: string): { events: Key[]; rest: string } {
 // Cursor moves and deletes go by grapheme cluster: a combining accent, a ZWJ emoji family or a Vietnamese letter is one step.
 // One cluster, read from a window instead of segmenting the whole draft (on a 1 MB draft that cost 170 ms per key press).
 function cluster(text: string, i: number) {
-  for (let n = 32; ; n *= 2) {
-    const end = winEnd(text, i, n);
-    const w = text.slice(i, end);
-    const g = SEG.segment(w)[Symbol.iterator]().next().value?.segment ?? "";
-    if (g.length < w.length || end >= text.length) return g; // the window held the whole cluster
-  }
+  let end = winEnd(text, i, 32);
+  for (let n = 32; end < text.length && !opens(text, end); n *= 2) end = winEnd(text, i, n * 2);
+  const w = text.slice(i, end);
+  return SEG.segment(w)[Symbol.iterator]().next().value?.segment ?? "";
 }
 // The end of a window that starts at i and wants n code units: never inside a surrogate pair, or its second half is a cluster of
 // its own and the cluster before it is cut in two (flags pair shifted, a ZWJ family or an emoji with its skin tone measured as
@@ -888,6 +886,7 @@ export function createTerm(o: {
   let drawnCol = 0; // the output column before the bar dropped below a partial output line
   let hasOutput = false; // whether any committed output has been written above the inline bar
   let lastCols = 0; // the size the bar on screen was drawn at
+  let lastWidths: number[] = []; // display width of each bar row currently on screen, for exact reflow-up on resize
   let blockOpen = false; // a block row was written and its one blank row after it is not yet: the next output adds it
   let inBlock = false; // Term.block's own rows must not close (or gap) the block they are part of
   let col = 0; // output cursor column on the last committed output row (col == cols: the row is full, break first)
@@ -979,6 +978,7 @@ export function createTerm(o: {
     drawnCol = col;
     cur = at;
     lastCols = cols;
+    lastWidths = lines.map((l) => width(l));
     return s;
   }
 
@@ -1541,14 +1541,21 @@ export function createTerm(o: {
       resizeTimer = undefined;
       const { cols, rows } = size();
       if (drawnRows > 0) {
-        const k = cols < lastCols ? Math.ceil(lastCols / cols) : 1;
-        // A row that reflows into k rows puts the cursor at floor(col / cols) inside it; move past every reflowed row on
-        // screen, then the blank gap. Idle bars (col < cols) move up by exactly the gap and never erase committed output.
-        const up = Math.min(rows - 1, cur.row * k + Math.floor(cur.col / cols) + drawnGap);
+        // Compute exact reflowed physical rows above the cursor using each bar row's actual width rather than assuming
+        // every row filled lastCols (which over-erases committed output above short rows in a multi-line draft).
+        let barUp = 0;
+        if (cols < lastCols) {
+          for (let i = 0; i < cur.row; i++) barUp += Math.max(1, Math.ceil((lastWidths[i] ?? 0) / cols));
+          barUp += Math.floor(cur.col / cols);
+        } else {
+          barUp = cur.row;
+        }
+        const up = Math.min(rows - 1, barUp + drawnGap);
         raw(`${up > 0 ? `${ESC}${up}A` : ""}\r${ESC}J`);
         drawnRows = 0;
         drawnGap = 0;
         drawnPartial = 0;
+        lastWidths = [];
       }
       col = 0;
       draw();
