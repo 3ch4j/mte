@@ -51,6 +51,7 @@ export function mergeExtraContent(first: Record<string, unknown>, later: Record<
 }
 
 const BODY: Record<string, string> = { "reasoning.text": "text", "reasoning.summary": "summary", "reasoning.encrypted": "data" };
+const encryptedRepeat = new WeakMap<Detail, { baseLen: number; matched: number }>();
 
 // Two ids are the same when their JSON is the same, which is also how canonicalKey identifies them.
 const sameId = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -79,11 +80,47 @@ export function mergeReasoningDetails(acc: Detail[], incoming: unknown): void {
     const last = acc.at(-1);
     const key = BODY[String(frag.type)];
     if (!key || !continues(last, frag)) { acc.push(frag); continue; } // new block, or unknown type untouched
-    // A router may repeat the whole encrypted blob in a later chunk (or twice in one array). Its data then equals the
-    // blob's accumulated data, so appending would double the signature and Gemini answers "Corrupted thought signature".
-    // The same id with different data is still a real continuation and still appends.
-    const repeat = key === "data" && typeof frag.data === "string" && frag.data === last.data;
-    if (!repeat && typeof frag[key] === "string") last[key] = (typeof last[key] === "string" ? last[key] : "") + frag[key];
+    // A router may repeat the whole encrypted blob in a later chunk (twice in one array, or replayed in the same pieces:
+    // A,B,A,B -> AB). Track partial prefix matches so full repeats roll back instead of doubling the signature, while
+    // mismatched continuations (A,B,A,C -> ABAC) and incomplete prefixes (A,B,A -> ABA) stay appended verbatim.
+    if (key === "data") {
+      if (typeof frag.data === "string" && frag.data.length > 0) {
+        const cur = typeof last.data === "string" ? last.data : "";
+        if (cur.length === 0) {
+          last.data = frag.data;
+        } else {
+          const state = encryptedRepeat.get(last);
+          if (state) {
+            const base = cur.slice(0, state.baseLen);
+            if (base.startsWith(frag.data, state.matched)) {
+              const nextMatched = state.matched + frag.data.length;
+              if (nextMatched === state.baseLen) {
+                last.data = base;
+                encryptedRepeat.delete(last);
+              } else {
+                last.data = cur + frag.data;
+                state.matched = nextMatched;
+              }
+            } else {
+              encryptedRepeat.delete(last);
+              if (frag.data !== cur) {
+                last.data = cur + frag.data;
+                if (frag.data.length < cur.length && cur.startsWith(frag.data)) {
+                  encryptedRepeat.set(last, { baseLen: cur.length, matched: frag.data.length });
+                }
+              }
+            }
+          } else if (frag.data !== cur) {
+            last.data = cur + frag.data;
+            if (frag.data.length < cur.length && cur.startsWith(frag.data)) {
+              encryptedRepeat.set(last, { baseLen: cur.length, matched: frag.data.length });
+            }
+          }
+        }
+      }
+    } else if (typeof frag[key] === "string") {
+      last[key] = (typeof last[key] === "string" ? last[key] : "") + frag[key];
+    }
     for (const k of ["signature", "format", "id"]) fill(last, frag, k);
   }
 }
@@ -114,7 +151,7 @@ function canonicalKey(d: Detail): string | undefined {
   const id: unknown =
     d.type === "reasoning.summary" ? str(d.summary)
     : d.type === "reasoning.encrypted" ? (absent(d.id) ? str(d.data) : d.id)
-    : d.type === "reasoning.text" ? (str(d.text) ?? str(d.signature)) // signed-hidden thinking has text "" and only a signature
+    : d.type === "reasoning.text" ? (str(d.signature) ?? str(d.text)) // prefer signature so identical text across turns keeps each signed block
     : undefined;
   return id === undefined ? undefined : JSON.stringify([d.type, id]); // an unknown type has no identity, so it is dropped
 }
@@ -171,4 +208,18 @@ export function insertsPlaceholder<M extends Replayable>(messages: M[], format: 
 export function outboundMessages<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): M[] {
   const out = sanitizeReasoningForReplay(messages);
   return insertsPlaceholder(out, format, level, hasTools) ? withDeepSeekPlaceholders(out) : out;
+}
+
+// Fallback for strict routers that reject echoed `reasoning`/`reasoning_content` strings with HTTP 400/422.
+// Leaves `reasoning_details` and `tool_calls` intact and never mutates the caller's messages.
+export function stripReasoningStrings<M extends Replayable>(messages: M[]): { messages: M[]; stripped: boolean } {
+  let stripped = false;
+  const out = messages.map((m) => {
+    if (!("reasoning" in m) && !("reasoning_content" in m)) return m;
+    const next = { ...m };
+    if ("reasoning" in next) { delete next.reasoning; stripped = true; }
+    if ("reasoning_content" in next) { delete next.reasoning_content; stripped = true; }
+    return next;
+  });
+  return { messages: out, stripped };
 }

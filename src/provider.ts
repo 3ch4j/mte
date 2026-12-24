@@ -7,7 +7,7 @@ import {
   DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
   buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
 import {
   DEFAULT_MAX_RETRIES, abortError, computeRetryDelay, isRetryableNetworkError, isRetryableStatus, parseRetryAfter, sleepAbortable,
   type RetryConfig, type RetryInfo,
@@ -162,6 +162,13 @@ export const redactSecret = (text: string, apiKey?: string): string => {
   }
   return out + text.slice(from);
 };
+
+function isUnsupportedReasoningFieldError(err: unknown): boolean {
+  const e = err as { status?: unknown; body?: unknown } | null;
+  if (!e || (e.status !== 400 && e.status !== 422)) return false;
+  const body = typeof e.body === "string" ? e.body : "";
+  return /reasoning(?:_content)?/i.test(body) && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
+}
 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
 // what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
@@ -753,7 +760,7 @@ async function* streamChatCompletions(
   // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
   // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE cause; it
   // stays silent when nothing was added (level unset/`default` and no placeholder).
-  const conn = await openSse({
+  const sseOpts = {
     url: completionsUrl(cfg.baseUrl),
     headers,
     body,
@@ -762,7 +769,16 @@ async function* streamChatCompletions(
     hint: reasoningHint(format, level, placeholder, hasTools) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders),
     apiKey: cfg.apiKey,
     retry: retryOf(cfg),
-  });
+  };
+  let conn: Awaited<ReturnType<typeof openSse>>;
+  try {
+    conn = await openSse(sseOpts);
+  } catch (err) {
+    if (!isUnsupportedReasoningFieldError(err)) throw err;
+    const stripped = stripReasoningStrings(body.messages as Message[]);
+    if (!stripped.stripped) throw err;
+    conn = await openSse({ ...sseOpts, body: { ...body, messages: stripped.messages } });
+  }
   const { idle, idleError, watch, idleMs, drainMs } = conn;
 
   let content = "";
