@@ -59,10 +59,10 @@ function systemText(messages: Message[]): string {
   return messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
 }
 
-// Role merging: tool results are user messages to Anthropic, and a tool_result followed by steering text is one turn.
+// Role merging: tool results are user messages to Anthropic, and consecutive same-role turns are merged.
 function pushTurn(turns: Turn[], role: Role, content: Block[]): void {
   const last = turns.at(-1);
-  if (role === "user" && last?.role === "user") last.content.push(...content);
+  if (last?.role === role) last.content.push(...content);
   else turns.push({ role, content });
 }
 
@@ -151,7 +151,11 @@ export async function* streamAnthropic(
   };
   const owned = ownedBodyFor("anthropic");
   applyExtraBody(body, cfg.extraBody, owned);
-  Object.assign(body, thinkingFields(cfg.reasoningEffort));
+  const thinking = thinkingFields(cfg.reasoningEffort);
+  if (isObj(thinking.output_config) && isObj(body.output_config)) {
+    thinking.output_config = { ...body.output_config, ...thinking.output_config };
+  }
+  Object.assign(body, thinking);
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json", "anthropic-version": "2023-06-01" });
   const conn = await openSse({
     url: anthropicMessagesUrl(cfg.baseUrl),
@@ -315,7 +319,7 @@ export async function* streamAnthropic(
   endStreamCheck(conn, ended, sawData, raw, "message_stop");
 
   // A proxy may omit content_block_stop: flush the open signed thinking blocks and a tool_use's initial input before done.
-  for (const slot of slots.values()) finishSlot(slot);
+  for (const [, slot] of [...slots.entries()].sort(([a], [b]) => a - b)) finishSlot(slot);
   slots.clear();
 
   const tool_calls = finalizeToolCalls(calls);

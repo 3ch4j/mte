@@ -1,9 +1,9 @@
 // Live editable transcript (plan-editable-transcript §3.1): a plain JSON Message[] in `<session>.live/transcript.json`, strict
 // protocol validation, and an automatic rollback to `<session>.live/transcript.last_good.json` when an edit breaks the protocol.
 // Leaf module: provider types and node builtins only.
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { Message } from "./provider.ts";
+import { writePrivateFile } from "./tools/guard.ts";
 
 export type TranscriptValidation =
   | { ok: true; messages: Message[] }
@@ -90,20 +90,7 @@ const serialize = (messages: readonly Message[]) => JSON.stringify(messages, nul
 
 // A whole file or nothing: temp + rename. The directory stays 0o700 and the file 0o600, so a hand edit is private like the
 // session it belongs to. Best-effort callers catch the throw; the sync itself never swallows a disk error.
-async function writePrivate(path: string, data: string): Promise<void> {
-  const dir = dirname(path);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32") await chmod(dir, 0o700).catch(() => {});
-  const tmp = join(dir, `.mte-${crypto.randomUUID().slice(0, 8)}.tmp`);
-  try {
-    await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
-    if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
-    await rename(tmp, path);
-  } catch (e) {
-    await rm(tmp, { force: true }).catch(() => {});
-    throw e;
-  }
-}
+const writePrivate = writePrivateFile;
 
 export function createTranscriptSync(liveDir: string): TranscriptSync {
   const transcriptPath = join(liveDir, "transcript.json");

@@ -2,7 +2,7 @@
 // See docs/architecture.md §5 and docs/plan-memory-v2.md §3.1. index.md is the only shard injected into the system prompt;
 // topic shards are read, searched, recalled and curated through the memory tool or the REPL commands.
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { cutAt, isInside, realTarget, replaceFile } from "./tools/guard.ts";
 import { encodeProjectPath } from "./session.ts";
@@ -276,6 +276,57 @@ const localDate = (d: Date) =>
 const fullShardError = (topic: string) =>
   new Error(`memory shard "${topic}" is full (max ${MAX_SHARD_CHARS} chars); consolidate or use another topic`);
 
+const writeQueues = new Map<string, Promise<unknown>>();
+async function withDirLock<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+  const key = resolve(dir);
+  const prev = writeQueues.get(key);
+  const run = (prev ? prev.catch(() => {}) : Promise.resolve()).then(fn);
+  writeQueues.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (writeQueues.get(key) === run) writeQueues.delete(key);
+  }
+}
+
+async function readScopeShards(
+  cwd: string,
+  scope: MemoryScope,
+  home: string | undefined,
+  topicFilter?: string,
+): Promise<{ topic: string; text: string }[]> {
+  const dir = dirFor(cwd, scope, home);
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (e) {
+    if (isEnoent(e)) return [];
+    throw e;
+  }
+  names.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const out: { topic: string; text: string }[] = [];
+  for (const name of names) {
+    if (!name.endsWith(".md")) continue;
+    const topic = name.slice(0, -3);
+    if (!isValidTopic(topic)) continue;
+    if (topicFilter !== undefined && topic !== topicFilter) continue;
+    let real: string;
+    try {
+      real = shardPath(cwd, topic, scope, home);
+    } catch {
+      continue;
+    }
+    let text: string;
+    try {
+      text = await Bun.file(real).text();
+    } catch {
+      continue;
+    }
+    out.push({ topic, text });
+  }
+  return out;
+}
+
 export async function appendMemoryNote(
   cwd: string,
   topic: string,
@@ -286,26 +337,28 @@ export async function appendMemoryNote(
   const real = shardPath(cwd, topic, scope, opts.home);
   const body = norm(note).trim();
   if (!body) throw new Error("memory note is empty");
-  const existing = await Bun.file(real).text().catch((e) => {
-    if (isEnoent(e)) return "";
-    throw e;
-  });
-  const key = body.toLowerCase();
-  const bullets = existing
-    .split("\n")
-    .filter((l) => /^[-*]\s+/.test(l))
-    .map((l) => l.replace(/^[-*]\s+/, "").replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "").trim().toLowerCase());
-  if (bullets.includes(key)) {
-    // The scope is echoed only when the caller asked for one explicitly: existing assertions expect the legacy shape.
-    return { topic, ...(opts.scope !== undefined ? { scope } : {}), added: false, reason: "duplicate" };
-  }
+  return withDirLock(dirFor(cwd, scope, opts.home), async () => {
+    const existing = await Bun.file(real).text().catch((e) => {
+      if (isEnoent(e)) return "";
+      throw e;
+    });
+    const normExisting = norm(existing);
+    const key = body.toLowerCase();
+    const entryBodies = logicalEntries(normExisting.split("\n")).map((e) =>
+      e.lines.join("\n").replace(/^[-*]\s+/, "").replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "").trim().toLowerCase(),
+    );
+    if (entryBodies.includes(key)) {
+      // The scope is echoed only when the caller asked for one explicitly: existing assertions expect the legacy shape.
+      return { topic, ...(opts.scope !== undefined ? { scope } : {}), added: false, reason: "duplicate" };
+    }
 
-  const sep = existing === "" ? `# ${topic}\n\n` : existing.endsWith("\n") ? "" : "\n";
-  const next = `${existing}${sep}- [${localDate(opts.now ?? new Date())}] ${body}\n`;
-  if (next.length > MAX_SHARD_CHARS) throw fullShardError(topic);
-  await writePrivate(real, next);
-  await rebuildMemoryIndex(cwd, { home: opts.home, scope });
-  return { topic, ...(opts.scope !== undefined ? { scope } : {}), added: true };
+    const sep = existing === "" ? `# ${topic}\n\n` : existing.endsWith("\n") ? "" : "\n";
+    const next = `${existing}${sep}- [${localDate(opts.now ?? new Date())}] ${body}\n`;
+    if (next.length > MAX_SHARD_CHARS) throw fullShardError(topic);
+    await writePrivate(real, next);
+    await rebuildMemoryIndexLocked(cwd, opts.home, scope);
+    return { topic, ...(opts.scope !== undefined ? { scope } : {}), added: true };
+  });
 }
 
 export async function writeShard(
@@ -317,9 +370,11 @@ export async function writeShard(
   const scope = opts.scope ?? "project";
   const real = shardPath(cwd, topic, scope, opts.home);
   if (content.length > MAX_SHARD_CHARS) throw fullShardError(topic);
-  await writePrivate(real, content);
-  await rebuildMemoryIndex(cwd, { home: opts.home, scope });
-  return { topic, chars: content.length };
+  return withDirLock(dirFor(cwd, scope, opts.home), async () => {
+    await writePrivate(real, content);
+    await rebuildMemoryIndexLocked(cwd, opts.home, scope);
+    return { topic, chars: content.length };
+  });
 }
 
 async function readShardForEdit(cwd: string, topic: string, scope: MemoryScope, home?: string): Promise<string> {
@@ -358,18 +413,20 @@ export async function updateMemoryNote(
   const body = norm(replacement).trim();
   if (!needle) throw new Error("memory match is empty");
   if (!body) throw new Error("memory replacement is empty");
-  const text = await readShardForEdit(cwd, topic, scope, opts.home);
-  const lines = norm(text).split("\n");
-  const entries = logicalEntries(lines);
-  const hit = exactlyOne(entries, needle, topic);
-  const replacementLine = `- [${localDate(opts.now ?? new Date())}] ${body}`;
-  const nextLines = [...lines];
-  nextLines.splice(hit.start, hit.lines.length, ...replacementLine.split("\n"));
-  const next = nextLines.join("\n");
-  if (next.length > MAX_SHARD_CHARS) throw fullShardError(topic);
-  await writePrivate(shardPath(cwd, topic, scope, opts.home), next);
-  await rebuildMemoryIndex(cwd, { home: opts.home, scope });
-  return { topic, scope, updated: true };
+  return withDirLock(dirFor(cwd, scope, opts.home), async () => {
+    const text = await readShardForEdit(cwd, topic, scope, opts.home);
+    const lines = norm(text).split("\n");
+    const entries = logicalEntries(lines);
+    const hit = exactlyOne(entries, needle, topic);
+    const replacementLine = `- [${localDate(opts.now ?? new Date())}] ${body}`;
+    const nextLines = [...lines];
+    nextLines.splice(hit.start, hit.lines.length, ...replacementLine.split("\n"));
+    const next = nextLines.join("\n");
+    if (next.length > MAX_SHARD_CHARS) throw fullShardError(topic);
+    await writePrivate(shardPath(cwd, topic, scope, opts.home), next);
+    await rebuildMemoryIndexLocked(cwd, opts.home, scope);
+    return { topic, scope, updated: true };
+  });
 }
 
 export async function deleteMemoryNote(
@@ -383,24 +440,26 @@ export async function deleteMemoryNote(
   // Same normalization as updateMemoryNote: the shard is matched as LF text, so a CRLF `match` is normalized first.
   const needle = norm(match).trim();
   if (!needle) throw new Error("memory match is empty");
-  const text = await readShardForEdit(cwd, topic, scope, opts.home);
-  const lines = norm(text).split("\n");
-  const entries = logicalEntries(lines);
-  const hit = exactlyOne(entries, needle, topic);
-  const nextLines = [...lines];
-  nextLines.splice(hit.start, hit.lines.length);
-  const real = shardPath(cwd, topic, scope, opts.home);
-  // Only a heading and blank lines left: the shard has no content, so the empty file goes away (and leaves the index).
-  if (!nextLines.some((l) => l.trim() !== "" && !l.startsWith("#"))) {
-    await unlink(real).catch((e) => {
-      if (!isEnoent(e)) throw e;
-    });
-    await rebuildMemoryIndex(cwd, { home: opts.home, scope });
-    return { topic, scope, deleted: true, shardRemoved: true };
-  }
-  await writePrivate(real, nextLines.join("\n"));
-  await rebuildMemoryIndex(cwd, { home: opts.home, scope });
-  return { topic, scope, deleted: true, shardRemoved: false };
+  return withDirLock(dirFor(cwd, scope, opts.home), async () => {
+    const text = await readShardForEdit(cwd, topic, scope, opts.home);
+    const lines = norm(text).split("\n");
+    const entries = logicalEntries(lines);
+    const hit = exactlyOne(entries, needle, topic);
+    const nextLines = [...lines];
+    nextLines.splice(hit.start, hit.lines.length);
+    const real = shardPath(cwd, topic, scope, opts.home);
+    // Only a heading and blank lines left: the shard has no content, so the empty file goes away (and leaves the index).
+    if (!nextLines.some((l) => l.trim() !== "" && !l.startsWith("#"))) {
+      await unlink(real).catch((e) => {
+        if (!isEnoent(e)) throw e;
+      });
+      await rebuildMemoryIndexLocked(cwd, opts.home, scope);
+      return { topic, scope, deleted: true, shardRemoved: true };
+    }
+    await writePrivate(real, nextLines.join("\n"));
+    await rebuildMemoryIndexLocked(cwd, opts.home, scope);
+    return { topic, scope, deleted: true, shardRemoved: false };
+  });
 }
 
 export async function consolidateShard(
@@ -416,18 +475,16 @@ export async function consolidateShard(
   if (!body.startsWith("# ")) body = `# ${topic}\n\n${body}`;
   const finalContent = body.endsWith("\n") ? body : `${body}\n`;
   if (finalContent.length > MAX_SHARD_CHARS) throw fullShardError(topic);
-  await writePrivate(shardPath(cwd, topic, scope, opts.home), finalContent);
-  await rebuildMemoryIndex(cwd, { home: opts.home, scope });
-  return { topic, scope, chars: finalContent.length, lines: linesOf(finalContent) };
+  return withDirLock(dirFor(cwd, scope, opts.home), async () => {
+    await writePrivate(shardPath(cwd, topic, scope, opts.home), finalContent);
+    await rebuildMemoryIndexLocked(cwd, opts.home, scope);
+    return { topic, scope, chars: finalContent.length, lines: linesOf(finalContent) };
+  });
 }
 
-export async function rebuildMemoryIndex(
-  cwd: string,
-  opts: { home?: string; scope?: MemoryScope } = {},
-): Promise<string> {
-  const scope = opts.scope ?? "project";
-  const shards = await scanShards(cwd, opts.home, scope);
-  const real = indexPath(cwd, scope, opts.home);
+async function rebuildMemoryIndexLocked(cwd: string, home: string | undefined, scope: MemoryScope): Promise<string> {
+  const shards = await scanShards(cwd, home, scope);
+  const real = indexPath(cwd, scope, home);
   if (!shards.length) {
     await unlink(real).catch((e) => {
       if (!isEnoent(e)) throw e;
@@ -449,6 +506,14 @@ export async function rebuildMemoryIndex(
   if (!out) return "";
   await writePrivate(real, out + "\n");
   return out;
+}
+
+export async function rebuildMemoryIndex(
+  cwd: string,
+  opts: { home?: string; scope?: MemoryScope } = {},
+): Promise<string> {
+  const scope = opts.scope ?? "project";
+  return withDirLock(dirFor(cwd, scope, opts.home), () => rebuildMemoryIndexLocked(cwd, opts.home, scope));
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -476,11 +541,8 @@ export async function searchMemory(
   const limit = clampInt(opts.limit, 20, 1, 100);
   const hits: MemorySearchHit[] = [];
   for (const scope of scopesOf(opts.scope)) {
-    for (const shard of await listShards(cwd, { home: opts.home, scope })) {
-      if (opts.topic !== undefined && shard.topic !== opts.topic) continue;
-      const text = await readShard(cwd, shard.topic, { home: opts.home, scope });
-      if (text === undefined) continue;
-      const lines = norm(text).split("\n");
+    for (const shard of await readScopeShards(cwd, scope, opts.home, opts.topic)) {
+      const lines = norm(shard.text).split("\n");
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i]!;
         if (!line.trim() || line.startsWith("#")) continue;
@@ -543,12 +605,9 @@ export async function recallMemory(
 
   const entries: RecallEntry[] = [];
   for (const scope of scopesOf(opts.scope)) {
-    for (const shard of await listShards(cwd, { home: opts.home, scope })) {
-      if (opts.topic !== undefined && shard.topic !== opts.topic) continue;
-      const text = await readShard(cwd, shard.topic, { home: opts.home, scope });
-      if (text === undefined) continue;
+    for (const shard of await readScopeShards(cwd, scope, opts.home, opts.topic)) {
       const topicText = shard.topic.toLowerCase();
-      for (const entry of logicalEntries(norm(text).split("\n"))) {
+      for (const entry of logicalEntries(norm(shard.text).split("\n"))) {
         const { note, date } = recallNoteAndDate(entry);
         const tokens = new Set(tokenize(note));
         if (!tokens.size) continue;

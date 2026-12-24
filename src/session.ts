@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { Message, Usage } from "./provider.ts";
 import { validateTaskList, type TaskItem } from "./tasks.ts";
-import { cutAt, isInside, spawnTool } from "./tools/guard.ts";
+import { cutAt, gitEnv, isInside, spawnTool } from "./tools/guard.ts";
 
 export type GitSnapshot = {
   head: string; // 40-char commit SHA, or "" for an unborn HEAD
@@ -460,9 +460,9 @@ export async function listSessions(cwd: string, opts: { home?: string; limit?: n
     if (isEnoent(e)) return [];
     throw e;
   }
+  const files = names.filter((name) => name.endsWith(".jsonl"));
   const out: SessionSummary[] = [];
-  for (const name of names) {
-    if (!name.endsWith(".jsonl")) continue;
+  const loadOne = async (name: string): Promise<SessionSummary | undefined> => {
     const path = join(dir, name);
     try {
       const store = await loadSession(path);
@@ -471,7 +471,7 @@ export async function listSessions(cwd: string, opts: { home?: string; limit?: n
       const messages = line.filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
       const firstUser = messages.find((e) => e.message.role === "user");
       const preview = firstUser?.message.role === "user" ? firstUser.message.content.replace(/\s+/g, " ").trim() : "";
-      out.push({
+      return {
         id: store.id,
         path,
         cwd: store.cwd,
@@ -481,11 +481,23 @@ export async function listSessions(cwd: string, opts: { home?: string; limit?: n
         messageCount: messages.length,
         preview: preview.slice(0, cutAt(preview, 80)),
         ...(header.git && { git: header.git }),
-      });
+      };
     } catch {
       // A session with no readable header cannot be resumed; one bad file must not hide the others.
+      return undefined;
     }
-  }
+  };
+  let next = 0;
+  const concurrency = Math.min(8, files.length);
+  const worker = async () => {
+    for (;;) {
+      const i = next++;
+      if (i >= files.length) return;
+      const summary = await loadOne(files[i]!);
+      if (summary) out.push(summary);
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, worker));
   out.sort((a, b) => (a.updatedAt === b.updatedAt ? (a.id < b.id ? 1 : -1) : a.updatedAt < b.updatedAt ? 1 : -1));
   return opts.limit === undefined ? out : out.slice(0, opts.limit);
 }
@@ -508,17 +520,6 @@ export async function resolveSessionTarget(
   if (matches.length > 1) throw new Error(`session id "${id}" is ambiguous (${matches.length} matches)`);
   return matches[0]!;
 }
-
-// All git children get the live env minus inherited GIT_* overrides, so a parent hook or a worktree env cannot point
-// them at another repository.
-const gitEnv = () => ({
-  LC_ALL: "C",
-  GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
-  GIT_DIR: undefined,
-  GIT_WORK_TREE: undefined,
-  GIT_COMMON_DIR: undefined,
-  GIT_INDEX_FILE: undefined,
-});
 
 async function git(cwd: string, args: string[], env?: Record<string, string | undefined>) {
   const p = spawnTool(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...gitEnv(), ...env } });

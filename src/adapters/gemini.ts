@@ -48,7 +48,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   const contents: Turn[] = [];
   const push = (role: Turn["role"], parts: Part[]) => {
     const last = contents.at(-1);
-    if (role === "user" && last?.role === "user") last.parts.push(...parts);
+    if (last?.role === role) last.parts.push(...parts);
     else contents.push({ role, parts });
   };
   for (const m of messages) {
@@ -69,8 +69,9 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
     }
     if (m.role !== "assistant") continue;
     const parts: Part[] = [];
+    const nativeBlocks = Array.isArray(m.native_reasoning?.blocks) ? m.native_reasoning.blocks : [];
     if (m.native_reasoning?.protocol === "gemini") {
-      for (const raw of m.native_reasoning.blocks) if (isObj(raw)) parts.push({ ...raw });
+      for (const raw of nativeBlocks) if (isObj(raw)) parts.push({ ...raw });
     }
     if (m.content) parts.push({ text: m.content });
     for (const tc of m.tool_calls ?? []) {

@@ -70,6 +70,41 @@ export function spawnTool<
   return Bun.spawn<In, Out, Err>(cmd, { ...opts, env: { ...childEnv(), ...opts.env } });
 }
 
+// Clear inherited GIT_* overrides so a parent hook, worktree env, or hostile GIT_DIR cannot redirect git commands.
+export const gitEnv = (): Record<string, string | undefined> => ({
+  LC_ALL: "C",
+  GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
+  GIT_DIR: undefined,
+  GIT_WORK_TREE: undefined,
+  GIT_COMMON_DIR: undefined,
+  GIT_INDEX_FILE: undefined,
+});
+
+// Ensure a private (0o700 on POSIX) directory exists, tightening any newly created `.live` parent too.
+export async function ensurePrivateDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    await chmod(dir, 0o700).catch(() => {});
+    const parent = dirname(dir);
+    if (parent.endsWith(".live")) await chmod(parent, 0o700).catch(() => {});
+  }
+}
+
+// Atomic private (0o600 on POSIX) file write for mte-owned state/artifacts (transcript, tasks, subagent logs, archives, outputs).
+export async function writePrivateFile(path: string, data: string): Promise<void> {
+  const dir = dirname(path);
+  await ensurePrivateDir(dir);
+  const tmp = join(dir, `.mte-${process.pid}-${crypto.randomUUID().slice(0, 8)}.tmp`);
+  try {
+    await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
+    if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
+    await rename(tmp, path);
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
 // Model-supplied arguments are untrusted: `content: 123` must not become a silent overwrite.
 export const str = (args: any, key: string): string => {
   const v = args?.[key];
@@ -115,7 +150,8 @@ export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly s
   if (isInside(cwd, abs)) {
     const target = realTarget(abs); // the real path is only looked up for a lexically inside path
     if (isInside(realpathSync.native(cwd), target)) real = target;
-  } else if (opts?.allowedDirs?.length) {
+  }
+  if (real === undefined && opts?.allowedDirs?.length) {
     // A read-only pane outside cwd (the session's .live/): the lexical or the real directory must contain the path, and the
     // real target must still be inside that directory, so a link planted in it cannot reach the rest of the disk.
     const dir = opts.allowedDirs.find((d) => isInside(resolve(d), abs) || isInside(realOr(d), abs));
@@ -123,7 +159,8 @@ export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly s
       const target = realTarget(abs);
       if (isInside(realOr(dir), target)) real = target;
     }
-  } else if (opts?.allowedPaths?.length) {
+  }
+  if (real === undefined && opts?.allowedPaths?.length) {
     // Exact files only (the live transcript.json): the path must name an allowed entry lexically or by its real path, and the
     // judged target must be that entry's exact file. A symlink swapped in AT the file resolves elsewhere and is refused.
     const allowed = opts.allowedPaths.find((a) => foldPath(abs) === foldPath(resolve(a)) || foldPath(abs) === foldPath(realOr(a)));

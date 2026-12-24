@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { clip, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
 
 // ---------- public types ----------
 
@@ -106,7 +107,15 @@ const MAX_TIMER = 2 ** 31 - 1;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 const STDERR_MAX = 4_096;
-const BUILTIN_TOOL_NAMES = ["read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent"] as const;
+const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
+
+const setHeaderCI = (headers: Record<string, string>, name: string, value: string): void => {
+  const lower = name.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lower) delete headers[k];
+  }
+  headers[name] = value;
+};
 
 export function maskSecrets(text: string, secrets: readonly string[]): string {
   if (!text || secrets.length === 0) return text;
@@ -435,9 +444,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
   }
 
   const rejectAll = (reason: Error) => {
-    for (const entry of [...pending.values()]) {
-      const id = [...pending.entries()].find(([, p]) => p === entry)?.[0];
-      if (id === undefined) continue;
+    for (const [id, entry] of [...pending.entries()]) {
       pending.delete(id);
       if (entry.timer) clearTimeout(entry.timer);
       if (entry.signal && entry.onAbort) entry.signal.removeEventListener("abort", entry.onAbort);
@@ -465,7 +472,15 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
       return; // non-JSON stdout noise is ignored
     }
     if (!isObj(msg)) return;
-    if (msg.method !== undefined) return; // passive notifications or server-initiated requests
+    if (msg.method !== undefined) {
+      if (msg.id !== undefined && msg.id !== null) {
+        const reply = msg.method === "ping"
+          ? { jsonrpc: "2.0", id: msg.id, result: {} }
+          : { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };
+        writeJson(reply).catch(() => {});
+      }
+      return; // notifications (no id) are ignored
+    }
     if (msg.id === undefined || msg.id === null) return;
     const id = typeof msg.id === "number" ? msg.id : Number(msg.id);
     if (!Number.isFinite(id)) return;
@@ -475,6 +490,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     else settle(id, true, msg.result);
   };
 
+  let closeTransport: (() => Promise<void>) | undefined;
   const decoder = new TextDecoder();
   let stdoutBuf = "";
   const outReader = proc.stdout.getReader();
@@ -487,6 +503,12 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
         for (const line of lines) handleLine(line);
+        if (stdoutBuf.length > MAX_STDOUT_LINE_BYTES) {
+          stdoutBuf = "";
+          rejectAll(new Error(maskFn(`MCP server "${serverName}" exceeded max line length`)));
+          void closeTransport?.();
+          break;
+        }
       }
       stdoutBuf += decoder.decode();
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
@@ -519,7 +541,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
   };
 
   const onExit = proc.exited.then(async (code) => {
-    await Promise.race([pumpOut, Bun.sleep(50)]);
+    await Promise.race([Promise.allSettled([pumpOut, pumpErr]), Bun.sleep(50)]);
     exited = true;
     exitError = exitReason(code);
     rejectAll(exitError);
@@ -583,7 +605,11 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
       const signalTree = (sig: "SIGTERM" | "SIGKILL") => {
         try {
           if (posix && pid) process.kill(-pid, sig);
-          else proc.kill(sig);
+          else if (!posix && pid && sig === "SIGKILL") {
+            void spawnTool(["taskkill", "/T", "/F", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore" })
+              .exited.then((c) => { if (c && proc.exitCode === null) proc.kill(); })
+              .catch(() => { try { proc.kill(sig); } catch {} });
+          } else proc.kill(sig);
         } catch {
           try {
             proc.kill(sig);
@@ -616,6 +642,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     })();
     return closePromise;
   };
+  closeTransport = close;
 
   return { request, notify, close };
 }
@@ -694,11 +721,10 @@ async function readSseResult(
 
 function createHttpTransport(serverName: string, config: McpServerConfig, secrets: string[]): InternalTransport {
   const url = config.url ?? "";
-  const defaultHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-    ...(config.headers ?? {}),
-  };
+  const defaultHeaders: Record<string, string> = {};
+  setHeaderCI(defaultHeaders, "Content-Type", "application/json");
+  setHeaderCI(defaultHeaders, "Accept", "application/json, text/event-stream");
+  for (const [k, v] of Object.entries(config.headers ?? {})) setHeaderCI(defaultHeaders, k, v);
   const maskFn = (s: string) => maskSecrets(s, secrets);
   let sessionId: string | undefined;
   let nextId = 1;
@@ -717,7 +743,7 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
     const signal = opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal;
     try {
       const headers: Record<string, string> = { ...defaultHeaders };
-      if (sessionId !== undefined) headers["Mcp-Session-Id"] = sessionId;
+      if (sessionId !== undefined) setHeaderCI(headers, "Mcp-Session-Id", sessionId);
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(msg), signal });
       const sid = res.headers.get("mcp-session-id");
       if (sid !== null && sid.trim() !== "") sessionId = sid;

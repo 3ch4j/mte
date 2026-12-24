@@ -604,7 +604,7 @@ export async function listModels(
   // Anthropic's /v1/models requires its version header; a profile header of the same name still wins.
   const defaults: Record<string, string> = { Accept: "application/json", ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}) };
   const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
-  const redact = (s: string) => (cfg.apiKey ? s.split(cfg.apiKey).join("[redacted]") : s); // whatever header carried it
+  const redact = (s: string) => redactSecret(s, cfg.apiKey); // whatever header carried it
   try {
     const models: ModelInfo[] = [];
     const seenIds = new Set<string>();

@@ -1,31 +1,28 @@
 // Headless single-turn print mode (`mte -p` / `--print`). See docs/plan-print-mode.md.
-import { lstatSync, realpathSync } from "node:fs";
-import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
-import {
-  createContextTracker, estimateMessagesTokens, fmtElapsed, fmtTokens, isContextOverflowError, isReasoningRejectError,
-  compactMessages, stripReasoningFields, type CompactResult,
-} from "./context.ts";
-import { distillMemoryFromSummary } from "./memory.ts";
+import type { Config } from "./config.ts";
+import { createContextTracker } from "./context.ts";
 import { connectMcpServers, type McpManager } from "./mcp.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
 import { createProvider, type Message, type ToolCall, type Usage } from "./provider.ts";
-import { providersPath } from "./providers.ts";
+import {
+  buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner,
+  mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
+} from "./runtime.ts";
 import {
   buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, loadSession, resolveSessionTarget, type SessionStore,
 } from "./session.ts";
 import { discoverSkills, type SkillEntry, type SkillWarning } from "./skills.ts";
-import { runSubagent } from "./subagent.ts";
-import { formatTasksForContext, writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
+import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { tools } from "./tools/index.ts";
-import type { Tool, ToolCtx } from "./tools/guard.ts";
-import { createTranscriptSync, createTranscriptWriter, type SyncInResult, type TranscriptSync } from "./transcript.ts";
-import { isProjectTrusted, trustedPath } from "./trust.ts";
+import type { Tool } from "./tools/guard.ts";
+import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
+import { isProjectTrusted } from "./trust.ts";
 import { clean } from "./ui.ts";
-import type { Config } from "./index.ts";
 
 export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MCP_CLOSE_TIMEOUT_MS = 1_000;
@@ -171,9 +168,7 @@ export async function readBoundedStdin(
   const chunks: Uint8Array[] = [];
   let total = 0;
   for await (const chunk of stream) {
-    const buf = typeof chunk === "string"
-      ? Buffer.from(chunk, "utf8")
-      : chunk.slice();
+    const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk.slice();
     total += buf.byteLength;
     if (total > maxBytes) throw new Error(`stdin exceeds maximum size (${maxBytes} bytes)`);
     chunks.push(buf);
@@ -278,12 +273,6 @@ export function formatNdjsonEvent(event: PrintNdjsonEvent, secrets: readonly str
   return `${JSON.stringify(sanitizeValue(event, secrets))}\n`;
 }
 
-function realOrResolve(p: string): string {
-  try { return realpathSync.native(p); } catch { return resolve(p); }
-}
-
-const sha256 = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
-
 export async function runPrintMode(o: {
   flags: CliFlags;
   prompt: string;
@@ -369,7 +358,6 @@ export async function runPrintMode(o: {
     }
   };
 
-  // Resolve config strictly non-interactively; no wizard or ask() is ever allowed in print mode.
   const configWarnings: string[] = [];
   let cfg: Config;
   let envFile: string;
@@ -392,7 +380,6 @@ export async function runPrintMode(o: {
   showReasoning = cfg.showReasoning;
   for (const w of configWarnings) warn(w);
 
-  // Per-invocation override only; never writes .env or providers.json.
   if (flags.model) cfg.model = flags.model;
   if (!cfg.model.trim()) {
     emitError("No model selected. Set MODEL in config or pass --model <name>.");
@@ -400,13 +387,7 @@ export async function runPrintMode(o: {
     return 1;
   }
 
-  // Scrub secrets from process.env before any tool/plugin/MCP child can inherit them.
-  delete process.env.TAVILY_API_KEY;
-  for (const secret of normalizedSecrets(secrets)) {
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v === secret) delete process.env[k];
-    }
-  }
+  scrubProcessSecrets(secrets);
 
   const envFileStat = await Bun.file(envFile).stat().catch((e: any) => {
     if (e?.code === "ENOENT") return undefined;
@@ -457,7 +438,7 @@ export async function runPrintMode(o: {
     finalize(1);
     return 1;
   }
-  const systemHash = sha256(system);
+  const systemHash = sha256Hex(system);
 
   let pluginState: PluginLoadResult = await loadPluginTools({
     cwd,
@@ -512,32 +493,18 @@ export async function runPrintMode(o: {
     startupWarnings = [...new Set(startupWarnings)];
     for (const w of startupWarnings) warn(w);
 
-    const activeTools = (): Tool[] => {
-      const combined = [...tools, ...pluginState.tools, ...(mcpManager?.tools() ?? [])];
-      const seen = new Set<string>();
-      const out: Tool[] = [];
-      for (const t of combined) {
-        if (seen.has(t.name)) continue;
-        seen.add(t.name);
-        out.push(t);
-      }
-      return out;
-    };
-
-    const toolsHash = sha256(JSON.stringify(activeTools().map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
+    const activeTools = (): Tool[] => mergeActiveTools(tools, pluginState.tools, mcpManager?.tools() ?? []);
+    const toolsHash = computeToolsHash(activeTools());
     const fingerprint = () => ({ model: cfg.model, systemHash, toolsHash });
     const tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
     const provider = createProvider(cfg);
 
-    // Session persistence is skipped entirely when --no-session is set.
     let session: SessionStore | undefined;
     let sessionWarned = false;
     let entryId = new WeakMap<Message, string>();
     let previousSummary: string | undefined;
-    let pendingCheckpoint: { turn: number; git?: Awaited<ReturnType<typeof captureGitSnapshot>> } | undefined;
+    let pendingCheckpoint: PendingCheckpoint | undefined;
     let lastRollbackReason: string | undefined;
-    let archiveRoot: string | undefined;
-    let archiveSeq = 0;
     let currentTasks: TaskItem[] = [];
 
     const warnSession = (e: unknown) => {
@@ -547,25 +514,8 @@ export async function runPrintMode(o: {
     };
 
     const liveRoot = () => (session ? join(home, ".mte", "sessions", encodeProjectPath(cwd), `${session.id}.live`) : undefined);
-    const privateDir = async (dir: string) => {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      if (process.platform !== "win32") {
-        await chmod(dir, 0o700).catch(() => {});
-        const parent = dirname(dir);
-        if (parent.endsWith(".live")) await chmod(parent, 0o700).catch(() => {});
-      }
-    };
-    const writePrivate = async (path: string, data: string) => {
-      const tmp = `${path}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
-      try {
-        await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
-        if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
-        await rename(tmp, path);
-      } catch (e) {
-        await rm(tmp, { force: true }).catch(() => {});
-        throw e;
-      }
-    };
+    const { archiveMessages, spillOutput: rawSpill } = createLiveArtifacts(liveRoot);
+    const spillOutput = flags.noSession ? undefined : rawSpill;
 
     let resumedMessages: Message[] = [];
     if (flags.continue || flags.resume !== undefined) {
@@ -584,6 +534,7 @@ export async function runPrintMode(o: {
         session = await createSession({
           cwd,
           model: cfg.model,
+          home,
           ...(snap && { git: { head: snap.head, ...(snap.branch && { branch: snap.branch }) } }),
         });
         for (const e of session.entries()) if (e.type === "message") entryId.set(e.message, e.id);
@@ -596,7 +547,6 @@ export async function runPrintMode(o: {
     const rootDir = liveRoot();
     const transcriptSync: TranscriptSync | undefined = rootDir ? createTranscriptSync(rootDir) : undefined;
     const transcriptWriter = createTranscriptWriter(() => transcriptSync);
-    const transcriptOut = transcriptWriter.out;
 
     const taskBridge: TaskBridge = {
       get: () => currentTasks,
@@ -608,158 +558,30 @@ export async function runPrintMode(o: {
       },
     };
 
-    const entryIdFor = (m: Message): string | null => {
-      const direct = entryId.get(m);
-      if (direct) return direct;
-      if (!session || m.role !== "user") return null;
-      for (const e of session.activeLineage()) {
-        if (e.type === "message" && e.message.role === "user" && m.content.endsWith(e.message.content)) return e.id;
-      }
-      return null;
-    };
-
-    const archiveMessages = async (messages: readonly Message[]) => {
-      const root = liveRoot();
-      if (!root) return;
-      const dir = join(root, "archives");
-      if (root !== archiveRoot) {
-        archiveRoot = root;
-        const names = await readdir(dir).catch(() => [] as string[]);
-        archiveSeq = names.reduce((max, n) => Math.max(max, Number(/^compact-(\d+)\.json$/.exec(n)?.[1] ?? 0)), 0);
-      }
-      await privateDir(dir);
-      archiveSeq++;
-      await writePrivate(join(dir, `compact-${String(archiveSeq).padStart(3, "0")}.json`), JSON.stringify(messages, null, 2));
-    };
-
-    const spillOutput = flags.noSession
-      ? undefined
-      : async (_toolName: string, callIndex: number, turn: number, fullOutput: string): Promise<string | undefined> => {
-          const root = liveRoot();
-          if (!root) return undefined;
-          try {
-            const dir = join(root, "outputs");
-            await privateDir(dir);
-            const base = `t${String(turn).padStart(3, "0")}_c${callIndex}`;
-            let path = join(dir, `${base}.txt`);
-            for (let n = 2; await Bun.file(path).exists(); n++) path = join(dir, `${base}-${n}.txt`);
-            await writePrivate(path, fullOutput);
-            return path;
-          } catch {
-            return undefined;
-          }
-        };
-
-    const commitCompaction = async (source: readonly Message[], res: CompactResult) => {
-      const firstKept = source[res.firstKeptIndex];
-      const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
-      if (session) {
-        await session.appendCompaction({
-          summary: res.summary,
-          firstKeptEntryId,
-          tokensBefore: res.tokensBefore,
-          tokensAfter: res.tokensAfter,
-          ...(res.chunks && { chunks: res.chunks }),
-        }).catch(warnSession);
-      }
-      previousSummary = res.summary || undefined;
-      await distillMemoryFromSummary(cwd, res.summary).catch(() => undefined);
-      tracker.reset();
-    };
-
-    const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
-      let working = messages;
-      let updated = false;
-      if (transcriptSync) {
-        await transcriptWriter.settled();
-        let sync: SyncInResult | undefined;
-        try {
-          sync = await transcriptSync.syncIn(messages);
-        } catch {
-          sync = undefined;
-        }
-        if (sync?.status === "updated") {
-          const beforeTokens = estimateMessagesTokens(messages, system);
-          lastRollbackReason = undefined;
-          tracker.reset();
-          working = sync.messages;
-          updated = true;
-          const afterTokens = estimateMessagesTokens(working, system);
-          const settled = working.at(-1)?.role === "user" ? working.slice(0, -1) : working;
-          if (session && settled.length > 0) {
-            await session.appendTranscript({ messages: settled, tokensBefore: beforeTokens, tokensAfter: afterTokens }).catch(warnSession);
-          }
-        } else if (sync?.status === "rolled_back") {
-          lastRollbackReason = sync.reason;
-        }
-      }
-      const before = tracker.status(working, fingerprint());
-      if (before.used < before.compactLimit) {
-        if (transcriptSync) await transcriptOut(working);
-        return updated ? working : undefined;
-      }
-      const res = await compactMessages(working, {
-        provider,
-        contextWindow: cfg.contextWindow,
-        system,
-        previousSummary,
-        signal,
-        allowFallback: true,
-      });
-      if (res.skipped || (res.chunks === 0 && !res.fallback)) {
-        if (transcriptSync) await transcriptOut(working);
-        return updated ? working : undefined;
-      }
-      if (!flags.noSession) await archiveMessages(working).catch(() => {});
-      await commitCompaction(working, res);
-      if (transcriptSync) await transcriptOut(res.messages);
-      return res.messages;
-    };
-
-    const onModelError = async (
-      err: unknown,
-      messages: Message[],
-      signal: AbortSignal,
-      attempt: { overflowRetried: boolean; reasoningRetried: boolean },
-    ): Promise<{ action: "retry"; messages: Message[]; kind: "overflow" | "reasoning" } | { action: "fail" }> => {
-      if (signal.aborted) return { action: "fail" };
-      if (!attempt.overflowRetried && isContextOverflowError(err)) {
-        const res = await compactMessages(messages, {
-          provider,
-          contextWindow: cfg.contextWindow,
-          system,
-          previousSummary,
-          signal,
-          allowFallback: true,
-        });
-        if (signal.aborted || res.skipped || (res.chunks === 0 && !res.fallback)) return { action: "fail" };
-        if (!flags.noSession) await archiveMessages(messages).catch(() => {});
-        await commitCompaction(messages, res);
-        if (transcriptSync) await transcriptOut(res.messages);
-        return { action: "retry", messages: res.messages, kind: "overflow" };
-      }
-      if (!attempt.reasoningRetried && isReasoningRejectError(err)) {
-        const stripped = stripReasoningFields(messages);
-        if (stripped.strippedCount === 0) return { action: "fail" };
-        if (transcriptSync) await transcriptOut(stripped.messages);
-        return { action: "retry", messages: stripped.messages, kind: "reasoning" };
-      }
-      return { action: "fail" };
-    };
-
-    const onMessage = flags.noSession
-      ? undefined
-      : (m: Message, usage?: Usage) => {
-          if (!session) return;
-          const store = session;
-          const cp = pendingCheckpoint;
-          pendingCheckpoint = undefined;
-          const ready = cp ? store.appendCheckpoint(cp.turn, cp.git).catch(warnSession) : Promise.resolve();
-          return ready
-            .then(() => store.appendMessage(m, usage))
-            .then((entry) => { entryId.set(m, entry.id); })
-            .catch(warnSession);
-        };
+    const runtime = createSessionRuntime({
+      cwd,
+      home,
+      cfg,
+      provider,
+      getSystem: () => system,
+      getSession: () => session,
+      getTracker: () => tracker,
+      getFingerprint: fingerprint,
+      getTranscriptSync: () => transcriptSync,
+      getTranscriptWriter: () => transcriptWriter,
+      getEntryId: () => entryId,
+      getPreviousSummary: () => previousSummary,
+      setPreviousSummary: (s) => { previousSummary = s; },
+      getPendingCheckpoint: () => pendingCheckpoint,
+      clearPendingCheckpoint: () => { pendingCheckpoint = undefined; },
+      getLastRollbackReason: () => lastRollbackReason,
+      setLastRollbackReason: (r) => { lastRollbackReason = r; },
+      getPlanMode: () => Boolean(flags.plan),
+      getCurrentTasks: () => currentTasks,
+      archiveMessages,
+      archiveOnCompaction: !flags.noSession,
+      warnSession,
+    });
 
     const baseApprove = createPrintApprove(Boolean(flags.yes));
     const deniedCalls = new WeakSet<ToolCall>();
@@ -769,13 +591,7 @@ export async function runPrintMode(o: {
       return decision;
     };
 
-    const protectedPaths = [
-      realOrResolve(envFile),
-      realOrResolve(providersPath(home)),
-      realOrResolve(join(home, ".mte", "mcp.json")),
-      realOrResolve(trustedPath(home)),
-      realOrResolve(join(cwd, ".mte", "mcp.json")),
-    ];
+    const protectedPaths = buildProtectedPaths(envFile, cwd, home);
 
     const onEvent = (e: AgentEvent) => {
       switch (e.type) {
@@ -826,59 +642,35 @@ export async function runPrintMode(o: {
       cwd,
       system: () => system,
       ...(flags.maxTurns !== undefined && { maxTurns: flags.maxTurns }),
-      env: { TAVILY_API_KEY: cfg.tavilyApiKey },
+      env: { TAVILY_API_KEY: cfg.tavilyApiKey, HOME: home, USERPROFILE: home },
       protectedPaths,
       allowedReadDirs: () => (transcriptSync ? [transcriptSync.liveDir] : undefined),
       allowedWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
       autoApproveWritePaths: () => (transcriptSync ? [transcriptSync.transcriptPath] : undefined),
-      formatContextMeter: (messages: readonly Message[], meta?: { turn: number; maxTurns: number; elapsedMs: number }) => {
-        if (!transcriptSync) return undefined;
-        const st = tracker.status(messages, fingerprint());
-        const budget = meta ? ` · turn ${meta.turn}/${meta.maxTurns} · elapsed ${fmtElapsed(meta.elapsedMs)}` : "";
-        let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)}${budget} · transcript: ${transcriptSync.transcriptPath}]`;
-        if (flags.plan) line += " · mode: plan (read-only)";
-        if (lastRollbackReason !== undefined) {
-          line += ` · note: last transcript.json edit rolled back (${lastRollbackReason})`;
-          lastRollbackReason = undefined;
-        }
-        const tasksCtx = formatTasksForContext(currentTasks);
-        return tasksCtx ? `${line}\n${tasksCtx}` : line;
-      },
-      beforeModelCall,
+      formatContextMeter: runtime.formatContextMeter,
+      beforeModelCall: runtime.beforeModelCall,
       onUsage: (usage, count) => {
         tracker.recordUsage(usage, currentAgent.messages.slice(0, count), fingerprint());
         return tracker.status(currentAgent.messages, fingerprint());
       },
-      onModelError,
+      onModelError: runtime.onModelError,
       spillOutput,
-      onMessage,
+      onMessage: flags.noSession ? undefined : runtime.onMessage,
       readOnlyMode: () => Boolean(flags.plan), // --plan always takes precedence over --yes
       tasks: taskBridge,
       onSkillsChanged: refreshLiveSkills,
-      runSubagent: async (args: Record<string, unknown>, ctx: ToolCtx) => {
-        const profile = args.profile === "research" || args.profile === "worker" ? args.profile : undefined;
-        return runSubagent({
-          ...(profile !== undefined && { profile }),
-          task: typeof args.task === "string" ? args.task : "",
-          ...(typeof args.context === "string" && { context: args.context }),
-          ...(typeof args.model === "string" && { modelOverride: args.model }),
-          subagentModel: cfg.subagentModel,
-          activeModel: cfg.model,
-          ...(typeof args.max_turns === "number" && { maxTurns: args.max_turns }),
-          cwd,
-          tools: activeTools(),
-          providerFor: (model: string) => createProvider({ ...cfg, model }),
-          env: { TAVILY_API_KEY: cfg.tavilyApiKey, HOME: home, USERPROFILE: home },
-          protectedPaths,
-          home,
-          liveDir: liveRoot(),
-          tasks: taskBridge,
-          onSkillsChanged: refreshLiveSkills,
-          signal: ctx.signal,
-          approve,
-          onEvent: (ev) => currentAgent.emit(ev),
-        });
-      },
+      runSubagent: createSubagentRunner({
+        cwd,
+        home,
+        cfg,
+        getTools: activeTools,
+        getProtectedPaths: () => protectedPaths,
+        getLiveDir: liveRoot,
+        tasks: taskBridge,
+        onSkillsChanged: refreshLiveSkills,
+        approve,
+        onEvent: (ev) => currentAgent.emit(ev),
+      }),
       approve,
       onEvent,
     });
@@ -889,11 +681,11 @@ export async function runPrintMode(o: {
       if (root) await writeTasksMirror(root, currentTasks);
     }
 
-    if (transcriptSync) await transcriptOut(currentAgent.messages);
+    if (transcriptSync) await transcriptWriter.out(currentAgent.messages);
     promptPromise = currentAgent.prompt(prompt);
     await promptPromise;
     if (transcriptSync) {
-      await transcriptOut(currentAgent.messages);
+      await transcriptWriter.out(currentAgent.messages);
       await transcriptWriter.settled();
     }
     if (closing) {

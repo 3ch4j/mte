@@ -1,0 +1,353 @@
+// Shared session/context/capability runtime used by both interactive (index.ts) and headless (print.ts) modes.
+// Eliminates duplicated wiring for protected paths, secret scrubbing, tool merging, live artifacts, compaction,
+// reactive model recovery, transcript sync, in-context meter, and subagent execution.
+import { readdir } from "node:fs/promises";
+import { join } from "node:path";
+import type { AgentEvent, Approval } from "./agent.ts";
+import {
+  compactMessages, estimateMessagesTokens, fmtElapsed, fmtTokens, isContextOverflowError, isReasoningRejectError,
+  stripReasoningFields, type CompactResult, type ContextTracker, type UsageFingerprint,
+} from "./context.ts";
+import { realOrResolve, type Config } from "./config.ts";
+import { distillMemoryFromSummary, type MemoryDistillResult } from "./memory.ts";
+import { createProvider, type Message, type Provider, type ToolCall, type Usage } from "./provider.ts";
+import { providersPath } from "./providers.ts";
+import type { GitSnapshot, SessionStore } from "./session.ts";
+import { runSubagent } from "./subagent.ts";
+import { formatTasksForContext, type TaskBridge, type TaskItem } from "./tasks.ts";
+import { ensurePrivateDir, writePrivateFile, type Tool, type ToolCtx } from "./tools/guard.ts";
+import type { SyncInResult, TranscriptSync, TranscriptWriter } from "./transcript.ts";
+import { trustedPath } from "./trust.ts";
+
+export function extraProtectedPaths(cwd: string, home: string): string[] {
+  return [
+    realOrResolve(join(home, ".mte", "mcp.json")),
+    realOrResolve(trustedPath(home)),
+    realOrResolve(join(cwd, ".mte", "mcp.json")),
+  ];
+}
+
+export function buildProtectedPaths(envFile: string, cwd: string, home: string, storePath?: string): string[] {
+  return [realOrResolve(envFile), realOrResolve(storePath ?? providersPath(home)), ...extraProtectedPaths(cwd, home)];
+}
+
+export function scrubProcessSecrets(values: readonly (string | undefined)[]): void {
+  delete process.env.TAVILY_API_KEY;
+  for (const raw of values) {
+    if (!raw || raw.length < 8) continue; // short placeholders (true, ollama) would wipe unrelated env vars
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v === raw) delete process.env[k];
+    }
+  }
+}
+
+export function mergeActiveTools(
+  builtIns: readonly Tool[],
+  pluginTools: readonly Tool[],
+  mcpTools: readonly Tool[],
+): Tool[] {
+  const combined = [...builtIns, ...pluginTools, ...mcpTools];
+  const seen = new Set<string>();
+  const out: Tool[] = [];
+  for (const t of combined) {
+    if (seen.has(t.name)) continue; // built-ins win; loaders already reject shadows, this is a final guard
+    seen.add(t.name);
+    out.push(t);
+  }
+  return out;
+}
+
+export const sha256Hex = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
+
+export function computeToolsHash(toolList: readonly Tool[]): string {
+  return sha256Hex(JSON.stringify(toolList.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
+}
+
+export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
+  let archiveRoot: string | undefined;
+  let archiveSeq = 0;
+
+  const archiveMessages = async (messages: readonly Message[]): Promise<void> => {
+    const root = getLiveRoot();
+    if (!root) return;
+    const dir = join(root, "archives");
+    if (root !== archiveRoot) {
+      archiveRoot = root;
+      const names = await readdir(dir).catch(() => [] as string[]);
+      archiveSeq = names.reduce((max, n) => Math.max(max, Number(/^compact-(\d+)\.json$/.exec(n)?.[1] ?? 0)), 0);
+    }
+    await ensurePrivateDir(dir);
+    archiveSeq++;
+    await writePrivateFile(join(dir, `compact-${String(archiveSeq).padStart(3, "0")}.json`), JSON.stringify(messages, null, 2));
+  };
+
+  const spillOutput = async (_toolName: string, callIndex: number, turn: number, fullOutput: string): Promise<string | undefined> => {
+    const root = getLiveRoot();
+    if (!root) return undefined;
+    try {
+      const dir = join(root, "outputs");
+      await ensurePrivateDir(dir);
+      const base = `t${String(turn).padStart(3, "0")}_c${callIndex}`;
+      let path = join(dir, `${base}.txt`);
+      for (let n = 2; await Bun.file(path).exists(); n++) path = join(dir, `${base}-${n}.txt`);
+      await writePrivateFile(path, fullOutput);
+      return path;
+    } catch {
+      return undefined;
+    }
+  };
+
+  return { archiveMessages, spillOutput };
+}
+
+export type PendingCheckpoint = { turn: number; git?: GitSnapshot };
+
+export function createSessionRuntime(o: {
+  cwd: string;
+  home: string;
+  cfg: Config;
+  provider: Provider;
+  getSystem: () => string;
+  getSession: () => SessionStore | undefined;
+  getTracker: () => ContextTracker;
+  getFingerprint: () => UsageFingerprint;
+  getTranscriptSync: () => TranscriptSync | undefined;
+  getTranscriptWriter: () => TranscriptWriter;
+  getEntryId: () => WeakMap<Message, string>;
+  getPreviousSummary: () => string | undefined;
+  setPreviousSummary: (summary: string | undefined) => void;
+  getPendingCheckpoint: () => PendingCheckpoint | undefined;
+  clearPendingCheckpoint: () => void;
+  getLastRollbackReason: () => string | undefined;
+  setLastRollbackReason: (reason: string | undefined) => void;
+  getPlanMode: () => boolean;
+  getCurrentTasks: () => readonly TaskItem[];
+  archiveMessages: (messages: readonly Message[]) => Promise<void>;
+  archiveOnCompaction?: boolean;
+  warnSession: (e: unknown) => void;
+  onMessagePersisted?: () => void;
+  onDistilled?: (res: MemoryDistillResult) => void;
+  emitContext?: (ev: Extract<AgentEvent, { type: "context" }>) => void;
+  emitCompactionSkipped?: (res: CompactResult) => void;
+}) {
+  const entryIdFor = (m: Message): string | null => {
+    const direct = o.getEntryId().get(m);
+    if (direct) return direct;
+    const session = o.getSession();
+    if (!session || m.role !== "user") return null;
+    for (const e of session.activeLineage()) {
+      if (e.type === "message" && e.message.role === "user" && m.content.endsWith(e.message.content)) return e.id;
+    }
+    return null;
+  };
+
+  const commitCompaction = async (
+    source: readonly Message[],
+    res: CompactResult,
+    action: "compact" | "fallback" | "overflow_retry",
+  ): Promise<void> => {
+    const firstKept = source[res.firstKeptIndex];
+    const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
+    const session = o.getSession();
+    if (session) {
+      await session.appendCompaction({
+        summary: res.summary,
+        firstKeptEntryId,
+        tokensBefore: res.tokensBefore,
+        tokensAfter: res.tokensAfter,
+        ...(res.chunks && { chunks: res.chunks }),
+      }).catch(o.warnSession);
+    }
+    o.setPreviousSummary(res.summary || undefined);
+    const distilled = await distillMemoryFromSummary(o.cwd, res.summary, { home: o.home }).catch(() => undefined);
+    if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
+      o.onDistilled?.(distilled);
+    }
+    o.getTracker().reset();
+    o.emitContext?.({
+      type: "context",
+      action,
+      before: res.tokensBefore,
+      after: res.tokensAfter,
+      ...(res.chunks && { chunks: res.chunks }),
+      ...(res.warning && { warning: res.warning }),
+    });
+  };
+
+  const shouldArchive = () => o.archiveOnCompaction !== false;
+
+  const beforeModelCall = async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
+    const transcriptSync = o.getTranscriptSync();
+    const transcriptWriter = o.getTranscriptWriter();
+    const system = o.getSystem();
+    const tracker = o.getTracker();
+    const fp = o.getFingerprint();
+    let working = messages;
+    let updated = false;
+    if (transcriptSync) {
+      await transcriptWriter.settled();
+      let sync: SyncInResult | undefined;
+      try {
+        sync = await transcriptSync.syncIn(messages);
+      } catch {
+        sync = undefined;
+      }
+      if (sync?.status === "updated") {
+        const beforeTokens = estimateMessagesTokens(messages, system);
+        o.setLastRollbackReason(undefined);
+        tracker.reset();
+        working = sync.messages;
+        updated = true;
+        const afterTokens = estimateMessagesTokens(working, system);
+        const settled = working.at(-1)?.role === "user" ? working.slice(0, -1) : working;
+        const session = o.getSession();
+        if (session && settled.length > 0) {
+          await session.appendTranscript({ messages: settled, tokensBefore: beforeTokens, tokensAfter: afterTokens }).catch(o.warnSession);
+        }
+        o.emitContext?.({ type: "context", action: "transcript_sync", before: beforeTokens, after: afterTokens });
+      } else if (sync?.status === "rolled_back") {
+        const st = tracker.status(messages, fp);
+        o.setLastRollbackReason(sync.reason);
+        o.emitContext?.({
+          type: "context",
+          action: "transcript_rollback",
+          before: st.used,
+          after: st.used,
+          warning: `invalid transcript.json (${sync.reason}); rolled back to last good state`,
+        });
+      }
+    }
+    const before = tracker.status(working, fp);
+    if (before.used < before.compactLimit) {
+      if (transcriptSync) await transcriptWriter.out(working);
+      return updated ? working : undefined;
+    }
+    const res = await compactMessages(working, {
+      provider: o.provider,
+      contextWindow: o.cfg.contextWindow,
+      system,
+      previousSummary: o.getPreviousSummary(),
+      signal,
+      allowFallback: true,
+    });
+    if (res.skipped || (res.chunks === 0 && !res.fallback)) {
+      o.emitCompactionSkipped?.(res);
+      if (transcriptSync) await transcriptWriter.out(working);
+      return updated ? working : undefined;
+    }
+    if (shouldArchive()) await o.archiveMessages(working).catch(() => {});
+    await commitCompaction(working, res, res.fallback ? "fallback" : "compact");
+    if (transcriptSync) await transcriptWriter.out(res.messages);
+    return res.messages;
+  };
+
+  const onModelError = async (
+    err: unknown,
+    messages: Message[],
+    signal: AbortSignal,
+    attempt: { overflowRetried: boolean; reasoningRetried: boolean },
+  ): Promise<{ action: "retry"; messages: Message[]; kind: "overflow" | "reasoning" } | { action: "fail" }> => {
+    if (signal.aborted) return { action: "fail" };
+    const transcriptSync = o.getTranscriptSync();
+    const transcriptWriter = o.getTranscriptWriter();
+    if (!attempt.overflowRetried && isContextOverflowError(err)) {
+      const res = await compactMessages(messages, {
+        provider: o.provider,
+        contextWindow: o.cfg.contextWindow,
+        system: o.getSystem(),
+        previousSummary: o.getPreviousSummary(),
+        signal,
+        allowFallback: true,
+      });
+      if (signal.aborted || res.skipped || (res.chunks === 0 && !res.fallback)) return { action: "fail" };
+      if (shouldArchive()) await o.archiveMessages(messages).catch(() => {});
+      await commitCompaction(messages, res, "overflow_retry");
+      if (transcriptSync) await transcriptWriter.out(res.messages);
+      return { action: "retry", messages: res.messages, kind: "overflow" };
+    }
+    if (!attempt.reasoningRetried && isReasoningRejectError(err)) {
+      const stripped = stripReasoningFields(messages);
+      if (stripped.strippedCount === 0) return { action: "fail" };
+      o.emitContext?.({
+        type: "context",
+        action: "reasoning_strip",
+        before: estimateMessagesTokens(messages, o.getSystem()),
+        after: estimateMessagesTokens(stripped.messages, o.getSystem()),
+      });
+      if (transcriptSync) await transcriptWriter.out(stripped.messages);
+      return { action: "retry", messages: stripped.messages, kind: "reasoning" };
+    }
+    return { action: "fail" };
+  };
+
+  const onMessage = (m: Message, usage?: Usage) => {
+    const store = o.getSession();
+    if (!store) return;
+    const cp = o.getPendingCheckpoint();
+    o.clearPendingCheckpoint();
+    const ready = cp ? store.appendCheckpoint(cp.turn, cp.git).catch(o.warnSession) : Promise.resolve();
+    return ready
+      .then(() => store.appendMessage(m, usage))
+      .then((entry) => {
+        o.onMessagePersisted?.();
+        o.getEntryId().set(m, entry.id);
+      })
+      .catch(o.warnSession);
+  };
+
+  const formatContextMeter = (messages: readonly Message[], meta?: { turn: number; maxTurns: number; elapsedMs: number }) => {
+    const transcriptSync = o.getTranscriptSync();
+    if (!transcriptSync) return undefined;
+    const st = o.getTracker().status(messages, o.getFingerprint());
+    const budget = meta ? ` · turn ${meta.turn}/${meta.maxTurns} · elapsed ${fmtElapsed(meta.elapsedMs)}` : "";
+    let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)}${budget} · transcript: ${transcriptSync.transcriptPath}]`;
+    if (o.getPlanMode()) line += " · mode: plan (read-only)";
+    const rollback = o.getLastRollbackReason();
+    if (rollback !== undefined) {
+      line += ` · note: last transcript.json edit rolled back (${rollback})`;
+      o.setLastRollbackReason(undefined);
+    }
+    const tasksCtx = formatTasksForContext(o.getCurrentTasks());
+    return tasksCtx ? `${line}\n${tasksCtx}` : line;
+  };
+
+  return { entryIdFor, commitCompaction, beforeModelCall, onModelError, onMessage, formatContextMeter };
+}
+
+export function createSubagentRunner(o: {
+  cwd: string;
+  home: string;
+  cfg: Config;
+  getTools: () => Tool[];
+  getProtectedPaths: () => string[];
+  getLiveDir: () => string | undefined;
+  tasks: TaskBridge;
+  onSkillsChanged: () => void | Promise<void>;
+  approve: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
+  onEvent: (ev: AgentEvent) => void;
+}) {
+  return async (args: Record<string, unknown>, ctx: ToolCtx): Promise<string> => {
+    const profile = args.profile === "research" || args.profile === "worker" ? args.profile : undefined;
+    return runSubagent({
+      ...(profile !== undefined && { profile }),
+      task: typeof args.task === "string" ? args.task : "",
+      ...(typeof args.context === "string" && { context: args.context }),
+      ...(typeof args.model === "string" && { modelOverride: args.model }),
+      subagentModel: o.cfg.subagentModel,
+      activeModel: o.cfg.model,
+      ...(typeof args.max_turns === "number" && { maxTurns: args.max_turns }),
+      cwd: o.cwd,
+      tools: o.getTools(),
+      providerFor: (model: string) => createProvider({ ...o.cfg, model }),
+      env: { TAVILY_API_KEY: o.cfg.tavilyApiKey, HOME: o.home, USERPROFILE: o.home },
+      protectedPaths: o.getProtectedPaths(),
+      home: o.home,
+      liveDir: o.getLiveDir(),
+      tasks: o.tasks,
+      onSkillsChanged: o.onSkillsChanged,
+      signal: ctx.signal,
+      approve: o.approve,
+      onEvent: o.onEvent,
+    });
+  };
+}

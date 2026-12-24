@@ -15,11 +15,12 @@ import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
+export type RouteCommandName = "exit" | "help" | "status" | "diff" | "export" | "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins";
 type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
   | { kind: "followUp"; text: string }
-  | { kind: "command"; name: "exit" | "help" | "status" | "diff" | "export" | "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins"; args: string };
+  | { kind: "command"; name: RouteCommandName; args: string };
 
 const short = (s: string, n: number) => (s.length > n ? s.slice(0, cutAt(s, n - 1)) + "…" : s);
 
