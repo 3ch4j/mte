@@ -6,6 +6,7 @@ const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
 const ENV_GLOB = new Bun.Glob(".env*"); // one directory's candidates for the env files Bun auto-loads (links and dangling links included)
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
+const POSIX_BASH = process.platform !== "win32" ? Bun.which("bash") : null;
 
 // ---- file-deletion guard (docs/plan-glob-and-delete-guard.md §3.3) ----
 // `shell` may be marked [a]lways, but "never delete files" is absolute: the command is refused before it spawns.
@@ -272,7 +273,9 @@ function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, 
 
 export const shell: Tool = {
   name: "shell",
-  description: "Run a shell command (bash syntax, also on Windows) in the working directory. Returns stdout and stderr; a non-zero exit appends 'exit code: N'.",
+  description: POSIX_BASH
+    ? "Run a shell command (bash) in the working directory. Returns stdout and stderr; a non-zero exit appends 'exit code: N'."
+    : "Run a shell command (Bun Shell, a bash-like subset: pipes, &&, $(), 2>&1, if/then work; avoid for loops, heredocs, $(( )), >&2, and '> file 2>&1') in the working directory. Returns stdout and stderr; a non-zero exit appends 'exit code: N'.",
   dangerous: true,
   parameters: {
     type: "object",
@@ -316,8 +319,10 @@ export const shell: Tool = {
     };
     const configInside = (protectedPaths ?? []).some((p) => isInside(root, p)) || envFileAbove();
     const noEnv = configInside ? { BUN_OPTIONS: ["--no-env-file", process.env.BUN_OPTIONS].filter(Boolean).join(" ") } : undefined;
-    // `--` so a command starting with "-" is a command, not a bun flag.
-    const proc = spawnTool([process.execPath, ...(configInside ? ["--no-env-file"] : []), "exec", "--", command], { cwd, env: noEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
+    const argv = POSIX_BASH
+      ? [POSIX_BASH, "-c", "--", command]
+      : [process.execPath, ...(configInside ? ["--no-env-file"] : []), "exec", "--", command];
+    const proc = spawnTool(argv, { cwd, env: noEnv, stdout: "pipe", stderr: "pipe", stdin: "ignore", detached: posix });
     let killed: Promise<unknown> = Promise.resolve();
     const kill = () => {
       if (proc.exitCode !== null) return; // its PID may belong to someone else by now, and the tree is orphaned anyway
