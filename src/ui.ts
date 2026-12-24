@@ -446,9 +446,19 @@ function wrap(s: string): string {
     let line = src[i]!;
     do {
       if (out.length >= MAX_CMD_LINES) return `${out.join("\n")}\n… (+${total - i} hidden lines: command too long, deny if unsure)`;
-      const n = line.length > W ? cutAt(line, W) : line.length;
-      out.push(line.slice(0, n));
-      line = line.slice(n);
+      if (line.length <= W) {
+        out.push(line);
+        break;
+      }
+      const sp = line.lastIndexOf(" ", W);
+      if (sp > 0) {
+        out.push(line.slice(0, sp));
+        line = line.slice(sp + 1);
+      } else {
+        const n = cutAt(line, W);
+        out.push(line.slice(0, n));
+        line = line.slice(n);
+      }
     } while (line);
   }
   return out.join("\n");
@@ -547,16 +557,53 @@ export function blockRows(text: string, width: number): string[] {
   if (lines.length > 1 && lines.at(-1) === "") lines.pop();
   const rows: string[] = [];
   for (const line of lines) {
-    let row = "";
+    let row: string[] = [];
+    let rowWidths: number[] = [];
     let used = 0;
+    let lastSpace = -1;
     for (const g of BLOCK_SEG.segment(line)) {
       const s = g.segment === "\t" ? " " : g.segment; // a raw tab jumps to the next tab stop past the row; clean() keeps it
       const gw = Bun.stringWidth(s);
-      if (used > 0 && used + gw > w) { rows.push(row); row = ""; used = 0; }
-      row += s;
+      if (used > 0 && used + gw > w) {
+        if (s === " ") {
+          rows.push(row.join(""));
+          row = [];
+          rowWidths = [];
+          used = 0;
+          lastSpace = -1;
+          continue;
+        }
+        if (lastSpace > 0 && row.slice(0, lastSpace).some((ch) => ch !== " ")) {
+          rows.push(row.slice(0, lastSpace).join(""));
+          row = row.slice(lastSpace + 1);
+          rowWidths = rowWidths.slice(lastSpace + 1);
+          used = rowWidths.reduce((a, b) => a + b, 0);
+          lastSpace = -1;
+          if (used > 0 && used + gw > w) {
+            rows.push(row.join(""));
+            row = [s];
+            rowWidths = [gw];
+            used = gw;
+            continue;
+          }
+          row.push(s);
+          rowWidths.push(gw);
+          used += gw;
+          continue;
+        }
+        rows.push(row.join(""));
+        row = [s];
+        rowWidths = [gw];
+        used = gw;
+        lastSpace = -1;
+        continue;
+      }
+      if (s === " ") lastSpace = row.length;
+      row.push(s);
+      rowWidths.push(gw);
       used += gw;
     }
-    rows.push(row);
+    rows.push(row.join(""));
   }
   return rows;
 }

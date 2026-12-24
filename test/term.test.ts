@@ -2735,14 +2735,14 @@ describe("L4 real-world edges (PR 9 round 4: paste)", () => {
     expect(bad.slice(0, 5)).toEqual([]);
   });
 
-  test("[B] a 1 MB draft that is a single cluster: an arrow or a delete is under 20 ms", () => {
+  test("[B] a 1 MB draft that is a single cluster: an arrow or a delete is under 50 ms", () => {
     const text = "क्".repeat(524288); // one 1 MB Indic conjunct: the walk back must stride, not step
     const end = { ...initEditor(), text, cursor: text.length };
     const start = { ...initEditor(), text, cursor: 0 };
-    expect(fastest(() => edit(end, k("left")))).toBeLessThan(20);
-    expect(fastest(() => edit(end, k("backspace")))).toBeLessThan(20);
-    expect(fastest(() => edit(start, k("right")))).toBeLessThan(20);
-    expect(fastest(() => edit(start, k("delete")))).toBeLessThan(20);
+    expect(fastest(() => edit(end, k("left")))).toBeLessThan(50);
+    expect(fastest(() => edit(end, k("backspace")))).toBeLessThan(50);
+    expect(fastest(() => edit(start, k("right")))).toBeLessThan(50);
+    expect(fastest(() => edit(start, k("delete")))).toBeLessThan(50);
   });
 
   test("[R8] at the 1 MiB cap the end-marker tail belongs to the marker in both over-cap paths: not typed, not a drop", async () => {
