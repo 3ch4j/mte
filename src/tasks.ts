@@ -1,8 +1,8 @@
 // Structured task tracking (Step 6a): pure validation/formatting plus the atomic `.live/tasks.json` mirror.
 // See docs/plan-step-6-capabilities.md §3.1. Imports only the path guard helpers, never session or tool modules.
-import { chmod, lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { isInside, realTarget } from "./tools/guard.ts";
+import { ensurePrivateDir, isInside, realTarget, writePrivateFile } from "./tools/guard.ts";
 
 export type TaskStatus = "pending" | "in_progress" | "done" | "blocked";
 
@@ -174,23 +174,13 @@ export async function writeTasksMirror(liveDir: string, tasks: readonly TaskItem
     const realDir = realTarget(liveDir);
     const target = realTarget(join(liveDir, "tasks.json"));
     if (!isInside(realDir, target)) throw new Error("tasks mirror escapes the live directory");
-    await mkdir(realDir, { recursive: true, mode: 0o700 });
-    if (process.platform !== "win32") await chmod(realDir, 0o700).catch(() => {});
+    await ensurePrivateDir(realDir);
     // Re-check after mkdir: a directory created or swapped during the call must still be the judged real path.
     const checkedDir = realTarget(liveDir);
     const path = realTarget(join(liveDir, "tasks.json"));
     if (!isInside(checkedDir, path)) throw new Error("tasks mirror escapes the live directory");
-    await mkdir(checkedDir, { recursive: true, mode: 0o700 });
-    const tmp = join(checkedDir, `.tasks-${process.pid}-${crypto.randomUUID().slice(0, 8)}.tmp`);
     const data = JSON.stringify({ version: 1, updatedAt: now.toISOString(), tasks }, null, 2) + "\n";
-    try {
-      await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
-      if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
-      await rename(tmp, path);
-    } catch (e) {
-      await rm(tmp, { force: true }).catch(() => {});
-      throw e;
-    }
+    await writePrivateFile(path, data);
   } catch {
     // best-effort mirror
   }

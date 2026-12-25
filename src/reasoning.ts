@@ -223,3 +223,80 @@ export function stripReasoningStrings<M extends Replayable>(messages: M[]): { me
   });
   return { messages: out, stripped };
 }
+
+export function sentReasoningParamsOf(body: Record<string, unknown>): string[] {
+  const params: string[] = [];
+  if (body.reasoning !== undefined) params.push("reasoning");
+  if (body.thinking !== undefined) params.push("thinking");
+  if (body.reasoning_effort !== undefined) params.push("reasoning_effort");
+  if (isObj(body.output_config) && body.output_config.effort !== undefined) params.push("output_config");
+  if (Array.isArray(body.include) && body.include.includes("reasoning.encrypted_content")) {
+    params.push("reasoning.encrypted_content");
+  }
+  if (isObj(body.generationConfig) && body.generationConfig.thinkingConfig !== undefined) {
+    params.push("thinkingConfig");
+  }
+  return params;
+}
+
+const EFFORT_PARAM_WORDS =
+  /\beffort\b|\breasoning_effort\b|\boutput_config\b|\bbudget_tokens\b|\bthinking_budget\b|\bthinking_level\b|\bthinkingLevel\b|\bthinkingBudget\b/i;
+const REQUEST_REASONING_KEYS =
+  /\breasoning\.(?:effort|max_tokens|exclude|enabled)\b|\bthinking\.(?:type|budget_tokens)\b|\bthinkingConfig\b|\bthinking_config\b|\bincludeThoughts\b|\binclude_thoughts\b/i;
+const REASONING_SUMMARY_KEY = /\breasoning\.summary\b/i;
+const SUMMARY_REPLAY_CUES =
+  /(?:^|[^a-z0-9])(?:reasoning_details|messages|assistant|signature|block|blocks|item|items|redacted_thinking)(?=$|[^a-z0-9])|"type"\s*:\s*"reasoning\.summary"|\btype\s+["']?reasoning\.summary\b|\bblock\s+type\b/i;
+const REASONING_ENCRYPTED_CONTENT_KEY = /\breasoning\.encrypted_content\b/i;
+const INPUT_REPLAY_REF =
+  /\binput(?:\[\d+\]|\.\d+|\s+items?\b)|\bin\s+input\b|["']loc["']\s*:\s*[\[(]\s*(?:["']body["']\s*,\s*)?["']input["']/i;
+const CONTENTS_REPLAY_REF =
+  /\bcontents(?:\[\d+\]|\.\d+)\b|\bin\s+contents\b|["']loc["']\s*:\s*[\[(]\s*(?:["']body["']\s*,\s*)?["']contents["']/i;
+const ENCRYPTED_REPLAY_WORDS =
+  /(?:^|[^a-z0-9])(?:messages|assistant|decrypt|decrypted|signature|block|blocks|item|items|redacted_thinking)(?=$|[^a-z0-9])/i;
+const ENCRYPTED_REPLAY_CUES = (text: string): boolean =>
+  ENCRYPTED_REPLAY_WORDS.test(text) || INPUT_REPLAY_REF.test(text);
+const PYDANTIC_TOP_LEVEL_REASONING_LOC =
+  /["']loc["']\s*:\s*[\[(]\s*(?:["']body["']\s*,\s*)?["'](?:reasoning|thinking)["']/i;
+const REPLAY_CONTEXT_WORDS =
+  /(?:^|[^a-z0-9])(?:messages|assistant|reasoning_content|reasoning_details|thought_signature|thoughtSignature|signature|block|blocks|item|items|decrypt|decrypted|redacted_thinking)(?=$|[^a-z0-9])|(?:^|[^a-z0-9_.])(?<!reasoning\.)encrypted_content(?=$|[^a-z0-9_])/i;
+const hasReplayContextCue = (text: string): boolean =>
+  REPLAY_CONTEXT_WORDS.test(text) || INPUT_REPLAY_REF.test(text) || CONTENTS_REPLAY_REF.test(text);
+const TOP_LEVEL_PARAM_PHRASE =
+  /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:request\s+)?(?:parameter|argument|option|property)\b|\bunrecognized\s+request\s+argument\b|\badditional\s+properties\s+are\s+not\s+allowed\b|\bextra\s+inputs\s+are\s+not\s+permitted\b|\b(?:parameter|request\s+argument)\s+['"`]?(?:reasoning|thinking)['"`]?\b/i;
+const BARE_REASONING_OR_THINKING =
+  /(?:^|[^a-z0-9_])(?:reasoning|thinking)(?=$|[^a-z0-9_])/i;
+const FIELD_REJECT_PHRASE =
+  /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+field\b/i;
+const BARE_THINKING =
+  /(?:^|[^a-z0-9_])thinking(?=$|[^a-z0-9_])/i;
+const PARAM_REJECT_PHRASE =
+  /\b(?:unsupported|unknown|unexpected|unrecognized|not allowed|not supported|invalid|extra|additional|cannot|disabled)\b/i;
+const SENT_PARAM_PATTERNS: Record<string, RegExp> = {
+  reasoning: /(?:^|[^a-z0-9_])reasoning(?=$|[^a-z0-9_])/i,
+  thinking: /(?:^|[^a-z0-9_])thinking(?=$|[^a-z0-9_])/i,
+  reasoning_effort: /\breasoning_effort\b/i,
+  output_config: /\boutput_config\b/i,
+  "reasoning.encrypted_content": /\breasoning\.encrypted_content\b/i,
+  thinkingConfig: /\bthinkingConfig\b|\bthinking_config\b/i,
+};
+
+export function isRequestReasoningParamError(text: string, sentParams?: readonly string[]): boolean {
+  if (
+    EFFORT_PARAM_WORDS.test(text)
+    || REQUEST_REASONING_KEYS.test(text)
+    || PYDANTIC_TOP_LEVEL_REASONING_LOC.test(text)
+    || (REASONING_SUMMARY_KEY.test(text) && !SUMMARY_REPLAY_CUES.test(text))
+    || (REASONING_ENCRYPTED_CONTENT_KEY.test(text) && !ENCRYPTED_REPLAY_CUES(text))
+    || (TOP_LEVEL_PARAM_PHRASE.test(text) && BARE_REASONING_OR_THINKING.test(text) && !hasReplayContextCue(text))
+    || (FIELD_REJECT_PHRASE.test(text) && BARE_THINKING.test(text) && !hasReplayContextCue(text))
+  ) {
+    return true;
+  }
+  if (sentParams?.length && !hasReplayContextCue(text) && PARAM_REJECT_PHRASE.test(text)) {
+    for (const param of sentParams) {
+      const pattern = SENT_PARAM_PATTERNS[param];
+      if (pattern && pattern.test(text)) return true;
+    }
+  }
+  return false;
+}

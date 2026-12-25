@@ -6,22 +6,11 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { clip, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { BUILTIN_TOOL_NAMES as TOOL_NAMES } from "./tools/index.ts";
 import { isProjectTrusted, type TrustStore } from "./trust.ts";
 
 // Built-in tool names can never be shadowed by a plugin (or MCP) tool.
-export const RESERVED_TOOL_NAMES = [
-  "read",
-  "edit",
-  "write",
-  "shell",
-  "search",
-  "glob",
-  "web",
-  "memory",
-  "task",
-  "skill",
-  "subagent",
-] as const;
+export const RESERVED_TOOL_NAMES = TOOL_NAMES;
 export const BUILTIN_TOOL_NAMES = RESERVED_TOOL_NAMES;
 export const RESERVED_BUILTIN_NAMES = RESERVED_TOOL_NAMES;
 

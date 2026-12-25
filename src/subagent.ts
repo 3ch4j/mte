@@ -1,11 +1,11 @@
 // Synchronous, strictly sequential subagent runner (Step 6d). See docs/plan-step-6-capabilities.md §3.4.
 // One call runs ONE child agent (research or worker) to completion and returns its final report; no parallel fan-out.
-import { chmod, lstat, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
 import type { Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { TaskBridge } from "./tasks.ts";
-import { clip, isInside, MAX_RESULT, realTarget, type Tool } from "./tools/guard.ts";
+import { clip, ensurePrivateDir, isInside, MAX_RESULT, realTarget, writePrivateFile, type Tool } from "./tools/guard.ts";
 
 export type SubagentProfile = "research" | "worker";
 export type SubagentStatus = "done" | "error" | "aborted";
@@ -94,20 +94,11 @@ async function writeTranscript(liveDir: string | undefined, id: string, payload:
     const realLive = realTarget(liveDir);
     const realDir = realTarget(join(liveDir, "subagents"));
     if (!isInside(realLive, realDir)) throw new Error("subagent transcript escapes the live directory");
-    await mkdir(realDir, { recursive: true, mode: 0o700 });
-    if (process.platform !== "win32") await chmod(realDir, 0o700).catch(() => {});
+    await ensurePrivateDir(realDir);
     const file = realTarget(join(realDir, `${safeId}.json`));
     if (!isInside(realDir, file)) throw new Error("subagent transcript escapes its directory");
-    const tmp = join(realDir, `.${safeId}-${process.pid}-${crypto.randomUUID().slice(0, 8)}.tmp`);
     const data = JSON.stringify(payload, null, 2) + "\n";
-    try {
-      await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
-      if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
-      await rename(tmp, file);
-    } catch (e) {
-      await rm(tmp, { force: true }).catch(() => {});
-      throw e;
-    }
+    await writePrivateFile(file, data);
   } catch {
     // best-effort transcript
   }

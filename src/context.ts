@@ -2,6 +2,7 @@
 // See docs/plan-memory-context.md §5.4. Pure except the provider call in compactMessages.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import { cutAt } from "./tools/guard.ts";
+import { isRequestReasoningParamError } from "./reasoning.ts";
 import { formatCompactionMessage } from "./session.ts";
 
 export const PRUNE_THRESHOLD = 0.6;
@@ -85,14 +86,18 @@ export function estimateTextTokens(text: string): number {
   let ascii = 0;
   let other = 0;
   let symbols = 0;
-  for (const ch of text) {
-    const cp = ch.codePointAt(0)!;
-    if (cp >= 128) {
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 128) {
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
       other++;
       continue;
     }
     ascii++;
-    if (cp > 32 && !(cp >= 48 && cp <= 57) && !(cp >= 65 && cp <= 90) && !(cp >= 97 && cp <= 122)) symbols++;
+    if (c > 32 && !(c >= 48 && c <= 57) && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122)) symbols++;
   }
   return Math.ceil(ascii / (ascii > 0 && symbols / ascii > 0.12 ? 3.2 : 4)) + Math.ceil(other / 1.8);
 }
@@ -143,34 +148,40 @@ export function createContextTracker(opts: { contextWindow: number; system?: str
   let limit = opts.contextWindow;
   let softCap: number | null | undefined;
   let systemText = opts.system;
+  let systemTokens = systemText ? estimateTextTokens(systemText) + 4 : 0;
   return {
     status(messages: readonly Message[], fp?: UsageFingerprint): ContextStatus {
-      let used = estimateMessagesTokens(messages, systemText);
-      let source: "usage" | "estimate" = "estimate";
-      let cachedTokens: number | undefined;
-      let cacheHitRate: number | undefined;
       // A usage record describes the prefix that was actually sent. If the history was replaced/truncated under it
       // (replaceMessages without a reset), if a message in that prefix changed, or if the request metadata differs, it no
       // longer describes this conversation: fall back to the estimate. A call without `fp` keeps the old behavior, and so
       // does a record made with the message-count overload (there is no prefix to compare).
-      const prefixOk = !last || last.prefixHash === undefined || last.prefixHash === sha256(JSON.stringify(messages.slice(0, last.count)));
       const metaOk = fp === undefined || !last || last.metaHash === undefined || last.metaHash === metaHashOf(fp);
-      if (last && last.count <= messages.length && prefixOk && metaOk) {
-        used = last.usage.prompt_tokens + last.usage.completion_tokens + estimateMessagesTokens(messages.slice(last.count));
-        source = "usage";
-        cachedTokens = last.usage.cached_tokens;
-        if (last.usage.prompt_tokens > 0 && last.usage.cached_tokens !== undefined) {
-          cacheHitRate = Math.min(1, last.usage.cached_tokens / last.usage.prompt_tokens);
-        }
+      const countOk = Boolean(last && last.count <= messages.length);
+      const prefixOk = !last || last.prefixHash === undefined || (countOk && last.prefixHash === sha256(JSON.stringify(messages.slice(0, last.count))));
+      if (last && countOk && prefixOk && metaOk) {
+        const used = last.usage.prompt_tokens + last.usage.completion_tokens + estimateMessagesTokens(messages.slice(last.count));
+        const cachedTokens = last.usage.cached_tokens;
+        const cacheHitRate = last.usage.prompt_tokens > 0 && last.usage.cached_tokens !== undefined
+          ? Math.min(1, last.usage.cached_tokens / last.usage.prompt_tokens)
+          : undefined;
+        return {
+          used,
+          limit,
+          compactLimit: effectiveCompactLimit(limit, softCap),
+          percent: limit > 0 ? Math.round((used / limit) * 100) : 0,
+          source: "usage",
+          ...(cachedTokens !== undefined && { cachedTokens }),
+          ...(cacheHitRate !== undefined && { cacheHitRate }),
+        };
       }
+      let used = systemTokens;
+      for (const m of messages) used += estimateMessageTokens(m);
       return {
         used,
         limit,
         compactLimit: effectiveCompactLimit(limit, softCap),
         percent: limit > 0 ? Math.round((used / limit) * 100) : 0,
-        source,
-        ...(cachedTokens !== undefined && { cachedTokens }),
-        ...(cacheHitRate !== undefined && { cacheHitRate }),
+        source: "estimate",
       };
     },
     recordUsage(usage: Usage, messagesAtCall: readonly Message[] | number, fp?: UsageFingerprint): void {
@@ -196,6 +207,7 @@ export function createContextTracker(opts: { contextWindow: number; system?: str
     setSystem(next: string): void {
       if (next === systemText) return;
       systemText = next;
+      systemTokens = systemText ? estimateTextTokens(systemText) + 4 : 0;
       last = undefined; // a rebuilt system prompt invalidates the previous usage estimate
     },
     reset(): void {
@@ -281,6 +293,7 @@ export type PruneResult = {
 
 const KEY_ARG: Record<string, string> = {
   read: "path", write: "path", edit: "path", search: "pattern", glob: "pattern", shell: "command", web: "url", memory: "topic",
+  task: "action", skill: "name", subagent: "profile",
 };
 
 function callArg(call: ToolCall): string {
@@ -560,20 +573,27 @@ function chunkOlder(messages: readonly Message[], budget: number): Message[][] {
   for (let b = 0; b < starts.length; b++) blocks.push(messages.slice(starts[b]!, starts[b + 1] ?? messages.length));
   const chunks: Message[][] = [];
   let current: Message[] = [];
-  const append = (part: readonly Message[]) => {
-    if (current.length && estimateMessagesTokens([...current, ...part]) > budget) {
+  let currentTokens = 0;
+  const append = (part: readonly Message[], partTokens: number) => {
+    if (current.length && currentTokens + partTokens > budget) {
       chunks.push(current);
       current = [...part];
-    } else current.push(...part);
+      currentTokens = partTokens;
+    } else {
+      current.push(...part);
+      currentTokens += partTokens;
+    }
   };
   for (const block of blocks) {
-    if (estimateMessagesTokens(block) <= budget) {
-      append(block);
+    const blockTokens = estimateMessagesTokens(block);
+    if (blockTokens <= budget) {
+      append(block, blockTokens);
       continue;
     }
     const pruned = pruneEverything(block);
-    const parts = estimateMessagesTokens(pruned) > budget ? splitOversized(pruned) : [pruned];
-    for (const part of parts) append(part);
+    const prunedTokens = estimateMessagesTokens(pruned);
+    const parts = prunedTokens > budget ? splitOversized(pruned) : [pruned];
+    for (const part of parts) append(part, parts.length === 1 ? prunedTokens : estimateMessagesTokens(part));
   }
   if (current.length) chunks.push(current);
   return chunks;
@@ -737,10 +757,11 @@ export async function compactMessages(
 // model (strip it and retry). Everything else is a real error. Both classifiers are pure and shaped for a single retry.
 
 // The provider's own errors are one line (`HTTP <status>: <body>`); a caller may also throw an object with a status/code.
-type ErrInfo = { text: string; status?: number; code?: string };
+type ErrInfo = { text: string; status?: number; code?: string; sentReasoningParams?: string[] };
 
 function errInfo(err: unknown): ErrInfo {
   const parts: string[] = [];
+  const sentParams = new Set<string>();
   let status: number | undefined;
   let code: string | undefined;
   const visit = (v: unknown, depth: number): void => {
@@ -753,6 +774,11 @@ function errInfo(err: unknown): ErrInfo {
     }
     if (typeof v !== "object") { parts.push(String(v)); return; }
     const o = v as Record<string, unknown>;
+    if (Array.isArray(o.sentReasoningParams)) {
+      for (const p of o.sentReasoningParams) {
+        if (typeof p === "string" && p) sentParams.add(p);
+      }
+    }
     const msg = typeof o.message === "string" ? o.message : undefined;
     // The message may carry the provider's own `HTTP <status>:` line, which is dropped when the raw body replaces it.
     if (msg !== undefined && status === undefined) {
@@ -778,7 +804,12 @@ function errInfo(err: unknown): ErrInfo {
   const text = parts.join(" ").replace(/\s+/g, " ").trim();
   const http = /HTTP\s+(\d{3})\b/i.exec(text); // the provider's own `HTTP <status>: ...` line
   if (status === undefined && http) status = Number(http[1]);
-  return { text, ...(status !== undefined && { status }), ...(code !== undefined && { code }) };
+  return {
+    text,
+    ...(status !== undefined && { status }),
+    ...(code !== undefined && { code }),
+    ...(sentParams.size > 0 && { sentReasoningParams: [...sentParams] }),
+  };
 }
 
 // Rate-limit and throttling answers are a different problem: compacting cannot fix them, and the user must be able to retry
@@ -801,18 +832,14 @@ export function isContextOverflowError(err: unknown): boolean {
 // The vendor data mte echoes is spelled with underscores (`thought_signature`, `reasoning_details`, `thinking_blocks`, …),
 // and `\b` counts `_` as a word character, so `\breasoning\b` never matches `reasoning_details`. The boundaries therefore
 // accept any non-alphanumeric character as a separator: spaces, punctuation and `_` all end a token.
-const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought)(?=$|[^a-z0-9])/i;
-// An effort-validation error names the level mte sent; stripping history cannot fix it, so it must never be retried as a
-// reasoning problem. `reasoning_effort` is spelled out because it contains `reasoning` for REASONING_REJECT.
-const EFFORT_WORDS = /\beffort\b|\breasoning_effort\b|\boutput_config\b|\bbudget_tokens\b|\bthinking_budget\b|\bthinking_level\b|\bthinkingLevel\b|\bthinkingBudget\b/i;
-
+const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought|thoughtSignature)(?=$|[^a-z0-9])/i;
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
-// model gets another model's signatures)? Only an HTTP 400 / invalid-request answer counts, and never an effort error.
+// model gets another model's signatures)? Only an HTTP 400/422 / invalid-request answer counts, and never a request-param error.
 export function isReasoningRejectError(err: unknown): boolean {
-  const { text, status, code } = errInfo(err);
-  if (EFFORT_WORDS.test(text)) return false;
+  const { text, status, code, sentReasoningParams } = errInfo(err);
+  if (isRequestReasoningParamError(text, sentReasoningParams)) return false;
   // Some routers omit the HTTP status and only name the OpenAI error code, or spell it in the message body.
-  const invalidRequest = status === 400 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
+  const invalidRequest = status === 400 || status === 422 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
   if (!invalidRequest) return false;
   return REASONING_REJECT.test(text);
 }

@@ -1,7 +1,8 @@
-import { cutAt, int, MAX_RESULT, resolveIn, str, type Tool } from "./guard.ts";
+import { cutAt, int, MAX_RESULT, realTargetIn, str, type Tool } from "./guard.ts";
 
 const MAX_LINES = 2000;
 const TRAILER = 120; // room for "\n[showing lines A-B of N. Use offset=B+1 to read more.]"
+export const MAX_READ_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB cap before reading full file into memory
 
 // Split keeping each line's own "\n" (and "\r\n"): joining a prefix reproduces the stored text exactly.
 const splitLines = (s: string) => s.match(/[^\n]*\n|[^\n]+$/g) ?? [];
@@ -22,12 +23,21 @@ export const read: Tool = {
     const offset = int(args, "offset", 1);
     const limit = int(args, "limit", MAX_LINES);
     const path = str(args, "path");
-    const real = resolveIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the mte config before reading it
-    const bytes = await Bun.file(real).bytes();
-    const probe = Math.min(bytes.length, 8192);
-    for (let i = 0; i < probe; i++) {
-      if (bytes[i] === 0) throw new Error(`binary file cannot be read as text: ${path} (${bytes.length} bytes)`);
+    const real = realTargetIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the mte config before reading it
+    const file = Bun.file(real);
+    const st = await file.stat().catch((e: any) => {
+      if (e?.code === "ENOENT" || e?.code === "ENOTDIR") throw new Error(`file not found: ${path}`);
+      throw e;
+    });
+    if (!st.isFile()) throw new Error(`not a file: ${path}`);
+    const probeBytes = await file.slice(0, 8192).bytes();
+    for (let i = 0; i < probeBytes.length; i++) {
+      if (probeBytes[i] === 0) throw new Error(`binary file cannot be read as text: ${path} (${st.size} bytes)`);
     }
+    if (st.size > MAX_READ_FILE_BYTES) {
+      throw new Error(`file is too large to read as text: ${path} (${st.size} bytes; max ${MAX_READ_FILE_BYTES} bytes)`);
+    }
+    const bytes = await file.bytes();
     const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
     const all = splitLines(text);
     if (offset === 1 && !all.length) return ""; // before the offset check: 1 > 0 would otherwise read as past the end

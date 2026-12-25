@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { clip, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
 
 // ---------- public types ----------
 
@@ -106,7 +107,15 @@ const MAX_TIMER = 2 ** 31 - 1;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 const STDERR_MAX = 4_096;
-const BUILTIN_TOOL_NAMES = ["read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent"] as const;
+const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
+
+const setHeaderCI = (headers: Record<string, string>, name: string, value: string): void => {
+  const lower = name.toLowerCase();
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === lower) delete headers[k];
+  }
+  headers[name] = value;
+};
 
 export function maskSecrets(text: string, secrets: readonly string[]): string {
   if (!text || secrets.length === 0) return text;
@@ -378,9 +387,17 @@ function maskError(e: unknown, maskFn: (s: string) => string): Error {
   return out;
 }
 
+const hasRpcPayload = (item: Record<string, unknown>): boolean =>
+  "result" in item || (item.error !== undefined && item.error !== null);
+const isRpcResponse = (item: Record<string, unknown>): boolean =>
+  hasRpcPayload(item) && (typeof item.method !== "string" || item.method.trim().length === 0);
+const isRpcRequest = (item: Record<string, unknown>): boolean =>
+  typeof item.method === "string" && (item.method.trim().length > 0 || !hasRpcPayload(item));
+
 function rpcResponseOf(parsed: unknown, id: number): Record<string, unknown> | undefined {
   const matches = (item: unknown): item is Record<string, unknown> =>
-    isObj(item) && (item.id === id || (item.id !== undefined && String(item.id) === String(id)));
+    isObj(item) && isRpcResponse(item)
+    && (item.id === id || (typeof item.id === "string" && item.id === String(id)));
   if (Array.isArray(parsed)) {
     const hit = parsed.find(matches);
     return hit;
@@ -435,9 +452,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
   }
 
   const rejectAll = (reason: Error) => {
-    for (const entry of [...pending.values()]) {
-      const id = [...pending.entries()].find(([, p]) => p === entry)?.[0];
-      if (id === undefined) continue;
+    for (const [id, entry] of [...pending.entries()]) {
       pending.delete(id);
       if (entry.timer) clearTimeout(entry.timer);
       if (entry.signal && entry.onAbort) entry.signal.removeEventListener("abort", entry.onAbort);
@@ -455,6 +470,35 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     else p.reject(value as Error);
   };
 
+  const handleMessage = (msg: unknown, allowNullIdError = true) => {
+    if (!isObj(msg)) return;
+    if (isRpcRequest(msg)) {
+      if (msg.id !== undefined && msg.id !== null) {
+        const reply = (msg.method as string).trim() === ""
+          ? { jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "Invalid Request" } }
+          : msg.method === "ping"
+            ? { jsonrpc: "2.0", id: msg.id, result: {} }
+            : { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };
+        writeJson(reply).catch(() => {});
+      }
+      return; // notifications (no id) are ignored
+    }
+    if ((msg.id === null || msg.id === undefined) && msg.error !== undefined && msg.error !== null) {
+      if (allowNullIdError && pending.size === 1) {
+        const [onlyId, onlyPending] = pending.entries().next().value!;
+        settle(onlyId, false, makeRpcError(onlyPending.method, msg.error, maskFn));
+      }
+      return;
+    }
+    if (typeof msg.id !== "number" && typeof msg.id !== "string") return;
+    const id = typeof msg.id === "number" ? msg.id : /^(?:0|[1-9]\d*)$/.test(msg.id) ? Number(msg.id) : NaN;
+    if (!Number.isSafeInteger(id)) return;
+    const p = pending.get(id);
+    if (!p) return;
+    if (msg.error !== undefined && msg.error !== null) settle(id, false, makeRpcError(p.method, msg.error, maskFn));
+    else if ("result" in msg) settle(id, true, msg.result);
+  };
+
   const handleLine = (rawLine: string) => {
     const line = rawLine.trim();
     if (!line) return;
@@ -464,17 +508,25 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     } catch {
       return; // non-JSON stdout noise is ignored
     }
-    if (!isObj(msg)) return;
-    if (msg.method !== undefined) return; // passive notifications or server-initiated requests
-    if (msg.id === undefined || msg.id === null) return;
-    const id = typeof msg.id === "number" ? msg.id : Number(msg.id);
-    if (!Number.isFinite(id)) return;
-    const p = pending.get(id);
-    if (!p) return;
-    if (msg.error !== undefined && msg.error !== null) settle(id, false, makeRpcError(p.method, msg.error, maskFn));
-    else settle(id, true, msg.result);
+    if (Array.isArray(msg)) {
+      const pendingBeforeBatch = pending.size;
+      const deferred: unknown[] = [];
+      for (const item of msg) {
+        if (isObj(item) && isRpcResponse(item) && (item.id === null || item.id === undefined)) {
+          deferred.push(item);
+        } else {
+          handleMessage(item, false);
+        }
+      }
+      if (pendingBeforeBatch === 1 && pending.size === 1) {
+        for (const item of deferred) handleMessage(item, true);
+      }
+      return;
+    }
+    handleMessage(msg, true);
   };
 
+  let closeTransport: (() => Promise<void>) | undefined;
   const decoder = new TextDecoder();
   let stdoutBuf = "";
   const outReader = proc.stdout.getReader();
@@ -487,6 +539,12 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
         for (const line of lines) handleLine(line);
+        if (stdoutBuf.length > MAX_STDOUT_LINE_BYTES) {
+          stdoutBuf = "";
+          rejectAll(new Error(maskFn(`MCP server "${serverName}" exceeded max line length`)));
+          void closeTransport?.();
+          break;
+        }
       }
       stdoutBuf += decoder.decode();
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
@@ -519,7 +577,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
   };
 
   const onExit = proc.exited.then(async (code) => {
-    await Promise.race([pumpOut, Bun.sleep(50)]);
+    await Promise.race([Promise.allSettled([pumpOut, pumpErr]), Bun.sleep(50)]);
     exited = true;
     exitError = exitReason(code);
     rejectAll(exitError);
@@ -583,7 +641,11 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
       const signalTree = (sig: "SIGTERM" | "SIGKILL") => {
         try {
           if (posix && pid) process.kill(-pid, sig);
-          else proc.kill(sig);
+          else if (!posix && pid && sig === "SIGKILL") {
+            void spawnTool(["taskkill", "/T", "/F", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore" })
+              .exited.then((c) => { if (c && proc.exitCode === null) proc.kill(); })
+              .catch(() => { try { proc.kill(sig); } catch {} });
+          } else proc.kill(sig);
         } catch {
           try {
             proc.kill(sig);
@@ -616,11 +678,20 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     })();
     return closePromise;
   };
+  closeTransport = close;
 
   return { request, notify, close };
 }
 
 // ---------- Streamable HTTP transport ----------
+
+function rpcNullIdError(parsed: unknown): Record<string, unknown> | undefined {
+  const matches = (item: unknown): item is Record<string, unknown> =>
+    isObj(item) && isRpcResponse(item) && (item.id === null || item.id === undefined)
+    && item.error !== undefined && item.error !== null;
+  if (Array.isArray(parsed)) return parsed.find(matches);
+  return matches(parsed) ? parsed : undefined;
+}
 
 async function readSseResult(
   res: Response,
@@ -647,7 +718,7 @@ async function readSseResult(
     } catch {
       return; // ignore unparseable SSE events / non-JSON keepalives
     }
-    const hit = rpcResponseOf(parsed, id);
+    const hit = rpcResponseOf(parsed, id) ?? rpcNullIdError(parsed);
     if (hit) found = hit;
   };
   const processLine = (line: string) => {
@@ -694,11 +765,10 @@ async function readSseResult(
 
 function createHttpTransport(serverName: string, config: McpServerConfig, secrets: string[]): InternalTransport {
   const url = config.url ?? "";
-  const defaultHeaders: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-    ...(config.headers ?? {}),
-  };
+  const defaultHeaders: Record<string, string> = {};
+  setHeaderCI(defaultHeaders, "Content-Type", "application/json");
+  setHeaderCI(defaultHeaders, "Accept", "application/json, text/event-stream");
+  for (const [k, v] of Object.entries(config.headers ?? {})) setHeaderCI(defaultHeaders, k, v);
   const maskFn = (s: string) => maskSecrets(s, secrets);
   let sessionId: string | undefined;
   let nextId = 1;
@@ -717,7 +787,7 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
     const signal = opts.signal ? AbortSignal.any([controller.signal, opts.signal]) : controller.signal;
     try {
       const headers: Record<string, string> = { ...defaultHeaders };
-      if (sessionId !== undefined) headers["Mcp-Session-Id"] = sessionId;
+      if (sessionId !== undefined) setHeaderCI(headers, "Mcp-Session-Id", sessionId);
       const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(msg), signal });
       const sid = res.headers.get("mcp-session-id");
       if (sid !== null && sid.trim() !== "") sessionId = sid;
@@ -742,9 +812,8 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
       } catch {
         throw new Error(maskFn(`MCP server "${serverName}" returned invalid JSON for ${method}: ${clip(text, 200)}`));
       }
-      const hit = rpcResponseOf(parsed, msg.id as number);
+      const hit = rpcResponseOf(parsed, msg.id as number) ?? rpcNullIdError(parsed);
       if (!hit) {
-        if (isObj(parsed) && parsed.error !== undefined && parsed.error !== null) throw makeRpcError(method, parsed.error);
         throw new Error(`MCP server "${serverName}" returned a response with mismatched id for ${method}`);
       }
       if (hit.error !== undefined && hit.error !== null) throw makeRpcError(method, hit.error);

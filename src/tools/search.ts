@@ -1,6 +1,6 @@
 import { realpathSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { cutAt, foldPath, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
+import { cutAt, foldPath, gitEnv, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 const MAX_CONTEXT = 10;
@@ -71,7 +71,7 @@ export const search: Tool = {
     if (context > 0) grepArgs.push("-C", String(context));
     grepArgs.push("-e", pattern, "--", pathspec);
     const proc = spawnTool(grepArgs, {
-      cwd, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
+      cwd, env: gitEnv(), stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
     });
     // git grep walks into links (Windows junctions, loops): keep only hits whose real path is their plain path, so no link was crossed.
     // That drops escapes outside cwd and duplicate aliases alike. Case-insensitive where the filesystem is. The config is dropped

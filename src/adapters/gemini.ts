@@ -48,7 +48,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   const contents: Turn[] = [];
   const push = (role: Turn["role"], parts: Part[]) => {
     const last = contents.at(-1);
-    if (role === "user" && last?.role === "user") last.parts.push(...parts);
+    if (last?.role === role) last.parts.push(...parts);
     else contents.push({ role, parts });
   };
   for (const m of messages) {
@@ -69,8 +69,9 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
     }
     if (m.role !== "assistant") continue;
     const parts: Part[] = [];
+    const nativeBlocks = Array.isArray(m.native_reasoning?.blocks) ? m.native_reasoning.blocks : [];
     if (m.native_reasoning?.protocol === "gemini") {
-      for (const raw of m.native_reasoning.blocks) if (isObj(raw)) parts.push({ ...raw });
+      for (const raw of nativeBlocks) if (isObj(raw)) parts.push({ ...raw });
     }
     if (m.content) parts.push({ text: m.content });
     for (const tc of m.tool_calls ?? []) {
@@ -87,6 +88,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
     }
     if (parts.length) push("model", parts);
   }
+  if (contents[0]?.role === "model") contents.unshift({ role: "user", parts: [{ text: " " }] });
   return {
     system: systemText(messages),
     contents,
@@ -98,6 +100,17 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   };
 }
 
+const CONTENT_FILTER_REASONS = new Set([
+  "SAFETY",
+  "RECITATION",
+  "BLOCKLIST",
+  "PROHIBITED_CONTENT",
+  "SPII",
+  "IMAGE_SAFETY",
+  "IMAGE_PROHIBITED_CONTENT",
+  "IMAGE_RECITATION",
+  "MODEL_ARMOR",
+]);
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
 export async function* streamGemini(
@@ -179,6 +192,12 @@ export async function* streamGemini(
       if (finite(u.cachedContentTokenCount)) cachedTokens = u.cachedContentTokenCount;
     }
 
+    const blockReason = chunk?.promptFeedback?.blockReason;
+    if (typeof blockReason === "string" && blockReason && blockReason !== "BLOCK_REASON_UNSPECIFIED") {
+      ended = true;
+      finishReason = "content_filter";
+    }
+
     const candidate = isObj(chunk?.candidates?.[0]) ? chunk.candidates[0] : undefined;
     if (candidate) {
       const candidateContent = isObj(candidate.content) ? candidate.content : undefined;
@@ -214,10 +233,11 @@ export async function* streamGemini(
         if (typeof part.thoughtSignature === "string") nativeBlocks.push({ ...part });
       }
       const fr = candidate.finishReason;
-      if (typeof fr === "string" && fr) {
+      if (typeof fr === "string" && fr && fr !== "FINISH_REASON_UNSPECIFIED") {
         ended = true;
         finishReason = fr === "STOP" ? (calls.length ? "tool_calls" : "stop")
           : fr === "MAX_TOKENS" ? "length"
+          : CONTENT_FILTER_REASONS.has(fr) ? "content_filter"
           : fr.toLowerCase();
       }
     }
@@ -225,6 +245,7 @@ export async function* streamGemini(
 
   endStreamCheck(conn, ended, sawData, raw, "a finishReason");
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   const usage: Usage | undefined = promptTokens !== undefined && completionTokens !== undefined
     ? {
       prompt_tokens: promptTokens,

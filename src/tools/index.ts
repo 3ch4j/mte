@@ -14,3 +14,4 @@ import { write } from "./write.ts";
 
 export { clip, isToolDangerous, MAX_RESULT, resolveIn, type Tool } from "./guard.ts";
 export const tools: Tool[] = [read, edit, write, shell, search, glob, web, memory, task, skill, subagent];
+export const BUILTIN_TOOL_NAMES: readonly string[] = tools.map((t) => t.name);

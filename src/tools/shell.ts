@@ -14,6 +14,8 @@ const POSIX_BASH = process.platform !== "win32" ? Bun.which("bash") : null;
 // deliberately out of scope for V1 (approval plus the system prompt still cover it).
 const DELETERS: Readonly<Record<string, true>> = { rm: true, rmdir: true, unlink: true, shred: true, del: true, erase: true, rd: true };
 const WRAPPERS: Readonly<Record<string, true>> = { sudo: true, env: true, command: true, nohup: true, time: true, nice: true, exec: true, builtin: true };
+const POSIX_SHELLS: Readonly<Record<string, true>> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, ash: true };
+const FIND_EXEC_FLAGS: Readonly<Record<string, true>> = { "-exec": true, "-execdir": true, "-ok": true, "-okdir": true };
 const NO_VALUE_FLAGS: Readonly<Record<string, true>> = {};
 // A wrapper flag that takes the next token as its value, so `sudo -u root rm` judges `rm`, not `root`.
 const WRAPPER_VALUE_FLAGS: Readonly<Record<string, Readonly<Record<string, true>>>> = {
@@ -37,8 +39,14 @@ const GIT_VALUE_FLAGS: Readonly<Record<string, true>> = {
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 // The executable word as it would run: quotes were already removed by the tokenizer; a Windows path keeps its
-// backslashes there, so the basename is taken after either separator. Case-folded for `RM`/`Rm` and `DEL`.
-const executable = (token: string) => token.slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1).toLowerCase();
+// backslashes there, so the basename is taken after either separator. Case-folded for `RM`/`Rm` and `DEL`,
+// backslash-unescaped for `r\m`, and stripped of `.exe`/`.cmd`/`.bat`.
+const executable = (token: string) => {
+  const isWinPath = /^[A-Za-z]:\\|^\\\\/.test(token);
+  const norm = !isWinPath && !token.includes("/") ? token.replaceAll("\\", "") : token;
+  const base = norm.slice(Math.max(norm.lastIndexOf("/"), norm.lastIndexOf("\\")) + 1).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat)$/, "");
+};
 
 // Skip a run of leading options; `values` names those whose value is the next token. `--` ends the options.
 function skipFlags(tokens: string[], start: number, values: Readonly<Record<string, true>>): number {
@@ -72,7 +80,54 @@ function judgeSegment(tokens: string[]): string | undefined {
   const exe = executable(tokens[i]!);
   if (DELETERS[exe] === true) return exe;
   if (exe === "git") return judgeGit(tokens.slice(i + 1));
-  if (exe === "find") return tokens.slice(i + 1).includes("-delete") ? "find -delete" : undefined;
+  if (exe === "find") return judgeFind(tokens.slice(i + 1));
+  if (POSIX_SHELLS[exe] === true) return judgePosixShell(tokens.slice(i + 1));
+  if (exe === "cmd") return judgeCmd(tokens.slice(i + 1));
+  return undefined;
+}
+
+function judgeFind(tokens: string[]): string | undefined {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t === "-delete") return "find -delete";
+    if (FIND_EXEC_FLAGS[t] === true) {
+      const sub: string[] = [];
+      let j = i + 1;
+      for (; j < tokens.length; j++) {
+        const arg = tokens[j]!;
+        if (arg === "\\;" || arg === ";" || arg === "+") break;
+        sub.push(arg);
+      }
+      if (sub.length) {
+        const hit = judgeSegment(sub);
+        if (hit) return `find -exec ${hit}`;
+      }
+      i = j;
+    }
+  }
+  return undefined;
+}
+
+function judgePosixShell(tokens: string[]): string | undefined {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t === "--") break;
+    if (/^-[a-zA-Z]*c$/.test(t) && i + 1 < tokens.length) {
+      return findDeleteCommand(tokens[i + 1]!);
+    }
+    if (!t.startsWith("-") || t === "-") break;
+  }
+  return undefined;
+}
+
+function judgeCmd(tokens: string[]): string | undefined {
+  for (let i = 0; i < tokens.length; i++) {
+    const lower = tokens[i]!.toLowerCase();
+    if (lower === "/c" || lower === "/k") {
+      const rest = tokens.slice(i + 1).join(" ");
+      return rest ? findDeleteCommand(rest) : undefined;
+    }
+  }
   return undefined;
 }
 
@@ -231,6 +286,9 @@ export function findDeleteCommand(command: string): string | undefined {
     } else if (c === " " || c === "\t" || c === "\r") {
       endWord();
       i++;
+    } else if (!hasWord && c === "#") {
+      const nl = command.indexOf("\n", i + 1);
+      i = nl === -1 ? command.length : nl;
     } else if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
       const hit = endSegment();
       if (hit) return hit;

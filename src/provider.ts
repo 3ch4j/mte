@@ -7,7 +7,7 @@ import {
   DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
   buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, isRequestReasoningParamError, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, sentReasoningParamsOf, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
 import {
   DEFAULT_MAX_RETRIES, abortError, computeRetryDelay, isRetryableNetworkError, isRetryableStatus, parseRetryAfter, sleepAbortable,
   type RetryConfig, type RetryInfo,
@@ -163,20 +163,26 @@ export const redactSecret = (text: string, apiKey?: string): string => {
   return out + text.slice(from);
 };
 
-function isUnsupportedReasoningFieldError(err: unknown): boolean {
-  const e = err as { status?: unknown; body?: unknown } | null;
+function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = false): boolean {
+  const e = err as { status?: unknown; body?: unknown; sentReasoningParams?: unknown } | null;
   if (!e || (e.status !== 400 && e.status !== 422)) return false;
   const body = typeof e.body === "string" ? e.body : "";
-  return /reasoning(?:_content)?/i.test(body) && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
+  const sentParams = Array.isArray(e.sentReasoningParams)
+    ? e.sentReasoningParams.filter((x): x is string => typeof x === "string")
+    : (sentTopLevelReasoning ? ["reasoning"] : undefined);
+  if (isRequestReasoningParamError(body, sentParams)) return false;
+  return /(?:^|[^a-z0-9_])reasoning(?:_content)?(?=$|[^a-z0-9_])(?!\.[a-z0-9_])/i.test(body)
+    && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
 }
 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
 // what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
 // hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
-export const httpError = (status: number, body: string, hint: string): Error => {
-  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string };
+export const httpError = (status: number, body: string, hint: string, sentReasoningParams?: readonly string[]): Error => {
+  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string; sentReasoningParams?: readonly string[] };
   err.status = status;
   err.body = clip(body, 4_000);
+  if (sentReasoningParams?.length) err.sentReasoningParams = sentReasoningParams;
   return err;
 };
 
@@ -391,7 +397,8 @@ export async function openSse(opts: {
       }).finally(() => clearTimeout(t));
       if (opts.signal.aborted) throw opts.signal.reason ?? abortError(); // user abort: never retried
       const text = redactSecret(raw, opts.apiKey); // before the hint and `httpError`: neither may carry the key
-      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "");
+      const sentReasoningParams = isObj(opts.body) ? sentReasoningParamsOf(opts.body) : undefined;
+      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "", sentReasoningParams);
       if (attempt < maxRetries && isRetryableStatus(res.status)) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), now);
         const delayMs = computeRetryDelay(attempt + 1, { retryAfterMs, baseDelayMs, maxDelayMs, random });
@@ -604,7 +611,7 @@ export async function listModels(
   // Anthropic's /v1/models requires its version header; a profile header of the same name still wins.
   const defaults: Record<string, string> = { Accept: "application/json", ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}) };
   const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
-  const redact = (s: string) => (cfg.apiKey ? s.split(cfg.apiKey).join("[redacted]") : s); // whatever header carried it
+  const redact = (s: string) => redactSecret(s, cfg.apiKey); // whatever header carried it
   try {
     const models: ModelInfo[] = [];
     const seenIds = new Set<string>();
@@ -754,7 +761,20 @@ async function* streamChatCompletions(
     stream_options: { include_usage: true },
   };
   applyExtraBody(body, cfg.extraBody);
-  Object.assign(body, bodyFor(format, level));
+  const thinking = bodyFor(format, level);
+  if (thinking) {
+    const merged: Record<string, unknown> = { ...thinking };
+    if (level !== "none" && isObj(merged.reasoning) && isObj(body.reasoning)) {
+      const baseReasoning = format === "openrouter" && "effort" in merged.reasoning
+        ? (() => { const { max_tokens: _dropMax, enabled: _dropEnabled, ...rest } = body.reasoning; return rest; })()
+        : body.reasoning;
+      merged.reasoning = { ...baseReasoning, ...merged.reasoning };
+    }
+    Object.assign(body, merged);
+  }
+  if ((format === "deepseek" && level === "none") || (format === "openrouter" && level && level !== "default")) {
+    delete body.reasoning_effort;
+  }
   // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
   const placeholder = insertsPlaceholder(messages, format, level, hasTools);
   // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
@@ -774,7 +794,7 @@ async function* streamChatCompletions(
   try {
     conn = await openSse(sseOpts);
   } catch (err) {
-    if (!isUnsupportedReasoningFieldError(err)) throw err;
+    if (!isUnsupportedReasoningFieldError(err, body.reasoning !== undefined)) throw err;
     const stripped = stripReasoningStrings(body.messages as Message[]);
     if (!stripped.stripped) throw err;
     conn = await openSse({ ...sseOpts, body: { ...body, messages: stripped.messages } });
@@ -839,13 +859,13 @@ async function* streamChatCompletions(
     }
 
     const choice = chunk?.choices?.[0]; // usage-only chunks have no choices
-    if (choice?.finish_reason) {
+    if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
       ended = true;
       finishReason = choice.finish_reason;
     }
     const delta = choice?.delta;
     if (!delta) continue;
-    if (delta.content) {
+    if (typeof delta.content === "string" && delta.content) {
       content += delta.content;
       yield { type: "text", delta: delta.content };
     }
@@ -914,6 +934,7 @@ async function* streamChatCompletions(
 
   const calls = [...slots].sort(([a], [b]) => a - b).flatMap(([, slot]) => [...slot.calls.values()]);
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
   // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
   // is renumbered and kept even when empty.

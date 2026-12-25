@@ -59,10 +59,10 @@ function systemText(messages: Message[]): string {
   return messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
 }
 
-// Role merging: tool results are user messages to Anthropic, and a tool_result followed by steering text is one turn.
+// Role merging: tool results are user messages to Anthropic, and consecutive same-role turns are merged.
 function pushTurn(turns: Turn[], role: Role, content: Block[]): void {
   const last = turns.at(-1);
-  if (role === "user" && last?.role === "user") last.content.push(...content);
+  if (last?.role === role) last.content.push(...content);
   else turns.push({ role, content });
 }
 
@@ -131,7 +131,13 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   };
 }
 
-const STOP_REASON: Record<string, string> = { end_turn: "stop", tool_use: "tool_calls", max_tokens: "length" };
+const STOP_REASON: Record<string, string> = {
+  end_turn: "stop",
+  tool_use: "tool_calls",
+  max_tokens: "length",
+  refusal: "content_filter",
+  model_context_window_exceeded: "length",
+};
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
 export async function* streamAnthropic(
@@ -151,7 +157,16 @@ export async function* streamAnthropic(
   };
   const owned = ownedBodyFor("anthropic");
   applyExtraBody(body, cfg.extraBody, owned);
-  Object.assign(body, thinkingFields(cfg.reasoningEffort));
+  const thinking = thinkingFields(cfg.reasoningEffort);
+  if (isObj(thinking.output_config) && isObj(body.output_config)) {
+    thinking.output_config = { ...body.output_config, ...thinking.output_config };
+  }
+  Object.assign(body, thinking);
+  if (cfg.reasoningEffort === "none" && isObj(body.output_config) && "effort" in body.output_config) {
+    const { effort: _drop, ...rest } = body.output_config;
+    if (Object.keys(rest).length > 0) body.output_config = rest;
+    else delete body.output_config;
+  }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json", "anthropic-version": "2023-06-01" });
   const conn = await openSse({
     url: anthropicMessagesUrl(cfg.baseUrl),
@@ -259,6 +274,8 @@ export async function* streamAnthropic(
           name: typeof start.name === "string" ? start.name : "",
           arguments: "",
         };
+        const prev = slots.get(index);
+        if (prev) finishSlot(prev);
         slots.set(index, slot);
         // A proxy that sends the first text in the start block is still handled; real Anthropic sends "".
         if (blockType === "text" && slot.text) {
@@ -315,10 +332,11 @@ export async function* streamAnthropic(
   endStreamCheck(conn, ended, sawData, raw, "message_stop");
 
   // A proxy may omit content_block_stop: flush the open signed thinking blocks and a tool_use's initial input before done.
-  for (const slot of slots.values()) finishSlot(slot);
+  for (const [, slot] of [...slots.entries()].sort(([a], [b]) => a - b)) finishSlot(slot);
   slots.clear();
 
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   const prompt = inputTokens === undefined ? undefined : inputTokens + (cacheCreate ?? 0) + (cacheRead ?? 0);
   const completion = outputTokens;
   const usage: Usage | undefined = prompt !== undefined && completion !== undefined

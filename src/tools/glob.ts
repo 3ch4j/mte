@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
-import { int, isInside, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
+import { gitEnv, int, isInside, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
 
 const DEFAULT_LIMIT = 200;
 const INSIDE_GIT = /(^|\/)\.git(\/|$)/; // a match inside a .git directory is repository plumbing, never a user file
@@ -10,14 +10,14 @@ const HAS_DOT_SEGMENT = /(^|\/)\.[^/]+/;
 async function listGitFiles(targetReal: string, signal: AbortSignal): Promise<string[] | undefined> {
   try {
     const inside = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], {
-      cwd: targetReal, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
+      cwd: targetReal, env: gitEnv(), stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
     });
     const [out, code] = await Promise.all([new Response(inside.stdout).text(), inside.exited]);
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     if (code !== 0 || out.trim() !== "true") return undefined;
 
     const ls = spawnTool(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
-      cwd: targetReal, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
+      cwd: targetReal, env: gitEnv(), stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
     });
     const [filesOut, lsCode] = await Promise.all([new Response(ls.stdout).text(), ls.exited]);
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");

@@ -46,7 +46,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { instructions: st
     }
     if (m.content) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: m.content }] });
     for (const tc of m.tool_calls ?? []) {
-      input.push({ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments });
+      input.push({ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments.trim() ? tc.function.arguments : "{}" });
     }
   }
   return {
@@ -76,7 +76,21 @@ export async function* streamResponses(
   };
   const owned = ownedBodyFor("responses");
   applyExtraBody(body, cfg.extraBody, owned);
-  Object.assign(body, thinkingFields(cfg.reasoningEffort));
+  const thinking = thinkingFields(cfg.reasoningEffort);
+  if (cfg.reasoningEffort !== "none" && isObj(thinking.reasoning) && isObj(body.reasoning)) {
+    thinking.reasoning = { ...body.reasoning, ...thinking.reasoning };
+  }
+  if (Array.isArray(thinking.include) && Array.isArray(body.include)) {
+    const merged = [...body.include];
+    for (const item of thinking.include) if (!merged.includes(item)) merged.push(item);
+    thinking.include = merged;
+  }
+  Object.assign(body, thinking);
+  if (cfg.reasoningEffort === "none" && Array.isArray(body.include)) {
+    const filtered = body.include.filter((item) => item !== "reasoning.encrypted_content");
+    if (filtered.length > 0) body.include = filtered;
+    else delete body.include;
+  }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
     url: responsesUrl(cfg.baseUrl),
@@ -90,7 +104,197 @@ export async function* streamResponses(
   });
 
   let content = "";
-  let sawTextDelta = false;
+  const createDeltaTracker = () => {
+    const ids = new Set<string>();
+    const idxIds = new Map<number, Set<string>>();
+    const idIdxs = new Map<string, Set<number>>();
+    const idText = new Map<string, string>();
+    const idxWithoutIdBuf = new Map<number, string>();
+    let anonymousBuf = "";
+    const isLineBreak = (ch: string | undefined): boolean => ch === "\n" || ch === "\r";
+    const matchInBuffer = (buf: string, offset: number, itemText: string, itemParts?: readonly string[]): number | undefined => {
+      if (buf.startsWith(itemText, offset)) {
+        return offset + itemText.length;
+      }
+      if (itemParts && itemParts.length > 1) {
+        const joined = itemParts.join("");
+        if (joined && buf.startsWith(joined, offset)) {
+          return offset + joined.length;
+        }
+        let pos = offset;
+        let matchedAll = true;
+        for (let i = 0; i < itemParts.length; i++) {
+          const part = itemParts[i]!;
+          if (i === 0) {
+            if (!buf.startsWith(part, pos)) {
+              matchedAll = false;
+              break;
+            }
+            pos += part.length;
+          } else {
+            let scan = pos;
+            let matchedPart = false;
+            for (;;) {
+              if (buf.startsWith(part, scan)) {
+                pos = scan + part.length;
+                matchedPart = true;
+                break;
+              }
+              if (scan >= buf.length || !isLineBreak(buf[scan])) break;
+              scan++;
+            }
+            if (!matchedPart) {
+              matchedAll = false;
+              break;
+            }
+          }
+        }
+        if (matchedAll && pos > offset) return pos;
+      }
+      return undefined;
+    };
+    const matchPrefixWithLeadingLineBreaks = (buf: string, itemText: string, itemParts?: readonly string[]): number | undefined => {
+      for (let offset = 0; ; offset++) {
+        const end = matchInBuffer(buf, offset, itemText, itemParts);
+        if (end !== undefined) return end;
+        if (offset >= buf.length || !isLineBreak(buf[offset])) return undefined;
+      }
+    };
+    const matchesWholeBuffer = (buf: string, itemText: string, itemParts?: readonly string[]): boolean => {
+      if (!buf || !itemText) return false;
+      const end = matchPrefixWithLeadingLineBreaks(buf, itemText, itemParts);
+      if (end === undefined) return false;
+      for (let i = end; i < buf.length; i++) {
+        if (!isLineBreak(buf[i])) return false;
+      }
+      return true;
+    };
+    const consumeAnonymous = (itemText: string, itemParts?: readonly string[]): boolean => {
+      if (!anonymousBuf || !itemText) return false;
+      const end = matchPrefixWithLeadingLineBreaks(anonymousBuf, itemText, itemParts);
+      if (end === undefined) return false;
+      anonymousBuf = anonymousBuf.slice(end);
+      return true;
+    };
+    const consumeIdxWithoutId = (idx: number, itemText: string, itemParts?: readonly string[]): boolean => {
+      const buf = idxWithoutIdBuf.get(idx);
+      if (!buf || !itemText) return false;
+      const end = matchPrefixWithLeadingLineBreaks(buf, itemText, itemParts);
+      if (end === undefined) return false;
+      const rest = buf.slice(end);
+      if (rest) idxWithoutIdBuf.set(idx, rest);
+      else idxWithoutIdBuf.delete(idx);
+      return true;
+    };
+    const consumeAnyIdxWithoutId = (itemText: string, itemParts?: readonly string[]): boolean => {
+      for (const idx of [...idxWithoutIdBuf.keys()]) {
+        if (consumeIdxWithoutId(idx, itemText, itemParts)) return true;
+      }
+      return false;
+    };
+    const deleteIdFromAllIdx = (id: string) => {
+      const idxs = idIdxs.get(id);
+      if (!idxs) return;
+      for (const idx of idxs) {
+        const set = idxIds.get(idx);
+        if (!set) continue;
+        set.delete(id);
+        if (set.size === 0) idxIds.delete(idx);
+      }
+      idIdxs.delete(id);
+    };
+    const consumeMatchingIdText = (
+      itemText: string,
+      itemParts: readonly string[] | undefined,
+      filter?: (id: string) => boolean,
+    ): boolean => {
+      for (const [candidateId, buf] of idText) {
+        if (filter && !filter(candidateId)) continue;
+        if (matchesWholeBuffer(buf, itemText, itemParts)) {
+          deleteIdFromAllIdx(candidateId);
+          idText.delete(candidateId);
+          return true;
+        }
+      }
+      return false;
+    };
+    return {
+      mark(outputIndex: unknown, itemId: unknown, delta = "") {
+        const hasId = typeof itemId === "string" && itemId !== "";
+        const hasIdx = Number.isInteger(outputIndex);
+        if (hasId) {
+          ids.add(itemId);
+          if (delta) idText.set(itemId, (idText.get(itemId) ?? "") + delta);
+          if (hasIdx) {
+            const idx = outputIndex as number;
+            let set = idxIds.get(idx);
+            if (!set) {
+              set = new Set<string>();
+              idxIds.set(idx, set);
+            }
+            set.add(itemId);
+            let rev = idIdxs.get(itemId);
+            if (!rev) {
+              rev = new Set<number>();
+              idIdxs.set(itemId, rev);
+            }
+            rev.add(idx);
+          }
+        } else if (hasIdx) {
+          if (delta) {
+            const idx = outputIndex as number;
+            idxWithoutIdBuf.set(idx, (idxWithoutIdBuf.get(idx) ?? "") + delta);
+          }
+        } else if (delta) {
+          anonymousBuf += delta;
+        }
+      },
+      consume(outputIndex: unknown, itemId: unknown, itemText = "", itemParts?: readonly string[]): boolean {
+        const hasId = typeof itemId === "string" && itemId !== "";
+        const hasIdx = Number.isInteger(outputIndex);
+        if (hasId) {
+          if (ids.has(itemId)) {
+            deleteIdFromAllIdx(itemId);
+            idText.delete(itemId);
+            return true;
+          }
+          if (hasIdx && consumeIdxWithoutId(outputIndex as number, itemText, itemParts)) {
+            ids.add(itemId);
+            return true;
+          }
+          if (!hasIdx && consumeAnyIdxWithoutId(itemText, itemParts)) {
+            ids.add(itemId);
+            return true;
+          }
+        } else if (hasIdx) {
+          const idx = outputIndex as number;
+          if (consumeIdxWithoutId(idx, itemText, itemParts)) return true;
+          const activeAtIdx = idxIds.get(idx);
+          if (activeAtIdx && activeAtIdx.size > 0) {
+            for (const candidateId of activeAtIdx) {
+              if (matchesWholeBuffer(idText.get(candidateId) ?? "", itemText, itemParts)) {
+                deleteIdFromAllIdx(candidateId);
+                idText.delete(candidateId);
+                return true;
+              }
+            }
+          }
+          if (consumeMatchingIdText(itemText, itemParts, (id) => !idIdxs.has(id))) return true;
+        } else {
+          if (consumeAnonymous(itemText, itemParts)) return true;
+          if (consumeMatchingIdText(itemText, itemParts)) return true;
+          if (consumeAnyIdxWithoutId(itemText, itemParts)) return true;
+          return false;
+        }
+        if (consumeAnonymous(itemText, itemParts)) {
+          if (hasId) ids.add(itemId);
+          return true;
+        }
+        return false;
+      },
+    };
+  };
+  const textDeltas = createDeltaTracker();
   let event = "";
   let sawData = false;
   let raw = "";
@@ -99,41 +303,54 @@ export async function* streamResponses(
   let usage: Usage | undefined;
   const nativeBlocks: unknown[] = [];
   const reasoningSeen = new Set<string>();
-  const reasoningDeltaKeys = new Set<string>();
-  let sawAnonymousReasoningDelta = false;
-  const markReasoningDelta = (outputIndex: unknown, itemId: unknown) => {
-    const hasId = typeof itemId === "string" && itemId !== "";
-    const hasIdx = Number.isInteger(outputIndex);
-    if (hasId) reasoningDeltaKeys.add(`id:${itemId}`);
-    if (hasIdx) reasoningDeltaKeys.add(`idx:${outputIndex}`);
-    if (!hasId && !hasIdx) sawAnonymousReasoningDelta = true;
-  };
-  const sawReasoningDelta = (outputIndex: unknown, itemId: unknown): boolean => {
-    const hasId = typeof itemId === "string" && itemId !== "";
-    const hasIdx = Number.isInteger(outputIndex);
-    if (hasId && reasoningDeltaKeys.has(`id:${itemId}`)) return true;
-    if (hasIdx && reasoningDeltaKeys.has(`idx:${outputIndex}`)) return true;
-    return !hasId && !hasIdx && sawAnonymousReasoningDelta;
-  };
+  const reasoningDeltas = createDeltaTracker();
   const calls: ToolCall[] = [];
   const byIndex = new Map<number, ToolCall>();
   const byItemId = new Map<string, ToolCall>();
+  const byCallId = new Map<string, ToolCall>();
+  const itemIdOf = new WeakMap<ToolCall, string>();
   // `output_item.added` may already carry the whole call: keep it separately so the argument deltas are not appended to it.
   const initialArguments = new Map<ToolCall, string>();
 
-  const findCall = (index: unknown, itemId: unknown): ToolCall | undefined => {
-    if (Number.isInteger(index) && byIndex.has(index as number)) return byIndex.get(index as number);
-    if (typeof itemId === "string" && byItemId.has(itemId)) return byItemId.get(itemId);
+  const setCallItemId = (call: ToolCall, itemId: unknown) => {
+    if (typeof itemId !== "string" || !itemId) return;
+    byItemId.set(itemId, call);
+    if (!itemIdOf.has(call) || (call.id && itemIdOf.get(call) === call.id && itemId !== call.id)) {
+      itemIdOf.set(call, itemId);
+    }
+  };
+  const findCall = (index: unknown, itemId: unknown, callId?: unknown): ToolCall | undefined => {
+    if (typeof itemId === "string" && itemId) {
+      const hit = byItemId.get(itemId) ?? byCallId.get(itemId);
+      if (hit) return hit;
+    }
+    if (typeof callId === "string" && callId) {
+      const hit = byCallId.get(callId) ?? byItemId.get(callId);
+      if (hit) return hit;
+    }
+    if (Number.isInteger(index) && byIndex.has(index as number)) {
+      const candidate = byIndex.get(index as number)!;
+      if (typeof callId === "string" && callId && candidate.id && candidate.id !== callId) return undefined;
+      if (typeof itemId === "string" && itemId && itemIdOf.has(candidate) && itemIdOf.get(candidate) !== itemId) return undefined;
+      return candidate;
+    }
     return undefined;
   };
   const registerCall = (call: ToolCall, index: unknown, itemId: unknown): ToolCall => {
     if (!calls.includes(call)) calls.push(call);
     if (Number.isInteger(index)) byIndex.set(index as number, call);
-    if (typeof itemId === "string" && itemId) byItemId.set(itemId, call);
-    if (call.id) byItemId.set(call.id, call);
+    if (call.id) byCallId.set(call.id, call);
+    setCallItemId(call, itemId);
     return call;
   };
-  const slotFor = (index: unknown, itemId: unknown): ToolCall => findCall(index, itemId) ?? registerCall(emptyCall(), index, itemId);
+  const slotFor = (index: unknown, itemId: unknown): ToolCall => {
+    const existing = findCall(index, itemId);
+    if (existing) {
+      setCallItemId(existing, itemId);
+      return existing;
+    }
+    return registerCall(emptyCall(), index, itemId);
+  };
 
   for await (const line of lines(conn.body, () => conn.watch(ended ? conn.drainMs : conn.idleMs), conn.idle.signal)) {
     if (line === "") { event = ""; continue; }
@@ -164,7 +381,7 @@ export async function* streamResponses(
         const d = chunk?.delta;
         if (typeof d === "string" && d) {
           content += d;
-          sawTextDelta = true;
+          textDeltas.mark(chunk?.output_index, chunk?.item_id, d);
           yield { type: "text", delta: d };
         }
         break;
@@ -173,7 +390,7 @@ export async function* streamResponses(
       case "response.reasoning_text.delta": {
         const d = chunk?.delta;
         if (typeof d === "string" && d) {
-          markReasoningDelta(chunk?.output_index, chunk?.item_id);
+          reasoningDeltas.mark(chunk?.output_index, chunk?.item_id, d);
           yield { type: "reasoning", delta: d };
         }
         break;
@@ -181,10 +398,13 @@ export async function* streamResponses(
       case "response.output_item.added": {
         const item = isObj(chunk?.item) ? chunk.item : {};
         if (item.type !== "function_call") break;
-        const call = emptyCall();
-        call.id = typeof item.call_id === "string" ? item.call_id : "";
-        call.function.name = typeof item.name === "string" ? item.name : "";
-        if (typeof item.arguments === "string" && item.arguments) initialArguments.set(call, item.arguments);
+        const existing = findCall(chunk?.output_index, item.id, item.call_id);
+        const call = existing ?? emptyCall();
+        if (!call.id && typeof item.call_id === "string" && item.call_id) call.id = item.call_id;
+        if (!call.function.name && typeof item.name === "string" && item.name) call.function.name = item.name;
+        if (typeof item.arguments === "string" && item.arguments && !initialArguments.has(call)) {
+          initialArguments.set(call, item.arguments);
+        }
         registerCall(call, chunk?.output_index, item.id);
         break;
       }
@@ -203,8 +423,13 @@ export async function* streamResponses(
       case "response.output_item.done": {
         const item = isObj(chunk?.item) ? chunk.item : {};
         if (item.type === "function_call") {
-          const call = findCall(chunk?.output_index, item.id) ?? registerCall(emptyCall(), chunk?.output_index, item.id);
-          if (!call.id && typeof item.call_id === "string") call.id = item.call_id;
+          const call = findCall(chunk?.output_index, item.id, item.call_id)
+            ?? registerCall(emptyCall(), chunk?.output_index, item.id);
+          if (!call.id && typeof item.call_id === "string" && item.call_id) {
+            call.id = item.call_id;
+            byCallId.set(call.id, call);
+          }
+          setCallItemId(call, item.id);
           if (!call.function.name && typeof item.name === "string") call.function.name = item.name;
           // `done` is final: replace what the deltas produced. A missing/empty value falls back to the added initial below.
           if (typeof item.arguments === "string" && item.arguments) call.function.arguments = item.arguments;
@@ -220,19 +445,24 @@ export async function* streamResponses(
               nativeBlocks.push(clean);
             }
           }
-          if (!sawReasoningDelta(chunk?.output_index, item.id) && Array.isArray(item.summary)) {
+          if (Array.isArray(item.summary)) {
             const parts = item.summary
               .filter((p: unknown) => isObj(p) && p.type === "summary_text" && typeof p.text === "string" && p.text)
               .map((p: any) => p.text as string);
             const summaryText = parts.join("\n");
-            if (summaryText) yield { type: "reasoning", delta: summaryText };
+            if (summaryText && !reasoningDeltas.consume(chunk?.output_index, item.id, summaryText, parts)) {
+              yield { type: "reasoning", delta: summaryText };
+            }
           }
-        } else if (item.type === "message" && !sawTextDelta) {
+        } else if (item.type === "message") {
           // Some routers send the whole message only in the done event: take it once, never on top of the deltas. A router
           // may also split one answer across several message items, so each done text is appended.
-          const parts = Array.isArray(item.content) ? item.content : [];
-          const text = parts.map((p: unknown) => (isObj(p) && p.type === "output_text" && typeof p.text === "string" ? p.text : "")).join("");
-          if (text) {
+          const rawParts = Array.isArray(item.content) ? item.content : [];
+          const parts = rawParts
+            .filter((p: unknown) => isObj(p) && p.type === "output_text" && typeof p.text === "string" && p.text)
+            .map((p: any) => p.text as string);
+          const text = parts.join("");
+          if (text && !textDeltas.consume(chunk?.output_index, item.id, text, parts)) {
             content += text;
             yield { type: "text", delta: text };
           }
@@ -242,7 +472,10 @@ export async function* streamResponses(
       case "response.completed":
       case "response.incomplete": {
         const response = isObj(chunk?.response) ? chunk.response : {};
-        if (type === "response.incomplete") {
+        if (response.status === "failed" || response.status === "cancelled") {
+          throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(response.error ?? chunk)))}`);
+        }
+        if (type === "response.incomplete" || response.status === "incomplete") {
           const reason = response.incomplete_details?.reason;
           finishReason = reason === "max_output_tokens" ? "length" : typeof reason === "string" && reason ? reason : "length";
         } else {
@@ -269,6 +502,7 @@ export async function* streamResponses(
         break;
       }
       case "response.failed":
+      case "response.cancelled":
       case "error":
         throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk)))}`);
       default:
@@ -280,6 +514,7 @@ export async function* streamResponses(
   // The added item's opening arguments are a fallback only: a delta or `.done` that produced the final text wins.
   for (const [call, initial] of initialArguments) if (!call.function.arguments) call.function.arguments = initial;
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   yield {
     type: "done",
     message: {

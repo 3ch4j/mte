@@ -1601,6 +1601,7 @@ export function createTerm(o: {
     process.stdin.off("data", onData);
     process.stdin.off("end", onEnd);
     process.stdout.off("resize", onResize);
+    process.off("exit", restore);
     try { process.stdin.setRawMode?.(false); } catch { /* the tty is already gone */ }
     // Wipe the transient inline bar so the shell prompt lands cleanly right below the last committed output.
     const wipe = eraseSeq();
