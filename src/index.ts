@@ -1048,6 +1048,7 @@ async function main() {
     refreshTranscriptSync,
     archiveMessages,
     entryIdFor: runtime.entryIdFor,
+    commitCompaction: runtime.commitCompaction,
     warnSession,
     gitLabel,
     askLine,

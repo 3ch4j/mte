@@ -2,6 +2,7 @@
 // See docs/plan-memory-context.md §5.4. Pure except the provider call in compactMessages.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import { cutAt } from "./tools/guard.ts";
+import { isRequestReasoningParamError } from "./reasoning.ts";
 import { formatCompactionMessage } from "./session.ts";
 
 export const PRUNE_THRESHOLD = 0.6;
@@ -821,17 +822,13 @@ export function isContextOverflowError(err: unknown): boolean {
 // and `\b` counts `_` as a word character, so `\breasoning\b` never matches `reasoning_details`. The boundaries therefore
 // accept any non-alphanumeric character as a separator: spaces, punctuation and `_` all end a token.
 const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought)(?=$|[^a-z0-9])/i;
-// An effort-validation error names the level mte sent; stripping history cannot fix it, so it must never be retried as a
-// reasoning problem. `reasoning_effort` is spelled out because it contains `reasoning` for REASONING_REJECT.
-const EFFORT_WORDS = /\beffort\b|\breasoning_effort\b|\boutput_config\b|\bbudget_tokens\b|\bthinking_budget\b|\bthinking_level\b|\bthinkingLevel\b|\bthinkingBudget\b/i;
-
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
-// model gets another model's signatures)? Only an HTTP 400 / invalid-request answer counts, and never an effort error.
+// model gets another model's signatures)? Only an HTTP 400/422 / invalid-request answer counts, and never a request-param error.
 export function isReasoningRejectError(err: unknown): boolean {
   const { text, status, code } = errInfo(err);
-  if (EFFORT_WORDS.test(text)) return false;
+  if (isRequestReasoningParamError(text)) return false;
   // Some routers omit the HTTP status and only name the OpenAI error code, or spell it in the message body.
-  const invalidRequest = status === 400 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
+  const invalidRequest = status === 400 || status === 422 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
   if (!invalidRequest) return false;
   return REASONING_REJECT.test(text);
 }

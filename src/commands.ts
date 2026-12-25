@@ -3,10 +3,10 @@ import { errText, type Agent } from "./agent.ts";
 import type { Config, ContextSource } from "./config.ts";
 import { findCachedModel } from "./config.ts";
 import {
-  DEFAULT_CONTEXT_WINDOW, compactMessages, fmtTokens, parseContextWindow, type ContextTracker, type UsageFingerprint,
+  DEFAULT_CONTEXT_WINDOW, compactMessages, fmtTokens, parseContextWindow, type CompactResult, type ContextTracker, type UsageFingerprint,
 } from "./context.ts";
 import {
-  appendMemoryNote, deleteMemoryNote, distillMemoryFromSummary, isValidTopic, listShards, readShard, recallMemory,
+  appendMemoryNote, deleteMemoryNote, isValidTopic, listShards, readShard, recallMemory,
   searchMemory, type MemoryScope,
 } from "./memory.ts";
 import type { McpManager } from "./mcp.ts";
@@ -118,6 +118,12 @@ export type CommandCtx = {
   refreshTranscriptSync: () => Promise<void>;
   archiveMessages: (messages: readonly Message[]) => Promise<void>;
   entryIdFor: (m: Message) => string | null;
+  commitCompaction: (
+    source: readonly Message[],
+    res: CompactResult,
+    action: "compact" | "fallback" | "overflow_retry",
+    opts?: { emit?: boolean; hasUnpersistedTrailingUser?: boolean },
+  ) => Promise<void>;
   warnSession: (e: unknown) => void;
   gitLabel: (g: { head: string; branch?: string }) => string;
   askLine: (q: string) => Promise<string | undefined>;
@@ -1070,30 +1076,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           return;
         }
         await ctx.archiveMessages(agent.messages).catch(() => {});
-        const firstKept = agent.messages[res.firstKeptIndex];
-        const firstKeptEntryId = firstKept ? ctx.entryIdFor(firstKept) : null;
-        const session = ctx.getSession();
-        if (session) {
-          await session.appendCompaction({
-            summary: res.summary,
-            firstKeptEntryId,
-            tokensBefore: res.tokensBefore,
-            tokensAfter: res.tokensAfter,
-            ...(res.chunks && { chunks: res.chunks }),
-          }).catch(ctx.warnSession);
-        }
-        ctx.setPreviousSummary(res.summary || undefined);
-        const distilled = await distillMemoryFromSummary(cwd, res.summary, { home: configHome }).catch(() => undefined);
-        if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
-          const counts = [
-            distilled.notesAdded > 0 ? `+${distilled.notesAdded} added` : "",
-            distilled.notesUpdated > 0 ? `~${distilled.notesUpdated} updated` : "",
-          ].filter(Boolean).join(", ");
-          const topics = distilled.updatedTopics.length ? ` (${distilled.updatedTopics.join(", ")})` : "";
-          print(`memory: ${counts}${topics}\n`);
-        }
+        await ctx.commitCompaction(agent.messages, res, "compact", { emit: false, hasUnpersistedTrailingUser: false });
         agent.replaceMessages(res.messages);
-        tracker.reset();
         await ctx.transcriptOut(agent.messages);
         ctx.setMeter();
         print(`compacted: ${res.tokensBefore} → ${res.tokensAfter} tokens (${res.chunks} chunk(s))\n`);

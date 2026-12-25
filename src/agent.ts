@@ -115,13 +115,24 @@ export function createAgent(o: {
   // every router rejects such a history, and the session would be dead for good.
   const backfill = () => {
     const i = messages.findLastIndex((m) => m.role === "assistant");
-    const calls = (messages[i] as AssistantMessage | undefined)?.tool_calls ?? [];
-    const from = messages.length - 1 - i;
-    for (const c of calls.slice(from)) {
-      const message: Message = { role: "tool", tool_call_id: c.id, content: "Error: the run failed before this call finished" };
-      messages.push(message);
-      notify(message); // the session keeps the result: an assistant(tool_calls) without one is unsendable after a resume
+    if (i < 0) return;
+    const calls = (messages[i] as AssistantMessage).tool_calls ?? [];
+    if (!calls.length) return;
+    let end = i + 1;
+    const answered = new Set<string>();
+    while (end < messages.length && messages[end]!.role === "tool") {
+      answered.add((messages[end] as Extract<Message, { role: "tool" }>).tool_call_id);
+      end++;
     }
+    const missing = calls.filter((c) => !answered.has(c.id));
+    if (!missing.length) return;
+    const added: Message[] = missing.map((c) => ({
+      role: "tool",
+      tool_call_id: c.id,
+      content: "Error: the run failed before this call finished",
+    }));
+    messages.splice(end, 0, ...added);
+    for (const message of added) notify(message); // the session keeps the result: an assistant(tool_calls) without one is unsendable after a resume
   };
 
   // A UI bug in onEvent must never break the loop or the history.
@@ -158,7 +169,10 @@ export function createAgent(o: {
     const text = pendingUserText;
     pendingUserText = undefined;
     skippedForUser = []; // the turn they cited was answered: its skips stay truthful
-    if (text !== undefined) notify({ role: "user", content: text });
+    if (text !== undefined) {
+      const tail = messages.at(-1);
+      notify(tail?.role === "user" && tail.content === text ? tail : { role: "user", content: text });
+    }
   };
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
@@ -179,9 +193,9 @@ export function createAgent(o: {
   // summary block itself stays. Returns whether the text was found and removed.
   const retractUser = (text: string): boolean => {
     const suffix = `\n\n${text}`;
-    const at = messages.findLastIndex((m) => m.role === "user" && (m.content === text || m.content.endsWith(suffix)));
+    const at = messages.length - 1;
     const m = messages[at];
-    if (m?.role !== "user") return false;
+    if (m?.role !== "user" || (m.content !== text && !m.content.endsWith(suffix))) return false;
     const rest = m.content === text ? "" : m.content.slice(0, -(text.length + 2));
     if (rest.trim()) messages[at] = { role: "user", content: rest };
     else messages.splice(at, 1);

@@ -13,7 +13,7 @@ import { distillMemoryFromSummary, type MemoryDistillResult } from "./memory.ts"
 import { createProvider, type Message, type Provider, type ToolCall, type Usage } from "./provider.ts";
 import { providersPath } from "./providers.ts";
 import type { GitSnapshot, SessionStore } from "./session.ts";
-import { runSubagent } from "./subagent.ts";
+import { runSubagent, type SubagentProfile } from "./subagent.ts";
 import { formatTasksForContext, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { ensurePrivateDir, writePrivateFile, type Tool, type ToolCtx } from "./tools/guard.ts";
 import type { SyncInResult, TranscriptSync, TranscriptWriter } from "./transcript.ts";
@@ -132,11 +132,39 @@ export function createSessionRuntime(o: {
 }) {
   const entryIdFor = (m: Message): string | null => {
     const direct = o.getEntryId().get(m);
-    if (direct) return direct;
     const session = o.getSession();
-    if (!session || m.role !== "user") return null;
-    for (const e of session.activeLineage()) {
-      if (e.type === "message" && e.message.role === "user" && m.content.endsWith(e.message.content)) return e.id;
+    if (!session) return direct ?? null;
+    const lineage = session.activeLineage();
+    let floor = 0;
+    for (let i = lineage.length - 1; i >= 0; i--) {
+      const e = lineage[i]!;
+      if (e.type === "transcript") {
+        floor = i + 1;
+        break;
+      }
+      if (e.type === "compaction") {
+        const at = e.firstKeptEntryId === null ? -1 : lineage.findIndex((x) => x.id === e.firstKeptEntryId);
+        floor = at >= 0 ? at : i + 1;
+        break;
+      }
+    }
+    if (direct) {
+      for (let i = lineage.length - 1; i >= floor; i--) {
+        if (lineage[i]!.id === direct) return direct;
+      }
+      return null;
+    }
+    if (m.role !== "user") return null;
+    for (let i = lineage.length - 1; i >= floor; i--) {
+      const e = lineage[i]!;
+      if (
+        e.type === "message"
+        && e.message.role === "user"
+        && e.message.content.length > 0
+        && (m.content === e.message.content || m.content.endsWith(`\n\n${e.message.content}`))
+      ) {
+        return e.id;
+      }
     }
     return null;
   };
@@ -145,18 +173,38 @@ export function createSessionRuntime(o: {
     source: readonly Message[],
     res: CompactResult,
     action: "compact" | "fallback" | "overflow_retry",
+    opts: { emit?: boolean; hasUnpersistedTrailingUser?: boolean } = {},
   ): Promise<void> => {
+    const lastSource = source.at(-1);
+    const trailingUnpersisted = opts.hasUnpersistedTrailingUser ?? (
+      lastSource !== undefined && lastSource.role === "user" && !o.getEntryId().has(lastSource)
+    );
     const firstKept = source[res.firstKeptIndex];
-    const firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
+    const isUnpersistedTrailingUser = trailingUnpersisted && res.firstKeptIndex === source.length - 1;
+    const firstKeptEntryId = firstKept && !isUnpersistedTrailingUser ? entryIdFor(firstKept) : null;
     const session = o.getSession();
     if (session) {
-      await session.appendCompaction({
-        summary: res.summary,
-        firstKeptEntryId,
-        tokensBefore: res.tokensBefore,
-        tokensAfter: res.tokensAfter,
-        ...(res.chunks && { chunks: res.chunks }),
-      }).catch(o.warnSession);
+      const needsTranscript = (res.fallback && !res.summary && res.split)
+        || (firstKept !== undefined && !isUnpersistedTrailingUser && firstKeptEntryId === null);
+      const settled = needsTranscript
+        ? (trailingUnpersisted && res.messages.at(-1)?.role === "user" ? res.messages.slice(0, -1) : res.messages)
+        : undefined;
+      if (settled && settled.length > 0) {
+        await session.appendTranscript({
+          messages: settled,
+          tokensBefore: res.tokensBefore,
+          tokensAfter: res.tokensAfter,
+          ...(res.summary ? { summary: res.summary } : {}),
+        }).catch(o.warnSession);
+      } else {
+        await session.appendCompaction({
+          summary: res.summary,
+          firstKeptEntryId,
+          tokensBefore: res.tokensBefore,
+          tokensAfter: res.tokensAfter,
+          ...(res.chunks && { chunks: res.chunks }),
+        }).catch(o.warnSession);
+      }
     }
     o.setPreviousSummary(res.summary || undefined);
     const distilled = await distillMemoryFromSummary(o.cwd, res.summary, { home: o.home }).catch(() => undefined);
@@ -164,14 +212,16 @@ export function createSessionRuntime(o: {
       o.onDistilled?.(distilled);
     }
     o.getTracker().reset();
-    o.emitContext?.({
-      type: "context",
-      action,
-      before: res.tokensBefore,
-      after: res.tokensAfter,
-      ...(res.chunks && { chunks: res.chunks }),
-      ...(res.warning && { warning: res.warning }),
-    });
+    if (opts.emit !== false) {
+      o.emitContext?.({
+        type: "context",
+        action,
+        before: res.tokensBefore,
+        after: res.tokensAfter,
+        ...(res.chunks && { chunks: res.chunks }),
+        ...(res.warning && { warning: res.warning }),
+      });
+    }
   };
 
   const shouldArchive = () => o.archiveOnCompaction !== false;
@@ -327,15 +377,38 @@ export function createSubagentRunner(o: {
   onEvent: (ev: AgentEvent) => void;
 }) {
   return async (args: Record<string, unknown>, ctx: ToolCtx): Promise<string> => {
-    const profile = args.profile === "research" || args.profile === "worker" ? args.profile : undefined;
+    let profile: SubagentProfile | undefined;
+    if (args.profile !== undefined && args.profile !== null) {
+      if (args.profile !== "research" && args.profile !== "worker") {
+        throw new Error(`invalid subagent profile "${String(args.profile)}" (must be research or worker)`);
+      }
+      profile = args.profile;
+    }
+    let context: string | undefined;
+    if (args.context !== undefined && args.context !== null) {
+      if (typeof args.context !== "string") throw new Error('argument "context" must be a string');
+      context = args.context;
+    }
+    let modelOverride: string | undefined;
+    if (args.model !== undefined && args.model !== null) {
+      if (typeof args.model !== "string") throw new Error('argument "model" must be a string');
+      modelOverride = args.model;
+    }
+    let maxTurns: number | undefined;
+    if (args.max_turns !== undefined && args.max_turns !== null) {
+      if (typeof args.max_turns !== "number" || !Number.isFinite(args.max_turns)) {
+        throw new Error('argument "max_turns" must be a number');
+      }
+      maxTurns = args.max_turns;
+    }
     return runSubagent({
       ...(profile !== undefined && { profile }),
       task: typeof args.task === "string" ? args.task : "",
-      ...(typeof args.context === "string" && { context: args.context }),
-      ...(typeof args.model === "string" && { modelOverride: args.model }),
+      ...(context !== undefined && { context }),
+      ...(modelOverride !== undefined && { modelOverride }),
       subagentModel: o.cfg.subagentModel,
       activeModel: o.cfg.model,
-      ...(typeof args.max_turns === "number" && { maxTurns: args.max_turns }),
+      ...(maxTurns !== undefined && { maxTurns }),
       cwd: o.cwd,
       tools: o.getTools(),
       providerFor: (model: string) => createProvider({ ...o.cfg, model }),

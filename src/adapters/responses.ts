@@ -46,7 +46,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { instructions: st
     }
     if (m.content) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: m.content }] });
     for (const tc of m.tool_calls ?? []) {
-      input.push({ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments });
+      input.push({ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments.trim() ? tc.function.arguments : "{}" });
     }
   }
   return {
@@ -76,7 +76,16 @@ export async function* streamResponses(
   };
   const owned = ownedBodyFor("responses");
   applyExtraBody(body, cfg.extraBody, owned);
-  Object.assign(body, thinkingFields(cfg.reasoningEffort));
+  const thinking = thinkingFields(cfg.reasoningEffort);
+  if (cfg.reasoningEffort !== "none" && isObj(thinking.reasoning) && isObj(body.reasoning)) {
+    thinking.reasoning = { ...body.reasoning, ...thinking.reasoning };
+  }
+  if (Array.isArray(thinking.include) && Array.isArray(body.include)) {
+    const merged = [...body.include];
+    for (const item of thinking.include) if (!merged.includes(item)) merged.push(item);
+    thinking.include = merged;
+  }
+  Object.assign(body, thinking);
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
     url: responsesUrl(cfg.baseUrl),
@@ -90,7 +99,57 @@ export async function* streamResponses(
   });
 
   let content = "";
-  let sawTextDelta = false;
+  const createDeltaTracker = () => {
+    const ids = new Set<string>();
+    const idxAny = new Set<number>();
+    const idxWithoutId = new Set<number>();
+    let anonymousBuf = "";
+    let hasAnonymous = false;
+    return {
+      mark(outputIndex: unknown, itemId: unknown, delta = "") {
+        const hasId = typeof itemId === "string" && itemId !== "";
+        const hasIdx = Number.isInteger(outputIndex);
+        if (hasId) ids.add(itemId);
+        if (hasIdx) {
+          idxAny.add(outputIndex as number);
+          if (!hasId) idxWithoutId.add(outputIndex as number);
+        }
+        if (!hasId && !hasIdx) {
+          hasAnonymous = true;
+          if (delta) anonymousBuf += delta;
+        }
+      },
+      consume(outputIndex: unknown, itemId: unknown, itemText = ""): boolean {
+        const hasId = typeof itemId === "string" && itemId !== "";
+        const hasIdx = Number.isInteger(outputIndex);
+        if (hasId) {
+          if (ids.has(itemId)) return true;
+          if (hasIdx && idxWithoutId.has(outputIndex as number)) {
+            idxWithoutId.delete(outputIndex as number);
+            ids.add(itemId);
+            return true;
+          }
+        } else if (hasIdx && idxAny.has(outputIndex as number)) {
+          idxAny.delete(outputIndex as number);
+          idxWithoutId.delete(outputIndex as number);
+          return true;
+        }
+        if (hasAnonymous) {
+          if (itemText && anonymousBuf.startsWith(itemText)) {
+            anonymousBuf = anonymousBuf.slice(itemText.length);
+            if (!anonymousBuf) hasAnonymous = false;
+          } else {
+            anonymousBuf = "";
+            hasAnonymous = false;
+          }
+          if (hasId) ids.add(itemId);
+          return true;
+        }
+        return false;
+      },
+    };
+  };
+  const textDeltas = createDeltaTracker();
   let event = "";
   let sawData = false;
   let raw = "";
@@ -99,41 +158,50 @@ export async function* streamResponses(
   let usage: Usage | undefined;
   const nativeBlocks: unknown[] = [];
   const reasoningSeen = new Set<string>();
-  const reasoningDeltaKeys = new Set<string>();
-  let sawAnonymousReasoningDelta = false;
-  const markReasoningDelta = (outputIndex: unknown, itemId: unknown) => {
-    const hasId = typeof itemId === "string" && itemId !== "";
-    const hasIdx = Number.isInteger(outputIndex);
-    if (hasId) reasoningDeltaKeys.add(`id:${itemId}`);
-    if (hasIdx) reasoningDeltaKeys.add(`idx:${outputIndex}`);
-    if (!hasId && !hasIdx) sawAnonymousReasoningDelta = true;
-  };
-  const sawReasoningDelta = (outputIndex: unknown, itemId: unknown): boolean => {
-    const hasId = typeof itemId === "string" && itemId !== "";
-    const hasIdx = Number.isInteger(outputIndex);
-    if (hasId && reasoningDeltaKeys.has(`id:${itemId}`)) return true;
-    if (hasIdx && reasoningDeltaKeys.has(`idx:${outputIndex}`)) return true;
-    return !hasId && !hasIdx && sawAnonymousReasoningDelta;
-  };
+  const reasoningDeltas = createDeltaTracker();
   const calls: ToolCall[] = [];
   const byIndex = new Map<number, ToolCall>();
   const byItemId = new Map<string, ToolCall>();
+  const byCallId = new Map<string, ToolCall>();
+  const itemIdOf = new WeakMap<ToolCall, string>();
   // `output_item.added` may already carry the whole call: keep it separately so the argument deltas are not appended to it.
   const initialArguments = new Map<ToolCall, string>();
 
-  const findCall = (index: unknown, itemId: unknown): ToolCall | undefined => {
-    if (Number.isInteger(index) && byIndex.has(index as number)) return byIndex.get(index as number);
-    if (typeof itemId === "string" && byItemId.has(itemId)) return byItemId.get(itemId);
+  const findCall = (index: unknown, itemId: unknown, callId?: unknown): ToolCall | undefined => {
+    if (typeof itemId === "string" && itemId) {
+      const hit = byItemId.get(itemId) ?? byCallId.get(itemId);
+      if (hit) return hit;
+    }
+    if (typeof callId === "string" && callId && byCallId.has(callId)) return byCallId.get(callId);
+    if (Number.isInteger(index) && byIndex.has(index as number)) {
+      const candidate = byIndex.get(index as number)!;
+      if (typeof callId === "string" && callId && candidate.id && candidate.id !== callId) return undefined;
+      if (typeof itemId === "string" && itemId && itemIdOf.has(candidate) && itemIdOf.get(candidate) !== itemId) return undefined;
+      return candidate;
+    }
     return undefined;
   };
   const registerCall = (call: ToolCall, index: unknown, itemId: unknown): ToolCall => {
     if (!calls.includes(call)) calls.push(call);
     if (Number.isInteger(index)) byIndex.set(index as number, call);
-    if (typeof itemId === "string" && itemId) byItemId.set(itemId, call);
-    if (call.id) byItemId.set(call.id, call);
+    if (typeof itemId === "string" && itemId) {
+      byItemId.set(itemId, call);
+      if (!itemIdOf.has(call)) itemIdOf.set(call, itemId);
+    }
+    if (call.id) byCallId.set(call.id, call);
     return call;
   };
-  const slotFor = (index: unknown, itemId: unknown): ToolCall => findCall(index, itemId) ?? registerCall(emptyCall(), index, itemId);
+  const slotFor = (index: unknown, itemId: unknown): ToolCall => {
+    const existing = findCall(index, itemId);
+    if (existing) {
+      if (typeof itemId === "string" && itemId) {
+        byItemId.set(itemId, existing);
+        if (!itemIdOf.has(existing)) itemIdOf.set(existing, itemId);
+      }
+      return existing;
+    }
+    return registerCall(emptyCall(), index, itemId);
+  };
 
   for await (const line of lines(conn.body, () => conn.watch(ended ? conn.drainMs : conn.idleMs), conn.idle.signal)) {
     if (line === "") { event = ""; continue; }
@@ -164,7 +232,7 @@ export async function* streamResponses(
         const d = chunk?.delta;
         if (typeof d === "string" && d) {
           content += d;
-          sawTextDelta = true;
+          textDeltas.mark(chunk?.output_index, chunk?.item_id, d);
           yield { type: "text", delta: d };
         }
         break;
@@ -173,7 +241,7 @@ export async function* streamResponses(
       case "response.reasoning_text.delta": {
         const d = chunk?.delta;
         if (typeof d === "string" && d) {
-          markReasoningDelta(chunk?.output_index, chunk?.item_id);
+          reasoningDeltas.mark(chunk?.output_index, chunk?.item_id, d);
           yield { type: "reasoning", delta: d };
         }
         break;
@@ -181,10 +249,13 @@ export async function* streamResponses(
       case "response.output_item.added": {
         const item = isObj(chunk?.item) ? chunk.item : {};
         if (item.type !== "function_call") break;
-        const call = emptyCall();
-        call.id = typeof item.call_id === "string" ? item.call_id : "";
-        call.function.name = typeof item.name === "string" ? item.name : "";
-        if (typeof item.arguments === "string" && item.arguments) initialArguments.set(call, item.arguments);
+        const existing = findCall(chunk?.output_index, item.id, item.call_id);
+        const call = existing ?? emptyCall();
+        if (!call.id && typeof item.call_id === "string" && item.call_id) call.id = item.call_id;
+        if (!call.function.name && typeof item.name === "string" && item.name) call.function.name = item.name;
+        if (typeof item.arguments === "string" && item.arguments && !initialArguments.has(call)) {
+          initialArguments.set(call, item.arguments);
+        }
         registerCall(call, chunk?.output_index, item.id);
         break;
       }
@@ -203,8 +274,16 @@ export async function* streamResponses(
       case "response.output_item.done": {
         const item = isObj(chunk?.item) ? chunk.item : {};
         if (item.type === "function_call") {
-          const call = findCall(chunk?.output_index, item.id) ?? registerCall(emptyCall(), chunk?.output_index, item.id);
-          if (!call.id && typeof item.call_id === "string") call.id = item.call_id;
+          const call = findCall(chunk?.output_index, item.id, item.call_id)
+            ?? registerCall(emptyCall(), chunk?.output_index, item.id);
+          if (typeof item.id === "string" && item.id) {
+            byItemId.set(item.id, call);
+            if (!itemIdOf.has(call)) itemIdOf.set(call, item.id);
+          }
+          if (!call.id && typeof item.call_id === "string" && item.call_id) {
+            call.id = item.call_id;
+            byCallId.set(call.id, call);
+          }
           if (!call.function.name && typeof item.name === "string") call.function.name = item.name;
           // `done` is final: replace what the deltas produced. A missing/empty value falls back to the added initial below.
           if (typeof item.arguments === "string" && item.arguments) call.function.arguments = item.arguments;
@@ -220,19 +299,21 @@ export async function* streamResponses(
               nativeBlocks.push(clean);
             }
           }
-          if (!sawReasoningDelta(chunk?.output_index, item.id) && Array.isArray(item.summary)) {
+          if (Array.isArray(item.summary)) {
             const parts = item.summary
               .filter((p: unknown) => isObj(p) && p.type === "summary_text" && typeof p.text === "string" && p.text)
               .map((p: any) => p.text as string);
             const summaryText = parts.join("\n");
-            if (summaryText) yield { type: "reasoning", delta: summaryText };
+            if (summaryText && !reasoningDeltas.consume(chunk?.output_index, item.id, summaryText)) {
+              yield { type: "reasoning", delta: summaryText };
+            }
           }
-        } else if (item.type === "message" && !sawTextDelta) {
+        } else if (item.type === "message") {
           // Some routers send the whole message only in the done event: take it once, never on top of the deltas. A router
           // may also split one answer across several message items, so each done text is appended.
           const parts = Array.isArray(item.content) ? item.content : [];
           const text = parts.map((p: unknown) => (isObj(p) && p.type === "output_text" && typeof p.text === "string" ? p.text : "")).join("");
-          if (text) {
+          if (text && !textDeltas.consume(chunk?.output_index, item.id, text)) {
             content += text;
             yield { type: "text", delta: text };
           }
@@ -242,7 +323,10 @@ export async function* streamResponses(
       case "response.completed":
       case "response.incomplete": {
         const response = isObj(chunk?.response) ? chunk.response : {};
-        if (type === "response.incomplete") {
+        if (response.status === "failed" || response.status === "cancelled") {
+          throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(response.error ?? chunk)))}`);
+        }
+        if (type === "response.incomplete" || response.status === "incomplete") {
           const reason = response.incomplete_details?.reason;
           finishReason = reason === "max_output_tokens" ? "length" : typeof reason === "string" && reason ? reason : "length";
         } else {
@@ -269,6 +353,7 @@ export async function* streamResponses(
         break;
       }
       case "response.failed":
+      case "response.cancelled":
       case "error":
         throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk)))}`);
       default:
@@ -280,6 +365,7 @@ export async function* streamResponses(
   // The added item's opening arguments are a fallback only: a delta or `.done` that produced the final text wins.
   for (const [call, initial] of initialArguments) if (!call.function.arguments) call.function.arguments = initial;
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   yield {
     type: "done",
     message: {

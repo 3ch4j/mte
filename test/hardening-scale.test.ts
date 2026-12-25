@@ -191,6 +191,7 @@ const makeCmdCtx = (overrides: Partial<CommandCtx> = {}): { ctx: CommandCtx; out
     refreshTranscriptSync: async () => {},
     archiveMessages: async () => {},
     entryIdFor: () => null,
+    commitCompaction: async () => {},
     warnSession: () => {},
     gitLabel: (g) => g.head,
     askLine: async () => undefined,

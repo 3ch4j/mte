@@ -223,3 +223,24 @@ export function stripReasoningStrings<M extends Replayable>(messages: M[]): { me
   });
   return { messages: out, stripped };
 }
+
+const EFFORT_PARAM_WORDS =
+  /\beffort\b|\breasoning_effort\b|\boutput_config\b|\bbudget_tokens\b|\bthinking_budget\b|\bthinking_level\b|\bthinkingLevel\b|\bthinkingBudget\b/i;
+const REQUEST_REASONING_KEYS =
+  /\breasoning\.(?:effort|max_tokens|exclude|enabled)\b|\bthinking\.(?:type|budget_tokens)\b|\bthinkingConfig\b|\bthinking_config\b|\bincludeThoughts\b|\binclude_thoughts\b/i;
+const REASONING_SUMMARY_KEY = /\breasoning\.summary\b/i;
+const SUMMARY_REPLAY_CUES =
+  /(?:^|[^a-z0-9])(?:reasoning_details|messages|signature|block|item)(?=$|[^a-z0-9])|"type"\s*:\s*"reasoning\.summary"|\btype\s+["']?reasoning\.summary\b|\bblock\s+type\b/i;
+const REASONING_ENCRYPTED_CONTENT_KEY = /\breasoning\.encrypted_content\b/i;
+const ENCRYPTED_REPLAY_CUES =
+  /(?:^|[^a-z0-9])(?:input|messages|decrypt|decrypted|signature|block|item)(?=$|[^a-z0-9])/i;
+const PYDANTIC_TOP_LEVEL_REASONING_LOC =
+  /"loc"\s*:\s*\[\s*(?:"body"\s*,\s*)?"(?:reasoning|thinking)"/i;
+
+export function isRequestReasoningParamError(text: string): boolean {
+  return EFFORT_PARAM_WORDS.test(text)
+    || REQUEST_REASONING_KEYS.test(text)
+    || PYDANTIC_TOP_LEVEL_REASONING_LOC.test(text)
+    || (REASONING_SUMMARY_KEY.test(text) && !SUMMARY_REPLAY_CUES.test(text))
+    || (REASONING_ENCRYPTED_CONTENT_KEY.test(text) && !ENCRYPTED_REPLAY_CUES.test(text));
+}

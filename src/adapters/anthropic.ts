@@ -131,7 +131,13 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
   };
 }
 
-const STOP_REASON: Record<string, string> = { end_turn: "stop", tool_use: "tool_calls", max_tokens: "length" };
+const STOP_REASON: Record<string, string> = {
+  end_turn: "stop",
+  tool_use: "tool_calls",
+  max_tokens: "length",
+  refusal: "content_filter",
+  model_context_window_exceeded: "length",
+};
 const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 
 export async function* streamAnthropic(
@@ -156,6 +162,11 @@ export async function* streamAnthropic(
     thinking.output_config = { ...body.output_config, ...thinking.output_config };
   }
   Object.assign(body, thinking);
+  if (cfg.reasoningEffort === "none" && isObj(body.output_config) && "effort" in body.output_config) {
+    const { effort: _drop, ...rest } = body.output_config;
+    if (Object.keys(rest).length > 0) body.output_config = rest;
+    else delete body.output_config;
+  }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json", "anthropic-version": "2023-06-01" });
   const conn = await openSse({
     url: anthropicMessagesUrl(cfg.baseUrl),
@@ -263,6 +274,8 @@ export async function* streamAnthropic(
           name: typeof start.name === "string" ? start.name : "",
           arguments: "",
         };
+        const prev = slots.get(index);
+        if (prev) finishSlot(prev);
         slots.set(index, slot);
         // A proxy that sends the first text in the start block is still handled; real Anthropic sends "".
         if (blockType === "text" && slot.text) {
@@ -323,6 +336,7 @@ export async function* streamAnthropic(
   slots.clear();
 
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   const prompt = inputTokens === undefined ? undefined : inputTokens + (cacheCreate ?? 0) + (cacheRead ?? 0);
   const completion = outputTokens;
   const usage: Usage | undefined = prompt !== undefined && completion !== undefined

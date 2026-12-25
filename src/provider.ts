@@ -7,7 +7,7 @@ import {
   DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
   buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, isRequestReasoningParamError, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
 import {
   DEFAULT_MAX_RETRIES, abortError, computeRetryDelay, isRetryableNetworkError, isRetryableStatus, parseRetryAfter, sleepAbortable,
   type RetryConfig, type RetryInfo,
@@ -167,7 +167,9 @@ function isUnsupportedReasoningFieldError(err: unknown): boolean {
   const e = err as { status?: unknown; body?: unknown } | null;
   if (!e || (e.status !== 400 && e.status !== 422)) return false;
   const body = typeof e.body === "string" ? e.body : "";
-  return /reasoning(?:_content)?/i.test(body) && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
+  if (isRequestReasoningParamError(body)) return false;
+  return /(?:^|[^a-z0-9_])reasoning(?:_content)?(?=$|[^a-z0-9_])(?!\.[a-z0-9_])/i.test(body)
+    && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
 }
 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
@@ -754,7 +756,20 @@ async function* streamChatCompletions(
     stream_options: { include_usage: true },
   };
   applyExtraBody(body, cfg.extraBody);
-  Object.assign(body, bodyFor(format, level));
+  const thinking = bodyFor(format, level);
+  if (thinking) {
+    const merged: Record<string, unknown> = { ...thinking };
+    if (level !== "none" && isObj(merged.reasoning) && isObj(body.reasoning)) {
+      const baseReasoning = format === "openrouter" && "effort" in merged.reasoning
+        ? (() => { const { max_tokens: _dropMax, enabled: _dropEnabled, ...rest } = body.reasoning; return rest; })()
+        : body.reasoning;
+      merged.reasoning = { ...baseReasoning, ...merged.reasoning };
+    }
+    Object.assign(body, merged);
+  }
+  if ((format === "deepseek" && level === "none") || (format === "openrouter" && level && level !== "default")) {
+    delete body.reasoning_effort;
+  }
   // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
   const placeholder = insertsPlaceholder(messages, format, level, hasTools);
   // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
@@ -839,13 +854,13 @@ async function* streamChatCompletions(
     }
 
     const choice = chunk?.choices?.[0]; // usage-only chunks have no choices
-    if (choice?.finish_reason) {
+    if (typeof choice?.finish_reason === "string" && choice.finish_reason) {
       ended = true;
       finishReason = choice.finish_reason;
     }
     const delta = choice?.delta;
     if (!delta) continue;
-    if (delta.content) {
+    if (typeof delta.content === "string" && delta.content) {
       content += delta.content;
       yield { type: "text", delta: delta.content };
     }
@@ -914,6 +929,7 @@ async function* streamChatCompletions(
 
   const calls = [...slots].sort(([a], [b]) => a - b).flatMap(([, slot]) => [...slot.calls.values()]);
   const tool_calls = finalizeToolCalls(calls);
+  if (finishReason === "stop" && tool_calls.length > 0) finishReason = "tool_calls";
   // An empty string is not carried: the route rejects it in some places and it carries no information. `reasoning_details`
   // is the exception: when the stream sent the field, `[]` must be echoed (DeepSeek V4 thinking does this), so the array
   // is renumbered and kept even when empty.

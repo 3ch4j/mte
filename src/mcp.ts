@@ -389,7 +389,8 @@ function maskError(e: unknown, maskFn: (s: string) => string): Error {
 
 function rpcResponseOf(parsed: unknown, id: number): Record<string, unknown> | undefined {
   const matches = (item: unknown): item is Record<string, unknown> =>
-    isObj(item) && (item.id === id || (item.id !== undefined && String(item.id) === String(id)));
+    isObj(item) && item.method === undefined && ("result" in item || (item.error !== undefined && item.error !== null))
+    && (item.id === id || (typeof item.id === "string" && item.id === String(id)));
   if (Array.isArray(parsed)) {
     const hit = parsed.find(matches);
     return hit;
@@ -462,15 +463,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
     else p.reject(value as Error);
   };
 
-  const handleLine = (rawLine: string) => {
-    const line = rawLine.trim();
-    if (!line) return;
-    let msg: unknown;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return; // non-JSON stdout noise is ignored
-    }
+  const handleMessage = (msg: unknown) => {
     if (!isObj(msg)) return;
     if (msg.method !== undefined) {
       if (msg.id !== undefined && msg.id !== null) {
@@ -481,13 +474,44 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
       }
       return; // notifications (no id) are ignored
     }
-    if (msg.id === undefined || msg.id === null) return;
-    const id = typeof msg.id === "number" ? msg.id : Number(msg.id);
-    if (!Number.isFinite(id)) return;
+    if ((msg.id === null || msg.id === undefined) && msg.error !== undefined && msg.error !== null) {
+      if (pending.size === 1) {
+        const [onlyId, onlyPending] = pending.entries().next().value!;
+        settle(onlyId, false, makeRpcError(onlyPending.method, msg.error, maskFn));
+      }
+      return;
+    }
+    if (typeof msg.id !== "number" && typeof msg.id !== "string") return;
+    const id = typeof msg.id === "number" ? msg.id : /^(?:0|[1-9]\d*)$/.test(msg.id) ? Number(msg.id) : NaN;
+    if (!Number.isSafeInteger(id)) return;
     const p = pending.get(id);
     if (!p) return;
     if (msg.error !== undefined && msg.error !== null) settle(id, false, makeRpcError(p.method, msg.error, maskFn));
-    else settle(id, true, msg.result);
+    else if ("result" in msg) settle(id, true, msg.result);
+  };
+
+  const handleLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    let msg: unknown;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return; // non-JSON stdout noise is ignored
+    }
+    if (Array.isArray(msg)) {
+      const deferred: unknown[] = [];
+      for (const item of msg) {
+        if (isObj(item) && item.method === undefined && (item.id === null || item.id === undefined)) {
+          deferred.push(item);
+        } else {
+          handleMessage(item);
+        }
+      }
+      for (const item of deferred) handleMessage(item);
+      return;
+    }
+    handleMessage(msg);
   };
 
   let closeTransport: (() => Promise<void>) | undefined;
@@ -649,6 +673,14 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
 
 // ---------- Streamable HTTP transport ----------
 
+function rpcNullIdError(parsed: unknown): Record<string, unknown> | undefined {
+  const matches = (item: unknown): item is Record<string, unknown> =>
+    isObj(item) && item.method === undefined && (item.id === null || item.id === undefined)
+    && item.error !== undefined && item.error !== null;
+  if (Array.isArray(parsed)) return parsed.find(matches);
+  return matches(parsed) ? parsed : undefined;
+}
+
 async function readSseResult(
   res: Response,
   id: number,
@@ -674,7 +706,7 @@ async function readSseResult(
     } catch {
       return; // ignore unparseable SSE events / non-JSON keepalives
     }
-    const hit = rpcResponseOf(parsed, id);
+    const hit = rpcResponseOf(parsed, id) ?? rpcNullIdError(parsed);
     if (hit) found = hit;
   };
   const processLine = (line: string) => {
@@ -768,9 +800,8 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
       } catch {
         throw new Error(maskFn(`MCP server "${serverName}" returned invalid JSON for ${method}: ${clip(text, 200)}`));
       }
-      const hit = rpcResponseOf(parsed, msg.id as number);
+      const hit = rpcResponseOf(parsed, msg.id as number) ?? rpcNullIdError(parsed);
       if (!hit) {
-        if (isObj(parsed) && parsed.error !== undefined && parsed.error !== null) throw makeRpcError(method, parsed.error);
         throw new Error(`MCP server "${serverName}" returned a response with mismatched id for ${method}`);
       }
       if (hit.error !== undefined && hit.error !== null) throw makeRpcError(method, hit.error);
