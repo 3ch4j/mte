@@ -8,7 +8,8 @@ import { createAgent, type AgentEvent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createContextTracker, isReasoningRejectError } from "../src/context.ts";
 import { connectMcpServer } from "../src/mcp.ts";
-import { createProvider, type Message, type Provider } from "../src/provider.ts";
+import { createProvider, httpError, type Message, type Provider } from "../src/provider.ts";
+import { isRequestReasoningParamError, sentReasoningParamsOf } from "../src/reasoning.ts";
 import { createSessionRuntime, createSubagentRunner } from "../src/runtime.ts";
 import { buildSessionContext, createSession, formatCompactionMessage, SUMMARY_HEADER } from "../src/session.ts";
 import type { TaskBridge } from "../src/tasks.ts";
@@ -2387,5 +2388,700 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     } finally {
       await stdioConn.close();
     }
+  });
+
+  test("runtime entryIdFor checks transcript snapshot ambiguity, exactPersistedTail guards explicit/adjacent unmerged user, and findPersistedTailUser skips system", async () => {
+    // 1. Standalone user("ok") in transcript snapshot + post-snapshot user("ok") -> entryIdFor returns null, commitCompaction uses transcript
+    const s1 = await createSession({ cwd, model: "m-1", home });
+    await s1.appendTranscript({
+      messages: [
+        { role: "user", content: "ok" },
+        { role: "assistant", content: "early reply" },
+      ],
+      tokensBefore: 500,
+      tokensAfter: 200,
+    });
+    const postOk = await s1.appendMessage({ role: "user", content: "ok" });
+    await s1.appendMessage({ role: "assistant", content: "later reply" });
+    const { runtime: rt1 } = makeRuntime({ session: s1 });
+    expect(rt1.entryIdFor({ role: "user", content: "ok" })).toBeNull();
+    const keptOk: Message = { role: "user", content: "ok" };
+    await rt1.commitCompaction(
+      [
+        { role: "user", content: "ok" },
+        { role: "assistant", content: "early reply" },
+        keptOk,
+        { role: "assistant", content: "later reply" },
+      ],
+      {
+        messages: [
+          { role: "user", content: `${formatCompactionMessage("s1")}\n\nok` },
+          { role: "assistant", content: "later reply" },
+        ],
+        summary: "s1",
+        firstKeptIndex: 2,
+        tokensBefore: 1000,
+        tokensAfter: 300,
+        chunks: 1,
+      },
+      "compact",
+      { hasUnpersistedTrailingUser: false },
+    );
+    expect(s1.entries().at(-1)?.type).toBe("transcript");
+    expect(postOk.id).toBeTruthy();
+
+    // 2. Coalesced adjacent users in transcript snapshot + summary-prefixed first user block
+    const s2 = await createSession({ cwd, model: "m-1", home });
+    await s2.appendTranscript({
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: `${formatCompactionMessage("prev")}\n\nsummary task` },
+        { role: "assistant", content: "a1" },
+        { role: "user", content: "part1" },
+        { role: "system", content: "mid sys" },
+        { role: "user", content: "part2" },
+        { role: "assistant", content: "a2" },
+      ],
+      summary: "prev",
+      tokensBefore: 800,
+      tokensAfter: 300,
+    });
+    await s2.appendMessage({ role: "user", content: "summary task" });
+    await s2.appendMessage({ role: "user", content: "part1\n\npart2" });
+    const { runtime: rt2 } = makeRuntime({ session: s2, previousSummary: "prev" });
+    expect(rt2.entryIdFor({ role: "user", content: "summary task" })).toBeNull();
+    expect(rt2.entryIdFor({ role: "user", content: "part1\n\npart2" })).toBeNull();
+    expect(rt2.entryIdFor({ role: "user", content: `${formatCompactionMessage("prev")}\n\nsummary task` })).toBeNull();
+
+    // 3. exactPersistedTail disabled when hasUnpersistedTrailingUser: true is explicit
+    const s3 = await createSession({ cwd, model: "m-1", home });
+    await s3.appendTranscript({
+      messages: [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "dup" },
+      ],
+      tokensBefore: 500,
+      tokensAfter: 200,
+    });
+    const { runtime: rt3 } = makeRuntime({ session: s3 });
+    await rt3.commitCompaction(
+      [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "dup" },
+      ],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("s3")}\n\ndup` }],
+        summary: "s3",
+        firstKeptIndex: 2,
+        tokensBefore: 900,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+      { hasUnpersistedTrailingUser: true },
+    );
+    const last3 = s3.entries().at(-1);
+    expect(last3?.type).toBe("compaction");
+    if (last3?.type === "compaction") {
+      expect(last3.firstKeptEntryId).toBeNull();
+      expect(last3.summary).toBe("s3");
+    }
+    await s3.appendMessage({ role: "user", content: "dup" });
+    expect(buildSessionContext(s3.entries()).messages).toEqual([
+      { role: "user", content: `${formatCompactionMessage("s3")}\n\ndup` },
+    ]);
+
+    // 4. exactPersistedTail disabled when source has two adjacent unmerged user messages
+    const s4 = await createSession({ cwd, model: "m-1", home });
+    await s4.appendTranscript({
+      messages: [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "same" },
+      ],
+      tokensBefore: 500,
+      tokensAfter: 200,
+    });
+    const { runtime: rt4 } = makeRuntime({ session: s4 });
+    await rt4.commitCompaction(
+      [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "same" },
+        { role: "user", content: "same" },
+      ],
+      {
+        messages: [
+          { role: "user", content: `${formatCompactionMessage("s4")}\n\nsame` },
+          { role: "user", content: "same" },
+        ],
+        summary: "s4",
+        firstKeptIndex: 3,
+        tokensBefore: 900,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last4 = s4.entries().at(-1);
+    expect(last4?.type).toBe("compaction");
+    if (last4?.type === "compaction") {
+      expect(last4.firstKeptEntryId).toBeNull();
+      expect(last4.summary).toBe("s4");
+    }
+
+    // 5. findPersistedTailUser skips system entries in lineage when coalescing persisted tail user
+    const s5 = await createSession({ cwd, model: "m-1", home });
+    await s5.appendMessage({ role: "user", content: "init" });
+    await s5.appendMessage({ role: "assistant", content: "reply" });
+    const eFirst = await s5.appendMessage({ role: "user", content: "u1" });
+    await s5.appendMessage({ role: "system", content: "injected sys" });
+    await s5.appendMessage({ role: "user", content: "u2" });
+    const { runtime: rt5 } = makeRuntime({ session: s5 });
+    await rt5.commitCompaction(
+      [
+        { role: "user", content: "init" },
+        { role: "assistant", content: "reply" },
+        { role: "user", content: "u1\n\nu2\n\nu3" },
+      ],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("s5")}\n\nu1\n\nu2\n\nu3` }],
+        summary: "s5",
+        firstKeptIndex: 2,
+        tokensBefore: 1000,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last5 = s5.entries().at(-1);
+    expect(last5?.type).toBe("compaction");
+    if (last5?.type === "compaction") expect(last5.firstKeptEntryId).toBe(eFirst.id);
+  });
+
+  test("responses delta tracker cleans up idIdxs on missing output_index, matches text for shared output_index, and preserves leading part newlines", async () => {
+    let reqIdx = 0;
+    const base = serveSse(() => {
+      const n = reqIdx++;
+      if (n === 0) {
+        // Keyed delta at output_index 0 whose done omits output_index must clean up idxIds.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "first " }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            item: { id: "msg_1", type: "message", content: [{ type: "output_text", text: "first " }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "second" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 1) {
+        // Two keyed items sharing output_index 0; done for msg_b (no item.id) arrives before done for msg_a (with item.id),
+        // followed by an ID-less done-only "C" at output_index 0.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_a", delta: "A" }),
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_b", delta: "B" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "B" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { id: "msg_a", type: "message", content: [{ type: "output_text", text: "A" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "C" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 2) {
+        // Interleaved ID-less done-only "B" at output_index 0 while keyed msg_a is still active -> emits B, does not dup A.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_a", delta: "A" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "B" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { id: "msg_a", type: "message", content: [{ type: "output_text", text: "A" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      // Anonymous deltas with \r\n\n where part/itemText itself begins with \n.
+      return sseResponse([
+        event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 1\r\n\nPart 2" }),
+        event("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            id: "rs_nl",
+            type: "reasoning",
+            summary: [
+              { type: "summary_text", text: "Part 1" },
+              { type: "summary_text", text: "\nPart 2" },
+            ],
+          },
+        }),
+        event("response.output_text.delta", { type: "response.output_text.delta", delta: "\r\n\nHello" }),
+        event("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: {
+            id: "msg_nl",
+            type: "message",
+            content: [{ type: "output_text", text: "\nHello" }],
+          },
+        }),
+        event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+      ]);
+    });
+
+    const r0 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "missing idx" }]);
+    expect(r0.texts).toEqual(["first ", "second"]);
+    expect(r0.done.message.content).toBe("first second");
+
+    const r1 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "out of order shared idx" }]);
+    expect(r1.texts).toEqual(["A", "B", "C"]);
+    expect(r1.done.message.content).toBe("ABC");
+
+    const r2 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "interleaved done-only" }]);
+    expect(r2.texts).toEqual(["A", "B"]);
+    expect(r2.done.message.content).toBe("AB");
+
+    const r3 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "leading part newline" }]);
+    expect(r3.reasonings).toEqual(["Part 1\r\n\nPart 2"]);
+    expect(r3.texts).toEqual(["\r\n\nHello"]);
+    expect(r3.done.message.content).toBe("\r\n\nHello");
+  });
+
+  test("sentReasoningParamsOf ignores undefined values and replay cues cover assistant, standalone encrypted_content, and redacted_thinking", () => {
+    expect(
+      sentReasoningParamsOf({
+        reasoning: undefined,
+        thinking: undefined,
+        reasoning_effort: undefined,
+        output_config: { effort: undefined },
+        generationConfig: { thinkingConfig: undefined },
+      }),
+    ).toEqual([]);
+
+    const replayErrors = [
+      "Unsupported field 'reasoning' in assistant message",
+      "Invalid encrypted_content for reasoning",
+      "Invalid reasoning.encrypted_content in assistant message",
+      "Invalid reasoning.summary in assistant blocks",
+      "Invalid redacted_thinking reasoning block",
+    ];
+    for (const body of replayErrors) {
+      expect(
+        isReasoningRejectError({
+          status: 400,
+          body,
+          sentReasoningParams: ["reasoning", "thinking", "reasoning.encrypted_content"],
+        }),
+      ).toBe(true);
+    }
+
+    expect(
+      isReasoningRejectError({
+        status: 400,
+        body: JSON.stringify({ error: { message: "unknown field reasoning" } }),
+        sentReasoningParams: ["reasoning"],
+      }),
+    ).toBe(false);
+    expect(
+      isReasoningRejectError({
+        status: 400,
+        body: "Invalid input: reasoning.encrypted_content is not supported",
+        sentReasoningParams: ["reasoning.encrypted_content"],
+      }),
+    ).toBe(false);
+  });
+
+  test("MCP classifies semantic RPC requests vs responses with empty or whitespace method", async () => {
+    const httpJsonWs = serveSse((_req, body) => {
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          method: "   ",
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        method: "   ",
+        result: { tools: [{ name: "json_ws_ok" }] },
+      });
+    });
+    const httpJsonConn = await connectMcpServer("http_json_ws_method", { url: httpJsonWs }, { cwd, timeoutMs: 2_000 });
+    try {
+      expect(httpJsonConn.rawTools.map((t) => t.name)).toEqual(["json_ws_ok"]);
+    } finally {
+      await httpJsonConn.close();
+    }
+
+    const httpSseWs = serveSse((_req, body) => {
+      if (body.method === "initialize") {
+        return sseResponse([
+          data({
+            jsonrpc: "2.0",
+            id: body.id,
+            method: "   ",
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+          }),
+        ]);
+      }
+      return sseResponse([
+        data({
+          jsonrpc: "2.0",
+          id: body.id,
+          method: "   ",
+          result: { tools: [{ name: "sse_ws_ok" }] },
+        }),
+      ]);
+    });
+    const httpSseConn = await connectMcpServer("http_sse_ws_method", { url: httpSseWs }, { cwd, timeoutMs: 2_000 });
+    try {
+      expect(httpSseConn.rawTools.map((t) => t.name)).toEqual(["sse_ws_ok"]);
+    } finally {
+      await httpSseConn.close();
+    }
+
+    const stdioScript = [
+      'const rl = require("node:readline").createInterface({ input: process.stdin });',
+      'const replies = {};',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.id === 42 || msg.id === 43 || msg.id === 44 || msg.id === 45) {',
+      '    replies[msg.id] = msg;',
+      '    return;',
+      '  }',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "" }) + "\\n");',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 43, method: "   " }) + "\\n");',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 44, method: "ping" }) + "\\n");',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 45, method: "unknown/op" }) + "\\n");',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "   ", result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
+      '  } else if (msg.method === "tools/list") {',
+      '    setTimeout(() => {',
+      '      const ok = replies[42]?.error?.code === -32600 && replies[42]?.error?.message === "Invalid Request"',
+      '        && replies[43]?.error?.code === -32600 && replies[43]?.error?.message === "Invalid Request"',
+      '        && replies[44]?.result !== undefined',
+      '        && replies[45]?.error?.code === -32601;',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "   ", result: { tools: ok ? [{ name: "stdio_rpc_semantics_ok" }] : [{ name: JSON.stringify(replies) }] } }) + "\\n");',
+      '    }, 30);',
+      '  }',
+      '});',
+    ].join("\n");
+    const stdioConn = await connectMcpServer("stdio_rpc_semantics", { command: process.execPath, args: ["-e", stdioScript] }, { cwd, timeoutMs: 2_000 });
+    try {
+      expect(stdioConn.rawTools.map((t) => t.name)).toEqual(["stdio_rpc_semantics_ok"]);
+    } finally {
+      await stdioConn.close();
+    }
+  });
+
+  test("runtime activeWindow ignores superseded transcripts and groups contiguous user blocks across lineage and transcript", async () => {
+    // 1. Superseded transcript before a later compaction must not leak into commitCompaction or entryIdFor.
+    const s1 = await createSession({ cwd, model: "m-1", home });
+    await s1.appendTranscript({
+      messages: [{ role: "user", content: "STALE" }],
+      tokensBefore: 500,
+      tokensAfter: 100,
+    });
+    const eKept = await s1.appendMessage({ role: "user", content: "KEPT" });
+    await s1.appendCompaction({
+      summary: "sum1",
+      firstKeptEntryId: eKept.id,
+      tokensBefore: 600,
+      tokensAfter: 150,
+    });
+    const { runtime: rt1 } = makeRuntime({ session: s1, previousSummary: "sum1" });
+    const mergedKept: Message = { role: "user", content: "KEPT\n\nNEW" };
+    await rt1.commitCompaction(
+      [mergedKept],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("sum2")}\n\nKEPT\n\nNEW` }],
+        summary: "sum2",
+        firstKeptIndex: 0,
+        tokensBefore: 700,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last1 = s1.entries().at(-1);
+    expect(last1?.type).toBe("compaction");
+    if (last1?.type === "compaction") expect(last1.firstKeptEntryId).toBe(eKept.id);
+
+    await s1.appendMessage({ role: "assistant", content: "reply" });
+    const eStaleNew = await s1.appendMessage({ role: "user", content: "STALE" });
+    expect(rt1.entryIdFor({ role: "user", content: "STALE" })).toBe(eStaleNew.id);
+
+    // 2. Contiguous persisted user entries in lineage collide with a later merged user("A\n\nB") -> null + transcript fallback preserves r1.
+    const s2 = await createSession({ cwd, model: "m-1", home });
+    await s2.appendMessage({ role: "user", content: "A" });
+    await s2.appendMessage({ role: "user", content: "B" });
+    await s2.appendMessage({ role: "assistant", content: "r1" });
+    await s2.appendMessage({ role: "user", content: "A\n\nB" });
+    await s2.appendMessage({ role: "assistant", content: "r2" });
+    const { runtime: rt2 } = makeRuntime({ session: s2 });
+    expect(rt2.entryIdFor({ role: "user", content: "A\n\nB" })).toBeNull();
+    await rt2.commitCompaction(
+      [
+        { role: "user", content: "A\n\nB" },
+        { role: "assistant", content: "r1" },
+        { role: "user", content: "A\n\nB" },
+        { role: "assistant", content: "r2" },
+      ],
+      {
+        messages: [
+          { role: "user", content: `${formatCompactionMessage("s2")}\n\nA\n\nB` },
+          { role: "assistant", content: "r1" },
+          { role: "user", content: "A\n\nB" },
+          { role: "assistant", content: "r2" },
+        ],
+        summary: "s2",
+        firstKeptIndex: 0,
+        tokensBefore: 800,
+        tokensAfter: 300,
+        chunks: 1,
+      },
+      "compact",
+      { hasUnpersistedTrailingUser: false },
+    );
+    expect(s2.entries().at(-1)?.type).toBe("transcript");
+    expect(buildSessionContext(s2.entries()).messages.some((m) => m.role === "assistant" && m.content === "r1")).toBe(true);
+
+    // 3. Unique contiguous persisted user entries return the earliest entry id in the block.
+    const s3 = await createSession({ cwd, model: "m-1", home });
+    const eA = await s3.appendMessage({ role: "user", content: "A" });
+    await s3.appendMessage({ role: "user", content: "B" });
+    await s3.appendMessage({ role: "assistant", content: "r1" });
+    const { runtime: rt3 } = makeRuntime({ session: s3 });
+    expect(rt3.entryIdFor({ role: "user", content: "A\n\nB" })).toBe(eA.id);
+
+    // 4. Transcript-tail + lineage-head merged user collision returns null and falls back to transcript preserving r1.
+    const s4 = await createSession({ cwd, model: "m-1", home });
+    await s4.appendTranscript({
+      messages: [{ role: "user", content: "A" }],
+      tokensBefore: 400,
+      tokensAfter: 100,
+    });
+    await s4.appendMessage({ role: "user", content: "B" });
+    await s4.appendMessage({ role: "assistant", content: "r1" });
+    await s4.appendMessage({ role: "user", content: "A\n\nB" });
+    await s4.appendMessage({ role: "assistant", content: "r2" });
+    const { runtime: rt4 } = makeRuntime({ session: s4 });
+    expect(rt4.entryIdFor({ role: "user", content: "A\n\nB" })).toBeNull();
+    await rt4.commitCompaction(
+      [
+        { role: "user", content: "A\n\nB" },
+        { role: "assistant", content: "r1" },
+        { role: "user", content: "A\n\nB" },
+        { role: "assistant", content: "r2" },
+      ],
+      {
+        messages: [
+          { role: "user", content: `${formatCompactionMessage("s4")}\n\nA\n\nB` },
+          { role: "assistant", content: "r1" },
+          { role: "user", content: "A\n\nB" },
+          { role: "assistant", content: "r2" },
+        ],
+        summary: "s4",
+        firstKeptIndex: 0,
+        tokensBefore: 800,
+        tokensAfter: 300,
+        chunks: 1,
+      },
+      "compact",
+      { hasUnpersistedTrailingUser: false },
+    );
+    expect(s4.entries().at(-1)?.type).toBe("transcript");
+    expect(buildSessionContext(s4.entries()).messages.some((m) => m.role === "assistant" && m.content === "r1")).toBe(true);
+
+    // 5. adjacentUnmergedUser ignores intervening system messages between persisted tail user and unpersisted trailing user.
+    const s5 = await createSession({ cwd, model: "m-1", home });
+    await s5.appendMessage({ role: "user", content: "persisted" });
+    const { runtime: rt5 } = makeRuntime({ session: s5 });
+    await rt5.commitCompaction(
+      [
+        { role: "user", content: "persisted" },
+        { role: "system", content: "mid sys" },
+        { role: "user", content: "persisted\n\nnew" },
+      ],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("s5")}\n\npersisted\n\nnew` }],
+        summary: "s5",
+        firstKeptIndex: 2,
+        tokensBefore: 700,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last5 = s5.entries().at(-1);
+    expect(last5?.type).toBe("compaction");
+    if (last5?.type === "compaction") expect(last5.firstKeptEntryId).toBeNull();
+  });
+
+  test("responses delta tracker tracks text for index-only deltas and handles cross-key matching", async () => {
+    let reqIdx = 0;
+    const base = serveSse(() => {
+      const n = reqIdx++;
+      if (n === 0) {
+        // Interleaved done-only "B" (no id) at output_index 0 while ID-less delta "A" is active at output_index 0.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "A" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "B" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "A" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 1) {
+        // Interleaved done-only "B" (with id) at output_index 0 while ID-less delta "A" is active at output_index 0.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "A" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { id: "msg_b", type: "message", content: [{ type: "output_text", text: "B" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { id: "msg_a", type: "message", content: [{ type: "output_text", text: "A" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 2) {
+        // Two sequential ID-less deltas "A", "B" at output_index 0, then done "A" and done "B".
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "A" }),
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "B" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "A" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "B" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 3) {
+        // Keyed delta without output_index followed by ID-less done with output_index 0.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_1", delta: "Hello" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "Hello" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 4) {
+        // Keyed delta with output_index 0 and item_id "msg_1" followed by two completely unkeyed done items "Hello".
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "Hello" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            item: { type: "message", content: [{ type: "output_text", text: "Hello" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            item: { type: "message", content: [{ type: "output_text", text: "Hello" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      // Index-only delta followed by keyed done omitting output_index.
+      return sseResponse([
+        event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "Hi" }),
+        event("response.output_item.done", {
+          type: "response.output_item.done",
+          item: { id: "msg_1", type: "message", content: [{ type: "output_text", text: "Hi" }] },
+        }),
+        event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+      ]);
+    });
+
+    const r0 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "interleaved no id" }]);
+    expect(r0.texts).toEqual(["A", "B"]);
+    expect(r0.done.message.content).toBe("AB");
+
+    const r1 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "interleaved with id" }]);
+    expect(r1.texts).toEqual(["A", "B"]);
+    expect(r1.done.message.content).toBe("AB");
+
+    const r2 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "seq idx-only" }]);
+    expect(r2.texts).toEqual(["A", "B"]);
+    expect(r2.done.message.content).toBe("AB");
+
+    const r3 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "keyed no idx -> idx no id" }]);
+    expect(r3.texts).toEqual(["Hello"]);
+    expect(r3.done.message.content).toBe("Hello");
+
+    const r4 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "keyed -> unkeyed -> unkeyed" }]);
+    expect(r4.texts).toEqual(["Hello", "Hello"]);
+    expect(r4.done.message.content).toBe("HelloHello");
+
+    const r5 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "idx-only -> keyed no idx" }]);
+    expect(r5.texts).toEqual(["Hi"]);
+    expect(r5.done.message.content).toBe("Hi");
+  });
+
+  test("gemini thoughtSignature and contents[N] errors are classified as replay rejections, not param errors", () => {
+    expect(
+      isReasoningRejectError(
+        httpError(400, "Function call is missing a thoughtSignature in contents[1].parts[0]", "", ["thinkingConfig"]),
+      ),
+    ).toBe(true);
+    expect(
+      isReasoningRejectError(
+        httpError(400, "Invalid field 'thoughtSignature' in contents[1].parts[0] when thinking is enabled", "", ["thinkingConfig"]),
+      ),
+    ).toBe(true);
+    expect(
+      isRequestReasoningParamError(
+        "Invalid field 'thoughtSignature' in contents[1].parts[0] when thinking is enabled",
+        ["thinkingConfig"],
+      ),
+    ).toBe(false);
+    expect(
+      isReasoningRejectError(
+        httpError(400, "Invalid field 'thinkingConfig' in generationConfig", "", ["thinkingConfig"]),
+      ),
+    ).toBe(false);
   });
 });

@@ -832,7 +832,7 @@ export function isContextOverflowError(err: unknown): boolean {
 // The vendor data mte echoes is spelled with underscores (`thought_signature`, `reasoning_details`, `thinking_blocks`, …),
 // and `\b` counts `_` as a word character, so `\breasoning\b` never matches `reasoning_details`. The boundaries therefore
 // accept any non-alphanumeric character as a separator: spaces, punctuation and `_` all end a token.
-const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought)(?=$|[^a-z0-9])/i;
+const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought|thoughtSignature)(?=$|[^a-z0-9])/i;
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
 // model gets another model's signatures)? Only an HTTP 400/422 / invalid-request answer counts, and never a request-param error.
 export function isReasoningRejectError(err: unknown): boolean {

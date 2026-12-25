@@ -107,61 +107,116 @@ export async function* streamResponses(
   const createDeltaTracker = () => {
     const ids = new Set<string>();
     const idxIds = new Map<number, Set<string>>();
-    const idxWithoutId = new Set<number>();
+    const idIdxs = new Map<string, Set<number>>();
+    const idText = new Map<string, string>();
+    const idxWithoutIdBuf = new Map<number, string>();
     let anonymousBuf = "";
-    const skipLineBreaks = (start: number): number => {
-      let pos = start;
-      while (pos < anonymousBuf.length && (anonymousBuf[pos] === "\n" || anonymousBuf[pos] === "\r")) pos++;
-      return pos;
-    };
-    const matchAnonymousAt = (offset: number, itemText: string, itemParts?: readonly string[]): number | undefined => {
-      if (anonymousBuf.startsWith(itemText, offset)) {
+    const isLineBreak = (ch: string | undefined): boolean => ch === "\n" || ch === "\r";
+    const matchInBuffer = (buf: string, offset: number, itemText: string, itemParts?: readonly string[]): number | undefined => {
+      if (buf.startsWith(itemText, offset)) {
         return offset + itemText.length;
       }
       if (itemParts && itemParts.length > 1) {
         const joined = itemParts.join("");
-        if (joined && anonymousBuf.startsWith(joined, offset)) {
+        if (joined && buf.startsWith(joined, offset)) {
           return offset + joined.length;
         }
         let pos = offset;
         let matchedAll = true;
         for (let i = 0; i < itemParts.length; i++) {
-          if (i > 0) pos = skipLineBreaks(pos);
           const part = itemParts[i]!;
-          if (!anonymousBuf.startsWith(part, pos)) {
-            matchedAll = false;
-            break;
+          if (i === 0) {
+            if (!buf.startsWith(part, pos)) {
+              matchedAll = false;
+              break;
+            }
+            pos += part.length;
+          } else {
+            let scan = pos;
+            let matchedPart = false;
+            for (;;) {
+              if (buf.startsWith(part, scan)) {
+                pos = scan + part.length;
+                matchedPart = true;
+                break;
+              }
+              if (scan >= buf.length || !isLineBreak(buf[scan])) break;
+              scan++;
+            }
+            if (!matchedPart) {
+              matchedAll = false;
+              break;
+            }
           }
-          pos += part.length;
         }
         if (matchedAll && pos > offset) return pos;
       }
       return undefined;
     };
+    const matchPrefixWithLeadingLineBreaks = (buf: string, itemText: string, itemParts?: readonly string[]): number | undefined => {
+      for (let offset = 0; ; offset++) {
+        const end = matchInBuffer(buf, offset, itemText, itemParts);
+        if (end !== undefined) return end;
+        if (offset >= buf.length || !isLineBreak(buf[offset])) return undefined;
+      }
+    };
+    const matchesWholeBuffer = (buf: string, itemText: string, itemParts?: readonly string[]): boolean => {
+      if (!buf || !itemText) return false;
+      const end = matchPrefixWithLeadingLineBreaks(buf, itemText, itemParts);
+      if (end === undefined) return false;
+      for (let i = end; i < buf.length; i++) {
+        if (!isLineBreak(buf[i])) return false;
+      }
+      return true;
+    };
     const consumeAnonymous = (itemText: string, itemParts?: readonly string[]): boolean => {
       if (!anonymousBuf || !itemText) return false;
-      const directEnd = matchAnonymousAt(0, itemText, itemParts);
-      if (directEnd !== undefined) {
-        anonymousBuf = anonymousBuf.slice(directEnd);
-        return true;
-      }
-      if (anonymousBuf[0] === "\n" || anonymousBuf[0] === "\r") {
-        const start = skipLineBreaks(0);
-        if (start < anonymousBuf.length) {
-          const offsetEnd = matchAnonymousAt(start, itemText, itemParts);
-          if (offsetEnd !== undefined) {
-            anonymousBuf = anonymousBuf.slice(offsetEnd);
-            return true;
-          }
-        }
+      const end = matchPrefixWithLeadingLineBreaks(anonymousBuf, itemText, itemParts);
+      if (end === undefined) return false;
+      anonymousBuf = anonymousBuf.slice(end);
+      return true;
+    };
+    const consumeIdxWithoutId = (idx: number, itemText: string, itemParts?: readonly string[]): boolean => {
+      const buf = idxWithoutIdBuf.get(idx);
+      if (!buf || !itemText) return false;
+      const end = matchPrefixWithLeadingLineBreaks(buf, itemText, itemParts);
+      if (end === undefined) return false;
+      const rest = buf.slice(end);
+      if (rest) idxWithoutIdBuf.set(idx, rest);
+      else idxWithoutIdBuf.delete(idx);
+      return true;
+    };
+    const consumeAnyIdxWithoutId = (itemText: string, itemParts?: readonly string[]): boolean => {
+      for (const idx of [...idxWithoutIdBuf.keys()]) {
+        if (consumeIdxWithoutId(idx, itemText, itemParts)) return true;
       }
       return false;
     };
-    const deleteIdxId = (idx: number, id: string) => {
-      const set = idxIds.get(idx);
-      if (!set) return;
-      set.delete(id);
-      if (set.size === 0) idxIds.delete(idx);
+    const deleteIdFromAllIdx = (id: string) => {
+      const idxs = idIdxs.get(id);
+      if (!idxs) return;
+      for (const idx of idxs) {
+        const set = idxIds.get(idx);
+        if (!set) continue;
+        set.delete(id);
+        if (set.size === 0) idxIds.delete(idx);
+      }
+      idIdxs.delete(id);
+    };
+    const consumeMatchingIdText = (
+      itemText: string,
+      itemParts: readonly string[] | undefined,
+      filter?: (id: string) => boolean,
+    ): boolean => {
+      for (const [candidateId, buf] of idText) {
+        if (filter && !filter(candidateId)) continue;
+        if (matchesWholeBuffer(buf, itemText, itemParts)) {
+          deleteIdFromAllIdx(candidateId);
+          idText.delete(candidateId);
+          return true;
+        }
+      }
+      return false;
     };
     return {
       mark(outputIndex: unknown, itemId: unknown, delta = "") {
@@ -169,6 +224,7 @@ export async function* streamResponses(
         const hasIdx = Number.isInteger(outputIndex);
         if (hasId) {
           ids.add(itemId);
+          if (delta) idText.set(itemId, (idText.get(itemId) ?? "") + delta);
           if (hasIdx) {
             const idx = outputIndex as number;
             let set = idxIds.get(idx);
@@ -177,9 +233,18 @@ export async function* streamResponses(
               idxIds.set(idx, set);
             }
             set.add(itemId);
+            let rev = idIdxs.get(itemId);
+            if (!rev) {
+              rev = new Set<number>();
+              idIdxs.set(itemId, rev);
+            }
+            rev.add(idx);
           }
         } else if (hasIdx) {
-          idxWithoutId.add(outputIndex as number);
+          if (delta) {
+            const idx = outputIndex as number;
+            idxWithoutIdBuf.set(idx, (idxWithoutIdBuf.get(idx) ?? "") + delta);
+          }
         } else if (delta) {
           anonymousBuf += delta;
         }
@@ -189,26 +254,37 @@ export async function* streamResponses(
         const hasIdx = Number.isInteger(outputIndex);
         if (hasId) {
           if (ids.has(itemId)) {
-            if (hasIdx) deleteIdxId(outputIndex as number, itemId);
+            deleteIdFromAllIdx(itemId);
+            idText.delete(itemId);
             return true;
           }
-          if (hasIdx && idxWithoutId.has(outputIndex as number)) {
-            idxWithoutId.delete(outputIndex as number);
+          if (hasIdx && consumeIdxWithoutId(outputIndex as number, itemText, itemParts)) {
+            ids.add(itemId);
+            return true;
+          }
+          if (!hasIdx && consumeAnyIdxWithoutId(itemText, itemParts)) {
             ids.add(itemId);
             return true;
           }
         } else if (hasIdx) {
           const idx = outputIndex as number;
-          if (idxWithoutId.has(idx)) {
-            idxWithoutId.delete(idx);
-            return true;
-          }
+          if (consumeIdxWithoutId(idx, itemText, itemParts)) return true;
           const activeAtIdx = idxIds.get(idx);
           if (activeAtIdx && activeAtIdx.size > 0) {
-            const firstId = activeAtIdx.values().next().value!;
-            deleteIdxId(idx, firstId);
-            return true;
+            for (const candidateId of activeAtIdx) {
+              if (matchesWholeBuffer(idText.get(candidateId) ?? "", itemText, itemParts)) {
+                deleteIdFromAllIdx(candidateId);
+                idText.delete(candidateId);
+                return true;
+              }
+            }
           }
+          if (consumeMatchingIdText(itemText, itemParts, (id) => !idIdxs.has(id))) return true;
+        } else {
+          if (consumeAnonymous(itemText, itemParts)) return true;
+          if (consumeMatchingIdText(itemText, itemParts)) return true;
+          if (consumeAnyIdxWithoutId(itemText, itemParts)) return true;
+          return false;
         }
         if (consumeAnonymous(itemText, itemParts)) {
           if (hasId) ids.add(itemId);

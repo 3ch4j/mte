@@ -794,7 +794,7 @@ async function* streamChatCompletions(
   try {
     conn = await openSse(sseOpts);
   } catch (err) {
-    if (!isUnsupportedReasoningFieldError(err, "reasoning" in body)) throw err;
+    if (!isUnsupportedReasoningFieldError(err, body.reasoning !== undefined)) throw err;
     const stripped = stripReasoningStrings(body.messages as Message[]);
     if (!stripped.stripped) throw err;
     conn = await openSse({ ...sseOpts, body: { ...body, messages: stripped.messages } });

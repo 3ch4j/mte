@@ -387,11 +387,16 @@ function maskError(e: unknown, maskFn: (s: string) => string): Error {
   return out;
 }
 
-const hasRpcMethod = (item: Record<string, unknown>): boolean => typeof item.method === "string" && item.method.length > 0;
+const hasRpcPayload = (item: Record<string, unknown>): boolean =>
+  "result" in item || (item.error !== undefined && item.error !== null);
+const isRpcResponse = (item: Record<string, unknown>): boolean =>
+  hasRpcPayload(item) && (typeof item.method !== "string" || item.method.trim().length === 0);
+const isRpcRequest = (item: Record<string, unknown>): boolean =>
+  typeof item.method === "string" && (item.method.trim().length > 0 || !hasRpcPayload(item));
 
 function rpcResponseOf(parsed: unknown, id: number): Record<string, unknown> | undefined {
   const matches = (item: unknown): item is Record<string, unknown> =>
-    isObj(item) && !hasRpcMethod(item) && ("result" in item || (item.error !== undefined && item.error !== null))
+    isObj(item) && isRpcResponse(item)
     && (item.id === id || (typeof item.id === "string" && item.id === String(id)));
   if (Array.isArray(parsed)) {
     const hit = parsed.find(matches);
@@ -467,11 +472,13 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
 
   const handleMessage = (msg: unknown, allowNullIdError = true) => {
     if (!isObj(msg)) return;
-    if (hasRpcMethod(msg)) {
+    if (isRpcRequest(msg)) {
       if (msg.id !== undefined && msg.id !== null) {
-        const reply = msg.method === "ping"
-          ? { jsonrpc: "2.0", id: msg.id, result: {} }
-          : { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };
+        const reply = (msg.method as string).trim() === ""
+          ? { jsonrpc: "2.0", id: msg.id, error: { code: -32600, message: "Invalid Request" } }
+          : msg.method === "ping"
+            ? { jsonrpc: "2.0", id: msg.id, result: {} }
+            : { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } };
         writeJson(reply).catch(() => {});
       }
       return; // notifications (no id) are ignored
@@ -505,7 +512,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
       const pendingBeforeBatch = pending.size;
       const deferred: unknown[] = [];
       for (const item of msg) {
-        if (isObj(item) && !hasRpcMethod(item) && (item.id === null || item.id === undefined)) {
+        if (isObj(item) && isRpcResponse(item) && (item.id === null || item.id === undefined)) {
           deferred.push(item);
         } else {
           handleMessage(item, false);
@@ -680,7 +687,7 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
 
 function rpcNullIdError(parsed: unknown): Record<string, unknown> | undefined {
   const matches = (item: unknown): item is Record<string, unknown> =>
-    isObj(item) && !hasRpcMethod(item) && (item.id === null || item.id === undefined)
+    isObj(item) && isRpcResponse(item) && (item.id === null || item.id === undefined)
     && item.error !== undefined && item.error !== null;
   if (Array.isArray(parsed)) return parsed.find(matches);
   return matches(parsed) ? parsed : undefined;

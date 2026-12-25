@@ -130,28 +130,31 @@ export function createSessionRuntime(o: {
   emitContext?: (ev: Extract<AgentEvent, { type: "context" }>) => void;
   emitCompactionSkipped?: (res: CompactResult) => void;
 }) {
-  const lineageFloor = (lineage: readonly SessionEntry[]): number => {
+  const activeWindow = (
+    lineage: readonly SessionEntry[],
+  ): { floor: number; transcript?: Extract<SessionEntry, { type: "transcript" }> } => {
     for (let i = lineage.length - 1; i >= 0; i--) {
       const e = lineage[i]!;
-      if (e.type === "transcript") return i + 1;
+      if (e.type === "transcript") return { floor: i + 1, transcript: e };
       if (e.type === "compaction") {
         const at = e.firstKeptEntryId === null ? -1 : lineage.findIndex((x) => x.id === e.firstKeptEntryId);
-        return at >= 0 ? at : i + 1;
+        return { floor: at >= 0 ? at : i + 1 };
       }
     }
-    return 0;
+    return { floor: 0 };
   };
 
   const findPersistedTailUser = (
     lineage: readonly SessionEntry[],
-    floor: number,
+    window: { floor: number; transcript?: Extract<SessionEntry, { type: "transcript" }> },
   ): { content: string; entryId: string | null } | undefined => {
     const parts: string[] = [];
     let earliestId: string | null = null;
     let hitNonUser = false;
-    for (let i = lineage.length - 1; i >= floor; i--) {
+    for (let i = lineage.length - 1; i >= window.floor; i--) {
       const e = lineage[i]!;
       if (e.type !== "message") continue;
+      if (e.message.role === "system") continue;
       if (e.message.role !== "user") {
         hitNonUser = true;
         break;
@@ -160,16 +163,13 @@ export function createSessionRuntime(o: {
       earliestId = e.id;
     }
     let fromTranscript = false;
-    if (!hitNonUser) {
-      const snap = floor > 0 ? lineage[floor - 1] : undefined;
-      if (snap?.type === "transcript") {
-        for (let i = snap.messages.length - 1; i >= 0; i--) {
-          const m = snap.messages[i]!;
-          if (m.role === "system") continue;
-          if (m.role !== "user") break;
-          parts.push(m.content);
-          fromTranscript = true;
-        }
+    if (!hitNonUser && window.transcript) {
+      for (let i = window.transcript.messages.length - 1; i >= 0; i--) {
+        const m = window.transcript.messages[i]!;
+        if (m.role === "system") continue;
+        if (m.role !== "user") break;
+        parts.push(m.content);
+        fromTranscript = true;
       }
     }
     if (parts.length === 0) return undefined;
@@ -183,9 +183,9 @@ export function createSessionRuntime(o: {
     const session = o.getSession();
     if (!session) return direct ?? null;
     const lineage = session.activeLineage();
-    const floor = lineageFloor(lineage);
+    const window = activeWindow(lineage);
     if (direct) {
-      for (let i = lineage.length - 1; i >= floor; i--) {
+      for (let i = lineage.length - 1; i >= window.floor; i--) {
         if (lineage[i]!.id === direct) return direct;
       }
       return null;
@@ -201,15 +201,80 @@ export function createSessionRuntime(o: {
       targetText = m.content.slice(head.length + 2);
     }
     const target = targetText ?? m.content;
+    if (!target) return null;
+    const candidateHeads = new Set<string>();
+    if (window.transcript) {
+      const prev = o.getPreviousSummary()?.trim();
+      if (prev) candidateHeads.add(formatCompactionMessage(prev));
+      const snapSummary = typeof window.transcript.summary === "string" ? window.transcript.summary.trim() : "";
+      if (snapSummary) candidateHeads.add(formatCompactionMessage(snapSummary));
+    }
+    let sawNonSystem = false;
+    let firstIsUser = false;
+    let userEntries: Array<{ text: string; entryId: string | null }> = [];
+    let blockIdx = 0;
     let matchedId: string | null = null;
-    for (let i = lineage.length - 1; i >= floor; i--) {
-      const e = lineage[i]!;
-      if (e.type !== "message" || e.message.role !== "user" || e.message.content.length === 0) continue;
-      if (target === e.message.content) {
-        if (matchedId !== null) return null;
-        matchedId = e.id;
+    const flushUserBlock = (): boolean => {
+      if (userEntries.length === 0) return false;
+      const entries = userEntries;
+      userEntries = [];
+      const isFirst = blockIdx === 0 && firstIsUser;
+      blockIdx++;
+      const block = entries.map((x) => x.text).join("\n\n");
+      if (block.length > 0) {
+        let blockMatches = block === target || block === m.content;
+        if (!blockMatches && isFirst && window.transcript) {
+          for (const head of candidateHeads) {
+            if (block.startsWith(`${head}\n\n`) && block.slice(head.length + 2) === target) {
+              blockMatches = true;
+              break;
+            }
+          }
+        }
+        if (blockMatches) {
+          const fromTranscript = entries.some((x) => x.entryId === null);
+          const firstId = entries[0]?.entryId ?? null;
+          if (fromTranscript || firstId === null) return true;
+          if (matchedId !== null) return true;
+          matchedId = firstId;
+          return false;
+        }
+      }
+      if (entries.length > 1) {
+        for (const entry of entries) {
+          if (entry.text.length === 0) continue;
+          if (entry.text === target || entry.text === m.content) {
+            if (entry.entryId === null) return true;
+            if (matchedId !== null) return true;
+            matchedId = entry.entryId;
+          }
+        }
+      }
+      return false;
+    };
+    const visitMessage = (msg: Message, entryId: string | null): boolean => {
+      if (msg.role === "system") return false;
+      if (!sawNonSystem) {
+        sawNonSystem = true;
+        firstIsUser = msg.role === "user";
+      }
+      if (msg.role === "user") {
+        userEntries.push({ text: msg.content, entryId });
+        return false;
+      }
+      return flushUserBlock();
+    };
+    if (window.transcript) {
+      for (const sm of window.transcript.messages) {
+        if (visitMessage(sm, null)) return null;
       }
     }
+    for (let i = window.floor; i < lineage.length; i++) {
+      const e = lineage[i]!;
+      if (e.type !== "message") continue;
+      if (visitMessage(e.message, e.id)) return null;
+    }
+    if (flushUserBlock()) return null;
     return matchedId;
   };
 
@@ -225,15 +290,22 @@ export function createSessionRuntime(o: {
     );
     const firstKept = source[res.firstKeptIndex];
     const session = o.getSession();
+    const inferredTrailingUnpersisted = opts.hasUnpersistedTrailingUser === undefined;
+    let adjacentUnmergedUser = false;
+    for (let i = source.length - 2; i >= 0; i--) {
+      if (source[i]!.role === "system") continue;
+      adjacentUnmergedUser = source[i]!.role === "user";
+      break;
+    }
     let persistedTail: { content: string; entryId: string | null } | undefined;
     let exactPersistedTail = false;
     let mergedUnpersistedSuffix: string | undefined;
     if (session && trailingUnpersisted && lastSource?.role === "user") {
       const lineage = session.activeLineage();
-      const floor = lineageFloor(lineage);
-      persistedTail = findPersistedTailUser(lineage, floor);
-      if (persistedTail) {
-        if (lastSource.content === persistedTail.content) {
+      const window = activeWindow(lineage);
+      persistedTail = findPersistedTailUser(lineage, window);
+      if (persistedTail && !adjacentUnmergedUser) {
+        if (inferredTrailingUnpersisted && lastSource.content === persistedTail.content) {
           exactPersistedTail = true;
         } else if (lastSource.content.startsWith(`${persistedTail.content}\n\n`)) {
           mergedUnpersistedSuffix = lastSource.content.slice(persistedTail.content.length + 2);
