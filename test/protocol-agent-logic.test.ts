@@ -889,13 +889,14 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const eUnique = await session.appendMessage({ role: "user", content: "unique task" });
     const eOld = await session.appendMessage({ role: "user", content: "real task" });
     const eNew = await session.appendMessage({ role: "user", content: "real task" });
-    const { runtime } = makeRuntime({ session });
+    const { runtime } = makeRuntime({ session, previousSummary: "summary" });
 
     expect(runtime.entryIdFor({ role: "user", content: "my ask" })).toBeNull();
     expect(runtime.entryIdFor({ role: "user", content: "unique task" })).toBe(eUnique.id);
-    expect(runtime.entryIdFor({ role: "user", content: "summary\n\nunique task" })).toBe(eUnique.id);
+    expect(runtime.entryIdFor({ role: "user", content: "summary\n\nunique task" })).toBeNull();
+    expect(runtime.entryIdFor({ role: "user", content: `${formatCompactionMessage("summary")}\n\nunique task` })).toBe(eUnique.id);
     expect(runtime.entryIdFor({ role: "user", content: "real task" })).toBeNull();
-    expect(runtime.entryIdFor({ role: "user", content: "summary\n\nreal task" })).toBeNull();
+    expect(runtime.entryIdFor({ role: "user", content: `${formatCompactionMessage("summary")}\n\nreal task` })).toBeNull();
     expect(runtime.entryIdFor({ role: "user", content: "unrelated" })).toBeNull();
     expect(eEmpty.id).not.toBe(eUnique.id);
     expect(eSub.id).not.toBe(eUnique.id);
@@ -1982,5 +1983,409 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       }),
     ).rejects.toThrow(/HTTP 400/);
     expect(openRouterCalls).toBe(1);
+  });
+
+  test("runtime handles contiguous persisted tail users, transcript+user tail, exact transcript tail, and blocks non-summary endsWith", async () => {
+    // 1. Consecutive persisted message user entries (u1, u2) merged with unpersisted u3
+    const s1 = await createSession({ cwd, model: "m-1", home });
+    const e0 = await s1.appendMessage({ role: "user", content: "initial" });
+    await s1.appendMessage({ role: "assistant", content: "reply" });
+    const e1 = await s1.appendMessage({ role: "user", content: "u1" });
+    await s1.appendMessage({ role: "user", content: "u2" });
+    const entryId1 = new WeakMap<Message, string>();
+    const m0: Message = { role: "user", content: "initial" };
+    entryId1.set(m0, e0.id);
+    const { runtime: rt1 } = makeRuntime({ session: s1, entryId: entryId1 });
+    await rt1.commitCompaction(
+      [m0, { role: "assistant", content: "reply" }, { role: "user", content: "u1\n\nu2\n\nu3" }],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("s1")}\n\nu1\n\nu2\n\nu3` }],
+        summary: "s1",
+        firstKeptIndex: 2,
+        tokensBefore: 1000,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last1 = s1.entries().at(-1);
+    expect(last1?.type).toBe("compaction");
+    if (last1?.type === "compaction") expect(last1.firstKeptEntryId).toBe(e1.id);
+    await s1.appendMessage({ role: "user", content: "u3" });
+    expect(buildSessionContext(s1.entries()).messages).toEqual([
+      { role: "user", content: `${formatCompactionMessage("s1")}\n\nu1\n\nu2\n\nu3` },
+    ]);
+
+    // 2. Transcript ending in user("u_snap") + persisted message user("u_extra") merged with unpersisted u_new
+    const s2 = await createSession({ cwd, model: "m-1", home });
+    await s2.appendTranscript({
+      messages: [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "u_snap" },
+      ],
+      tokensBefore: 500,
+      tokensAfter: 200,
+    });
+    await s2.appendMessage({ role: "user", content: "u_extra" });
+    const { runtime: rt2 } = makeRuntime({ session: s2 });
+    await rt2.commitCompaction(
+      [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "u_snap\n\nu_extra\n\nu_new" },
+      ],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("s2")}\n\nu_snap\n\nu_extra\n\nu_new` }],
+        summary: "s2",
+        firstKeptIndex: 2,
+        tokensBefore: 900,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last2 = s2.entries().at(-1);
+    expect(last2?.type).toBe("transcript");
+    if (last2?.type === "transcript") {
+      expect(last2.messages).toEqual([
+        { role: "user", content: `${formatCompactionMessage("s2")}\n\nu_snap\n\nu_extra` },
+      ]);
+      expect(last2.summary).toBe("s2");
+    }
+    await s2.appendMessage({ role: "user", content: "u_new" });
+    expect(buildSessionContext(s2.entries()).messages).toEqual([
+      { role: "user", content: `${formatCompactionMessage("s2")}\n\nu_snap\n\nu_extra\n\nu_new` },
+    ]);
+
+    // 3. Exact-match persisted tail from transcript ending in user("u_snap") (no unpersisted suffix)
+    const s3 = await createSession({ cwd, model: "m-1", home });
+    await s3.appendTranscript({
+      messages: [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "u_snap" },
+      ],
+      tokensBefore: 500,
+      tokensAfter: 200,
+    });
+    const { runtime: rt3 } = makeRuntime({ session: s3 });
+    await rt3.commitCompaction(
+      [
+        { role: "user", content: "old" },
+        { role: "assistant", content: "old reply" },
+        { role: "user", content: "u_snap" },
+      ],
+      {
+        messages: [{ role: "user", content: `${formatCompactionMessage("s3")}\n\nu_snap` }],
+        summary: "s3",
+        firstKeptIndex: 2,
+        tokensBefore: 900,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
+    const last3 = s3.entries().at(-1);
+    expect(last3?.type).toBe("transcript");
+    if (last3?.type === "transcript") {
+      expect(last3.messages).toEqual([
+        { role: "user", content: `${formatCompactionMessage("s3")}\n\nu_snap` },
+      ]);
+    }
+    expect(buildSessionContext(s3.entries()).messages).toEqual([
+      { role: "user", content: `${formatCompactionMessage("s3")}\n\nu_snap` },
+    ]);
+
+    // 4. Multi-paragraph user message ending in "\n\nok" does not false-match turn 1 user("ok")
+    const s4 = await createSession({ cwd, model: "m-1", home });
+    await s4.appendMessage({ role: "user", content: "ok" });
+    await s4.appendMessage({ role: "assistant", content: "hi" });
+    const { runtime: rt4 } = makeRuntime({ session: s4 });
+    expect(rt4.entryIdFor({ role: "user", content: "Fix bug\n\nok" })).toBeNull();
+  });
+
+  test("sentReasoningParams tags HTTP errors across all protocols and tightens input replay cues", async () => {
+    const history: Message[] = [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "prev", reasoning: "hmm" },
+      { role: "user", content: "next" },
+    ];
+
+    // End-to-end: OpenRouter effort high + HTTP 400 "unknown field reasoning." -> 1 call total, no strip+retry
+    let orCalls = 0;
+    const orBase = serveSse(() => {
+      orCalls++;
+      return new Response(JSON.stringify({ error: "unknown field reasoning." }), { status: 400 });
+    });
+    const orProvider = createProvider({
+      baseUrl: `${orBase}/v1`,
+      apiKey: "k",
+      model: "m",
+      protocol: "chat-completions",
+      reasoningFormat: "openrouter",
+      reasoningEffort: "high",
+      maxRetries: 0,
+    });
+    const { runtime } = makeRuntime({ provider: orProvider });
+    let caughtOr: unknown;
+    try {
+      for await (const _ of orProvider(history, [], new AbortController().signal)) {}
+    } catch (e) {
+      caughtOr = e;
+    }
+    expect(orCalls).toBe(1);
+    expect(isReasoningRejectError(caughtOr)).toBe(false);
+    const recovery = await runtime.onModelError(
+      caughtOr,
+      history,
+      new AbortController().signal,
+      { overflowRetried: false, reasoningRetried: false },
+    );
+    expect(recovery).toEqual({ action: "fail" });
+
+    // Cross-protocol sentReasoningParams tagging via openSse
+    const protocolCases: Array<{
+      protocol: "chat-completions" | "responses" | "anthropic" | "gemini";
+      body: string;
+      extra?: { reasoningFormat?: "openrouter"; reasoningEffort: "high" };
+      expectParam: string;
+    }> = [
+      {
+        protocol: "chat-completions",
+        body: "reasoning is disabled for this model",
+        extra: { reasoningFormat: "openrouter", reasoningEffort: "high" },
+        expectParam: "reasoning",
+      },
+      {
+        protocol: "responses",
+        body: "reasoning.encrypted_content cannot be used here",
+        extra: { reasoningEffort: "high" },
+        expectParam: "reasoning.encrypted_content",
+      },
+      {
+        protocol: "anthropic",
+        body: "output_config is not supported",
+        extra: { reasoningEffort: "high" },
+        expectParam: "output_config",
+      },
+      {
+        protocol: "gemini",
+        body: "thinkingConfig is not supported",
+        extra: { reasoningEffort: "high" },
+        expectParam: "thinkingConfig",
+      },
+    ];
+    for (const tc of protocolCases) {
+      const srv = serveSse(() => new Response(JSON.stringify({ error: tc.body }), { status: 400 }));
+      let err: any;
+      try {
+        await runStream(tc.protocol, `${srv}/v1`, [{ role: "user", content: "hi" }], tc.extra);
+      } catch (e) {
+        err = e;
+      }
+      expect(err?.sentReasoningParams).toContain(tc.expectParam);
+      expect(isReasoningRejectError(err)).toBe(false);
+    }
+
+    // Tightened input cues & Python Pydantic repr
+    const nonReplayErrors = [
+      "Invalid input: unknown parameter 'reasoning'",
+      "Invalid input: unsupported field 'thinking'",
+      "Invalid input: reasoning.encrypted_content is not supported",
+      "[{'type': 'extra_forbidden', 'loc': ('body', 'reasoning'), 'msg': 'Extra inputs are not permitted', 'input': {'effort': 'high'}}]",
+    ];
+    for (const body of nonReplayErrors) {
+      expect(isReasoningRejectError({ status: 400, body })).toBe(false);
+      expect(isReasoningRejectError({ status: 422, body })).toBe(false);
+    }
+
+    // Genuine replay errors still trigger recovery even when sentReasoningParams are present
+    const replayErrors = [
+      "input[1]: invalid reasoning.encrypted_content",
+      "invalid encrypted_content in input",
+      "invalid thought_signature in messages[1]",
+      "invalid reasoning_details block",
+    ];
+    for (const body of replayErrors) {
+      expect(
+        isReasoningRejectError({
+          status: 400,
+          body,
+          sentReasoningParams: ["reasoning", "thinking", "reasoning.encrypted_content"],
+        }),
+      ).toBe(true);
+    }
+  });
+
+  test("responses delta tracker handles interleaved shared output_index, CRLF anonymous separators, and multi-part message done", async () => {
+    let reqIdx = 0;
+    const base = serveSse(() => {
+      const n = reqIdx++;
+      if (n === 0) {
+        // Keyed msg_1 + ID-less delta at output_index 0; msg_1 done must not erase ID-less entry.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "first " }),
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "second" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { id: "msg_1", type: "message", content: [{ type: "output_text", text: "first " }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "second" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: " third" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      if (n === 1) {
+        // Two keyed items sharing output_index 0 where the second completes without item.id.
+        return sseResponse([
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_a", delta: "A" }),
+          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_b", delta: "B" }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { id: "msg_a", type: "message", content: [{ type: "output_text", text: "A" }] },
+          }),
+          event("response.output_item.done", {
+            type: "response.output_item.done",
+            output_index: 0,
+            item: { type: "message", content: [{ type: "output_text", text: "B" }] },
+          }),
+          event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+        ]);
+      }
+      // Anonymous deltas with CRLF separators across reasoning summary items and multi-part message items.
+      return sseResponse([
+        event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "\r\nPart 1\r\nPart 2\r\n" }),
+        event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 3" }),
+        event("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 0,
+          item: {
+            id: "rs_1",
+            type: "reasoning",
+            summary: [
+              { type: "summary_text", text: "Part 1" },
+              { type: "summary_text", text: "Part 2" },
+            ],
+          },
+        }),
+        event("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 1,
+          item: {
+            id: "rs_2",
+            type: "reasoning",
+            summary: [{ type: "summary_text", text: "Part 3" }],
+          },
+        }),
+        event("response.output_text.delta", { type: "response.output_text.delta", delta: "Hello\r\nWorld" }),
+        event("response.output_item.done", {
+          type: "response.output_item.done",
+          output_index: 2,
+          item: {
+            id: "msg_mp",
+            type: "message",
+            content: [
+              { type: "output_text", text: "Hello" },
+              { type: "output_text", text: "World" },
+            ],
+          },
+        }),
+        event("response.completed", { type: "response.completed", response: { status: "completed" } }),
+      ]);
+    });
+
+    const r0 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "interleaved" }]);
+    expect(r0.texts).toEqual(["first ", "second", " third"]);
+    expect(r0.done.message.content).toBe("first second third");
+
+    const r1 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "two keyed" }]);
+    expect(r1.texts).toEqual(["A", "B"]);
+    expect(r1.done.message.content).toBe("AB");
+
+    const r2 = await runStream("responses", `${base}/v1`, [{ role: "user", content: "crlf multipart" }]);
+    expect(r2.reasonings).toEqual(["\r\nPart 1\r\nPart 2\r\n", "Part 3"]);
+    expect(r2.texts).toEqual(["Hello\r\nWorld"]);
+    expect(r2.done.message.content).toBe("Hello\r\nWorld");
+  });
+
+  test("MCP accepts method:empty-string responses on stdio, HTTP JSON, and HTTP SSE", async () => {
+    const httpJsonEmptyMethod = serveSse((_req, body) => {
+      if (body.method === "initialize") {
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          method: "",
+          result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+        });
+      }
+      return Response.json({
+        jsonrpc: "2.0",
+        id: body.id,
+        method: "",
+        result: { tools: [{ name: "json_empty_method_ok" }] },
+      });
+    });
+    const httpJsonConn = await connectMcpServer("http_json_empty_method", { url: httpJsonEmptyMethod }, { cwd, timeoutMs: 2_000 });
+    try {
+      expect(httpJsonConn.rawTools.map((t) => t.name)).toEqual(["json_empty_method_ok"]);
+    } finally {
+      await httpJsonConn.close();
+    }
+
+    const httpSseEmptyMethod = serveSse((_req, body) => {
+      if (body.method === "initialize") {
+        return sseResponse([
+          data({
+            jsonrpc: "2.0",
+            id: body.id,
+            method: "",
+            result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } },
+          }),
+        ]);
+      }
+      return sseResponse([
+        data({
+          jsonrpc: "2.0",
+          id: body.id,
+          method: "",
+          result: { tools: [{ name: "sse_empty_method_ok" }] },
+        }),
+      ]);
+    });
+    const httpSseConn = await connectMcpServer("http_sse_empty_method", { url: httpSseEmptyMethod }, { cwd, timeoutMs: 2_000 });
+    try {
+      expect(httpSseConn.rawTools.map((t) => t.name)).toEqual(["sse_empty_method_ok"]);
+    } finally {
+      await httpSseConn.close();
+    }
+
+    const stdioScript = [
+      'const rl = require("node:readline").createInterface({ input: process.stdin });',
+      'rl.on("line", (line) => {',
+      '  const msg = JSON.parse(line);',
+      '  if (msg.method === "initialize") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "", result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
+      '  } else if (msg.method === "tools/list") {',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "", result: { tools: [{ name: "stdio_empty_method_ok" }] } }) + "\\n");',
+      '  }',
+      '});',
+    ].join("\n");
+    const stdioConn = await connectMcpServer("stdio_empty_method", { command: process.execPath, args: ["-e", stdioScript] }, { cwd, timeoutMs: 2_000 });
+    try {
+      expect(stdioConn.rawTools.map((t) => t.name)).toEqual(["stdio_empty_method_ok"]);
+    } finally {
+      await stdioConn.close();
+    }
   });
 });

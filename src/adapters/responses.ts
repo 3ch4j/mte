@@ -106,27 +106,27 @@ export async function* streamResponses(
   let content = "";
   const createDeltaTracker = () => {
     const ids = new Set<string>();
-    const idxAny = new Set<number>();
+    const idxIds = new Map<number, Set<string>>();
     const idxWithoutId = new Set<number>();
     let anonymousBuf = "";
-    const consumeAnonymous = (itemText: string, itemParts?: readonly string[]): boolean => {
-      if (!anonymousBuf || !itemText) return false;
-      if (anonymousBuf.startsWith(itemText)) {
-        anonymousBuf = anonymousBuf.slice(itemText.length);
-        return true;
+    const skipLineBreaks = (start: number): number => {
+      let pos = start;
+      while (pos < anonymousBuf.length && (anonymousBuf[pos] === "\n" || anonymousBuf[pos] === "\r")) pos++;
+      return pos;
+    };
+    const matchAnonymousAt = (offset: number, itemText: string, itemParts?: readonly string[]): number | undefined => {
+      if (anonymousBuf.startsWith(itemText, offset)) {
+        return offset + itemText.length;
       }
       if (itemParts && itemParts.length > 1) {
         const joined = itemParts.join("");
-        if (joined && anonymousBuf.startsWith(joined)) {
-          anonymousBuf = anonymousBuf.slice(joined.length);
-          return true;
+        if (joined && anonymousBuf.startsWith(joined, offset)) {
+          return offset + joined.length;
         }
-        let pos = 0;
+        let pos = offset;
         let matchedAll = true;
         for (let i = 0; i < itemParts.length; i++) {
-          if (i > 0) {
-            while (pos < anonymousBuf.length && anonymousBuf[pos] === "\n") pos++;
-          }
+          if (i > 0) pos = skipLineBreaks(pos);
           const part = itemParts[i]!;
           if (!anonymousBuf.startsWith(part, pos)) {
             matchedAll = false;
@@ -134,23 +134,53 @@ export async function* streamResponses(
           }
           pos += part.length;
         }
-        if (matchedAll && pos > 0) {
-          anonymousBuf = anonymousBuf.slice(pos);
-          return true;
+        if (matchedAll && pos > offset) return pos;
+      }
+      return undefined;
+    };
+    const consumeAnonymous = (itemText: string, itemParts?: readonly string[]): boolean => {
+      if (!anonymousBuf || !itemText) return false;
+      const directEnd = matchAnonymousAt(0, itemText, itemParts);
+      if (directEnd !== undefined) {
+        anonymousBuf = anonymousBuf.slice(directEnd);
+        return true;
+      }
+      if (anonymousBuf[0] === "\n" || anonymousBuf[0] === "\r") {
+        const start = skipLineBreaks(0);
+        if (start < anonymousBuf.length) {
+          const offsetEnd = matchAnonymousAt(start, itemText, itemParts);
+          if (offsetEnd !== undefined) {
+            anonymousBuf = anonymousBuf.slice(offsetEnd);
+            return true;
+          }
         }
       }
       return false;
+    };
+    const deleteIdxId = (idx: number, id: string) => {
+      const set = idxIds.get(idx);
+      if (!set) return;
+      set.delete(id);
+      if (set.size === 0) idxIds.delete(idx);
     };
     return {
       mark(outputIndex: unknown, itemId: unknown, delta = "") {
         const hasId = typeof itemId === "string" && itemId !== "";
         const hasIdx = Number.isInteger(outputIndex);
-        if (hasId) ids.add(itemId);
-        if (hasIdx) {
-          idxAny.add(outputIndex as number);
-          if (!hasId) idxWithoutId.add(outputIndex as number);
-        }
-        if (!hasId && !hasIdx && delta) {
+        if (hasId) {
+          ids.add(itemId);
+          if (hasIdx) {
+            const idx = outputIndex as number;
+            let set = idxIds.get(idx);
+            if (!set) {
+              set = new Set<string>();
+              idxIds.set(idx, set);
+            }
+            set.add(itemId);
+          }
+        } else if (hasIdx) {
+          idxWithoutId.add(outputIndex as number);
+        } else if (delta) {
           anonymousBuf += delta;
         }
       },
@@ -159,22 +189,26 @@ export async function* streamResponses(
         const hasIdx = Number.isInteger(outputIndex);
         if (hasId) {
           if (ids.has(itemId)) {
-            if (hasIdx) {
-              idxAny.delete(outputIndex as number);
-              idxWithoutId.delete(outputIndex as number);
-            }
+            if (hasIdx) deleteIdxId(outputIndex as number, itemId);
             return true;
           }
           if (hasIdx && idxWithoutId.has(outputIndex as number)) {
             idxWithoutId.delete(outputIndex as number);
-            idxAny.delete(outputIndex as number);
             ids.add(itemId);
             return true;
           }
-        } else if (hasIdx && idxAny.has(outputIndex as number)) {
-          idxAny.delete(outputIndex as number);
-          idxWithoutId.delete(outputIndex as number);
-          return true;
+        } else if (hasIdx) {
+          const idx = outputIndex as number;
+          if (idxWithoutId.has(idx)) {
+            idxWithoutId.delete(idx);
+            return true;
+          }
+          const activeAtIdx = idxIds.get(idx);
+          if (activeAtIdx && activeAtIdx.size > 0) {
+            const firstId = activeAtIdx.values().next().value!;
+            deleteIdxId(idx, firstId);
+            return true;
+          }
         }
         if (consumeAnonymous(itemText, itemParts)) {
           if (hasId) ids.add(itemId);
@@ -347,9 +381,12 @@ export async function* streamResponses(
         } else if (item.type === "message") {
           // Some routers send the whole message only in the done event: take it once, never on top of the deltas. A router
           // may also split one answer across several message items, so each done text is appended.
-          const parts = Array.isArray(item.content) ? item.content : [];
-          const text = parts.map((p: unknown) => (isObj(p) && p.type === "output_text" && typeof p.text === "string" ? p.text : "")).join("");
-          if (text && !textDeltas.consume(chunk?.output_index, item.id, text)) {
+          const rawParts = Array.isArray(item.content) ? item.content : [];
+          const parts = rawParts
+            .filter((p: unknown) => isObj(p) && p.type === "output_text" && typeof p.text === "string" && p.text)
+            .map((p: any) => p.text as string);
+          const text = parts.join("");
+          if (text && !textDeltas.consume(chunk?.output_index, item.id, text, parts)) {
             content += text;
             yield { type: "text", delta: text };
           }

@@ -757,10 +757,11 @@ export async function compactMessages(
 // model (strip it and retry). Everything else is a real error. Both classifiers are pure and shaped for a single retry.
 
 // The provider's own errors are one line (`HTTP <status>: <body>`); a caller may also throw an object with a status/code.
-type ErrInfo = { text: string; status?: number; code?: string };
+type ErrInfo = { text: string; status?: number; code?: string; sentReasoningParams?: string[] };
 
 function errInfo(err: unknown): ErrInfo {
   const parts: string[] = [];
+  const sentParams = new Set<string>();
   let status: number | undefined;
   let code: string | undefined;
   const visit = (v: unknown, depth: number): void => {
@@ -773,6 +774,11 @@ function errInfo(err: unknown): ErrInfo {
     }
     if (typeof v !== "object") { parts.push(String(v)); return; }
     const o = v as Record<string, unknown>;
+    if (Array.isArray(o.sentReasoningParams)) {
+      for (const p of o.sentReasoningParams) {
+        if (typeof p === "string" && p) sentParams.add(p);
+      }
+    }
     const msg = typeof o.message === "string" ? o.message : undefined;
     // The message may carry the provider's own `HTTP <status>:` line, which is dropped when the raw body replaces it.
     if (msg !== undefined && status === undefined) {
@@ -798,7 +804,12 @@ function errInfo(err: unknown): ErrInfo {
   const text = parts.join(" ").replace(/\s+/g, " ").trim();
   const http = /HTTP\s+(\d{3})\b/i.exec(text); // the provider's own `HTTP <status>: ...` line
   if (status === undefined && http) status = Number(http[1]);
-  return { text, ...(status !== undefined && { status }), ...(code !== undefined && { code }) };
+  return {
+    text,
+    ...(status !== undefined && { status }),
+    ...(code !== undefined && { code }),
+    ...(sentParams.size > 0 && { sentReasoningParams: [...sentParams] }),
+  };
 }
 
 // Rate-limit and throttling answers are a different problem: compacting cannot fix them, and the user must be able to retry
@@ -825,8 +836,8 @@ const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signatu
 // Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
 // model gets another model's signatures)? Only an HTTP 400/422 / invalid-request answer counts, and never a request-param error.
 export function isReasoningRejectError(err: unknown): boolean {
-  const { text, status, code } = errInfo(err);
-  if (isRequestReasoningParamError(text)) return false;
+  const { text, status, code, sentReasoningParams } = errInfo(err);
+  if (isRequestReasoningParamError(text, sentReasoningParams)) return false;
   // Some routers omit the HTTP status and only name the OpenAI error code, or spell it in the message body.
   const invalidRequest = status === 400 || status === 422 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
   if (!invalidRequest) return false;

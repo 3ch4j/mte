@@ -7,7 +7,7 @@ import {
   DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
   buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, isRequestReasoningParamError, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, isRequestReasoningParamError, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, sentReasoningParamsOf, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
 import {
   DEFAULT_MAX_RETRIES, abortError, computeRetryDelay, isRetryableNetworkError, isRetryableStatus, parseRetryAfter, sleepAbortable,
   type RetryConfig, type RetryInfo,
@@ -164,17 +164,13 @@ export const redactSecret = (text: string, apiKey?: string): string => {
 };
 
 function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = false): boolean {
-  const e = err as { status?: unknown; body?: unknown } | null;
+  const e = err as { status?: unknown; body?: unknown; sentReasoningParams?: unknown } | null;
   if (!e || (e.status !== 400 && e.status !== 422)) return false;
   const body = typeof e.body === "string" ? e.body : "";
-  if (isRequestReasoningParamError(body)) return false;
-  if (
-    sentTopLevelReasoning
-    && /(?:^|[^a-z0-9_])reasoning(?=$|[^a-z0-9_])/i.test(body)
-    && !/(?:^|[^a-z0-9_])(?:messages|reasoning_content|reasoning_details)(?=$|[^a-z0-9_])/i.test(body)
-  ) {
-    return false;
-  }
+  const sentParams = Array.isArray(e.sentReasoningParams)
+    ? e.sentReasoningParams.filter((x): x is string => typeof x === "string")
+    : (sentTopLevelReasoning ? ["reasoning"] : undefined);
+  if (isRequestReasoningParamError(body, sentParams)) return false;
   return /(?:^|[^a-z0-9_])reasoning(?:_content)?(?=$|[^a-z0-9_])(?!\.[a-z0-9_])/i.test(body)
     && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
 }
@@ -182,10 +178,11 @@ function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
 // what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
 // hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
-export const httpError = (status: number, body: string, hint: string): Error => {
-  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string };
+export const httpError = (status: number, body: string, hint: string, sentReasoningParams?: readonly string[]): Error => {
+  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string; sentReasoningParams?: readonly string[] };
   err.status = status;
   err.body = clip(body, 4_000);
+  if (sentReasoningParams?.length) err.sentReasoningParams = sentReasoningParams;
   return err;
 };
 
@@ -400,7 +397,8 @@ export async function openSse(opts: {
       }).finally(() => clearTimeout(t));
       if (opts.signal.aborted) throw opts.signal.reason ?? abortError(); // user abort: never retried
       const text = redactSecret(raw, opts.apiKey); // before the hint and `httpError`: neither may carry the key
-      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "");
+      const sentReasoningParams = isObj(opts.body) ? sentReasoningParamsOf(opts.body) : undefined;
+      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "", sentReasoningParams);
       if (attempt < maxRetries && isRetryableStatus(res.status)) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), now);
         const delayMs = computeRetryDelay(attempt + 1, { retryAfterMs, baseDelayMs, maxDelayMs, random });

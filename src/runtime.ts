@@ -146,22 +146,36 @@ export function createSessionRuntime(o: {
     lineage: readonly SessionEntry[],
     floor: number,
   ): { content: string; entryId: string | null } | undefined => {
+    const parts: string[] = [];
+    let earliestId: string | null = null;
+    let hitNonUser = false;
     for (let i = lineage.length - 1; i >= floor; i--) {
       const e = lineage[i]!;
-      if (e.type === "message") {
-        return e.message.role === "user" && e.message.content.length > 0
-          ? { content: e.message.content, entryId: e.id }
-          : undefined;
+      if (e.type !== "message") continue;
+      if (e.message.role !== "user") {
+        hitNonUser = true;
+        break;
+      }
+      parts.push(e.message.content);
+      earliestId = e.id;
+    }
+    let fromTranscript = false;
+    if (!hitNonUser) {
+      const snap = floor > 0 ? lineage[floor - 1] : undefined;
+      if (snap?.type === "transcript") {
+        for (let i = snap.messages.length - 1; i >= 0; i--) {
+          const m = snap.messages[i]!;
+          if (m.role === "system") continue;
+          if (m.role !== "user") break;
+          parts.push(m.content);
+          fromTranscript = true;
+        }
       }
     }
-    const snap = floor > 0 ? lineage[floor - 1] : undefined;
-    if (snap?.type === "transcript") {
-      const tail = snap.messages.at(-1);
-      if (tail?.role === "user" && tail.content.length > 0) {
-        return { content: tail.content, entryId: null };
-      }
-    }
-    return undefined;
+    if (parts.length === 0) return undefined;
+    const joined = parts.reverse().join("\n\n");
+    if (joined.length === 0) return undefined;
+    return { content: joined, entryId: fromTranscript ? null : earliestId };
   };
 
   const entryIdFor = (m: Message): string | null => {
@@ -186,14 +200,12 @@ export function createSessionRuntime(o: {
       if (!m.content.startsWith(`${head}\n\n`)) return null;
       targetText = m.content.slice(head.length + 2);
     }
+    const target = targetText ?? m.content;
     let matchedId: string | null = null;
     for (let i = lineage.length - 1; i >= floor; i--) {
       const e = lineage[i]!;
       if (e.type !== "message" || e.message.role !== "user" || e.message.content.length === 0) continue;
-      const hit = targetText !== undefined
-        ? targetText === e.message.content
-        : (m.content === e.message.content || m.content.endsWith(`\n\n${e.message.content}`));
-      if (hit) {
+      if (target === e.message.content) {
         if (matchedId !== null) return null;
         matchedId = e.id;
       }
@@ -214,19 +226,25 @@ export function createSessionRuntime(o: {
     const firstKept = source[res.firstKeptIndex];
     const session = o.getSession();
     let persistedTail: { content: string; entryId: string | null } | undefined;
+    let exactPersistedTail = false;
     let mergedUnpersistedSuffix: string | undefined;
     if (session && trailingUnpersisted && lastSource?.role === "user") {
       const lineage = session.activeLineage();
       const floor = lineageFloor(lineage);
       persistedTail = findPersistedTailUser(lineage, floor);
-      if (persistedTail && lastSource.content.startsWith(`${persistedTail.content}\n\n`)) {
-        mergedUnpersistedSuffix = lastSource.content.slice(persistedTail.content.length + 2);
+      if (persistedTail) {
+        if (lastSource.content === persistedTail.content) {
+          exactPersistedTail = true;
+        } else if (lastSource.content.startsWith(`${persistedTail.content}\n\n`)) {
+          mergedUnpersistedSuffix = lastSource.content.slice(persistedTail.content.length + 2);
+        }
       }
     }
+    const effectiveTrailingUnpersisted = trailingUnpersisted && !exactPersistedTail;
     let isUnpersistedTrailingUser = false;
     let firstKeptEntryId: string | null = null;
     if (trailingUnpersisted && res.firstKeptIndex === source.length - 1) {
-      if (persistedTail && mergedUnpersistedSuffix !== undefined) {
+      if (persistedTail && (exactPersistedTail || mergedUnpersistedSuffix !== undefined)) {
         isUnpersistedTrailingUser = false;
         firstKeptEntryId = persistedTail.entryId;
       } else {
@@ -243,7 +261,7 @@ export function createSessionRuntime(o: {
       let settled: readonly Message[] | undefined;
       if (needsTranscript) {
         const lastRes = res.messages.at(-1);
-        if (trailingUnpersisted && lastRes?.role === "user") {
+        if (effectiveTrailingUnpersisted && lastRes?.role === "user") {
           if (mergedUnpersistedSuffix !== undefined) {
             const suffix = `\n\n${mergedUnpersistedSuffix}`;
             settled = lastRes.content.endsWith(suffix)

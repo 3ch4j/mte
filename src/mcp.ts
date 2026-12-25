@@ -387,7 +387,7 @@ function maskError(e: unknown, maskFn: (s: string) => string): Error {
   return out;
 }
 
-const hasRpcMethod = (item: Record<string, unknown>): boolean => typeof item.method === "string";
+const hasRpcMethod = (item: Record<string, unknown>): boolean => typeof item.method === "string" && item.method.length > 0;
 
 function rpcResponseOf(parsed: unknown, id: number): Record<string, unknown> | undefined {
   const matches = (item: unknown): item is Record<string, unknown> =>
