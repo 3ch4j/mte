@@ -236,11 +236,23 @@ const ENCRYPTED_REPLAY_CUES =
   /(?:^|[^a-z0-9])(?:input|messages|decrypt|decrypted|signature|block|item)(?=$|[^a-z0-9])/i;
 const PYDANTIC_TOP_LEVEL_REASONING_LOC =
   /"loc"\s*:\s*\[\s*(?:"body"\s*,\s*)?"(?:reasoning|thinking)"/i;
+const REPLAY_CONTEXT_CUES =
+  /(?:^|[^a-z0-9])(?:messages|input|reasoning_content|reasoning_details|thought_signature|signature|block|blocks|item|items)(?=$|[^a-z0-9])/i;
+const TOP_LEVEL_PARAM_PHRASE =
+  /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:request\s+)?(?:parameter|argument|option|property)\b|\bunrecognized\s+request\s+argument\b|\badditional\s+properties\s+are\s+not\s+allowed\b|\bextra\s+inputs\s+are\s+not\s+permitted\b|\b(?:parameter|request\s+argument)\s+['"`]?(?:reasoning|thinking)['"`]?\b/i;
+const BARE_REASONING_OR_THINKING =
+  /(?:^|[^a-z0-9_])(?:reasoning|thinking)(?=$|[^a-z0-9_])/i;
+const FIELD_REJECT_PHRASE =
+  /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+field\b/i;
+const BARE_THINKING =
+  /(?:^|[^a-z0-9_])thinking(?=$|[^a-z0-9_])/i;
 
 export function isRequestReasoningParamError(text: string): boolean {
   return EFFORT_PARAM_WORDS.test(text)
     || REQUEST_REASONING_KEYS.test(text)
     || PYDANTIC_TOP_LEVEL_REASONING_LOC.test(text)
     || (REASONING_SUMMARY_KEY.test(text) && !SUMMARY_REPLAY_CUES.test(text))
-    || (REASONING_ENCRYPTED_CONTENT_KEY.test(text) && !ENCRYPTED_REPLAY_CUES.test(text));
+    || (REASONING_ENCRYPTED_CONTENT_KEY.test(text) && !ENCRYPTED_REPLAY_CUES.test(text))
+    || (TOP_LEVEL_PARAM_PHRASE.test(text) && BARE_REASONING_OR_THINKING.test(text) && !REPLAY_CONTEXT_CUES.test(text))
+    || (FIELD_REJECT_PHRASE.test(text) && BARE_THINKING.test(text) && !REPLAY_CONTEXT_CUES.test(text));
 }

@@ -86,6 +86,11 @@ export async function* streamResponses(
     thinking.include = merged;
   }
   Object.assign(body, thinking);
+  if (cfg.reasoningEffort === "none" && Array.isArray(body.include)) {
+    const filtered = body.include.filter((item) => item !== "reasoning.encrypted_content");
+    if (filtered.length > 0) body.include = filtered;
+    else delete body.include;
+  }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({
     url: responsesUrl(cfg.baseUrl),
@@ -104,7 +109,38 @@ export async function* streamResponses(
     const idxAny = new Set<number>();
     const idxWithoutId = new Set<number>();
     let anonymousBuf = "";
-    let hasAnonymous = false;
+    const consumeAnonymous = (itemText: string, itemParts?: readonly string[]): boolean => {
+      if (!anonymousBuf || !itemText) return false;
+      if (anonymousBuf.startsWith(itemText)) {
+        anonymousBuf = anonymousBuf.slice(itemText.length);
+        return true;
+      }
+      if (itemParts && itemParts.length > 1) {
+        const joined = itemParts.join("");
+        if (joined && anonymousBuf.startsWith(joined)) {
+          anonymousBuf = anonymousBuf.slice(joined.length);
+          return true;
+        }
+        let pos = 0;
+        let matchedAll = true;
+        for (let i = 0; i < itemParts.length; i++) {
+          if (i > 0) {
+            while (pos < anonymousBuf.length && anonymousBuf[pos] === "\n") pos++;
+          }
+          const part = itemParts[i]!;
+          if (!anonymousBuf.startsWith(part, pos)) {
+            matchedAll = false;
+            break;
+          }
+          pos += part.length;
+        }
+        if (matchedAll && pos > 0) {
+          anonymousBuf = anonymousBuf.slice(pos);
+          return true;
+        }
+      }
+      return false;
+    };
     return {
       mark(outputIndex: unknown, itemId: unknown, delta = "") {
         const hasId = typeof itemId === "string" && itemId !== "";
@@ -114,18 +150,24 @@ export async function* streamResponses(
           idxAny.add(outputIndex as number);
           if (!hasId) idxWithoutId.add(outputIndex as number);
         }
-        if (!hasId && !hasIdx) {
-          hasAnonymous = true;
-          if (delta) anonymousBuf += delta;
+        if (!hasId && !hasIdx && delta) {
+          anonymousBuf += delta;
         }
       },
-      consume(outputIndex: unknown, itemId: unknown, itemText = ""): boolean {
+      consume(outputIndex: unknown, itemId: unknown, itemText = "", itemParts?: readonly string[]): boolean {
         const hasId = typeof itemId === "string" && itemId !== "";
         const hasIdx = Number.isInteger(outputIndex);
         if (hasId) {
-          if (ids.has(itemId)) return true;
+          if (ids.has(itemId)) {
+            if (hasIdx) {
+              idxAny.delete(outputIndex as number);
+              idxWithoutId.delete(outputIndex as number);
+            }
+            return true;
+          }
           if (hasIdx && idxWithoutId.has(outputIndex as number)) {
             idxWithoutId.delete(outputIndex as number);
+            idxAny.delete(outputIndex as number);
             ids.add(itemId);
             return true;
           }
@@ -134,14 +176,7 @@ export async function* streamResponses(
           idxWithoutId.delete(outputIndex as number);
           return true;
         }
-        if (hasAnonymous) {
-          if (itemText && anonymousBuf.startsWith(itemText)) {
-            anonymousBuf = anonymousBuf.slice(itemText.length);
-            if (!anonymousBuf) hasAnonymous = false;
-          } else {
-            anonymousBuf = "";
-            hasAnonymous = false;
-          }
+        if (consumeAnonymous(itemText, itemParts)) {
           if (hasId) ids.add(itemId);
           return true;
         }
@@ -167,12 +202,22 @@ export async function* streamResponses(
   // `output_item.added` may already carry the whole call: keep it separately so the argument deltas are not appended to it.
   const initialArguments = new Map<ToolCall, string>();
 
+  const setCallItemId = (call: ToolCall, itemId: unknown) => {
+    if (typeof itemId !== "string" || !itemId) return;
+    byItemId.set(itemId, call);
+    if (!itemIdOf.has(call) || (call.id && itemIdOf.get(call) === call.id && itemId !== call.id)) {
+      itemIdOf.set(call, itemId);
+    }
+  };
   const findCall = (index: unknown, itemId: unknown, callId?: unknown): ToolCall | undefined => {
     if (typeof itemId === "string" && itemId) {
       const hit = byItemId.get(itemId) ?? byCallId.get(itemId);
       if (hit) return hit;
     }
-    if (typeof callId === "string" && callId && byCallId.has(callId)) return byCallId.get(callId);
+    if (typeof callId === "string" && callId) {
+      const hit = byCallId.get(callId) ?? byItemId.get(callId);
+      if (hit) return hit;
+    }
     if (Number.isInteger(index) && byIndex.has(index as number)) {
       const candidate = byIndex.get(index as number)!;
       if (typeof callId === "string" && callId && candidate.id && candidate.id !== callId) return undefined;
@@ -184,20 +229,14 @@ export async function* streamResponses(
   const registerCall = (call: ToolCall, index: unknown, itemId: unknown): ToolCall => {
     if (!calls.includes(call)) calls.push(call);
     if (Number.isInteger(index)) byIndex.set(index as number, call);
-    if (typeof itemId === "string" && itemId) {
-      byItemId.set(itemId, call);
-      if (!itemIdOf.has(call)) itemIdOf.set(call, itemId);
-    }
     if (call.id) byCallId.set(call.id, call);
+    setCallItemId(call, itemId);
     return call;
   };
   const slotFor = (index: unknown, itemId: unknown): ToolCall => {
     const existing = findCall(index, itemId);
     if (existing) {
-      if (typeof itemId === "string" && itemId) {
-        byItemId.set(itemId, existing);
-        if (!itemIdOf.has(existing)) itemIdOf.set(existing, itemId);
-      }
+      setCallItemId(existing, itemId);
       return existing;
     }
     return registerCall(emptyCall(), index, itemId);
@@ -276,14 +315,11 @@ export async function* streamResponses(
         if (item.type === "function_call") {
           const call = findCall(chunk?.output_index, item.id, item.call_id)
             ?? registerCall(emptyCall(), chunk?.output_index, item.id);
-          if (typeof item.id === "string" && item.id) {
-            byItemId.set(item.id, call);
-            if (!itemIdOf.has(call)) itemIdOf.set(call, item.id);
-          }
           if (!call.id && typeof item.call_id === "string" && item.call_id) {
             call.id = item.call_id;
             byCallId.set(call.id, call);
           }
+          setCallItemId(call, item.id);
           if (!call.function.name && typeof item.name === "string") call.function.name = item.name;
           // `done` is final: replace what the deltas produced. A missing/empty value falls back to the added initial below.
           if (typeof item.arguments === "string" && item.arguments) call.function.arguments = item.arguments;
@@ -304,7 +340,7 @@ export async function* streamResponses(
               .filter((p: unknown) => isObj(p) && p.type === "summary_text" && typeof p.text === "string" && p.text)
               .map((p: any) => p.text as string);
             const summaryText = parts.join("\n");
-            if (summaryText && !reasoningDeltas.consume(chunk?.output_index, item.id, summaryText)) {
+            if (summaryText && !reasoningDeltas.consume(chunk?.output_index, item.id, summaryText, parts)) {
               yield { type: "reasoning", delta: summaryText };
             }
           }

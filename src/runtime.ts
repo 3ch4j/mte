@@ -12,7 +12,7 @@ import { realOrResolve, type Config } from "./config.ts";
 import { distillMemoryFromSummary, type MemoryDistillResult } from "./memory.ts";
 import { createProvider, type Message, type Provider, type ToolCall, type Usage } from "./provider.ts";
 import { providersPath } from "./providers.ts";
-import type { GitSnapshot, SessionStore } from "./session.ts";
+import { SUMMARY_HEADER, formatCompactionMessage, type GitSnapshot, type SessionEntry, type SessionStore } from "./session.ts";
 import { runSubagent, type SubagentProfile } from "./subagent.ts";
 import { formatTasksForContext, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { ensurePrivateDir, writePrivateFile, type Tool, type ToolCtx } from "./tools/guard.ts";
@@ -130,24 +130,46 @@ export function createSessionRuntime(o: {
   emitContext?: (ev: Extract<AgentEvent, { type: "context" }>) => void;
   emitCompactionSkipped?: (res: CompactResult) => void;
 }) {
+  const lineageFloor = (lineage: readonly SessionEntry[]): number => {
+    for (let i = lineage.length - 1; i >= 0; i--) {
+      const e = lineage[i]!;
+      if (e.type === "transcript") return i + 1;
+      if (e.type === "compaction") {
+        const at = e.firstKeptEntryId === null ? -1 : lineage.findIndex((x) => x.id === e.firstKeptEntryId);
+        return at >= 0 ? at : i + 1;
+      }
+    }
+    return 0;
+  };
+
+  const findPersistedTailUser = (
+    lineage: readonly SessionEntry[],
+    floor: number,
+  ): { content: string; entryId: string | null } | undefined => {
+    for (let i = lineage.length - 1; i >= floor; i--) {
+      const e = lineage[i]!;
+      if (e.type === "message") {
+        return e.message.role === "user" && e.message.content.length > 0
+          ? { content: e.message.content, entryId: e.id }
+          : undefined;
+      }
+    }
+    const snap = floor > 0 ? lineage[floor - 1] : undefined;
+    if (snap?.type === "transcript") {
+      const tail = snap.messages.at(-1);
+      if (tail?.role === "user" && tail.content.length > 0) {
+        return { content: tail.content, entryId: null };
+      }
+    }
+    return undefined;
+  };
+
   const entryIdFor = (m: Message): string | null => {
     const direct = o.getEntryId().get(m);
     const session = o.getSession();
     if (!session) return direct ?? null;
     const lineage = session.activeLineage();
-    let floor = 0;
-    for (let i = lineage.length - 1; i >= 0; i--) {
-      const e = lineage[i]!;
-      if (e.type === "transcript") {
-        floor = i + 1;
-        break;
-      }
-      if (e.type === "compaction") {
-        const at = e.firstKeptEntryId === null ? -1 : lineage.findIndex((x) => x.id === e.firstKeptEntryId);
-        floor = at >= 0 ? at : i + 1;
-        break;
-      }
-    }
+    const floor = lineageFloor(lineage);
     if (direct) {
       for (let i = lineage.length - 1; i >= floor; i--) {
         if (lineage[i]!.id === direct) return direct;
@@ -155,18 +177,28 @@ export function createSessionRuntime(o: {
       return null;
     }
     if (m.role !== "user") return null;
+    let targetText: string | undefined;
+    if (m.content.startsWith(SUMMARY_HEADER)) {
+      const prev = o.getPreviousSummary()?.trim();
+      if (!prev) return null;
+      const head = formatCompactionMessage(prev);
+      if (m.content === head) return null;
+      if (!m.content.startsWith(`${head}\n\n`)) return null;
+      targetText = m.content.slice(head.length + 2);
+    }
+    let matchedId: string | null = null;
     for (let i = lineage.length - 1; i >= floor; i--) {
       const e = lineage[i]!;
-      if (
-        e.type === "message"
-        && e.message.role === "user"
-        && e.message.content.length > 0
-        && (m.content === e.message.content || m.content.endsWith(`\n\n${e.message.content}`))
-      ) {
-        return e.id;
+      if (e.type !== "message" || e.message.role !== "user" || e.message.content.length === 0) continue;
+      const hit = targetText !== undefined
+        ? targetText === e.message.content
+        : (m.content === e.message.content || m.content.endsWith(`\n\n${e.message.content}`));
+      if (hit) {
+        if (matchedId !== null) return null;
+        matchedId = e.id;
       }
     }
-    return null;
+    return matchedId;
   };
 
   const commitCompaction = async (
@@ -180,18 +212,53 @@ export function createSessionRuntime(o: {
       lastSource !== undefined && lastSource.role === "user" && !o.getEntryId().has(lastSource)
     );
     const firstKept = source[res.firstKeptIndex];
-    const isUnpersistedTrailingUser = trailingUnpersisted && res.firstKeptIndex === source.length - 1;
-    const firstKeptEntryId = firstKept && !isUnpersistedTrailingUser ? entryIdFor(firstKept) : null;
     const session = o.getSession();
+    let persistedTail: { content: string; entryId: string | null } | undefined;
+    let mergedUnpersistedSuffix: string | undefined;
+    if (session && trailingUnpersisted && lastSource?.role === "user") {
+      const lineage = session.activeLineage();
+      const floor = lineageFloor(lineage);
+      persistedTail = findPersistedTailUser(lineage, floor);
+      if (persistedTail && lastSource.content.startsWith(`${persistedTail.content}\n\n`)) {
+        mergedUnpersistedSuffix = lastSource.content.slice(persistedTail.content.length + 2);
+      }
+    }
+    let isUnpersistedTrailingUser = false;
+    let firstKeptEntryId: string | null = null;
+    if (trailingUnpersisted && res.firstKeptIndex === source.length - 1) {
+      if (persistedTail && mergedUnpersistedSuffix !== undefined) {
+        isUnpersistedTrailingUser = false;
+        firstKeptEntryId = persistedTail.entryId;
+      } else {
+        isUnpersistedTrailingUser = true;
+        firstKeptEntryId = null;
+      }
+    } else {
+      isUnpersistedTrailingUser = false;
+      firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
+    }
     if (session) {
       const needsTranscript = (res.fallback && !res.summary && res.split)
         || (firstKept !== undefined && !isUnpersistedTrailingUser && firstKeptEntryId === null);
-      const settled = needsTranscript
-        ? (trailingUnpersisted && res.messages.at(-1)?.role === "user" ? res.messages.slice(0, -1) : res.messages)
-        : undefined;
+      let settled: readonly Message[] | undefined;
+      if (needsTranscript) {
+        const lastRes = res.messages.at(-1);
+        if (trailingUnpersisted && lastRes?.role === "user") {
+          if (mergedUnpersistedSuffix !== undefined) {
+            const suffix = `\n\n${mergedUnpersistedSuffix}`;
+            settled = lastRes.content.endsWith(suffix)
+              ? [...res.messages.slice(0, -1), { ...lastRes, content: lastRes.content.slice(0, -suffix.length) }]
+              : res.messages.slice(0, -1);
+          } else {
+            settled = res.messages.slice(0, -1);
+          }
+        } else {
+          settled = res.messages;
+        }
+      }
       if (settled && settled.length > 0) {
         await session.appendTranscript({
-          messages: settled,
+          messages: [...settled],
           tokensBefore: res.tokensBefore,
           tokensAfter: res.tokensAfter,
           ...(res.summary ? { summary: res.summary } : {}),

@@ -163,11 +163,18 @@ export const redactSecret = (text: string, apiKey?: string): string => {
   return out + text.slice(from);
 };
 
-function isUnsupportedReasoningFieldError(err: unknown): boolean {
+function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = false): boolean {
   const e = err as { status?: unknown; body?: unknown } | null;
   if (!e || (e.status !== 400 && e.status !== 422)) return false;
   const body = typeof e.body === "string" ? e.body : "";
   if (isRequestReasoningParamError(body)) return false;
+  if (
+    sentTopLevelReasoning
+    && /(?:^|[^a-z0-9_])reasoning(?=$|[^a-z0-9_])/i.test(body)
+    && !/(?:^|[^a-z0-9_])(?:messages|reasoning_content|reasoning_details)(?=$|[^a-z0-9_])/i.test(body)
+  ) {
+    return false;
+  }
   return /(?:^|[^a-z0-9_])reasoning(?:_content)?(?=$|[^a-z0-9_])(?!\.[a-z0-9_])/i.test(body)
     && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
 }
@@ -789,7 +796,7 @@ async function* streamChatCompletions(
   try {
     conn = await openSse(sseOpts);
   } catch (err) {
-    if (!isUnsupportedReasoningFieldError(err)) throw err;
+    if (!isUnsupportedReasoningFieldError(err, "reasoning" in body)) throw err;
     const stripped = stripReasoningStrings(body.messages as Message[]);
     if (!stripped.stripped) throw err;
     conn = await openSse({ ...sseOpts, body: { ...body, messages: stripped.messages } });
