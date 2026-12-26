@@ -97,10 +97,11 @@ export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
       const dir = assertSafeLiveDir(root, "outputs");
       await ensurePrivateDir(dir);
       const base = `t${String(turn).padStart(3, "0")}_c${callIndex}`;
-      let path = join(dir, `${base}.txt`);
-      for (let n = 2; await Bun.file(path).exists(); n++) path = join(dir, `${base}-${n}.txt`);
-      await writePrivateFile(path, fullOutput);
-      return path;
+      let name = `${base}.txt`;
+      for (let n = 2; await Bun.file(join(dir, name)).exists(); n++) name = `${base}-${n}.txt`;
+      await writePrivateFile(join(dir, name), fullOutput);
+      // Preserve caller's `root` path spelling (e.g. Windows 8.3 short paths / macOS /var) after realpath check above.
+      return join(root, "outputs", name);
     } catch {
       return undefined;
     }

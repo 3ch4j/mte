@@ -291,7 +291,7 @@ export const exactRealPath = (p: string) => join(canonicalPath(dirname(resolve(p
 // non-existent protected files under symlinked parents (e.g. /tmp -> /private/tmp, /var/run -> /run).
 export const isProtectedReal = (real: string, protectedPaths?: readonly string[]) => {
   if (!protectedPaths?.length) return false;
-  const p = foldPath(real);
+  const p = foldPath(canonicalPath(real));
   return protectedPaths.some((q) => foldPath(canonicalPath(q)) === p);
 };
 

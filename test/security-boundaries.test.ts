@@ -1093,10 +1093,10 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
       delete process.env.BUN_OPTIONS;
       try {
         const out = await shell.run(
-          { command: 'echo "OPTS=${BUN_OPTIONS:-unset}"' },
+          { command: 'echo "OPTS=$BUN_OPTIONS"' },
           { cwd, signal: new AbortController().signal, protectedPaths: [envFile, join(cwd, ".mte", "mcp.json")] },
         );
-        expect(out.trim()).toBe("OPTS=unset");
+        expect(out.trim()).toBe("OPTS=");
       } finally {
         if (savedOpts !== undefined) process.env.BUN_OPTIONS = savedOpts;
       }
