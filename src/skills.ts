@@ -3,7 +3,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { clip, cutAt, foldPath, isInside, isProtectedReal, realTarget, replaceFile } from "./tools/guard.ts";
 
 export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -534,11 +534,42 @@ export function formatSkillsIndex(skills: readonly SkillEntry[]): string | undef
   return `${out}${trailerFor(remaining)}`;
 }
 
+// Reject any symlink component between baseDir and targetPath (inclusive) for project-scope skills.
+function assertNoProjectSymlinkComponents(baseDir: string, targetPath: string, label: string): void {
+  const rel = relative(baseDir, targetPath);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return;
+  let cur = baseDir;
+  for (const seg of rel.split(/[/\\]/)) {
+    if (!seg || seg === ".") continue;
+    cur = join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (isEnoent(e)) return;
+      throw e;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`symlink is not allowed in project skills: ${label}`);
+    }
+  }
+}
+
 export async function readSkill(entry: SkillEntry): Promise<string> {
   // Re-resolve at read time: a skill file replaced by a symlink after discovery must not escape the skill directory.
   const real = tryRealpath(entry.entryPath);
   if (!real || !isInside(entry.dirPath, real)) {
     throw new Error(`cannot read skill "${entry.name}": path escapes the skill directory`);
+  }
+  if (entry.scope === "project") {
+    try {
+      if (lstatSync(entry.dirPath).isSymbolicLink()) {
+        throw new Error(`symlink is not allowed in project skills: ${entry.name}`);
+      }
+    } catch (e) {
+      if (!isEnoent(e)) throw e;
+    }
+    assertNoProjectSymlinkComponents(entry.dirPath, entry.entryPath, entry.name);
   }
   let text: string;
   try {
@@ -584,6 +615,16 @@ export async function readSkillFile(
   }
   if (!isInside(entry.dirPath, real)) {
     throw new Error(`skill file path escapes the skill directory: ${relPath}`);
+  }
+  if (entry.scope === "project") {
+    try {
+      if (lstatSync(entry.dirPath).isSymbolicLink()) {
+        throw new Error(`symlink is not allowed in project skills: ${relPath}`);
+      }
+    } catch (e) {
+      if (!isEnoent(e)) throw e;
+    }
+    assertNoProjectSymlinkComponents(entry.dirPath, targetLex, relPath);
   }
   if (isProtectedReal(real, protectedPaths)) {
     throw new Error(`path is protected (mte config): ${relPath}`);
@@ -739,6 +780,9 @@ export async function saveSkill(
   if (!isInside(realRoot, realDirTarget)) {
     throw new Error(`skill path escapes the skills directory: ${input.name}`);
   }
+  if (scope === "project") {
+    assertNoProjectSymlinkComponents(realRoot, join(realRoot, input.name), input.name);
+  }
   try {
     await mkdir(realDirTarget, { recursive: true, mode: 0o700 });
   } catch (e) {
@@ -757,6 +801,9 @@ export async function saveSkill(
   }
   if (!isInside(realDir, realEntry)) {
     throw new Error(`skill path escapes the skills directory: ${input.name}`);
+  }
+  if (scope === "project") {
+    assertNoProjectSymlinkComponents(realDir, entryPath, input.name);
   }
 
   const fm = ["---", `name: ${input.name}`, `description: ${yamlScalar(desc)}`];

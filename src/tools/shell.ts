@@ -1,10 +1,7 @@
-import { realpathSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { cutAt, isInside, isProtectedReal, spawnTool, str, type Tool } from "./guard.ts";
+import { cutAt, hasProtectedEnvFileAbove, spawnTool, str, stripBunEnvFileFlags, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
-const ENV_GLOB = new Bun.Glob(".env*"); // one directory's candidates for the env files Bun auto-loads (links and dangling links included)
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 const POSIX_BASH = process.platform !== "win32" ? Bun.which("bash") : null;
 
@@ -34,7 +31,7 @@ const WRAPPER_VALUE_FLAGS: Readonly<Record<string, Readonly<Record<string, true>
     "-C": true, "--close-from": true, "-T": true, "--command-timeout": true, "-D": true, "--chdir": true,
     "-R": true, "--chroot": true, "-U": true, "--other-user": true, "-r": true, "--role": true, "-t": true, "--type": true,
   },
-  env: { "-u": true, "--unset": true, "-C": true, "--chdir": true },
+  env: { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-a": true, "--argv0": true },
   time: { "-o": true, "--output": true, "-f": true, "--format": true },
   nice: { "-n": true, "--adjustment": true },
   exec: { "-a": true },
@@ -54,13 +51,8 @@ const GIT_VALUE_FLAGS: Readonly<Record<string, true>> = {
   "-C": true, "--git-dir": true, "--work-tree": true, "-c": true, "--namespace": true, "--super-prefix": true, "--exec-path": true, "--config-env": true,
 };
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const REDIR_SELF = /^\d*(?:>&|<&)(?:\d+|-)$/;
-const REDIR_OP = /^\d*(?:&>>?|<<<|<<-|<<|<>|>\||>>|>|<|>&|<&)$/;
-const REDIR_TOKEN = /^(?:\d*(?:&>>?|<<<|<<-|<<|<>|>\||>>|>|<|>&|<&))(.*)$/;
-const isEnvBasename = (p: string): boolean => {
-  const b = basename(p);
-  return b === ".env" || b.startsWith(".env.");
-};
+const REDIR_SELF = /^\d*(?:>&|<&)(?:\d+-?|-)$/;
+type SegTok = { text: string; redir?: boolean };
 
 const stripBackslash = (token: string) => token.replaceAll("\\", "");
 const baseNameOf = (token: string) => token.slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, "");
@@ -102,41 +94,81 @@ function skipFlags(tokens: string[], start: number, values: Readonly<Record<stri
   return i;
 }
 
-function judgeEnv(tokens: string[]): string | undefined {
+// Split GNU `env -S` payloads into words, honoring single quotes, double quotes, and backslash escapes.
+function splitEnvString(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let has = false;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i]!;
+    if (c === "'") {
+      has = true;
+      i++;
+      while (i < s.length && s[i] !== "'") { cur += s[i]!; i++; }
+      if (i < s.length) i++;
+    } else if (c === '"') {
+      has = true;
+      i++;
+      while (i < s.length && s[i] !== '"') {
+        if (s[i] === "\\" && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
+        cur += s[i]!;
+        i++;
+      }
+      if (i < s.length) i++;
+    } else if (c === "\\" && i + 1 < s.length) {
+      has = true;
+      cur += s[i + 1]!;
+      i += 2;
+    } else if (/\s/.test(c)) {
+      if (has) { out.push(cur); cur = ""; has = false; }
+      i++;
+    } else {
+      has = true;
+      cur += c;
+      i++;
+    }
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+function judgeEnv(tokens: string[], depth = 0): string | undefined {
+  if (depth > 4) return undefined;
   let i = 0;
   while (i < tokens.length) {
     const t = stripBackslash(tokens[i]!);
     if (t === "--") { i++; break; }
+    if (t === "-") { i++; continue; } // GNU env treats bare "-" as -i
     if (t === "-S" || t === "--split-string") {
       if (i + 1 < tokens.length) {
-        const hit = findDeleteCommand(tokens[i + 1]!);
-        if (hit) return hit;
+        const words = splitEnvString(tokens[i + 1]!);
+        return judgeEnv([...words, ...tokens.slice(i + 2)], depth + 1);
       }
       i += 2;
       continue;
     }
     if (t.startsWith("--split-string=")) {
-      const hit = findDeleteCommand(t.slice("--split-string=".length));
-      if (hit) return hit;
-      i++;
-      continue;
+      const words = splitEnvString(t.slice("--split-string=".length));
+      return judgeEnv([...words, ...tokens.slice(i + 1)], depth + 1);
     }
-    if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir") { i += 2; continue; }
-    if (!t.startsWith("-") || t === "-") break;
-    if (!t.startsWith("--") && t.length > 1) {
+    if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir" || t === "-a" || t === "--argv0") { i += 2; continue; }
+    if (t.startsWith("--")) { i++; continue; }
+    if (!t.startsWith("-")) break;
+    if (t.length > 1) {
       let step = 1;
       for (let k = 1; k < t.length; k++) {
         const ch = t[k]!;
         if (ch === "S") {
           const payload = k < t.length - 1 ? t.slice(k + 1) : tokens[i + 1];
+          const nextIdx = k < t.length - 1 ? i + 1 : i + 2;
           if (payload !== undefined) {
-            const hit = findDeleteCommand(payload);
-            if (hit) return hit;
+            const words = splitEnvString(payload);
+            return judgeEnv([...words, ...tokens.slice(nextIdx)], depth + 1);
           }
-          step = k < t.length - 1 ? 1 : 2;
+          step = nextIdx - i;
           break;
         }
-        if (ch === "u" || ch === "C") {
+        if (ch === "u" || ch === "C" || ch === "a") {
           step = k < t.length - 1 ? 1 : 2;
           break;
         }
@@ -157,41 +189,39 @@ function matchExe(token: string, table: Readonly<Record<string, true>>): string 
   return undefined;
 }
 
-// Consume one redirection starting at tokens[i] (if present). Returns tokens consumed (0 if not a redirection).
-function consumeRedir(tokens: string[], i: number, hereStrings?: string[]): number {
-  const norm = stripBackslash(tokens[i]!);
-  if (REDIR_SELF.test(norm)) return 1;
-  if (REDIR_OP.test(norm)) {
-    const isHereStr = norm.startsWith("<<<") || /^\d+<<</.test(norm);
-    if (isHereStr && hereStrings && i + 1 < tokens.length) hereStrings.push(tokens[i + 1]!);
-    return i + 1 < tokens.length ? 2 : 1;
-  }
-  const redir = REDIR_TOKEN.exec(norm);
-  if (redir) {
-    const isHereStr = norm.startsWith("<<<") || /^\d+<<</.test(norm);
-    const rest = redir[1] ?? "";
-    if (rest.length > 0) {
-      if (isHereStr && hereStrings) hereStrings.push(rest);
-      return 1;
+// Strip unquoted redirection operators (and their target words) across the entire segment, collecting here-strings.
+function stripRedirs(seg: SegTok[]): { tokens: string[]; hereStrings: string[] } {
+  const tokens: string[] = [];
+  const hereStrings: string[] = [];
+  for (let j = 0; j < seg.length; ) {
+    const tok = seg[j]!;
+    if (tok.redir) {
+      if (REDIR_SELF.test(tok.text)) {
+        j += 1;
+        continue;
+      }
+      if (/^\d*<<<$/.test(tok.text) && j + 1 < seg.length) {
+        hereStrings.push(seg[j + 1]!.text);
+      }
+      j += j + 1 < seg.length ? 2 : 1;
+      continue;
     }
-    if (isHereStr && hereStrings && i + 1 < tokens.length) hereStrings.push(tokens[i + 1]!);
-    return i + 1 < tokens.length ? 2 : 1;
+    tokens.push(tok.text);
+    j++;
   }
-  return 0;
+  return { tokens, hereStrings };
 }
 
 // One command's words, judged for the executable and for the forms that hide it (`xargs`, git/find subcommands).
+// Redirections are already stripped at the segment boundary so only real unquoted operators are removed.
 // Returns the blocked command as the model wrote it, or undefined when the command is unrelated to deletion.
-function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | undefined {
+function judgeSegment(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
   let i = 0;
-  const hereStrings: string[] = [];
   const skipPrefixes = () => {
     while (i < tokens.length) {
       const norm = stripBackslash(tokens[i]!);
       if (ASSIGNMENT.test(norm)) { i++; continue; }
       if (RESERVED_KEYWORDS[norm] === true) { i++; continue; }
-      const redirLen = consumeRedir(tokens, i, hereStrings);
-      if (redirLen > 0) { i += redirLen; continue; }
       break;
     }
   };
@@ -209,25 +239,7 @@ function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | und
   }
   if (i >= tokens.length) return undefined;
   const exeTok = tokens[i]!;
-  const rest = tokens.slice(i + 1);
-  // Strip mid/trailing redirections and collect here-strings (e.g. `bash 2>&1 <<< "rm foo"`).
-  const cleanRest: string[] = [];
-  for (let j = 0; j < rest.length; ) {
-    const redirLen = consumeRedir(rest, j, hereStrings);
-    if (redirLen > 0) { j += redirLen; continue; }
-    cleanRest.push(rest[j]!);
-    j++;
-  }
-  const cleanPrev = prevPipeTokens ? (() => {
-    const out: string[] = [];
-    for (let j = 0; j < prevPipeTokens.length; ) {
-      const redirLen = consumeRedir(prevPipeTokens, j);
-      if (redirLen > 0) { j += redirLen; continue; }
-      out.push(prevPipeTokens[j]!);
-      j++;
-    }
-    return out;
-  })() : undefined;
+  const cleanRest = tokens.slice(i + 1);
   const del = matchExe(exeTok, DELETERS);
   if (del) return del;
   const cands = executableCandidates(exeTok);
@@ -238,7 +250,7 @@ function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | und
   }
   if (cands.includes("git")) return judgeGit(cleanRest);
   if (cands.includes("find")) return judgeFind(cleanRest);
-  if (cands.some((c) => POSIX_SHELLS[c] === true)) return judgePosixShell(cleanRest, hereStrings, cleanPrev);
+  if (cands.some((c) => POSIX_SHELLS[c] === true)) return judgePosixShell(cleanRest, hereStrings, prevPipeTokens);
   if (cands.includes("cmd")) return judgeCmd(cleanRest);
   if (cands.some((c) => POWERSHELLS[c] === true)) return judgePowerShell(cleanRest);
   return undefined;
@@ -266,42 +278,59 @@ function judgeFind(tokens: string[]): string | undefined {
   return undefined;
 }
 
+function unescapePrintf(s: string): string {
+  return s.replace(/\\(x[0-9a-fA-F]{2}|n|r|t|\\)/g, (_m, g: string) => {
+    if (g === "n") return "\n";
+    if (g === "r") return "\r";
+    if (g === "t") return "\t";
+    if (g === "\\") return "\\";
+    return String.fromCharCode(parseInt(g.slice(1), 16));
+  });
+}
+
+function renderPrintf(fmt: string, rest: string[]): string {
+  let idx = 0;
+  const substituted = fmt.replace(/%%|%[-+ #0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[a-zA-Z]/g, (spec) => {
+    if (spec === "%%") return "%";
+    return rest[idx++] ?? "";
+  });
+  return unescapePrintf(substituted);
+}
+
 function judgePosixShell(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
-  let sawScript = false;
+  let sawC = false;
   let readStdin = false;
+  let operandIdx = tokens.length;
   for (let i = 0; i < tokens.length; i++) {
     const t = stripBackslash(tokens[i]!);
     if (t === "--" || t === "-") {
-      if (!readStdin && i + 1 < tokens.length) sawScript = true;
+      operandIdx = i + 1;
       break;
     }
     if (POSIX_SHELL_VALUE_FLAGS[t] === true) {
       i++;
       continue;
     }
-    if (/^-[a-zA-Z]+$/.test(t)) {
-      if (t.includes("s")) readStdin = true;
+    if (t.startsWith("--")) {
+      continue;
+    }
+    if (/^[-+][a-zA-Z]+$/.test(t)) {
+      if (t.startsWith("-") && t.includes("s")) readStdin = true;
+      if (t.startsWith("-") && t.includes("c")) sawC = true;
       let valArgs = 0;
       for (let k = 1; k < t.length; k++) {
         if (t[k] === "o" || t[k] === "O") valArgs++;
       }
-      if (t.includes("c")) {
-        let next = i + 1 + valArgs;
-        while (next < tokens.length) {
-          const opt = stripBackslash(tokens[next]!);
-          if (opt === "--" || opt === "-") next++;
-          else break;
-        }
-        if (next < tokens.length) return findDeleteCommand(tokens[next]!);
-        return undefined;
-      }
       i += valArgs;
       continue;
     }
-    if (t.startsWith("+")) continue;
-    if (!readStdin) sawScript = true;
+    operandIdx = i;
     break;
   }
+  if (sawC) {
+    return operandIdx < tokens.length ? findDeleteCommand(tokens[operandIdx]!) : undefined;
+  }
+  const sawScript = !readStdin && operandIdx < tokens.length;
   for (const hs of hereStrings) {
     const hit = findDeleteCommand(hs);
     if (hit) return hit;
@@ -318,16 +347,21 @@ function judgePosixShell(tokens: string[], hereStrings: string[] = [], prevPipeT
     } else if (pipeExe === "printf") {
       const start = skipFlags(prevPipeTokens, 1, { "-v": true });
       const args = prevPipeTokens.slice(start);
-      if (args.length === 1) {
-        const hit = findDeleteCommand(args[0]!);
-        if (hit) return hit;
-      } else if (args.length >= 2) {
-        const joined = args.slice(1).join(" ");
-        const hitJoined = findDeleteCommand(joined);
-        if (hitJoined) return hitJoined;
-        for (const a of args.slice(1)) {
-          const hit = findDeleteCommand(a);
-          if (hit) return hit;
+      if (args.length >= 1) {
+        const fmt = args[0]!;
+        const rest = args.slice(1);
+        const rendered = renderPrintf(fmt, rest);
+        const hitRendered = findDeleteCommand(rendered);
+        if (hitRendered) return hitRendered;
+        const hitFmt = findDeleteCommand(unescapePrintf(fmt));
+        if (hitFmt) return hitFmt;
+        if (rest.length >= 1) {
+          const hitJoined = findDeleteCommand(rest.join(" "));
+          if (hitJoined) return hitJoined;
+          for (const a of rest) {
+            const hit = findDeleteCommand(a);
+            if (hit) return hit;
+          }
         }
       }
     }
@@ -351,6 +385,47 @@ function judgeCmd(tokens: string[]): string | undefined {
   return undefined;
 }
 
+function splitPowerShellSegments(s: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i]!;
+    if (quote === "'") {
+      cur += c;
+      if (c === "'") {
+        if (s[i + 1] === "'") { cur += "'"; i += 2; continue; }
+        quote = undefined;
+      }
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      cur += c;
+      if ((c === "`" || c === "\\") && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
+      if (c === '"') quote = undefined;
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      i++;
+      continue;
+    }
+    if (/[;\n|&{}()]/.test(c)) {
+      if (cur.trim()) parts.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += c;
+    i++;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+
 function judgePowerShell(tokens: string[]): string | undefined {
   let cmdParts: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -360,12 +435,9 @@ function judgePowerShell(tokens: string[]): string | undefined {
       cmdParts = tokens.slice(i + 1);
       break;
     }
-    if (lower.startsWith("-command:")) {
-      cmdParts = [raw.slice("-command:".length), ...tokens.slice(i + 1)];
-      break;
-    }
-    if (lower.startsWith("-c:")) {
-      cmdParts = [raw.slice("-c:".length), ...tokens.slice(i + 1)];
+    if (lower.startsWith("-command:") || lower.startsWith("-c:")) {
+      const colon = raw.indexOf(":");
+      cmdParts = [colon >= 0 ? raw.slice(colon + 1) : "", ...tokens.slice(i + 1)];
       break;
     }
     if (lower === "-noprofile" || lower === "-noninteractive" || lower === "-nologo") continue;
@@ -380,7 +452,7 @@ function judgePowerShell(tokens: string[]): string | undefined {
   const hit = findDeleteCommand(rest);
   if (hit) return hit;
   // PowerShell-only alias `ri` (collides with Ruby `ri` on POSIX, so checked only inside powershell/pwsh).
-  for (const part of rest.split(/[;\n|&{}()]+/)) {
+  for (const part of splitPowerShellSegments(rest)) {
     const first = part.trim().split(/\s+/)[0];
     if (first && matchExe(first, POWERSHELL_DELETERS)) return matchExe(first, POWERSHELL_DELETERS);
   }
@@ -547,13 +619,13 @@ function readBacktick(s: string, start: number): [string, number] {
 // The deletion commands in a shell line, as written (e.g. "rm", "git rm", "find -delete"), or undefined.
 // Segments split on unquoted `; && || | & \n ( ) { }`; quotes hide words, but `$(...)` and backticks still run.
 export function findDeleteCommand(command: string): string | undefined {
-  let tokens: string[] = [];
+  let tokens: SegTok[] = [];
   let prevPipeTokens: string[] | undefined;
   let word = "";
   let hasWord = false;
   const endWord = () => {
     if (!hasWord) return;
-    tokens.push(word);
+    tokens.push({ text: word });
     word = "";
     hasWord = false;
   };
@@ -565,8 +637,9 @@ export function findDeleteCommand(command: string): string | undefined {
     }
     const seg = tokens;
     tokens = [];
-    const hit = judgeSegment(seg, prevPipeTokens);
-    prevPipeTokens = isSinglePipe ? seg : undefined;
+    const { tokens: cleanTokens, hereStrings } = stripRedirs(seg);
+    const hit = judgeSegment(cleanTokens, hereStrings, prevPipeTokens);
+    prevPipeTokens = isSinglePipe ? cleanTokens : undefined;
     return hit;
   };
   for (let i = 0; i < command.length; ) {
@@ -686,16 +759,16 @@ export function findDeleteCommand(command: string): string | undefined {
       }
       i += op.length;
       if (op === ">&" || op === "<&") {
-        let j = i;
-        while (j < command.length && /[0-9-]/.test(command[j]!)) j++;
-        if (j > i) { tok += command.slice(i, j); i = j; }
+        const m = /^(?:\d+-?|-)(?=$|[\s;|&()<>])/.exec(command.slice(i));
+        if (m) { tok += m[0]; i += m[0].length; }
       }
-      tokens.push(tok);
+      tokens.push({ text: tok, redir: true });
     } else if (c === "|") {
-      const isDouble = command[i + 1] === "|";
-      const hit = endSegment(!isDouble);
+      const isOr = command[i + 1] === "|";
+      const isPipeErr = command[i + 1] === "&";
+      const hit = endSegment(!isOr);
       if (hit) return hit;
-      i += isDouble ? 2 : 1;
+      i += (isOr || isPipeErr) ? 2 : 1;
     } else if (c === ";" || c === "&" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
       const hit = endSegment(false);
       if (hit) return hit;
@@ -762,42 +835,10 @@ export const shell: Tool = {
     // shortcut: a descendant that escapes the tree (`start /b`, `server &`, setsid) keeps running and may hold the pipes; run() then waits GRACE_MS and returns what it has (a success if the command itself exited). Upgrade by tracking such children (job object / cgroup).
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     const posix = process.platform !== "win32";
-    // If the mte config lives inside cwd, Bun would auto-load it (and any cwd `.env`) into the child, exposing the
-    // key. Disable env-file loading in that case only: a config elsewhere leaves the project's own `.env` behavior alone.
-    const root = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
-    // `bun run <script>` also loads the `.env` files next to the nearest package.json above cwd, so an env file in cwd
-    // or any ancestor counts. It can be the config itself or a link to a config kept outside (dotfile managers,
-    // `--config` through a link): Bun loads the linked file just the same, so a Bun env-file name that resolves to a
-    // protected real path counts too.
-    const envFileAbove = () => {
-      if (!protectedPaths?.length) return false;
-      for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
-        let names: string[];
-        try { names = [...ENV_GLOB.scanSync({ cwd: dir, dot: true, onlyFiles: false })]; } catch { continue; } // absent or unreadable dir: nothing to load from it
-        const hit = names.some((n) => {
-          if (n !== ".env" && !n.startsWith(".env.")) return false;
-          try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; } // a dangling link loads nothing
-        });
-        if (hit) return true;
-      }
-      return false;
-    };
-    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p) && isEnvBasename(p)) || envFileAbove();
-    const stripEnvFile = (opts: string | undefined): string => {
-      if (!opts) return "--no-env-file";
-      const kept: string[] = [];
-      const tokens = opts.split(/\s+/).filter(Boolean);
-      for (let i = 0; i < tokens.length; i++) {
-        const t = tokens[i]!;
-        if (t === "--env-file") { i++; continue; }
-        if (t.startsWith("--env-file=")) continue;
-        if (t === "--no-env-file") continue;
-        kept.push(t);
-      }
-      kept.push("--no-env-file");
-      return kept.join(" ");
-    };
-    const noEnv = configInside ? { BUN_OPTIONS: stripEnvFile(process.env.BUN_OPTIONS) } : undefined;
+    // If the mte config lives inside cwd (or a protected `.env*` exists in cwd or any ancestor), Bun would auto-load it
+    // into the child, exposing the key. Disable env-file loading in that case only.
+    const configInside = hasProtectedEnvFileAbove(cwd, protectedPaths);
+    const noEnv = configInside ? { BUN_OPTIONS: stripBunEnvFileFlags(process.env.BUN_OPTIONS) } : undefined;
     const argv = POSIX_BASH
       ? [POSIX_BASH, "-c", "--", command]
       : [process.execPath, ...(configInside ? ["--no-env-file"] : []), "exec", "--", command];

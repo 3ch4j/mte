@@ -140,7 +140,9 @@ const writePrivate = writePrivateFile;
 
 const assertNotSymlinkFile = (path: string, label: string): void => {
   try {
-    if (lstatSync(path).isSymbolicLink()) throw new Error(`${label} must not be a symlink`);
+    const st = lstatSync(path);
+    if (st.isSymbolicLink()) throw new Error(`${label} must not be a symlink`);
+    if (!st.isFile()) throw new Error(`${label} must be a regular file`);
   } catch (e) {
     if (typeof e === "object" && e !== null && "code" in e && e.code === "ENOENT") return;
     throw e;

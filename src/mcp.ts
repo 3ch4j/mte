@@ -5,9 +5,9 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { lstat, readFile } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { urlSecretsOf } from "./provider.ts";
-import { clip, isInside, isProtectedReal, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { clip, hasProtectedEnvFileAbove, isInside, spawnTool, stripBunEnvFileFlags, type Tool, type ToolCtx } from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
 
 // ---------- public types ----------
@@ -134,7 +134,6 @@ const PROJECT_STDIO_ENV_ALLOWLIST = [
   "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES",
   "NUMBER_OF_PROCESSORS",
 ] as const;
-const ENV_GLOB = new Bun.Glob(".env*");
 
 // Strip mte's own provider/tool secrets from the env map used for mcp.json ${VAR} interpolation.
 export function filterMcpConfigEnv(rawEnv: ConfigEnv, extraSecrets: readonly (string | undefined)[] = []): ConfigEnv {
@@ -152,42 +151,6 @@ export function filterMcpConfigEnv(rawEnv: ConfigEnv, extraSecrets: readonly (st
   }
   return out;
 }
-
-const stripBunEnvFileFlags = (opts: string | undefined): string => {
-  if (!opts) return "--no-env-file";
-  const kept: string[] = [];
-  const tokens = opts.split(/\s+/).filter(Boolean);
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]!;
-    if (t === "--env-file") { i++; continue; }
-    if (t.startsWith("--env-file=")) continue;
-    if (t === "--no-env-file") continue;
-    kept.push(t);
-  }
-  kept.push("--no-env-file");
-  return kept.join(" ");
-};
-
-const isEnvBasename = (p: string): boolean => {
-  const b = basename(p);
-  return b === ".env" || b.startsWith(".env.");
-};
-
-const hasProtectedEnvFileAbove = (cwd: string, protectedPaths?: readonly string[]): boolean => {
-  if (!protectedPaths?.length) return false;
-  const root = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
-  if (protectedPaths.some((p) => isInside(root, p) && isEnvBasename(p))) return true;
-  for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
-    let names: string[];
-    try { names = [...ENV_GLOB.scanSync({ cwd: dir, dot: true, onlyFiles: false })]; } catch { continue; }
-    const hit = names.some((n) => {
-      if (n !== ".env" && !n.startsWith(".env.")) return false;
-      try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; }
-    });
-    if (hit) return true;
-  }
-  return false;
-};
 
 const setHeaderCI = (headers: Record<string, string>, name: string, value: string): void => {
   const lower = name.toLowerCase();

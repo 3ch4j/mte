@@ -42,7 +42,7 @@ import * as theme from "./theme.ts";
 import { tools } from "./tools/index.ts";
 import { isInside, type Tool } from "./tools/guard.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
-import { describeProjectTrust, isProjectTrusted, trustProject } from "./trust.ts";
+import { describeProjectTrust, isProjectTrusted, projectNonSkillTrustHash, trustProject } from "./trust.ts";
 import {
   clean, completeSlashCommand, createReasoningStream, formatApprovalDetails, formatAsk, formatAssistantHeader,
   formatHeader, formatToolActivity, formatToolGroup, formatUserCard, parseApproval, routeBlock,
@@ -208,6 +208,7 @@ async function main() {
     print(`⚠ session unavailable: ${clean(errText(e))}\n`);
   };
   let projectTrusted = false;
+  let trustedNonSkillHash: string | undefined;
   const liveRoot = () => {
     if (!session) return undefined;
     const baseDir = sessionDir(cwd, configHome);
@@ -226,14 +227,21 @@ async function main() {
   };
   const checkProjectTrust = async (): Promise<boolean> => {
     projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+    trustedNonSkillHash = projectTrusted
+      ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
+      : undefined;
     return projectTrusted;
   };
   const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }): Promise<void> => {
-    // Only auto-refresh trust hash when the project was ALREADY trusted before a user-approved project skill edit.
-    if (change?.scope === "project" && projectTrusted) {
-      await trustProject(cwd, { home: configHome }).catch(() => {});
+    // Only auto-refresh trust hash when the project was ALREADY trusted before a user-approved project skill edit
+    // AND non-skill artifacts (.mte/mcp.json, .mte/tools/**) have not changed since trust was last confirmed.
+    if (change?.scope === "project" && projectTrusted && trustedNonSkillHash !== undefined) {
+      const currentNonSkill = await projectNonSkillTrustHash(cwd).catch(() => undefined);
+      if (currentNonSkill === trustedNonSkillHash) {
+        await trustProject(cwd, { home: configHome }).catch(() => {});
+      }
     }
-    projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+    await checkProjectTrust();
     const r = await discoverSkills(cwd, { home: configHome, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
     skillList = r.skills;
     skillWarnings = r.warnings;
@@ -701,6 +709,7 @@ async function main() {
   const hasProjectSkillFiles = await hasProjectSkills(cwd);
   const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0 || hasProjectSkillFiles;
   projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+  if (projectTrusted) trustedNonSkillHash = await projectNonSkillTrustHash(cwd).catch(() => undefined);
   if (hasProjectArtifacts && !projectTrusted) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
       const desc = await describeProjectTrust(cwd, configHome);
@@ -724,6 +733,7 @@ async function main() {
         try {
           await trustProject(cwd, { home: configHome, expectedHash: desc.hash });
           projectTrusted = true;
+          trustedNonSkillHash = await projectNonSkillTrustHash(cwd).catch(() => undefined);
         } catch (e) {
           startupWarnings.push(`could not save project trust: ${errText(e)}`);
         }
@@ -1062,6 +1072,7 @@ async function main() {
     getSkillList: () => skillList,
     getSkillWarnings: () => skillWarnings,
     refreshLiveSkills,
+    checkProjectTrust,
     getPluginState: () => pluginState,
     setPluginState: (p) => { pluginState = p; },
     getSessionUsage: () => sessionUsage,
@@ -1130,6 +1141,11 @@ async function main() {
         if (mSkill) {
           const entry = skillList.find((sk) => sk.name === mSkill[1]);
           if (entry) {
+            if (entry.scope === "project" && !(await checkProjectTrust())) {
+              print(`project skill "${clean(entry.name)}" skipped: project trust changed or revoked\n`);
+              if (!term) print("› ");
+              continue;
+            }
             try {
               cardText = promptText.trim();
               const body = await readSkill(entry);

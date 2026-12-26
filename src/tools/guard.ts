@@ -1,6 +1,6 @@
 // Leaf module (imports no tool): the Tool type, the path guard (resolveIn / realTargetIn / replaceFile), arg checks, output clip
 // (clip / cutAt) and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { access, chmod, constants, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { TaskBridge } from "../tasks.ts";
@@ -86,6 +86,47 @@ export function spawnTool<
 >(cmd: string[], opts: Bun.SpawnOptions.SpawnOptions<In, Out, Err>) {
   return Bun.spawn<In, Out, Err>(cmd, { ...opts, env: { ...childEnv(), ...opts.env } });
 }
+
+// Case-insensitive on non-Linux filesystems (macOS/Windows) so `.ENV` matches Bun's env-file loader.
+export const isEnvBasename = (p: string): boolean => {
+  const b = process.platform === "linux" ? basename(p) : basename(p).toLowerCase();
+  return b === ".env" || b.startsWith(".env.");
+};
+
+export const stripBunEnvFileFlags = (opts: string | undefined): string => {
+  if (!opts) return "--no-env-file";
+  const kept: string[] = [];
+  const tokens = opts.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t === "--env-file") { i++; continue; }
+    if (t.startsWith("--env-file=")) continue;
+    if (t === "--no-env-file") continue;
+    kept.push(t);
+  }
+  kept.push("--no-env-file");
+  return kept.join(" ");
+};
+
+// Check whether any protected `.env*` file (or symlink resolving to a protected path) exists inside or above `cwd`.
+export const hasProtectedEnvFileAbove = (cwd: string, protectedPaths?: readonly string[]): boolean => {
+  if (!protectedPaths?.length) return false;
+  const root = (() => { try { return realpathSync.native(cwd); } catch { return resolve(cwd); } })();
+  for (const p of protectedPaths) {
+    const canonicalP = (() => { try { return realpathSync.native(p); } catch { return resolve(p); } })();
+    if (isInside(root, canonicalP) && (isEnvBasename(p) || isEnvBasename(canonicalP))) return true;
+  }
+  for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
+    let names: string[];
+    try { names = readdirSync(dir); } catch { continue; }
+    const hit = names.some((n) => {
+      if (!isEnvBasename(n)) return false;
+      try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; }
+    });
+    if (hit) return true;
+  }
+  return false;
+};
 
 // Clear inherited GIT_* overrides so a parent hook, worktree env, or hostile GIT_DIR cannot redirect git commands.
 export const gitEnv = (): Record<string, string | undefined> => ({

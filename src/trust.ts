@@ -149,6 +149,35 @@ export async function projectTrustHash(cwd: string, _home?: string): Promise<str
   return hasher.digest("hex");
 }
 
+// SHA-256 of ONLY .mte/mcp.json and .mte/tools/** (excluding .mte/skills/**). Used to verify that concurrent
+// changes to MCP config or plugins cannot be silently auto-trusted when refreshing trust after an approved skill edit.
+export async function projectNonSkillTrustHash(cwd: string): Promise<string> {
+  const base = projectTrustKey(cwd);
+  const entries: { rel: string; data: Uint8Array }[] = [];
+  const mteDir = await safeProjectMteDir(base);
+
+  if (mteDir) {
+    const mcp = await readIfRegular(join(mteDir, "mcp.json"), false);
+    if (mcp !== undefined) entries.push({ rel: ".mte/mcp.json", data: mcp });
+
+    await collectRegularFilesRecursive(join(mteDir, "tools"), ".mte/tools", mteDir, entries);
+  }
+
+  entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+
+  const hasher = new Bun.CryptoHasher("sha256");
+  hasher.update("mte-project-non-skill-trust-v1\n");
+  for (const e of entries) {
+    hasher.update(e.rel);
+    hasher.update("\0");
+    hasher.update(String(e.data.byteLength));
+    hasher.update("\0");
+    hasher.update(e.data);
+    hasher.update("\0");
+  }
+  return hasher.digest("hex");
+}
+
 const ENV_REF_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 function collectEnvRefs(v: unknown, out: Set<string>): void {
   if (typeof v === "string") {

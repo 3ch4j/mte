@@ -266,7 +266,7 @@ export function createAgent(o: {
       else if (answer !== "yes" && answer !== "always") return ["Error: denied: the user declined to run this tool", true];
     }
     let allowProjectSkills = false;
-    if (o.allowProjectSkills) {
+    if (tool.name === "skill" && o.allowProjectSkills) {
       try { allowProjectSkills = Boolean(await o.allowProjectSkills()); } catch { allowProjectSkills = false; }
     }
     emit({ type: "tool_start", call: c });

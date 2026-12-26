@@ -89,6 +89,7 @@ export type CommandCtx = {
   getSkillList: () => SkillEntry[];
   getSkillWarnings: () => SkillWarning[];
   refreshLiveSkills: () => Promise<void>;
+  checkProjectTrust?: () => Promise<boolean>;
   getPluginState: () => PluginLoadResult;
   setPluginState: (p: PluginLoadResult) => void;
   getSessionUsage: () => { prompt: number; completion: number; cached: number; calls: number };
@@ -944,6 +945,15 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           print(`unknown skill "${clean(skillName)}" (see /skills list)\n`);
           return;
         }
+        if (entry.scope === "project") {
+          const trusted = await (ctx.checkProjectTrust
+            ? ctx.checkProjectTrust()
+            : isProjectTrusted(ctx.cwd, { home: ctx.configHome })).catch(() => false);
+          if (!trusted) {
+            print(`project skill "${clean(entry.name)}" skipped: project trust changed or revoked\n`);
+            return;
+          }
+        }
         try {
           const body = await readSkill(entry);
           print(clean(body).replace(/\n?$/, "\n"));
@@ -970,6 +980,16 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       if (!entry) {
         print(`unknown skill "${clean(skillName)}" (see /skills list)\n`);
         return;
+      }
+      if (entry.scope === "project") {
+        const trusted = await (ctx.checkProjectTrust
+          ? ctx.checkProjectTrust()
+          : isProjectTrusted(ctx.cwd, { home: ctx.configHome })).catch(() => false);
+        if (!trusted) {
+          print(`project skill "${clean(entry.name)}" skipped: project trust changed or revoked\n`);
+          if (!term) print("› ");
+          return;
+        }
       }
       try {
         const body = await readSkill(entry);

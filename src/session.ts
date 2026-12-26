@@ -555,17 +555,22 @@ async function git(
   return { code, stdout, stderr };
 }
 
-// Query repo-local filter.<driver>.(clean|smudge|process) keys (never executes filters) and disable them via -c key=.
-async function localFilterDisableArgs(cwd: string): Promise<string[]> {
-  const r = await git(cwd, ["config", "--local", "--includes", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"]);
-  if (r.code !== 0 || !r.stdout.trim()) return [];
-  const out: string[] = [];
-  for (const raw of r.stdout.split(/\r?\n/)) {
-    const key = raw.trim();
-    if (!key) continue;
-    out.push("-c", `${key}=`);
+// Query filter.<driver>.(clean|smudge|process) keys across local + worktree + included config (never executes filters)
+// and disable them via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i so names containing `=` work safely.
+async function filterDisableEnv(cwd: string): Promise<Record<string, string>> {
+  const r = await git(cwd, ["config", "--includes", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"]);
+  const keys = r.code === 0 && r.stdout
+    ? [...new Set(r.stdout.split("\0").filter(Boolean))]
+    : [];
+  const env: Record<string, string> = {
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: String(keys.length),
+  };
+  for (let i = 0; i < keys.length; i++) {
+    env[`GIT_CONFIG_KEY_${i}`] = keys[i]!;
+    env[`GIT_CONFIG_VALUE_${i}`] = "";
   }
-  return out;
+  return env;
 }
 
 const firstLine = (s: string) => s.trim().split("\n")[0] ?? "";
@@ -624,16 +629,15 @@ export async function captureGitSnapshot(cwd: string): Promise<GitSnapshot | und
   if (!(await isWorkTree(cwd))) return undefined;
   const scope = await repoRootAndRel(cwd);
   const { head, branch } = await headInfo(cwd);
-  const filterDisable = await localFilterDisableArgs(cwd);
+  const filterEnv = await filterDisableEnv(cwd);
   return withShadowIndex(async (idx) => {
     // GIT_INDEX_FILE makes `add -A` read the working tree into a THROWAWAY index: the user's real .git/index is untouched.
     // Scope to `.` when running inside a subdirectory so sibling repo directories are never captured or restored.
-    const addArgs = scope && scope.relCwd
-      ? [...filterDisable, "add", "-A", "--", "."]
-      : [...filterDisable, "add", "-A"];
-    const added = await git(cwd, addArgs, { GIT_INDEX_FILE: idx, GIT_ATTR_NOSYSTEM: "1" });
+    const env = { ...filterEnv, GIT_INDEX_FILE: idx };
+    const addArgs = scope && scope.relCwd ? ["add", "-A", "--", "."] : ["add", "-A"];
+    const added = await git(cwd, addArgs, env);
     if (added.code !== 0) throw new Error(`git add -A failed: ${firstLine(added.stderr)}`);
-    const tree = await git(cwd, [...filterDisable, "write-tree"], { GIT_INDEX_FILE: idx, GIT_ATTR_NOSYSTEM: "1" });
+    const tree = await git(cwd, ["write-tree"], env);
     if (tree.code !== 0) throw new Error(`git write-tree failed: ${firstLine(tree.stderr)}`);
     return { head, ...(branch && { branch }), tree: tree.stdout.trim() };
   });
@@ -716,20 +720,20 @@ export async function restoreGitSnapshot(
   const changed = await git(root, diffArgs);
   if (changed.code === 0) restored = changed.stdout.split("\0").filter((f) => f && inScopePrefix(f, relCwd) && target.has(f)).length;
 
-  const filterDisable = await localFilterDisableArgs(root);
+  const filterEnv = await filterDisableEnv(root);
   return withShadowIndex(async (idx) => {
     // read-tree + checkout-index under a shadow index writes the working tree without touching the real .git/index,
     // HEAD, the stash, or any .gitignore'd file (those are in neither tree).
-    const env = { GIT_INDEX_FILE: idx, GIT_ATTR_NOSYSTEM: "1" };
-    const read = await git(root, [...filterDisable, "read-tree", snapshot.tree], env);
+    const env = { ...filterEnv, GIT_INDEX_FILE: idx };
+    const read = await git(root, ["read-tree", snapshot.tree], env);
     if (read.code !== 0) return { ok: false, restored: 0, removed, reason: `git read-tree failed: ${firstLine(read.stderr)}` };
     if (relCwd) {
       const co = targetFiles.length
-        ? await git(root, [...filterDisable, "checkout-index", "-f", "-z", "--stdin"], env, { stdin: targetFiles.join("\0") })
+        ? await git(root, ["checkout-index", "-f", "-z", "--stdin"], env, { stdin: targetFiles.join("\0") })
         : { code: 0, stdout: "", stderr: "" };
       if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
     } else {
-      const co = await git(root, [...filterDisable, "checkout-index", "-a", "-f"], env);
+      const co = await git(root, ["checkout-index", "-a", "-f"], env);
       if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
     }
     return { ok: true, restored, removed };

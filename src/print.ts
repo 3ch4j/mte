@@ -21,7 +21,7 @@ import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { tools } from "./tools/index.ts";
 import { isInside, type Tool } from "./tools/guard.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
-import { isProjectTrusted, trustProject } from "./trust.ts";
+import { isProjectTrusted, projectNonSkillTrustHash, trustProject } from "./trust.ts";
 import { clean } from "./ui.ts";
 
 export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
@@ -424,6 +424,9 @@ export async function runPrintMode(o: {
   const hasProjectSkillFiles = await hasProjectSkills(cwd);
   const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0 || hasProjectSkillFiles;
   let projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+  let trustedNonSkillHash: string | undefined = projectTrusted
+    ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
+    : undefined;
   if (hasProjectArtifacts && !projectTrusted) {
     startupWarnings.push("untrusted project .mte config/plugins/skills skipped (run mte interactively to trust)");
   }
@@ -432,13 +435,19 @@ export async function runPrintMode(o: {
   let skillWarnings: SkillWarning[] = [];
   const checkProjectTrust = async (): Promise<boolean> => {
     projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+    trustedNonSkillHash = projectTrusted
+      ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
+      : undefined;
     return projectTrusted;
   };
   const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }) => {
-    if (change?.scope === "project" && projectTrusted) {
-      await trustProject(cwd, { home }).catch(() => {});
+    if (change?.scope === "project" && projectTrusted && trustedNonSkillHash !== undefined) {
+      const currentNonSkill = await projectNonSkillTrustHash(cwd).catch(() => undefined);
+      if (currentNonSkill === trustedNonSkillHash) {
+        await trustProject(cwd, { home }).catch(() => {});
+      }
     }
-    projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+    await checkProjectTrust();
     const r = await discoverSkills(cwd, { home, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
     skillList = r.skills;
     skillWarnings = r.warnings;

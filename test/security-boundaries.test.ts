@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgent } from "../src/agent.ts";
+import { runSlashCommand, type CommandCtx } from "../src/commands.ts";
 import { streamGemini } from "../src/adapters/gemini.ts";
 import { streamResponses } from "../src/adapters/responses.ts";
 import { saveModelToEnv, setup } from "../src/config.ts";
@@ -15,7 +16,7 @@ import { listModels, openSse, redactSecret, sanitizeUrlForError, urlSecretsOf, t
 import { FORBIDDEN_HEADERS, loadProviders, ownedBodyFor, saveProviders, validateProfile, type ProviderProfile } from "../src/providers.ts";
 import { createLiveArtifacts, createSessionRuntime, mergeActiveTools, scrubProcessSecrets } from "../src/runtime.ts";
 import { captureGitSnapshot, createSession, loadSession, restoreGitSnapshot } from "../src/session.ts";
-import { discoverSkills, hasProjectSkills, saveSkill } from "../src/skills.ts";
+import { discoverSkills, hasProjectSkills, readSkill, readSkillFile, saveSkill } from "../src/skills.ts";
 import { runSubagent } from "../src/subagent.ts";
 import { assertSafeLiveDir, childEnv, isProtectedReal, isToolDangerous, realTargetIn, safeGitArgs, type Tool } from "../src/tools/guard.ts";
 import { memory } from "../src/tools/memory.ts";
@@ -23,7 +24,7 @@ import { findDeleteCommand, shell } from "../src/tools/shell.ts";
 import { skill } from "../src/tools/skill.ts";
 import { createWeb, pinnedFetch } from "../src/tools/web.ts";
 import { createTranscriptSync, isValidGeminiThoughtPart, validateTranscript } from "../src/transcript.ts";
-import { describeProjectTrust, isProjectTrusted, projectTrustHash, trustProject } from "../src/trust.ts";
+import { describeProjectTrust, isProjectTrusted, projectNonSkillTrustHash, projectTrustHash, trustProject } from "../src/trust.ts";
 import { formatProviderDetail } from "../src/ui.ts";
 import { headerFlags } from "../src/providers-cli.ts";
 
@@ -1178,5 +1179,221 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
     } finally {
       srv.stop(true);
     }
+  });
+
+  test("Round 3: git snapshot/restore neutralizes filter names with '=' and .git/config.worktree filters", async () => {
+    await withTemp(async ({ root, cwd }) => {
+      const markerEq = join(root, "filter-eq-ran");
+      const markerWt = join(root, "filter-wt-ran");
+      await gitCmd(cwd, ["init"]);
+      await gitCmd(cwd, ["config", "user.email", "t@example.com"]);
+      await gitCmd(cwd, ["config", "user.name", "t"]);
+      // Filter driver name containing `=`
+      await gitCmd(cwd, ["config", "filter.a=b.clean", `sh -c 'echo clean >> "${markerEq}"; cat'`]);
+      await gitCmd(cwd, ["config", "filter.a=b.smudge", `sh -c 'echo smudge >> "${markerEq}"; cat'`]);
+      // Worktree-scoped config file
+      await gitCmd(cwd, ["config", "extensions.worktreeConfig", "true"]);
+      await gitCmd(cwd, ["config", "--worktree", "filter.wt.clean", `sh -c 'echo clean >> "${markerWt}"; cat'`]);
+      await gitCmd(cwd, ["config", "--worktree", "filter.wt.smudge", `sh -c 'echo smudge >> "${markerWt}"; cat'`]);
+      await writeFile(join(cwd, ".gitattributes"), "*.eq filter=a=b\n*.wt filter=wt\n");
+      await writeFile(join(cwd, "one.eq"), "initial-eq");
+      await writeFile(join(cwd, "two.wt"), "initial-wt");
+      await gitCmd(cwd, ["add", "."]);
+      await gitCmd(cwd, ["commit", "-m", "init"]);
+      await rm(markerEq, { force: true });
+      await rm(markerWt, { force: true });
+
+      const snap = await captureGitSnapshot(cwd);
+      expect(snap).toBeDefined();
+      expect(await Bun.file(markerEq).exists()).toBe(false);
+      expect(await Bun.file(markerWt).exists()).toBe(false);
+
+      await writeFile(join(cwd, "one.eq"), "modified-eq");
+      await writeFile(join(cwd, "two.wt"), "modified-wt");
+
+      const res = await restoreGitSnapshot(cwd, snap!);
+      expect(res.ok).toBe(true);
+      expect(await Bun.file(markerEq).exists()).toBe(false);
+      expect(await Bun.file(markerWt).exists()).toBe(false);
+      expect(await readFile(join(cwd, "one.eq"), "utf8")).toBe("initial-eq");
+      expect(await readFile(join(cwd, "two.wt"), "utf8")).toBe("initial-wt");
+    });
+  });
+
+  test("Round 3: findDeleteCommand closes POSIX long/post-c/+eo, printf fmt, env -S/-a/-, redirs/|&, and pwsh quotes", () => {
+    const blocked = [
+      'bash --norc -c "rm foo"',
+      'bash --noprofile -c "rm foo"',
+      'echo "rm foo" | bash --norc',
+      'bash -c -e "rm foo"',
+      'bash -c -o errexit "rm foo"',
+      'bash +eo errexit -c "rm foo"',
+      'bash -c ">/tmp/x; rm foo"',
+      'printf "rm %s\\n" foo | bash',
+      'printf "rm foo\\n" "" | bash',
+      'printf \'echo ok\\nrm foo\\n\' "" | bash',
+      "env - rm foo",
+      'env -S "-i rm foo"',
+      'env -S "-- rm foo"',
+      'env -S "bash -c" "rm foo"',
+      'env -S "find ." -delete',
+      "env -a fake rm bar",
+      'env -iS"rm foo"',
+      "env 2>&1 -i rm foo",
+      "sudo 2>&1 -u root rm foo",
+      "xargs 2>&1 -0 rm",
+      "timeout 2>&1 -k 1 5 rm foo",
+      ">&-file rm foo",
+      ">&1.log rm foo",
+      'echo "rm foo" |& bash',
+      'pwsh \\-c:"rm foo"',
+      'pwsh -c\\:"rm foo"',
+      'pwsh -Command "if (1) { ri foo }"',
+    ];
+    for (const cmd of blocked) {
+      expect(findDeleteCommand(cmd), `expected blocked: ${cmd}`).toBeTruthy();
+    }
+    const allowed = [
+      'printf "echo %s\\n" safe | bash',
+      'env -S "echo rm"',
+      'pwsh -Command "Write-Host \'(ri)\'"',
+    ];
+    for (const cmd of allowed) {
+      expect(findDeleteCommand(cmd), `expected allowed: ${cmd}`).toBeUndefined();
+    }
+  });
+
+  test("Round 3: project skill symlink ban in readSkill/readSkillFile/saveSkill, non-skill hash, and slash trust check", async () => {
+    await withTemp(async ({ home, cwd }) => {
+      const skillsRoot = join(cwd, ".mte", "skills");
+      const dir = join(skillsRoot, "proj");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "real.md"), "---\ndescription: Real\n---\nbody\n");
+      await symlink("real.md", join(dir, "SKILL.md"));
+      await symlink("real.md", join(dir, "link.txt"));
+
+      const fakeEntry = {
+        name: "proj",
+        description: "Real",
+        scope: "project" as const,
+        kind: "dir" as const,
+        entryPath: join(dir, "SKILL.md"),
+        dirPath: dir,
+        files: [],
+      };
+      await expect(readSkill(fakeEntry)).rejects.toThrow(/symlink is not allowed in project skills/);
+      await expect(readSkillFile(fakeEntry, "link.txt")).rejects.toThrow(/symlink is not allowed in project skills/);
+      await expect(saveSkill(cwd, { name: "proj", description: "Update", content: "new", scope: "project" }, { home }))
+        .rejects.toThrow(/symlink is not allowed in project skills/);
+
+      // Non-skill trust hash ignores .mte/skills/** changes but reacts to .mte/mcp.json and .mte/tools/** changes.
+      const h0 = await projectNonSkillTrustHash(cwd);
+      await writeFile(join(dir, "extra.md"), "---\ndescription: Extra\n---\nhello\n");
+      expect(await projectNonSkillTrustHash(cwd)).toBe(h0);
+      await writeFile(join(cwd, ".mte", "mcp.json"), '{"mcpServers":{}}');
+      const h1 = await projectNonSkillTrustHash(cwd);
+      expect(h1).not.toBe(h0);
+      await mkdir(join(cwd, ".mte", "tools"), { recursive: true });
+      await writeFile(join(cwd, ".mte", "tools", "x.ts"), "export default [];\n");
+      const h2 = await projectNonSkillTrustHash(cwd);
+      expect(h2).not.toBe(h1);
+
+      // Slash commands refuse project skills when checkProjectTrust returns false.
+      const okDir = join(skillsRoot, "good");
+      await mkdir(okDir, { recursive: true });
+      await writeFile(join(okDir, "SKILL.md"), "---\ndescription: Good\n---\nsecret-body\n");
+      const realOkDir = await realpath(okDir);
+      const goodEntry = {
+        name: "good",
+        description: "Good",
+        scope: "project" as const,
+        kind: "dir" as const,
+        entryPath: join(realOkDir, "SKILL.md"),
+        dirPath: realOkDir,
+        files: [],
+      };
+      const printed: string[] = [];
+      let startedPrompt = false;
+      const ctx = {
+        cwd,
+        configHome: home,
+        term: undefined,
+        getBusy: () => false,
+        getSkillList: () => [goodEntry],
+        getSkillWarnings: () => [],
+        checkProjectTrust: async () => false,
+        print: (s: string) => printed.push(s),
+        flushText: () => {},
+        flushTools: () => {},
+        refuseBusy: () => {},
+        startPrompt: async () => { startedPrompt = true; return true; },
+      } as unknown as CommandCtx;
+
+      await runSlashCommand("skills", "read good", ctx);
+      expect(printed.join("")).toContain("project trust changed or revoked");
+      expect(printed.join("")).not.toContain("secret-body");
+
+      printed.length = 0;
+      await runSlashCommand("skill", "good", ctx);
+      expect(printed.join("")).toContain("project trust changed or revoked");
+      expect(startedPrompt).toBe(false);
+    });
+  });
+
+  test("Round 3: pinnedFetch aborts stalled body post-header and handles 204 nullBody cleanly", async () => {
+    let releaseStall!: () => void;
+    const stallDone = new Promise<void>((r) => { releaseStall = r; });
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/no-content") return new Response(null, { status: 204 });
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("first-"));
+            stallDone.then(() => { try { controller.close(); } catch {} });
+          },
+          cancel() {
+            releaseStall();
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/plain" } });
+      },
+    });
+    try {
+      const noContent = await pinnedFetch(
+        new URL(`http://rebind.invalid:${srv.port}/no-content`),
+        [{ address: "127.0.0.1", family: 4 }],
+        { method: "GET", headers: {}, signal: new AbortController().signal },
+      );
+      expect(noContent.status).toBe(204);
+      expect(noContent.body).toBeNull();
+
+      const ac = new AbortController();
+      const res = await pinnedFetch(
+        new URL(`http://rebind.invalid:${srv.port}/stall`),
+        [{ address: "127.0.0.1", family: 4 }],
+        { method: "GET", headers: {}, signal: ac.signal },
+      );
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toBe("first-");
+      setTimeout(() => ac.abort(new Error("stop-now")), 25);
+      await expect(reader.read()).rejects.toThrow(/stop-now/);
+    } finally {
+      releaseStall();
+      srv.stop(true);
+    }
+  });
+
+  test("Round 3: transcript sync rejects non-regular files (directory) at transcript.json", async () => {
+    await withTemp(async ({ root }) => {
+      const live = join(root, "real.live");
+      await mkdir(join(live, "transcript.json"), { recursive: true });
+      const sync = createTranscriptSync(live);
+      await expect(sync.syncOut([{ role: "user", content: "hi" }])).rejects.toThrow(/regular file/);
+      await expect(sync.syncIn([{ role: "user", content: "hi" }])).rejects.toThrow(/regular file/);
+    });
   });
 });

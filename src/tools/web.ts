@@ -19,11 +19,15 @@ export function pinnedFetch(
     let host = url.hostname;
     if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
     let settled = false;
+    let streamEnded = false;
+    let activeRes: http.IncomingMessage | undefined;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
     const fail = (err: unknown) => {
       if (settled) return;
       settled = true;
       reject(err);
     };
+    const cleanupAbort = () => init.signal.removeEventListener("abort", onAbort);
     const req = mod.request({
       protocol: url.protocol,
       hostname: host,
@@ -44,7 +48,6 @@ export function pinnedFetch(
         return;
       }
       res.pause(); // avoid buffering before open() checks MIME / redirect status
-      init.signal.removeEventListener("abort", onAbort);
       try {
         const headers = new Headers();
         for (const [k, v] of Object.entries(res.headers)) {
@@ -53,48 +56,118 @@ export function pinnedFetch(
         }
         const status = res.statusCode ?? 500;
         const nullBody = status === 204 || status === 205 || status === 304;
-        let ended = false;
-        const body = nullBody
-          ? null
-          : new ReadableStream<Uint8Array>({
-              start(controller) {
-                res.on("data", (chunk: Buffer | Uint8Array) => {
-                  try {
-                    controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
-                    if ((controller.desiredSize ?? 0) <= 0) res.pause();
-                  } catch {
-                    res.destroy();
-                  }
-                });
-                res.on("end", () => {
-                  ended = true;
-                  try { controller.close(); } catch {}
-                });
-                res.on("error", (e) => {
-                  ended = true;
-                  try { controller.error(e); } catch {}
-                });
-              },
-              pull() {
-                if (!ended) res.resume();
-              },
-              cancel() {
-                ended = true;
-                res.destroy();
-              },
-            });
+        if (nullBody) {
+          cleanupAbort();
+          res.destroy();
+          const response = new Response(null, { status, headers });
+          settled = true;
+          resolve(response);
+          return;
+        }
+        activeRes = res;
+        let attached = false;
+        let hasEarlyError = false;
+        let earlyError: unknown;
+        // Always observe errors immediately so a pre-pull socket error cannot become unhandled.
+        res.on("error", (e) => {
+          if (!attached) {
+            earlyError = e;
+            hasEarlyError = true;
+            return;
+          }
+          if (streamEnded) return;
+          streamEnded = true;
+          cleanupAbort();
+          try { streamController?.error(e); } catch {}
+        });
+        const attach = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+          if (attached) return;
+          attached = true;
+          if (streamEnded) return;
+          if (hasEarlyError) {
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.error(earlyError); } catch {}
+            return;
+          }
+          if (init.signal.aborted) {
+            onAbort();
+            return;
+          }
+          if (res.readableEnded) {
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.close(); } catch {}
+            return;
+          }
+          if (res.destroyed && res.readableLength === 0) {
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.error(new Error("response stream closed")); } catch {}
+            return;
+          }
+          res.on("data", (chunk: Buffer | Uint8Array) => {
+            if (streamEnded) return;
+            try {
+              controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+              if ((controller.desiredSize ?? 0) <= 0) res.pause();
+            } catch {
+              streamEnded = true;
+              cleanupAbort();
+              res.destroy();
+            }
+          });
+          res.on("end", () => {
+            if (streamEnded) return;
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.close(); } catch {}
+          });
+          res.on("close", () => {
+            if (streamEnded || res.readableEnded || res.readableLength > 0) return;
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.error(new Error("response stream closed prematurely")); } catch {}
+          });
+        };
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+          },
+          pull(controller) {
+            if (streamEnded) return;
+            if (!attached) attach(controller);
+            if (!streamEnded) res.resume();
+          },
+          cancel() {
+            if (streamEnded) return;
+            streamEnded = true;
+            cleanupAbort();
+            res.destroy();
+          },
+        }, { highWaterMark: 0 });
         const response = new Response(body, { status, headers });
         settled = true;
         resolve(response);
       } catch (e) {
+        cleanupAbort();
         res.destroy();
         fail(e);
       }
     });
     const onAbort = () => {
       const reason = init.signal.reason ?? new Error("aborted");
-      req.destroy(reason instanceof Error ? reason : new Error(String(reason)));
-      fail(reason);
+      const err = reason instanceof Error ? reason : new Error(String(reason));
+      if (activeRes) {
+        if (streamEnded) return;
+        streamEnded = true;
+        cleanupAbort();
+        activeRes.destroy(err);
+        try { streamController?.error(err); } catch {}
+        return;
+      }
+      req.destroy(err);
+      fail(err);
     };
     if (init.signal.aborted) {
       onAbort();
@@ -102,8 +175,10 @@ export function pinnedFetch(
     }
     init.signal.addEventListener("abort", onAbort, { once: true });
     req.on("error", (e) => {
-      init.signal.removeEventListener("abort", onAbort);
-      fail(e);
+      if (!settled) {
+        cleanupAbort();
+        fail(e);
+      }
     });
     req.end();
   });
