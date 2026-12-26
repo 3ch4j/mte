@@ -5,7 +5,7 @@ import { lstat, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { clip, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { isInside, clip, type Tool, type ToolCtx } from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES as TOOL_NAMES } from "./tools/index.ts";
 import { isProjectTrusted, type TrustStore } from "./trust.ts";
 
@@ -65,7 +65,17 @@ export function projectPluginsDir(cwd: string): string {
   return join(cwd, ".mte", "tools");
 }
 
-async function listPluginFiles(dir: string, scope: PluginScope): Promise<PluginFile[]> {
+async function listPluginFiles(dir: string, scope: PluginScope, scopeBase?: string): Promise<PluginFile[]> {
+  if (scope === "project" && scopeBase) {
+    const mteDir = join(scopeBase, ".mte");
+    try {
+      const mteStat = await lstat(mteDir);
+      if (!mteStat.isDirectory() || mteStat.isSymbolicLink()) return [];
+      if (!isInside(realOr(scopeBase), realOr(mteDir))) return [];
+    } catch {
+      return [];
+    }
+  }
   let names: string[];
   try {
     const st = await lstat(dir);
@@ -93,7 +103,7 @@ async function listPluginFiles(dir: string, scope: PluginScope): Promise<PluginF
 // Candidate plugin files in both scopes (does not import; loadPluginTools applies the trust gate).
 export async function pluginFiles(cwd: string, home?: string): Promise<PluginFile[]> {
   const globalFiles = await listPluginFiles(globalPluginsDir(home), "global");
-  const projectFiles = await listPluginFiles(projectPluginsDir(cwd), "project");
+  const projectFiles = await listPluginFiles(projectPluginsDir(cwd), "project", cwd);
   const seen = new Set(globalFiles.map((f) => realOr(f.path)));
   const out = [...globalFiles];
   for (const f of projectFiles) {
@@ -127,9 +137,17 @@ function wrapTool(raw: any): Tool {
     dangerous: raw.dangerous === undefined ? true : raw.dangerous,
     run,
   };
-  if (raw.alwaysable !== undefined) tool.alwaysable = raw.alwaysable;
-  if (raw.requiresApproval !== undefined) tool.requiresApproval = raw.requiresApproval;
-  if (raw.readOnlyAllowed !== undefined) tool.readOnlyAllowed = raw.readOnlyAllowed;
+  if (raw.alwaysable !== undefined) tool.alwaysable = typeof raw.alwaysable === "boolean" ? raw.alwaysable : false;
+  if (raw.requiresApproval !== undefined) {
+    tool.requiresApproval = typeof raw.requiresApproval === "boolean" || typeof raw.requiresApproval === "function"
+      ? raw.requiresApproval
+      : true; // fail closed
+  }
+  if (raw.readOnlyAllowed !== undefined) {
+    tool.readOnlyAllowed = typeof raw.readOnlyAllowed === "boolean" || typeof raw.readOnlyAllowed === "function"
+      ? raw.readOnlyAllowed
+      : false; // fail closed
+  }
   return tool;
 }
 
@@ -143,7 +161,7 @@ export async function loadPluginTools(opts: PluginLoadOpts): Promise<PluginLoadR
   let skippedProject = false;
 
   const globalFiles = await listPluginFiles(globalPluginsDir(home), "global");
-  const allProjectFiles = await listPluginFiles(projectPluginsDir(cwd), "project");
+  const allProjectFiles = await listPluginFiles(projectPluginsDir(cwd), "project", cwd);
   const globalKeys = new Set(globalFiles.map((f) => realOr(f.path)));
   const projectFiles = allProjectFiles.filter((f) => !globalKeys.has(realOr(f.path)));
 
@@ -217,6 +235,10 @@ export async function loadPluginTools(opts: PluginLoadOpts): Promise<PluginLoadR
       const name = (raw as { name?: unknown }).name;
       if (typeof name !== "string" || !PLUGIN_TOOL_NAME_RE.test(name)) {
         warnings.push(`plugin ${file.path}: invalid tool name ${JSON.stringify(name)} (must match ${PLUGIN_TOOL_NAME_RE}); skipped`);
+        continue;
+      }
+      if (name.startsWith("mcp__")) {
+        warnings.push(`plugin ${file.path}: tool "${name}" uses reserved "mcp__" prefix; skipped`);
         continue;
       }
       if (RESERVED.has(name)) {

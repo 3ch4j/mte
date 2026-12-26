@@ -186,6 +186,38 @@ async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]):
 
 type Candidate = { entry: SkillEntry; kind: "dir" | "file"; source: string };
 
+// Ensure <base>/.mte and <base>/.mte/skills are non-symlink directories (when they exist) and that the resolved root
+// equals join(realBase, ".mte", "skills").
+function checkSkillsRootComponents(base: string, root: string): { ok: true; realRoot?: string } | { ok: false; reason: string } {
+  const realBase = tryRealpath(base) ?? resolve(base);
+  const mteDir = join(realBase, ".mte");
+  try {
+    const mteStat = lstatSync(mteDir);
+    if (mteStat.isSymbolicLink() || !mteStat.isDirectory()) {
+      return { ok: false, reason: "skills directory escapes the scope base (.mte must not be a symlink)" };
+    }
+  } catch (e) {
+    if (!isEnoent(e)) return { ok: false, reason: `cannot access .mte: ${errText(e)}` };
+    return { ok: true };
+  }
+  try {
+    const skillsStat = lstatSync(join(mteDir, "skills"));
+    if (skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) {
+      return { ok: false, reason: "skills directory escapes the scope base (must not be a symlink)" };
+    }
+  } catch (e) {
+    if (!isEnoent(e)) return { ok: false, reason: `cannot access skills directory: ${errText(e)}` };
+    return { ok: true };
+  }
+  const realRoot = tryRealpath(root);
+  if (!realRoot) return { ok: true };
+  const expected = join(realBase, ".mte", "skills");
+  if (!isInside(realBase, realRoot) || foldPath(realRoot) !== foldPath(expected)) {
+    return { ok: false, reason: "skills directory escapes the scope base" };
+  }
+  return { ok: true, realRoot };
+}
+
 async function scanScope(
   root: string,
   scope: SkillScope,
@@ -193,13 +225,13 @@ async function scanScope(
   base: string,
 ): Promise<Map<string, Candidate>> {
   const found = new Map<string, Candidate>();
-  const realRoot = tryRealpath(root);
-  if (!realRoot) return found;
-  const realBase = tryRealpath(base) ?? resolve(base);
-  if (!isInside(realBase, realRoot)) {
-    warnings.push({ path: root, reason: "skills directory escapes the scope base" });
+  const checked = checkSkillsRootComponents(base, root);
+  if (!checked.ok) {
+    warnings.push({ path: root, reason: checked.reason });
     return found;
   }
+  const realRoot = checked.realRoot;
+  if (!realRoot) return found;
 
   let dirents;
   try {
@@ -315,7 +347,12 @@ async function scanScope(
       warnings.push({ path: entryPath, reason: "missing description in frontmatter" });
       continue;
     }
-    const skillName = parsed.data.name?.trim() || dirName;
+    const fmName = parsed.data.name?.trim();
+    if (fmName && fmName !== dirName) {
+      warnings.push({ path: entryPath, reason: `frontmatter name "${fmName}" does not match directory "${dirName}"` });
+      continue;
+    }
+    const skillName = dirName;
     if (!SKILL_NAME_RE.test(skillName)) {
       warnings.push({ path: entryPath, reason: `invalid skill name "${skillName}"` });
       continue;
@@ -369,7 +406,12 @@ async function scanScope(
       warnings.push({ path: filePath, reason: parsed.error });
       continue;
     }
-    const skillName = parsed.data.name?.trim() || stem;
+    const fmName = parsed.data.name?.trim();
+    if (fmName && fmName !== stem) {
+      warnings.push({ path: filePath, reason: `frontmatter name "${fmName}" does not match file "${stem}.md"` });
+      continue;
+    }
+    const skillName = stem;
     if (!SKILL_NAME_RE.test(skillName)) {
       warnings.push({ path: filePath, reason: `invalid skill name "${skillName}"` });
       continue;
@@ -398,9 +440,21 @@ async function scanScope(
   return found;
 }
 
+export async function hasProjectSkills(cwd: string): Promise<boolean> {
+  const projectRoot = join(cwd, ".mte", "skills");
+  const checked = checkSkillsRootComponents(cwd, projectRoot);
+  if (!checked.ok || !checked.realRoot) return false;
+  try {
+    const entries = await readdir(checked.realRoot, { withFileTypes: true });
+    return entries.some((e) => !e.name.startsWith(".") && (e.isDirectory() || (e.isFile() && e.name.endsWith(".md"))));
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverSkills(
   cwd: string,
-  opts: { home?: string } = {},
+  opts: { home?: string; allowProject?: boolean } = {},
 ): Promise<DiscoverResult> {
   const home = opts.home ?? homedir();
   const warnings: SkillWarning[] = [];
@@ -415,11 +469,18 @@ export async function discoverSkills(
     resolve(projectRoot) === resolve(globalRoot) ||
     (realGlobal !== undefined && realProject !== undefined && foldPath(realGlobal) === foldPath(realProject)) ||
     resolve(cwd) === resolve(join(home, ".mte"));
-  const projectMap = sameRoot ? new Map<string, Candidate>() : await scanScope(projectRoot, "project", warnings, cwd);
+  const projectMap = sameRoot || opts.allowProject !== true
+    ? new Map<string, Candidate>()
+    : await scanScope(projectRoot, "project", warnings, cwd);
 
   const merged = new Map<string, SkillEntry>();
   for (const [name, candidate] of globalMap) merged.set(name, candidate.entry);
-  for (const [name, candidate] of projectMap) merged.set(name, candidate.entry); // project overrides global
+  for (const [name, candidate] of projectMap) {
+    if (globalMap.has(name)) {
+      warnings.push({ path: candidate.entry.entryPath, reason: `project skill "${name}" shadows global skill` });
+    }
+    merged.set(name, candidate.entry); // project overrides global (with warning) when project is trusted
+  }
 
   const skills = [...merged.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return { skills, warnings };
@@ -565,13 +626,18 @@ function skillsBase(cwd: string, scope: SkillScope, home?: string): string {
 }
 
 function assertSkillsRoot(root: string, base: string, scope: SkillScope): void {
+  const checked = checkSkillsRootComponents(base, root);
+  if (!checked.ok) throw new Error(`${checked.reason}: ${root}`);
   let realRoot: string;
   try {
     realRoot = realTarget(root);
   } catch (e) {
     throw new Error(`cannot resolve skills directory: ${errText(e)}`);
   }
-  if (!isInside(base, realRoot)) throw new Error(`skills directory escapes the ${scope} base: ${root}`);
+  const expected = join(tryRealpath(base) ?? resolve(base), ".mte", "skills");
+  if (!isInside(base, realRoot) || foldPath(realRoot) !== foldPath(expected)) {
+    throw new Error(`skills directory escapes the ${scope} base: ${root}`);
+  }
 }
 
 async function writePrivate(real: string, data: string): Promise<void> {
@@ -710,10 +776,11 @@ export async function deleteSkill(
   validateName(name);
   const scope: SkillScope = opts.scope ?? "project";
   const root = skillsRoot(cwd, scope, opts.home);
-  const realRoot = tryRealpath(root);
-  if (!realRoot) throw new Error(`no ${scope} skill "${name}" to delete`);
   const base = skillsBase(cwd, scope, opts.home);
-  if (!isInside(base, realRoot)) throw new Error(`skills directory escapes the ${scope} base: ${root}`);
+  const checked = checkSkillsRootComponents(base, root);
+  if (!checked.ok) throw new Error(`${checked.reason}: ${root}`);
+  const realRoot = checked.realRoot;
+  if (!realRoot) throw new Error(`no ${scope} skill "${name}" to delete`);
 
   const dirPath = join(realRoot, name);
   const filePath = join(realRoot, `${name}.md`);

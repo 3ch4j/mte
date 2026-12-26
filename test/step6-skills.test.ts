@@ -40,6 +40,7 @@ const dirSkill = (scope: "project" | "global", name: string, fm: string, body = 
 const makeCtx = (onSkillsChanged?: () => void | Promise<void>) => ({
   cwd,
   env: { HOME: home, USERPROFILE: home },
+  allowProjectSkills: true,
   signal: new AbortController().signal,
   ...(onSkillsChanged ? { onSkillsChanged } : {}),
 });
@@ -88,8 +89,9 @@ describe("L1 contract basics", () => {
     write(join(skillsRoot("project"), "folder", "SKILL.md"), "---\nname: folder\ndescription: Folder skill\nargument-hint: <arg>\n---\nFolder body\n");
     write(join(skillsRoot("project"), "folder", "a.txt"), "a");
 
-    const { skills, warnings } = await discoverSkills(cwd, { home });
-    expect(warnings).toEqual([]);
+    const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
+    expect(warnings.some((w) => /shadows global skill/.test(w.reason))).toBe(true);
+    expect(warnings.filter((w) => !/shadows global skill/.test(w.reason))).toEqual([]);
     expect(skills.map((s) => s.name)).toEqual(["folder", "global-only", "shared", "single"]);
 
     const shared = skills.find((s) => s.name === "shared")!;
@@ -118,7 +120,7 @@ describe("L1 contract basics", () => {
   });
 
   test("missing skill roots yield no skills and no warnings", async () => {
-    const { skills, warnings } = await discoverSkills(cwd, { home });
+    const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
     expect(skills).toEqual([]);
     expect(warnings).toEqual([]);
   });
@@ -158,13 +160,13 @@ describe("L1 contract basics", () => {
     expect(globalEntry.entryPath).toContain(join(".mte", "skills", "beta", "SKILL.md"));
     if (POSIX) expect(statSync(globalEntry.entryPath).mode & 0o777).toBe(0o600);
 
-    const discovered = await discoverSkills(cwd, { home });
+    const discovered = await discoverSkills(cwd, { home, allowProject: true });
     expect(discovered.skills.map((s) => `${s.scope}:${s.name}`)).toEqual(["project:alpha", "global:beta"]);
 
     await deleteSkill(cwd, "alpha", { home });
-    expect((await discoverSkills(cwd, { home })).skills.map((s) => s.name)).toEqual(["beta"]);
+    expect((await discoverSkills(cwd, { home, allowProject: true })).skills.map((s) => s.name)).toEqual(["beta"]);
     await deleteSkill(cwd, "beta", { home, scope: "global" });
-    expect((await discoverSkills(cwd, { home })).skills).toEqual([]);
+    expect((await discoverSkills(cwd, { home, allowProject: true })).skills).toEqual([]);
   });
 
   test("skill tool lists, reads, saves and deletes with onSkillsChanged", async () => {
@@ -284,7 +286,7 @@ describe("L2 format, framing and bounds", () => {
   test("within one scope <name>/SKILL.md beats <name>.md and warns", async () => {
     dirSkill("project", "dup", "---\ndescription: Dir wins\n---\nDir body\n");
     write(join(skillsRoot("project"), "dup.md"), "File copy\n");
-    const { skills, warnings } = await discoverSkills(cwd, { home });
+    const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
     expect(skills.map((s) => `${s.name}:${s.kind}`)).toEqual(["dup:dir"]);
     expect(skills[0]!.description).toBe("Dir wins");
     expect(warnings.some((w) => /duplicate skill "dup"/.test(w.reason))).toBe(true);
@@ -296,7 +298,7 @@ describe("L2 format, framing and bounds", () => {
       "long",
       `---\ndescription: ${"x".repeat(300)}\nargument-hint: ${"y".repeat(150)}\n---\nBody\n`,
     );
-    const entry = (await discoverSkills(cwd, { home })).skills[0]!;
+    const entry = (await discoverSkills(cwd, { home, allowProject: true })).skills[0]!;
     expect(entry.description.length).toBe(MAX_DESC_CHARS);
     expect(entry.argumentHint!.length).toBe(MAX_ARG_HINT_CHARS);
   });
@@ -308,7 +310,7 @@ describe("L3 errors, security and recovery", () => {
     dirSkill("project", "nodesc", "---\nname: nodesc\n---\nBody\n");
     write(join(skillsRoot("project"), "BadName.md"), "hello\n");
     write(join(skillsRoot("project"), "valid.md"), "Valid single\n");
-    const { skills, warnings } = await discoverSkills(cwd, { home });
+    const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
     expect(skills.map((s) => s.name)).toEqual(["valid"]);
     expect(warnings.some((w) => w.reason === "unterminated YAML frontmatter")).toBe(true);
     expect(warnings.some((w) => /missing description/.test(w.reason))).toBe(true);
@@ -325,7 +327,7 @@ describe("L3 errors, security and recovery", () => {
     symlinkSync(join(outside, "secret.md"), join(skillsRoot("project"), "leak.md"));
     dirSkill("project", "good", "---\ndescription: Good\n---\nBody\n");
 
-    const { skills, warnings } = await discoverSkills(cwd, { home });
+    const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
     expect(skills.map((s) => s.name)).toEqual(["good"]);
     expect(warnings.length).toBeGreaterThanOrEqual(2);
     expect(warnings.every((w) => /escapes the skills directory/.test(w.reason))).toBe(true);
@@ -337,7 +339,7 @@ describe("L3 errors, security and recovery", () => {
     write(join(dir, "guide", "intro.txt"), "intro text");
     write(join(root, "outside.txt"), "outside secret");
 
-    const entry = (await discoverSkills(cwd, { home })).skills.find((s) => s.name === "docs")!;
+    const entry = (await discoverSkills(cwd, { home, allowProject: true })).skills.find((s) => s.name === "docs")!;
     expect(await readSkillFile(entry, "guide/intro.txt")).toBe("intro text");
 
     await expect(readSkillFile(entry, "../SKILL.md")).rejects.toThrow(/escapes the skill directory/);
@@ -361,7 +363,7 @@ describe("L3 errors, security and recovery", () => {
     await expect(readSkillFile(entry, "bad-utf8.dat")).rejects.toThrow("cannot read binary file: bad-utf8.dat");
 
     write(join(skillsRoot("project"), "solo.md"), "Single file\n");
-    const solo = (await discoverSkills(cwd, { home })).skills.find((s) => s.name === "solo")!;
+    const solo = (await discoverSkills(cwd, { home, allowProject: true })).skills.find((s) => s.name === "solo")!;
     await expect(readSkillFile(solo, "anything.txt")).rejects.toThrow(
       'skill "solo" is a single-file skill and has no companion files',
     );
@@ -436,7 +438,7 @@ describe("L4 real-world edges", () => {
     write(join(dir, "sub", "node_modules", "x.js"), "nested module");
     write(join(dir, "sub", "visible.txt"), "visible");
 
-    const entry = (await discoverSkills(cwd, { home })).skills.find((s) => s.name === "clean")!;
+    const entry = (await discoverSkills(cwd, { home, allowProject: true })).skills.find((s) => s.name === "clean")!;
     expect(entry.files).toEqual(["sub/visible.txt"]);
   });
 
@@ -472,7 +474,7 @@ describe("L4 real-world edges", () => {
     for (let i = 0; i < MAX_COMPANION_FILES + 5; i++) {
       write(join(dir, "z", `f-${String(i).padStart(2, "0")}.txt`), `${i}`);
     }
-    const entry = (await discoverSkills(cwd, { home })).skills.find((s) => s.name === "many")!;
+    const entry = (await discoverSkills(cwd, { home, allowProject: true })).skills.find((s) => s.name === "many")!;
     expect(entry.files.length).toBe(MAX_COMPANION_FILES);
     expect(entry.files[0]).toBe("z/f-00.txt");
     expect([...entry.files].sort()).toEqual(entry.files);
@@ -483,7 +485,7 @@ describe("L4 real-world edges", () => {
     dirSkill("project", "big", "---\ndescription: Big\n---\nBody\n");
     const dir = join(skillsRoot("project"), "big");
     write(join(dir, "huge.txt"), "line\n".repeat(MAX_RESULT));
-    const entry = (await discoverSkills(cwd, { home })).skills.find((s) => s.name === "big")!;
+    const entry = (await discoverSkills(cwd, { home, allowProject: true })).skills.find((s) => s.name === "big")!;
     const out = await readSkillFile(entry, "huge.txt");
     expect(out.length).toBeLessThanOrEqual(MAX_RESULT);
     expect(out).toContain("[clipped");

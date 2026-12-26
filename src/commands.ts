@@ -27,7 +27,7 @@ import {
 import { expandSkillPrompt, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
 import { formatTaskList, writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import type { PromptRequest, Term } from "./term.ts";
-import { cutAt, gitEnv, realTargetIn, replaceFile, spawnTool } from "./tools/guard.ts";
+import { cutAt, gitEnv, realTargetIn, replaceFile, safeGitArgs, spawnTool } from "./tools/guard.ts";
 import { isProjectTrusted } from "./trust.ts";
 import {
   SLASH_COMMANDS, clean, formatHelp, formatPresetList, formatProviderDetail, formatProviderList, formatSessionMarkdown,
@@ -668,6 +668,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     }
     case "clear": {
       if (ctx.getBusy()) { ctx.refuseBusy("clear"); return; }
+      agent.clearApprovals();
       agent.replaceMessages([]);
       ctx.setPreviousSummary(undefined);
       ctx.setTurn(0);
@@ -781,6 +782,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         ctx.setSession(loaded);
         ctx.setRetracted(false);
         ctx.clearPendingCheckpoint();
+        agent.clearApprovals();
         agent.replaceMessages(built.messages);
         ctx.hydrateSessionUsage(loaded.activeLineage());
         await ctx.refreshLiveSkills();
@@ -867,6 +869,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       const built = buildSessionContext(session.entries());
       ctx.setRetracted(false);
       ctx.clearPendingCheckpoint();
+      agent.clearApprovals();
       agent.replaceMessages(built.messages);
       ctx.hydrateSessionUsage(session.activeLineage());
       ctx.seat(built);
@@ -970,7 +973,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       try {
         const body = await readSkill(entry);
         const expanded = expandSkillPrompt(entry, body, skillArgs);
-        print(`running skill ${entry.name}\n`);
+        print(`running skill ${entry.name} [${entry.scope}]\n`);
         await ctx.startPrompt(expanded, `/skill ${rest}`);
       } catch (e) {
         print(`skill failed: ${clean(errText(e))}\n`);
@@ -1268,14 +1271,18 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushTools();
       if (ctx.getBusy()) { ctx.refuseBusy("diff"); return; }
       const mode = args.trim();
-      const diffArgs = mode === "--stat" ? ["diff", "--stat"] : mode === "staged" ? ["diff", "--cached"] : ["diff"];
+      const diffArgs = mode === "--stat"
+        ? ["diff", "--no-ext-diff", "--no-textconv", "--stat"]
+        : mode === "staged"
+          ? ["diff", "--no-ext-diff", "--no-textconv", "--cached"]
+          : ["diff", "--no-ext-diff", "--no-textconv"];
       const ctl = new AbortController();
       ctx.setCmdAbort(ctl);
       const timer = setTimeout(() => ctl.abort(), 5_000);
       const DIFF_CAP = 64 * 1024;
       try {
         const env = gitEnv();
-        const insideProc = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], {
+        const insideProc = spawnTool(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], {
           cwd, env, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal: ctl.signal,
         });
         const [insideOut, insideCode] = await Promise.all([new Response(insideProc.stdout).text(), insideProc.exited]);
@@ -1283,7 +1290,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           print("diff: not a git repository\n");
           return;
         }
-        const proc = spawnTool(["git", ...diffArgs], {
+        const proc = spawnTool(["git", ...safeGitArgs(diffArgs)], {
           cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal: ctl.signal,
         });
         const errP = new Response(proc.stderr).text().catch(() => "");

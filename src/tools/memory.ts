@@ -17,6 +17,7 @@ export const memory: Tool = {
   name: "memory",
   description:
     "Durable cross-session memory outside the working directory. Supports project and global shards: list, read, search, recall, save, update/delete (unique match), or consolidate.",
+  readOnlyAllowed: (args) => typeof args?.action === "string" && ["list", "read", "search", "recall"].includes(args.action),
   parameters: {
     type: "object",
     properties: {

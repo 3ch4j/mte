@@ -3,7 +3,8 @@
 // Leaf module: provider types and node builtins only.
 import { join } from "node:path";
 import type { Message } from "./provider.ts";
-import { writePrivateFile } from "./tools/guard.ts";
+import { isObj } from "./reasoning.ts";
+import { assertSafeLiveDir, writePrivateFile } from "./tools/guard.ts";
 
 export type TranscriptValidation =
   | { ok: true; messages: Message[] }
@@ -11,6 +12,47 @@ export type TranscriptValidation =
 
 const invalid = (i: number, why: string): TranscriptValidation => ({ ok: false, reason: `message[${i}]: ${why}` });
 const nonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+
+const GEMINI_FORBIDDEN_PART_KEYS = [
+  "functionCall",
+  "functionResponse",
+  "fileData",
+  "inlineData",
+  "executableCode",
+  "codeExecutionResult",
+] as const;
+
+export function isValidGeminiThoughtPart(block: unknown): block is Record<string, unknown> {
+  if (!isObj(block)) return false;
+  for (const k of GEMINI_FORBIDDEN_PART_KEYS) {
+    if (k in block && block[k] !== undefined) return false;
+  }
+  const isThought = block.thought === true;
+  const hasSig = typeof block.thoughtSignature === "string" && block.thoughtSignature.length > 0;
+  if (!isThought && !hasSig) return false;
+  if (!isThought && "text" in block && block.text !== undefined) return false;
+  return true;
+}
+
+export function isValidNativeReasoning(nr: unknown): boolean {
+  if (!isObj(nr)) return false;
+  const protocol = nr.protocol;
+  const blocks = nr.blocks;
+  if (protocol !== "anthropic" && protocol !== "responses" && protocol !== "gemini") return false;
+  if (!Array.isArray(blocks)) return false;
+  for (const block of blocks) {
+    if (!isObj(block)) return false;
+    if (protocol === "anthropic") {
+      const ok = (block.type === "thinking" && typeof block.signature === "string") || block.type === "redacted_thinking";
+      if (!ok) return false;
+    } else if (protocol === "responses") {
+      if (block.type !== "reasoning") return false;
+    } else {
+      if (!isValidGeminiThoughtPart(block)) return false;
+    }
+  }
+  return true;
+}
 
 // The protocol every router rejects otherwise: a history starts with `user`, never has two user turns in a row, never carries a
 // `system` message, never has an empty assistant turn, and every assistant `tool_calls` entry is answered exactly once, in order,
@@ -33,9 +75,13 @@ export function validateTranscript(raw: unknown): TranscriptValidation {
       if (pending.size > 0) return invalid(i, `expected tool result for pending tool_call_id "${[...pending][0]}"`);
       if (previousRole === "user") return invalid(i, "consecutive user messages are not allowed");
       if (typeof o.content !== "string") return invalid(i, "user content must be a string");
+      if (o.native_reasoning !== undefined) return invalid(i, "native_reasoning is only allowed on assistant messages");
     } else if (role === "assistant") {
       if (pending.size > 0) return invalid(i, `expected tool result for pending tool_call_id "${[...pending][0]}"`);
       if (o.content !== null && typeof o.content !== "string") return invalid(i, "assistant content must be a string or null");
+      if (o.native_reasoning !== undefined && !isValidNativeReasoning(o.native_reasoning)) {
+        return invalid(i, "invalid native_reasoning payload");
+      }
       const calls = o.tool_calls;
       if (calls !== undefined) {
         if (!Array.isArray(calls) || calls.length === 0) return invalid(i, "assistant tool_calls must be a non-empty array");
@@ -61,6 +107,7 @@ export function validateTranscript(raw: unknown): TranscriptValidation {
     } else {
       if (!nonEmptyString(o.tool_call_id)) return invalid(i, "tool message requires a non-empty string tool_call_id");
       if (typeof o.content !== "string") return invalid(i, "tool content must be a string");
+      if (o.native_reasoning !== undefined) return invalid(i, "native_reasoning is only allowed on assistant messages");
       if (pending.size === 0) return invalid(i, `orphan tool result for tool_call_id "${o.tool_call_id}"`);
       if (!pending.has(o.tool_call_id)) return invalid(i, `orphan tool result for tool_call_id "${o.tool_call_id}"`);
       pending.delete(o.tool_call_id);
@@ -123,6 +170,7 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
     transcriptPath,
     lastGoodPath,
     async syncOut(messages) {
+      assertSafeLiveDir(liveDir);
       const text = serialize(messages);
       // last-good first: if the process dies between the two renames, the rollback target is at worst one sync ahead of the
       // visible transcript, never behind it.
@@ -132,6 +180,7 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
       lastSyncedCount = messages.length;
     },
     async syncIn(currentMessages) {
+      assertSafeLiveDir(liveDir);
       let text: string;
       try {
         text = await Bun.file(transcriptPath).text();

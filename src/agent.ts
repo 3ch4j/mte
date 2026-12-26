@@ -27,6 +27,7 @@ export type Agent = {
   messages: Message[];
   emit(e: AgentEvent): void;
   replaceMessages(next: readonly Message[]): void;
+  clearApprovals(): void;
   prompt(text: string): Promise<void>;
   steer(text: string): void;
   followUp(text: string): void;
@@ -86,6 +87,7 @@ export function createAgent(o: {
   readOnlyMode?: () => boolean; // step 6a: /plan fail-closed gate checked before approve() and every bypass
   tasks?: TaskBridge; // step 6a: shared by the task tool and the session
   onSkillsChanged?: () => void | Promise<void>; // step 6b: live skill registry refreshed after save/delete
+  allowProjectSkills?: () => boolean; // trusted project skills allowed for skill list/read
   runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
@@ -274,6 +276,7 @@ export function createAgent(o: {
         allowedWritePaths: o.allowedWritePaths?.(),
         tasks: o.tasks,
         onSkillsChanged: o.onSkillsChanged,
+        allowProjectSkills: o.allowProjectSkills?.() ?? false,
         runSubagent: o.runSubagent,
       }));
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
@@ -411,6 +414,9 @@ export function createAgent(o: {
     replaceMessages(next: readonly Message[]) {
       if (running) throw new Error("agent is busy: cannot modify history while running");
       messages.splice(0, messages.length, ...next);
+    },
+    clearApprovals() {
+      always.clear();
     },
     async prompt(text: string) {
       if (running) throw new Error("agent is busy: a run is already in progress");

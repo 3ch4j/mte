@@ -424,8 +424,9 @@ describe("L1 contract basics", () => {
     expect(statuses[0]).toMatchObject({ name: "local", transport: "stdio", status: "connected", toolCount: 9 });
 
     const echo = tool(m, "mcp__local__echo");
-    expect(echo.dangerous).toBe(false);
-    expect(tool(m, "mcp__local__fail").dangerous).toBe(true);
+    expect(echo.requiresApproval).toBe(false);
+    expect(echo.readOnlyAllowed).toBe(false);
+    expect(tool(m, "mcp__local__fail").requiresApproval).toBe(true);
     expect(echo.description).toBe("echo tool");
     expect(echo.parameters).toEqual(toolDesc("echo").inputSchema);
     const noSchema = tool(m, "mcp__local__no_schema");
@@ -434,7 +435,7 @@ describe("L1 contract basics", () => {
 
     expect(await echo.run({ message: "hi" }, ctx())).toBe(JSON.stringify({ message: "hi" }));
     const envOut = JSON.parse(await tool(m, "mcp__local__env").run({ keys: ["API_KEY", "PATH"] }, ctx()));
-    expect(envOut.API_KEY).toBe("top-secret-env-value");
+    expect(envOut.API_KEY).toBe("[redacted]");
     expect(typeof envOut.PATH).toBe("string");
 
     const failure = await fail(tool(m, "mcp__local__fail").run({ text: "boom failure" }, ctx()));
@@ -478,7 +479,8 @@ describe("L1 contract basics", () => {
     });
     const m = track(await createMcpManager({ cwd, home, configEnv: { HTTP_TOKEN: token }, allowProject: false, timeoutMs: 3000 }));
     expect(m.servers()[0]).toMatchObject({ name: "remote", transport: "http", status: "connected", toolCount: 1 });
-    expect(tool(m, "mcp__remote__echo").dangerous).toBe(false);
+    expect(tool(m, "mcp__remote__echo").requiresApproval).toBe(false);
+    expect(tool(m, "mcp__remote__echo").readOnlyAllowed).toBe(false);
     expect(await tool(m, "mcp__remote__echo").run({ x: 1 }, ctx())).toBe("http-call:echo:{\"x\":1}");
 
     expect(mcp.seen.map((s) => s.method)).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/call"]);

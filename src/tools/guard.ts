@@ -14,6 +14,7 @@ export type ToolCtx = {
   allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (the live transcript.json)
   tasks?: TaskBridge; // step 6a: the live task list bridge (task tool)
   onSkillsChanged?: () => void | Promise<void>; // step 6b: called after skill save/delete so the live registry refreshes
+  allowProjectSkills?: boolean; // trusted project skills allowed for skill list/read
   runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner owned by the session
 };
 
@@ -55,11 +56,27 @@ export function isToolDangerous(tool: Pick<Tool, "dangerous">, args: any): boole
 export const childEnv = () => {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.TAVILY_API_KEY;
+  delete env.OPENAI_API_KEY;
   // Provider extras can carry a gateway key or a body secret; like TAVILY_API_KEY they must never reach a shell child.
   delete env.EXTRA_HEADERS;
   delete env.EXTRA_BODY;
+  // Shell startup hooks/options must not inject arbitrary commands into non-interactive bash -c runs.
+  delete env.BASH_ENV;
+  delete env.ENV;
+  delete env.SHELLOPTS;
+  delete env.BASHOPTS;
+  for (const k of Object.keys(env)) {
+    if (k.startsWith("BASH_FUNC_")) delete env[k];
+  }
   return env;
 };
+
+// Prepend flags that neutralize executable repository config (fsmonitor/hooks) for git invocations in untrusted repos.
+export const safeGitArgs = (args: readonly string[]): string[] => [
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  ...args,
+];
 
 // The one spawn: nothing in this repo starts a child process without the live env (a caller's own variables are added on top).
 export function spawnTool<
@@ -144,6 +161,42 @@ export const realTarget = (abs: string): string => {
 // reads is what was checked: `innocent/x` where `innocent` is a link to `.git/hooks` is shown (and checked) as `.git/hooks/x`.
 // Also refuses a protected path (the mte config, through a link or not), so every tool that reads or writes a file judges both
 // in this one call and then uses the path it returned.
+export const canonicalPath = (p: string): string => {
+  const abs = resolve(p);
+  for (let q = abs; ; q = dirname(q)) {
+    try {
+      return join(realpathSync.native(q), relative(q, abs));
+    } catch {
+      try { lstatSync(q); return abs; } catch {
+        if (dirname(q) !== q) continue;
+        return abs;
+      }
+    }
+  }
+};
+
+const isSymlinkPath = (p: string): boolean => {
+  try { return lstatSync(p).isSymbolicLink(); } catch { return false; }
+};
+
+// Guard a session `.live/` directory (and optional direct subdirectory like `outputs`/`archives`/`subagents`) against
+// symlinks swapped in at either path. Returns the resolved real path.
+export function assertSafeLiveDir(liveDir: string, sub?: string): string {
+  const absLive = resolve(liveDir);
+  if (isSymlinkPath(absLive)) throw new Error("live directory must not be a symlink");
+  const stLive = (() => { try { return lstatSync(absLive); } catch { return undefined; } })();
+  if (stLive && !stLive.isDirectory()) throw new Error("live directory is not a directory");
+  const realLive = realTarget(absLive);
+  if (!sub) return realLive;
+  const absSub = resolve(absLive, sub);
+  if (isSymlinkPath(absSub)) throw new Error(`live subdirectory "${sub}" must not be a symlink`);
+  const stSub = (() => { try { return lstatSync(absSub); } catch { return undefined; } })();
+  if (stSub && !stSub.isDirectory()) throw new Error(`live subdirectory "${sub}" is not a directory`);
+  const realSub = realTarget(absSub);
+  if (!isInside(realLive, realSub)) throw new Error(`live subdirectory "${sub}" escapes the live directory`);
+  return realSub;
+}
+
 export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly string[], opts?: PathAccessOpts): string {
   const abs = resolve(cwd, p);
   let real: string | undefined;
@@ -152,18 +205,26 @@ export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly s
     if (isInside(realpathSync.native(cwd), target)) real = target;
   }
   if (real === undefined && opts?.allowedDirs?.length) {
-    // A read-only pane outside cwd (the session's .live/): the lexical or the real directory must contain the path, and the
-    // real target must still be inside that directory, so a link planted in it cannot reach the rest of the disk.
-    const dir = opts.allowedDirs.find((d) => isInside(resolve(d), abs) || isInside(realOr(d), abs));
+    // A read-only pane outside cwd (the session's .live/): reject a symlinked allowed dir, and require the real target
+    // to stay inside that directory so a link planted in it cannot reach the rest of the disk.
+    const dir = opts.allowedDirs.find((d) => {
+      const absDir = resolve(d);
+      if (isSymlinkPath(absDir)) return false;
+      return isInside(absDir, abs) || isInside(canonicalPath(absDir), abs);
+    });
     if (dir !== undefined) {
       const target = realTarget(abs);
-      if (isInside(realOr(dir), target)) real = target;
+      if (isInside(canonicalPath(dir), target)) real = target;
     }
   }
   if (real === undefined && opts?.allowedPaths?.length) {
-    // Exact files only (the live transcript.json): the path must name an allowed entry lexically or by its real path, and the
-    // judged target must be that entry's exact file. A symlink swapped in AT the file resolves elsewhere and is refused.
-    const allowed = opts.allowedPaths.find((a) => foldPath(abs) === foldPath(resolve(a)) || foldPath(abs) === foldPath(realOr(a)));
+    // Exact files only (the live transcript.json): reject a symlinked parent dir, match lexically or by real path, and
+    // require the judged target to be that exact file. A symlink swapped in AT the file resolves elsewhere and is refused.
+    const allowed = opts.allowedPaths.find((a) => {
+      const absAllowed = resolve(a);
+      if (isSymlinkPath(dirname(absAllowed))) return false;
+      return foldPath(abs) === foldPath(absAllowed) || foldPath(abs) === foldPath(exactRealPath(absAllowed));
+    });
     if (allowed !== undefined) {
       const target = realTarget(abs);
       if (foldPath(target) === foldPath(exactRealPath(allowed))) real = target;
@@ -178,17 +239,16 @@ export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly s
 // Linux does not. The same fold is used by search.ts to reject link-crossed hits.
 export const foldPath = (p: string) => (process.platform === "linux" ? p : p.normalize("NFC").toLowerCase());
 
-const realOr = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
-
 // The exact file an allowed path names: every ancestor is resolved, the final component is judged literally. This is what
 // makes an allowed write target immune to a symlink swapped in at the file itself (realTarget would follow it elsewhere).
-export const exactRealPath = (p: string) => join(realOr(dirname(resolve(p))), basename(resolve(p)));
+export const exactRealPath = (p: string) => join(canonicalPath(dirname(resolve(p))), basename(resolve(p)));
 
-// Whether a REAL path (already through realpath) names one of the protected files.
+// Whether a REAL path (already through realpath) names one of the protected files. Ancestor resolution handles
+// non-existent protected files under symlinked parents (e.g. /tmp -> /private/tmp, /var/run -> /run).
 export const isProtectedReal = (real: string, protectedPaths?: readonly string[]) => {
   if (!protectedPaths?.length) return false;
   const p = foldPath(real);
-  return protectedPaths.some((q) => foldPath(realOr(q)) === p);
+  return protectedPaths.some((q) => foldPath(canonicalPath(q)) === p);
 };
 
 // The config file must be unreadable and unwritable through every tool, even behind a symlink: realTargetIn judges the real
@@ -207,7 +267,7 @@ export function resolveIn(cwd: string, p: string, protectedPaths?: readonly stri
 // created 0o600 and written under that mode, so a file the user made private is never briefly world-readable. Returns the number
 // of bytes written. Known limits: owner and hard links are not kept (rename makes a new inode), and a swap in the instant
 // between the last check and rename is not caught.
-export async function replaceFile(real: string, data: string): Promise<number> {
+export async function replaceFile(real: string, data: string, opts?: { private?: boolean }): Promise<number> {
   const dir = dirname(real);
   const old = await stat(real).catch((e: any) => { if (e?.code === "ENOENT") return undefined; throw e; });
   if (old?.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, write '${real}'`), { code: "EISDIR" }); // bun's own words: the tool would only get here for a directory
@@ -221,7 +281,7 @@ export async function replaceFile(real: string, data: string): Promise<number> {
   if (!old) await mkdir(dir, { recursive: true }); // write creates missing parent directories
   unmoved(); // `dir` itself (now made) again, before the temp file: a swap in between is refused
   const tmp = join(dir, `.mte-${crypto.randomUUID().slice(0, 8)}.tmp`); // short and fixed: a 255-byte file name still gets a name ENAMETOOLONG does not hit
-  const mode = old ? old.mode & 0o777 : 0o666 & ~process.umask(); // an existing file keeps its bits (never setuid/setgid/sticky); a new one gets what a plain create gets
+  const mode = opts?.private ? 0o600 : (old ? old.mode & 0o777 : 0o666 & ~process.umask()); // private writes stay 0o600; existing files drop setuid/setgid/sticky
   try {
     await writeFile(tmp, "", { mode: 0o600, flag: "wx" }); // Bun.write would create it with the umask (e.g. 0o644) before the data
     const n = await Bun.write(tmp, data); // written under 0o600: private content is never briefly world-readable

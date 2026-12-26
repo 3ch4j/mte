@@ -61,10 +61,10 @@ export function headerFlags(list: string[] | undefined): Record<string, string> 
   const out: Record<string, string> = {};
   for (const raw of list ?? []) {
     const i = raw.indexOf(":");
-    if (i <= 0) throw new Error(`invalid --header "${raw}" (use name:value)`);
+    if (i <= 0) throw new Error("invalid --header (use name:value)");
     const name = raw.slice(0, i).trim();
     const value = raw.slice(i + 1).trim();
-    if (!name) throw new Error(`invalid --header "${raw}" (the name is empty)`);
+    if (!name) throw new Error("invalid --header (the name is empty)");
     const lower = name.toLowerCase();
     for (const k of Object.keys(out)) if (k.toLowerCase() === lower) delete out[k];
     out[name] = value;

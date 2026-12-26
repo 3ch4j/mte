@@ -1,6 +1,7 @@
 // Provider profiles: the on-disk store, the built-in presets, validation and the auth-header builder.
 // See docs/plan-providers.md and docs/architecture.md §1/§8. Pure except the two file functions at the bottom.
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isFormat, type Format } from "./reasoning.ts";
@@ -72,7 +73,17 @@ export const isValidProviderName = (name: string): boolean => NAME.test(name);
 // and so is anything else (a non-ASCII key a router would receive mangled). Nothing about the key's PREFIX is assumed.
 export const TRANSMITTABLE = /^[\x09\x20-\x7e]*$/;
 export const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/; // RFC 9110 token
-export const FORBIDDEN_HEADERS = new Set(["content-length", "transfer-encoding"]); // Bun's fetch owns these; setting them breaks the request
+export const FORBIDDEN_HEADERS = new Set([
+  "content-length",
+  "transfer-encoding",
+  "host",
+  "connection",
+  "keep-alive",
+  "te",
+  "upgrade",
+  "proxy-authorization",
+  "cookie",
+]); // Bun's fetch or HTTP framing/origin security owns these; user/extra headers must not override them
 // `__proto__` is a valid RFC 9110 token, but assigning that own key sets the object's prototype instead of a header. The
 // profile validator and `parseExtraHeaders` must refuse it for the same reason.
 const isHeaderName = (s: string) => HEADER_NAME.test(s) && s !== "__proto__" && !FORBIDDEN_HEADERS.has(s.toLowerCase());
@@ -94,7 +105,7 @@ const OWNED_BY_PROTOCOL: Record<Protocol, readonly string[] & { has(key: string)
   "chat-completions": OWNED_BODY,
   anthropic: makeOwned([...OWNED_BODY_NAMES, "system"]),
   responses: makeOwned([...OWNED_BODY_NAMES, "input", "store", "instructions"]),
-  gemini: makeOwned([...OWNED_BODY_NAMES, "contents", "systemInstruction"]),
+  gemini: makeOwned([...OWNED_BODY_NAMES, "contents", "systemInstruction", "system_instruction"]),
 };
 export const ownedBodyFor = (protocol?: Protocol): readonly string[] & { has(key: string): boolean } =>
   OWNED_BY_PROTOCOL[protocol ?? DEFAULT_PROTOCOL];
@@ -249,8 +260,11 @@ export async function loadProviders(filePath: string): Promise<LoadedProviders> 
   }
   if (raw.active !== null && typeof raw.active !== "string") throw fail("invalid schema: active must be a name or null");
   if (typeof raw.active === "string" && !seen.has(raw.active)) throw fail(`invalid schema: active names an unknown provider "${raw.active}"`);
-  const warning = process.platform !== "win32" && ((fileStatMode(filePath) ?? 0) & 0o044)
-    ? `providers file is readable by other users; chmod 600 ${filePath}`
+  const mode = process.platform !== "win32" ? (fileStatMode(filePath) ?? 0) : 0;
+  const warning = process.platform !== "win32" && (mode & 0o077)
+    ? (mode & 0o044)
+      ? `providers file is readable by other users; chmod 600 ${filePath}`
+      : `providers file is writable by other users; chmod 600 ${filePath}`
     : undefined;
   return { store: { version: 1, active: raw.active, providers }, exists: true, warning };
 }
@@ -308,11 +322,13 @@ async function saveProvidersNow(filePath: string, store: ProvidersStore): Promis
     names.add(p.name);
   }
   const data = `${JSON.stringify({ version: 1, active: store.active, providers: store.providers.map(cleanProfile) }, null, 2)}\n`;
-  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32" && dir.endsWith(".mte")) chmodSync(dir, 0o700);
   // A unique temp file per write, 0o600 while it holds the keys, renamed into place: a failed write never leaves half a store.
   const tmp = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
   try {
-    await Bun.write(tmp, data, { mode: 0o600 });
+    await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
     if (process.platform !== "win32") chmodSync(tmp, 0o600);
     renameSync(tmp, filePath);
   } catch (e) {

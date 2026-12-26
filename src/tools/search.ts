@@ -1,12 +1,9 @@
 import { realpathSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { cutAt, foldPath, gitEnv, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
+import { cutAt, foldPath, gitEnv, isProtectedReal, realTargetIn, safeGitArgs, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 const MAX_CONTEXT = 10;
-
-// Real path (so the pathspec carries the filesystem's own case); a missing path is left as given.
-const real = (p: string) => { try { return realpathSync.native(p); } catch { return p; } };
 
 type Hit = "ok" | "link" | "protected"; // protected: the mte config, never shown (not even a count, which would probe its contents)
 
@@ -50,7 +47,7 @@ export const search: Tool = {
     if (signal.aborted) throw new Error("search aborted"); // same message as an abort mid-flight
     // --no-index rejects absolute pathspecs, so pass the path relative to cwd; literal, so `[id].txt` is not a glob.
     const root = realpathSync.native(cwd);
-    const resolvedPath = args.path == null ? undefined : real(resolveIn(cwd, str(args, "path"), protectedPaths)); // refuses the config as the requested path
+    const resolvedPath = args.path == null ? undefined : realTargetIn(cwd, str(args, "path"), protectedPaths); // canonical path, refuses config
     const where = resolvedPath === undefined ? "." : relative(root, resolvedPath).replaceAll(sep, "/") || ".";
     let pathspec: string;
     if (globSpec !== undefined) {
@@ -66,7 +63,7 @@ export const search: Tool = {
       pathspec = where === "." ? "." : `:(literal)${where}`;
     }
     // -z: NUL after the file name, so odd names are never quoted/escaped. --no-color: a user's color=always must not break parsing.
-    const grepArgs = ["git", "grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E"];
+    const grepArgs = ["git", ...safeGitArgs(["grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E"])];
     if (ignoreCase) grepArgs.push("-i");
     if (context > 0) grepArgs.push("-C", String(context));
     grepArgs.push("-e", pattern, "--", pathspec);

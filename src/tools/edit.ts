@@ -1,4 +1,4 @@
-import { realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
+import { isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
 
 export const edit: Tool = {
   name: "edit",
@@ -34,6 +34,7 @@ export const edit: Tool = {
     // Read and write the one real target that was judged (links already followed, config refused); not the lexical path,
     // which the OS would resolve through links again.
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
+    const isPrivate = !isInside(realTarget(cwd), real);
     const file = Bun.file(real);
 
     // exists() is false for a directory too: stat tells "missing" from "not a regular file" (and never opens a FIFO).
@@ -58,7 +59,7 @@ export const edit: Tool = {
       if (parts.length === 1) throw new Error(`old_string not found in ${path} (read the file and match its exact text, line endings included)`);
       signal.throwIfAborted();
       // join, not replaceAll: `$&` in new_string is literal text. replaceFile: temp file + rename.
-      await replaceFile(real, parts.join(newS));
+      await replaceFile(real, parts.join(newS), isPrivate ? { private: true } : undefined);
       const count = parts.length - 1;
       return count === 1 ? `edited ${path}` : `edited ${path} (${count} replacements)`;
     }
@@ -67,7 +68,7 @@ export const edit: Tool = {
     if (text.indexOf(oldS, i + 1) >= 0) throw new Error(`old_string matches more than once in ${path}; include more surrounding text to make it unique`);
     signal.throwIfAborted(); // the stat/bytes calls above can outlive an abort; a pre-write check stops the write
     // slice, not replace: `$&` in new_string is text. replaceFile: temp file + rename, so a failed write leaves the file whole.
-    await replaceFile(real, text.slice(0, i) + newS + text.slice(i + oldS.length));
+    await replaceFile(real, text.slice(0, i) + newS + text.slice(i + oldS.length), isPrivate ? { private: true } : undefined);
     return `edited ${path}`;
   },
 };

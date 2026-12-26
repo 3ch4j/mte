@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
-import { gitEnv, int, isInside, isProtectedReal, resolveIn, spawnTool, str, type Tool } from "./guard.ts";
+import { gitEnv, int, isInside, isProtectedReal, realTargetIn, safeGitArgs, spawnTool, str, type Tool } from "./guard.ts";
 
 const DEFAULT_LIMIT = 200;
 const INSIDE_GIT = /(^|\/)\.git(\/|$)/; // a match inside a .git directory is repository plumbing, never a user file
@@ -9,14 +9,14 @@ const HAS_DOT_SEGMENT = /(^|\/)\.[^/]+/;
 
 async function listGitFiles(targetReal: string, signal: AbortSignal): Promise<string[] | undefined> {
   try {
-    const inside = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], {
+    const inside = spawnTool(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], {
       cwd: targetReal, env: gitEnv(), stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
     });
     const [out, code] = await Promise.all([new Response(inside.stdout).text(), inside.exited]);
     if (signal.aborted) throw new DOMException("Aborted", "AbortError");
     if (code !== 0 || out.trim() !== "true") return undefined;
 
-    const ls = spawnTool(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
+    const ls = spawnTool(["git", ...safeGitArgs(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])], {
       cwd: targetReal, env: gitEnv(), stdout: "pipe", stderr: "ignore", stdin: "ignore", signal,
     });
     const [filesOut, lsCode] = await Promise.all([new Response(ls.stdout).text(), ls.exited]);
@@ -56,8 +56,8 @@ export const glob: Tool = {
     }
     const includeIgnored = args.include_ignored === true;
     const where = args.path == null ? "." : str(args, "path");
-    const target = resolveIn(cwd, where, protectedPaths); // refuses a directory outside cwd or the protected config
-    const st = await stat(target).catch((e: unknown) => {
+    const targetReal = realTargetIn(cwd, where, protectedPaths); // canonical path, refuses outside cwd or protected config
+    const st = await stat(targetReal).catch((e: unknown) => {
       if (typeof e === "object" && e !== null && "code" in e && e.code === "ENOENT") {
         throw new Error(`directory not found: ${where}`);
       }
@@ -67,7 +67,6 @@ export const glob: Tool = {
     signal.throwIfAborted();
 
     const root = realpathSync.native(cwd);
-    const targetReal = realpathSync.native(target); // match root's canonical form (Windows 8.3 short paths, macOS /var -> /private/var)
     const results: string[] = [];
     const seen = new Set<string>();
     const addEntry = (entry: string) => {

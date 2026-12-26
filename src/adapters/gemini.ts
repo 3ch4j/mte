@@ -7,6 +7,7 @@ import {
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
 import { isObj, type Effort } from "../reasoning.ts";
+import { isValidGeminiThoughtPart } from "../transcript.ts";
 
 type Part = Record<string, unknown>;
 
@@ -71,7 +72,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { system: string; 
     const parts: Part[] = [];
     const nativeBlocks = Array.isArray(m.native_reasoning?.blocks) ? m.native_reasoning.blocks : [];
     if (m.native_reasoning?.protocol === "gemini") {
-      for (const raw of nativeBlocks) if (isObj(raw)) parts.push({ ...raw });
+      for (const raw of nativeBlocks) if (isValidGeminiThoughtPart(raw)) parts.push({ ...raw });
     }
     if (m.content) parts.push({ text: m.content });
     for (const tc of m.tool_calls ?? []) {
@@ -131,6 +132,7 @@ export async function* streamGemini(
   applyExtraBody(body, cfg.extraBody, owned);
   // Active `/thinking` wins `thinkingConfig` even when `extraBody` replaced or nulled `generationConfig`.
   if (thinking) {
+    if (isObj(body.generation_config)) delete body.generation_config;
     body.generationConfig = {
       ...(isObj(body.generationConfig) ? body.generationConfig : {}),
       thinkingConfig: thinking,
