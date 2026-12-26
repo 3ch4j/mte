@@ -60,7 +60,7 @@ describe("L3 step 6 edge regressions", () => {
     mkdirSync(join(cwd, ".mte"), { recursive: true });
     symlinkSync(outside, join(cwd, ".mte", "skills"));
 
-    const found = await discoverSkills(cwd, { home });
+    const found = await discoverSkills(cwd, { home, allowProject: true });
     expect(found.skills).toEqual([]);
     expect(found.warnings.some((w) => /escapes/.test(w.reason))).toBe(true);
     await expect(saveSkill(cwd, { name: "new", description: "d", content: "c" }, { home })).rejects.toThrow(/escapes/);
@@ -163,7 +163,7 @@ describe("L3 step 6 edge regressions", () => {
     writeFileSync(join(cwd, ".mte", "skills", "broken", "SKILL.md"), "---\ndescription: broken\n");
     const out = await skillTool.run(
       { action: "list" },
-      { cwd, signal: new AbortController().signal, env: { HOME: home, USERPROFILE: home } },
+      { cwd, signal: new AbortController().signal, env: { HOME: home, USERPROFILE: home }, allowProjectSkills: true },
     );
     expect(out).toContain("no skills available");
     expect(out).toContain("warnings:");

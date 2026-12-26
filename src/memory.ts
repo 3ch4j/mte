@@ -90,6 +90,7 @@ const errCode = (e: unknown): unknown => (typeof e === "object" && e !== null &&
 async function writePrivate(real: string, data: string): Promise<number> {
   await mkdir(dirname(real), { recursive: true, mode: 0o700 });
   if (process.platform !== "win32") {
+    await chmod(dirname(real), 0o700).catch(() => {});
     const st = await stat(real).catch((e: unknown) => {
       if (errCode(e) === "ENOENT") return undefined;
       throw e;

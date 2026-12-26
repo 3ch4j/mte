@@ -7,7 +7,7 @@
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
-import type { Message, ToolCall } from "./provider.ts";
+import { sanitizeUrlForError, type Message, type ToolCall } from "./provider.ts";
 import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
 import { EFFORTS } from "./reasoning.ts";
 import type { TreeNode } from "./session.ts";
@@ -908,7 +908,7 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
   const protocol = protocolOf(p);
   const rows = [
     `name: ${clean(p.name)}`,
-    `baseUrl: ${clean(p.baseUrl)}`,
+    `baseUrl: ${clean(sanitizeUrlForError(p.baseUrl))}`,
     `apiKey: ${maskApiKey(p.apiKey)}`,
     `authHeader: ${clean(p.authHeader ?? "Authorization")}`,
     `authScheme: ${clean(effectiveScheme(p.authHeader ?? "Authorization", p.authScheme)) || "(none)"}`,
@@ -918,7 +918,7 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
     `model: ${p.model ? clean(p.model) : "(none)"}`,
   ];
   const headers = Object.entries(p.headers ?? {});
-  if (headers.length) rows.push(`headers: ${headers.map(([k, v]) => `${clean(k)}: ${clean(v)}`).join(", ")}`);
+  if (headers.length) rows.push(`headers: ${headers.map(([k, v]) => `${clean(k)}: ${maskApiKey(v)}`).join(", ")}`);
   // Keys only: an extra body value may carry a key or a prompt fragment and is never printed. The name goes through
   // `shownName` first, so a newline in a hand-edited key cannot forge an extra row.
   const extraBody = Object.keys(p.extraBody ?? {});

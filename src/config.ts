@@ -1,6 +1,7 @@
 // Config loading, validation, model persistence, first-run wizard, and git repo check.
 // Extracted from src/index.ts so CLI/REPL/print/eval share one clean module.
-import { accessSync, chmodSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { errText } from "./agent.ts";
@@ -12,7 +13,7 @@ import {
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, isEffort, isFormat } from "./reasoning.ts";
 import type { RetryInfo } from "./retry.ts";
-import { gitEnv, spawnTool } from "./tools/guard.ts";
+import { canonicalPath, gitEnv, safeGitArgs, spawnTool } from "./tools/guard.ts";
 import { clean, parseApproval, parseShowReasoning } from "./ui.ts";
 
 export type Env = Record<string, string | undefined>;
@@ -27,7 +28,7 @@ export const isHttpUrl = (s: string) => /^https?:$/.test(URL.parse(s)?.protocol 
 // A file that may not exist yet (a first run, or a session driven by a provider profile with no `.env`): realpath when it does,
 // else the resolved path. Used for the protected-path list and the mode warning, so neither can throw ENOENT at startup.
 export function realOrResolve(p: string): string {
-  try { return realpathSync.native(p); } catch { return resolve(p); }
+  return canonicalPath(p);
 }
 
 const defaultWrite = (s: string) => { void process.stdout.write(s); };
@@ -157,18 +158,18 @@ export async function checkGit(cwd: string) {
   const dir = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
   const env = gitEnv();
   try {
-    const p = spawnTool(["git", "rev-parse", "--is-inside-work-tree"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+    const p = spawnTool(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
     const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
     if (code === 0 && stdout.trim() === "true") {
       // The branch names the checkout in the status row. A detached HEAD (or an old git without the
       // subcommand) has no current branch: fall back to symbolic-ref (unborn branch on old git), never an empty "()".
       let branch: string | undefined;
       try {
-        const b = spawnTool(["git", "branch", "--show-current"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+        const b = spawnTool(["git", ...safeGitArgs(["branch", "--show-current"])], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
         const [bo, , bc] = await Promise.all([new Response(b.stdout).text(), new Response(b.stderr).text(), b.exited]);
         if (bc === 0) branch = bo.trim() || undefined;
         if (!branch) {
-          const s = spawnTool(["git", "symbolic-ref", "--short", "HEAD"], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+          const s = spawnTool(["git", ...safeGitArgs(["symbolic-ref", "--short", "HEAD"])], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
           const [so, , sc] = await Promise.all([new Response(s.stdout).text(), new Response(s.stderr).text(), s.exited]);
           if (sc === 0) branch = so.trim() || undefined;
         }
@@ -234,12 +235,18 @@ export async function setup(envFile: string, ask: Ask, write: (s: string) => voi
     const tavily = (await field(tavilyPrompt, (v) => check(true, v || oldTavily), "")) || oldTavily;
     const text = render(url, key, tavily);
     if (text) {
-      const tmp = `${envFile}.tmp`;
-      rmSync(tmp, { force: true });
+      const dir = dirname(envFile);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32" && dir.endsWith(".mte")) chmodSync(dir, 0o700);
+      const tmp = `${envFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       try {
-        await Bun.write(tmp, text, { mode: 0o600 });
+        await writeFile(tmp, text, { mode: 0o600, flag: "wx" });
         if (process.platform !== "win32") chmodSync(tmp, 0o600);
         renameSync(tmp, envFile);
+        try {
+          const stale = `${envFile}.tmp`;
+          if (lstatSync(stale).isFile()) rmSync(stale, { force: true });
+        } catch {}
       } catch (e) {
         rmSync(tmp, { force: true });
         throw e;
@@ -315,8 +322,9 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
     if (Object.keys(parsed).some((k) => k !== "MODEL" && !(k in before))) continue;
     const tmp = `${envFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
-      await Bun.write(tmp, next, { mode: 0o600 });
+      await writeFile(tmp, "", { mode: 0o600, flag: "wx" });
       if (process.platform !== "win32") chmodSync(tmp, 0o600);
+      await Bun.write(tmp, next); // written under 0o600: secrets are never briefly world-readable
       renameSync(tmp, envFile);
       return undefined;
     } catch (e) {

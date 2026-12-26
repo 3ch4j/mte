@@ -49,7 +49,9 @@ export type SubagentOpts = {
   home?: string;
   liveDir?: string;
   tasks?: TaskBridge; // parent's live task bridge, so a worker's task tool updates the parent session
-  onSkillsChanged?: () => void | Promise<void>; // parent's live skill registry refresh hook
+  onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // parent's live skill registry refresh hook
+  readOnlyMode?: () => boolean; // parent's live /plan toggle, enforced on workers too
+  allowProjectSkills?: () => boolean | Promise<boolean>;
   signal?: AbortSignal;
   approve?: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent?: (e: AgentEvent) => void;
@@ -205,7 +207,8 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
       ...(opts.protectedPaths !== undefined && { protectedPaths: opts.protectedPaths }),
       ...(opts.tasks !== undefined && { tasks: opts.tasks }),
       ...(opts.onSkillsChanged !== undefined && { onSkillsChanged: opts.onSkillsChanged }),
-      readOnlyMode: profile === "research" ? () => true : () => false,
+      ...(opts.allowProjectSkills !== undefined && { allowProjectSkills: opts.allowProjectSkills }),
+      readOnlyMode: profile === "research" ? () => true : () => Boolean(opts.readOnlyMode?.()),
       approve:
         profile === "research"
           ? async () => "yes"

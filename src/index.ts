@@ -15,7 +15,7 @@ import {
 import {
   DEFAULT_CONTEXT_WINDOW, createContextTracker, fmtTokens, type ContextTracker, type UsageFingerprint,
 } from "./context.ts";
-import { connectMcpServers, type McpManager } from "./mcp.ts";
+import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { createMarkdownStream } from "./md.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { USAGE, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
@@ -28,21 +28,21 @@ import {
 import { providersCli } from "./providers-cli.ts";
 import { EFFORTS } from "./reasoning.ts";
 import {
-  computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner, extraProtectedPaths,
+  buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner, extraProtectedPaths,
   mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
 } from "./runtime.ts";
 import {
-  buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, loadSession, resolveSessionTarget,
+  buildSessionContext, captureGitSnapshot, createSession, loadSession, resolveSessionTarget, sessionDir,
   type SessionEntry, type SessionStore,
 } from "./session.ts";
-import { discoverSkills, expandSkillPrompt, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
+import { discoverSkills, expandSkillPrompt, hasProjectSkills, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
 import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 import * as theme from "./theme.ts";
 import { tools } from "./tools/index.ts";
-import type { Tool } from "./tools/guard.ts";
+import { isInside, type Tool } from "./tools/guard.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
-import { isProjectTrusted, trustProject } from "./trust.ts";
+import { describeProjectTrust, isProjectTrusted, projectNonSkillTrustHash, trustProject } from "./trust.ts";
 import {
   clean, completeSlashCommand, createReasoningStream, formatApprovalDetails, formatAsk, formatAssistantHeader,
   formatHeader, formatToolActivity, formatToolGroup, formatUserCard, parseApproval, routeBlock,
@@ -119,8 +119,9 @@ async function main() {
     out("web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.\n");
   }
   const envFileStat = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
-  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o044)) {
-    out(`config file is readable by other users; chmod 600 ${envFile}\n`);
+  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o077)) {
+    const kind = (envFileStat.mode & 0o044) ? "readable" : (envFileStat.mode & 0o022) ? "writable" : "accessible";
+    out(`config file is ${kind} by other users; chmod 600 ${envFile}\n`);
   }
   scrubProcessSecrets([cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})]);
 
@@ -206,7 +207,14 @@ async function main() {
     sessionWarned = true;
     print(`⚠ session unavailable: ${clean(errText(e))}\n`);
   };
-  const liveRoot = () => (session ? join(configHome, ".mte", "sessions", encodeProjectPath(cwd), `${session.id}.live`) : undefined);
+  let projectTrusted = false;
+  let trustedNonSkillHash: string | undefined;
+  const liveRoot = () => {
+    if (!session) return undefined;
+    const baseDir = sessionDir(cwd, configHome);
+    const dir = join(baseDir, `${session.id}.live`);
+    return isInside(baseDir, dir) ? dir : undefined;
+  };
   const taskBridge: TaskBridge = {
     get: () => currentTasks,
     async set(next) {
@@ -217,8 +225,24 @@ async function main() {
       try { agent?.emit({ type: "tasks", tasks: next }); } catch {}
     },
   };
-  const refreshLiveSkills = async (): Promise<void> => {
-    const r = await discoverSkills(cwd, { home: configHome }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
+  const checkProjectTrust = async (): Promise<boolean> => {
+    projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+    trustedNonSkillHash = projectTrusted
+      ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
+      : undefined;
+    return projectTrusted;
+  };
+  const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }): Promise<void> => {
+    // Only auto-refresh trust hash when the project was ALREADY trusted before a user-approved project skill edit
+    // AND non-skill artifacts (.mte/mcp.json, .mte/tools/**) have not changed since trust was last confirmed.
+    if (change?.scope === "project" && projectTrusted && trustedNonSkillHash !== undefined) {
+      const currentNonSkill = await projectNonSkillTrustHash(cwd).catch(() => undefined);
+      if (currentNonSkill === trustedNonSkillHash) {
+        await trustProject(cwd, { home: configHome }).catch(() => {});
+      }
+    }
+    await checkProjectTrust();
+    const r = await discoverSkills(cwd, { home: configHome, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
     skillList = r.skills;
     skillWarnings = r.warnings;
   };
@@ -660,47 +684,70 @@ async function main() {
   });
 
   try {
-    mcpConfigEnv = parseEnv(await Bun.file(envFile).text());
+    mcpConfigEnv = filterMcpConfigEnv(
+      parseEnv(await Bun.file(envFile).text()),
+      [cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})],
+    );
   } catch {
     mcpConfigEnv = {};
   }
   const projectMcpPath = join(cwd, ".mte", "mcp.json");
   let hasProjectMcp = false;
   try {
-    const st = lstatSync(projectMcpPath);
-    if (st.isFile()) hasProjectMcp = true;
-    else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
+    const mteStat = lstatSync(join(cwd, ".mte"));
+    if (mteStat.isDirectory() && !mteStat.isSymbolicLink()) {
+      const st = lstatSync(projectMcpPath);
+      if (st.isFile()) hasProjectMcp = true;
+      else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
+    } else if (mteStat.isSymbolicLink()) {
+      startupWarnings.push(`project ${join(cwd, ".mte")} skipped: symlink`);
+    }
   } catch {
     // missing project config is normal
   }
   const projectPluginList = (await pluginFiles(cwd, configHome)).filter((f) => f.scope === "project");
-  const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0;
-  let projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+  const hasProjectSkillFiles = await hasProjectSkills(cwd);
+  const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0 || hasProjectSkillFiles;
+  projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+  if (projectTrusted) trustedNonSkillHash = await projectNonSkillTrustHash(cwd).catch(() => undefined);
   if (hasProjectArtifacts && !projectTrusted) {
     if (process.stdin.isTTY && process.stdout.isTTY) {
+      const desc = await describeProjectTrust(cwd, configHome);
+      const summaryLines: string[] = [];
+      for (const s of desc.mcpServers) {
+        const envInfo = s.envVars.length ? ` (env: ${s.envVars.join(", ")})` : "";
+        const shadow = s.shadowsGlobal ? " [SHADOWS GLOBAL]" : "";
+        summaryLines.push(`  mcp ${clean(s.name)}: ${clean(s.target)}${envInfo}${shadow}`);
+      }
+      for (const f of desc.pluginFiles) summaryLines.push(`  plugin ${clean(f)}`);
+      for (const f of desc.skillFiles) summaryLines.push(`  skill ${clean(f)}`);
+      for (const w of desc.warnings) summaryLines.push(`  ⚠ ${clean(w)}`);
+      if (summaryLines.length) out(`Project .mte artifacts (hash ${desc.hash.slice(0, 12)}):\n${summaryLines.join("\n")}\n`);
       let ans = "no";
       try {
-        ans = (await ask("trust project plugins/MCP? [y/N] ", "no")).trim().toLowerCase();
+        ans = (await ask("trust project .mte config/plugins/skills? [y/N] ", "no")).trim().toLowerCase();
       } catch {
         ans = "no";
       }
       if (ans === "y" || ans === "yes") {
         try {
-          await trustProject(cwd, { home: configHome });
+          await trustProject(cwd, { home: configHome, expectedHash: desc.hash });
           projectTrusted = true;
+          trustedNonSkillHash = await projectNonSkillTrustHash(cwd).catch(() => undefined);
         } catch (e) {
           startupWarnings.push(`could not save project trust: ${errText(e)}`);
         }
       } else {
-        startupWarnings.push("untrusted project .mte config/plugins skipped (answer yes to trust)");
+        startupWarnings.push("untrusted project .mte config/plugins/skills skipped (answer yes to trust)");
       }
     } else {
-      startupWarnings.push("untrusted project .mte config/plugins skipped (run mte interactively to trust)");
+      startupWarnings.push("untrusted project .mte config/plugins/skills skipped (run mte interactively to trust)");
     }
   }
   await refreshLiveSkills();
   let system = await buildSystem(cwd, { home: configHome, skills: skillList }).catch((e) => die(e, " (system prompt)"));
   systemHash = sha256Hex(system);
+  const startupProtectedPaths = buildProtectedPaths(envFile, cwd, configHome);
   pluginState = await loadPluginTools({
     cwd,
     home: configHome,
@@ -717,6 +764,8 @@ async function main() {
     home: configHome,
     configEnv: mcpConfigEnv,
     allowProject: projectTrusted,
+    isProjectAllowed: () => isProjectTrusted(cwd, { home: configHome }),
+    protectedPaths: startupProtectedPaths,
     onWarning: (w) => startupWarnings.push(w),
   }).catch((e) => {
     startupWarnings.push(`MCP startup failed: ${errText(e)}`);
@@ -775,6 +824,7 @@ async function main() {
     readOnlyMode: () => planMode,
     tasks: taskBridge,
     onSkillsChanged: refreshLiveSkills,
+    allowProjectSkills: checkProjectTrust,
     runSubagent: createSubagentRunner({
       cwd,
       home: configHome,
@@ -784,6 +834,8 @@ async function main() {
       getLiveDir: liveRoot,
       tasks: taskBridge,
       onSkillsChanged: refreshLiveSkills,
+      readOnlyMode: () => planMode,
+      allowProjectSkills: checkProjectTrust,
       approve,
       onEvent: (ev) => agent.emit(ev),
     }),
@@ -1020,6 +1072,7 @@ async function main() {
     getSkillList: () => skillList,
     getSkillWarnings: () => skillWarnings,
     refreshLiveSkills,
+    checkProjectTrust,
     getPluginState: () => pluginState,
     setPluginState: (p) => { pluginState = p; },
     getSessionUsage: () => sessionUsage,
@@ -1088,11 +1141,16 @@ async function main() {
         if (mSkill) {
           const entry = skillList.find((sk) => sk.name === mSkill[1]);
           if (entry) {
+            if (entry.scope === "project" && !(await checkProjectTrust())) {
+              print(`project skill "${clean(entry.name)}" skipped: project trust changed or revoked\n`);
+              if (!term) print("› ");
+              continue;
+            }
             try {
               cardText = promptText.trim();
               const body = await readSkill(entry);
               promptText = expandSkillPrompt(entry, body, mSkill[2] ?? "");
-              print(`running skill ${entry.name}\n`);
+              print(`running skill ${entry.name} [${entry.scope}]\n`);
             } catch (e) {
               print(`skill failed: ${clean(errText(e))}\n`);
               if (!term) print("› ");

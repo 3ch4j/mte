@@ -1,8 +1,189 @@
 // Fetch a URL or search the web. One job: egress checks, redirects, caps, HTML-to-text conversion, and Tavily search.
 // See docs/plan-web-access.md §4-§7.
 import { lookup as dnsLookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import { isIP } from "node:net";
 import { clip, cutAt, MAX_RESULT, type Tool } from "./guard.ts";
+
+type PinnedAddress = { address: string; family: 4 | 6 };
+
+export function pinnedFetch(
+  url: URL,
+  addresses: readonly PinnedAddress[],
+  init: { method: string; headers: Record<string, string>; signal: AbortSignal },
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const mod = isHttps ? https : http;
+    let host = url.hostname;
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    let settled = false;
+    let streamEnded = false;
+    let activeRes: http.IncomingMessage | undefined;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const cleanupAbort = () => init.signal.removeEventListener("abort", onAbort);
+    const toErr = (r: unknown) => (r instanceof Error ? r : new Error(String(r)));
+    // Reject pre-aborted signals BEFORE creating req/socket so req.destroy() can never emit an uncaught 'error'.
+    if (init.signal.aborted) {
+      fail(toErr(init.signal.reason ?? new Error("aborted")));
+      return;
+    }
+    const req = mod.request({
+      protocol: url.protocol,
+      hostname: host,
+      port: url.port ? Number(url.port) : undefined,
+      path: `${url.pathname}${url.search}`,
+      method: init.method,
+      headers: { ...init.headers, host: url.host, "accept-encoding": "identity" },
+      agent: false, // never reuse sockets across hosts/redirects
+      ...(isHttps ? { ...(isIP(host) === 0 ? { servername: host } : {}), rejectUnauthorized: true } : {}),
+      lookup(_h: string, lopts: unknown, cb: (...args: any[]) => void) {
+        const all = typeof lopts === "object" && lopts !== null && (lopts as { all?: boolean }).all;
+        if (all) cb(null, addresses.map((a) => ({ address: a.address, family: a.family })));
+        else cb(null, addresses[0]!.address, addresses[0]!.family);
+      },
+    }, (res) => {
+      if (settled) {
+        res.destroy();
+        return;
+      }
+      res.pause(); // avoid buffering before open() checks MIME / redirect status
+      try {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) for (const item of v) headers.append(k, item);
+          else if (typeof v === "string") headers.set(k, v);
+        }
+        const status = res.statusCode ?? 500;
+        const nullBody = status === 204 || status === 205 || status === 304;
+        if (nullBody) {
+          cleanupAbort();
+          res.destroy();
+          const response = new Response(null, { status, headers });
+          settled = true;
+          resolve(response);
+          return;
+        }
+        activeRes = res;
+        let attached = false;
+        let hasEarlyError = false;
+        let earlyError: unknown;
+        // Always observe errors immediately so a pre-pull socket error cannot become unhandled.
+        res.on("error", (e) => {
+          if (!attached) {
+            earlyError = e;
+            hasEarlyError = true;
+            return;
+          }
+          if (streamEnded) return;
+          streamEnded = true;
+          cleanupAbort();
+          try { streamController?.error(e); } catch {}
+        });
+        const attach = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+          if (attached) return;
+          attached = true;
+          if (streamEnded) return;
+          if (hasEarlyError) {
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.error(earlyError); } catch {}
+            return;
+          }
+          if (init.signal.aborted) {
+            onAbort();
+            return;
+          }
+          if (res.readableEnded) {
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.close(); } catch {}
+            return;
+          }
+          if (res.destroyed && res.readableLength === 0) {
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.error(new Error("response stream closed")); } catch {}
+            return;
+          }
+          res.on("data", (chunk: Buffer | Uint8Array) => {
+            if (streamEnded) return;
+            try {
+              controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+              if ((controller.desiredSize ?? 0) <= 0) res.pause();
+            } catch {
+              streamEnded = true;
+              cleanupAbort();
+              res.destroy();
+            }
+          });
+          res.on("end", () => {
+            if (streamEnded) return;
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.close(); } catch {}
+          });
+          res.on("close", () => {
+            if (streamEnded || res.readableEnded || res.readableLength > 0) return;
+            streamEnded = true;
+            cleanupAbort();
+            try { controller.error(new Error("response stream closed prematurely")); } catch {}
+          });
+        };
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+          },
+          pull(controller) {
+            if (streamEnded) return;
+            if (!attached) attach(controller);
+            if (!streamEnded) res.resume();
+          },
+          cancel() {
+            if (streamEnded) return;
+            streamEnded = true;
+            cleanupAbort();
+            res.destroy();
+          },
+        }, { highWaterMark: 0 });
+        const response = new Response(body, { status, headers });
+        settled = true;
+        resolve(response);
+      } catch (e) {
+        cleanupAbort();
+        res.destroy();
+        fail(e);
+      }
+    });
+    const onAbort = () => {
+      const err = toErr(init.signal.reason ?? new Error("aborted"));
+      if (activeRes) {
+        if (streamEnded) return;
+        streamEnded = true;
+        cleanupAbort();
+        activeRes.destroy(err);
+        try { streamController?.error(err); } catch {}
+        return;
+      }
+      req.destroy(err);
+      fail(err);
+    };
+    req.on("error", (e) => {
+      if (!settled) {
+        cleanupAbort();
+        fail(e);
+      }
+    });
+    init.signal.addEventListener("abort", onAbort, { once: true });
+    req.end();
+  });
+}
 
 const MAX_URL = 2048;
 const TIMEOUT_MS = 30_000;
@@ -408,11 +589,44 @@ export function createWeb(opts: WebOptions = {}): Tool {
       if (res.status === 433) { cancel(); throw new Error("search failed: HTTP 433 (Tavily pay-as-you-go limit reached; raise the limit or use another TAVILY_API_KEY)"); }
       if (!res.ok) { cancel(); throw new Error(`search failed: HTTP ${res.status}`); }
 
+      const readBodyBounded = async (body: ReadableStream<Uint8Array> | null): Promise<{ bytes: Uint8Array; cut: boolean }> => {
+        if (!body) return { bytes: new Uint8Array(0), cut: false };
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        let cut = false;
+        const reader = body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await race(reader.read());
+            if (done) break;
+            const room = MAX_BODY - size;
+            if (value.byteLength > room) {
+              if (room > 0) { chunks.push(value.subarray(0, room)); size = MAX_BODY; }
+              cut = true;
+              reader.cancel().catch(() => {});
+              break;
+            }
+            chunks.push(value);
+            size += value.byteLength;
+          }
+        } catch (e) {
+          reader.cancel().catch(() => {});
+          throw e;
+        }
+        const bytes = new Uint8Array(size);
+        let at = 0;
+        for (const c of chunks) { bytes.set(c, at); at += c.byteLength; }
+        return { bytes, cut };
+      };
+
       let text: string;
       try {
-        text = await race(res.text());
+        const body = await readBodyBounded(res.body);
+        if (body.cut) throw new Error("search response exceeds maximum size (2 MiB)");
+        text = new TextDecoder("utf-8").decode(body.bytes);
       } catch (e) {
         if (signal.aborted || ctl.signal.aborted) stop();
+        if (e instanceof Error && e.message.includes("exceeds maximum size")) throw e;
         throw failure("search failed", e, key);
       }
       let parsed: unknown;
@@ -498,19 +712,19 @@ export function createWeb(opts: WebOptions = {}): Tool {
       if (signal.aborted) throw new Error("web aborted");
       const { ctl, race, stop, close } = startDeadline(signal, "fetch");
 
-      const assertPublic = async (u: URL): Promise<void> => {
-        if (opts.allowPrivate) return;
+      const assertPublic = async (u: URL): Promise<PinnedAddress[]> => {
+        if (opts.allowPrivate) return [];
         let host = u.hostname;
         if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
         if (host.includes("%")) throw new Error(`blocked: ${host} is not a public address`);
         const v = isIP(host);
         if (v === 4) {
           if (!isPublicIPv4(host)) throw new Error(`blocked: ${host} is not a public address`);
-          return;
+          return [{ address: host, family: 4 }];
         }
         if (v === 6) {
           if (!isPublicIPv6(host)) throw new Error(`blocked: ${host} is not a public address`);
-          return;
+          return [{ address: host, family: 6 }];
         }
         let addresses: string[];
         try {
@@ -520,11 +734,14 @@ export function createWeb(opts: WebOptions = {}): Tool {
           throw new Error(`could not resolve host: ${host}`);
         }
         if (!addresses.length) throw new Error(`could not resolve host: ${host}`);
+        const pinned: PinnedAddress[] = [];
         for (const address of addresses) {
           const version = isIP(address);
           const ok = version === 4 ? isPublicIPv4(address) : version === 6 ? isPublicIPv6(address) : false;
           if (!ok) throw new Error(`blocked: ${host} resolves to a non-public address ${address}`);
+          pinned.push({ address, family: version as 4 | 6 });
         }
+        return pinned;
       };
 
       const readBody = async (body: ReadableStream<Uint8Array> | null): Promise<{ bytes: Uint8Array; cut: boolean }> => {
@@ -561,14 +778,19 @@ export function createWeb(opts: WebOptions = {}): Tool {
         let current = start;
         let redirects = 0;
         for (;;) {
-          await assertPublic(current);
-          const res = await race(fetchImpl(current.href, {
-            method: "GET",
-            redirect: "manual",
-            credentials: "omit",
-            headers: { accept: ACCEPT, "user-agent": "mte-web/1" },
-            signal: ctl.signal,
-          })).catch((e) => {
+          const pinned = await assertPublic(current);
+          const usePinned = opts.fetchImpl === undefined && !opts.allowPrivate && pinned.length > 0;
+          const reqHeaders = { accept: ACCEPT, "user-agent": "mte-web/1" };
+          const res = await race(usePinned
+            ? pinnedFetch(current, pinned, { method: "GET", headers: reqHeaders, signal: ctl.signal })
+            : fetchImpl(current.href, {
+                method: "GET",
+                redirect: "manual",
+                credentials: "omit",
+                headers: reqHeaders,
+                signal: ctl.signal,
+              }),
+          ).catch((e) => {
             if (signal.aborted || ctl.signal.aborted) stop();
             throw failure(`fetch failed: ${current.host}`, e);
           });

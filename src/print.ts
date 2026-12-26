@@ -5,7 +5,7 @@ import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { createContextTracker } from "./context.ts";
-import { connectMcpServers, type McpManager } from "./mcp.ts";
+import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
 import { createProvider, type Message, type ToolCall, type Usage } from "./provider.ts";
@@ -14,14 +14,14 @@ import {
   mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
 } from "./runtime.ts";
 import {
-  buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, loadSession, resolveSessionTarget, type SessionStore,
+  buildSessionContext, captureGitSnapshot, createSession, loadSession, resolveSessionTarget, sessionDir, type SessionStore,
 } from "./session.ts";
-import { discoverSkills, type SkillEntry, type SkillWarning } from "./skills.ts";
+import { discoverSkills, hasProjectSkills, type SkillEntry, type SkillWarning } from "./skills.ts";
 import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { tools } from "./tools/index.ts";
-import type { Tool } from "./tools/guard.ts";
+import { isInside, type Tool } from "./tools/guard.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
-import { isProjectTrusted } from "./trust.ts";
+import { isProjectTrusted, projectNonSkillTrustHash, trustProject } from "./trust.ts";
 import { clean } from "./ui.ts";
 
 export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
@@ -393,13 +393,14 @@ export async function runPrintMode(o: {
     if (e?.code === "ENOENT") return undefined;
     throw e;
   });
-  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o044)) {
-    warn(`config file is readable by other users; chmod 600 ${envFile}`);
+  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o077)) {
+    const kind = (envFileStat.mode & 0o044) ? "readable" : (envFileStat.mode & 0o022) ? "writable" : "accessible";
+    warn(`config file is ${kind} by other users; chmod 600 ${envFile}`);
   }
 
   let mcpConfigEnv: Record<string, string | undefined> = {};
   try {
-    mcpConfigEnv = parseEnv(await Bun.file(envFile).text());
+    mcpConfigEnv = filterMcpConfigEnv(parseEnv(await Bun.file(envFile).text()), secrets);
   } catch {
     mcpConfigEnv = {};
   }
@@ -408,23 +409,46 @@ export async function runPrintMode(o: {
   const projectMcpPath = join(cwd, ".mte", "mcp.json");
   let hasProjectMcp = false;
   try {
-    const st = lstatSync(projectMcpPath);
-    if (st.isFile()) hasProjectMcp = true;
-    else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
+    const mteStat = lstatSync(join(cwd, ".mte"));
+    if (mteStat.isDirectory() && !mteStat.isSymbolicLink()) {
+      const st = lstatSync(projectMcpPath);
+      if (st.isFile()) hasProjectMcp = true;
+      else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
+    } else if (mteStat.isSymbolicLink()) {
+      startupWarnings.push(`project ${join(cwd, ".mte")} skipped: symlink`);
+    }
   } catch {
     // missing project config is normal
   }
   const projectPluginList = (await pluginFiles(cwd, home)).filter((f) => f.scope === "project");
-  const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0;
-  const projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+  const hasProjectSkillFiles = await hasProjectSkills(cwd);
+  const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0 || hasProjectSkillFiles;
+  let projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+  let trustedNonSkillHash: string | undefined = projectTrusted
+    ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
+    : undefined;
   if (hasProjectArtifacts && !projectTrusted) {
-    startupWarnings.push("untrusted project .mte config/plugins skipped (run mte interactively to trust)");
+    startupWarnings.push("untrusted project .mte config/plugins/skills skipped (run mte interactively to trust)");
   }
 
   let skillList: SkillEntry[] = [];
   let skillWarnings: SkillWarning[] = [];
-  const refreshLiveSkills = async () => {
-    const r = await discoverSkills(cwd, { home }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
+  const checkProjectTrust = async (): Promise<boolean> => {
+    projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+    trustedNonSkillHash = projectTrusted
+      ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
+      : undefined;
+    return projectTrusted;
+  };
+  const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }) => {
+    if (change?.scope === "project" && projectTrusted && trustedNonSkillHash !== undefined) {
+      const currentNonSkill = await projectNonSkillTrustHash(cwd).catch(() => undefined);
+      if (currentNonSkill === trustedNonSkillHash) {
+        await trustProject(cwd, { home }).catch(() => {});
+      }
+    }
+    await checkProjectTrust();
+    const r = await discoverSkills(cwd, { home, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
     skillList = r.skills;
     skillWarnings = r.warnings;
   };
@@ -478,12 +502,15 @@ export async function runPrintMode(o: {
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const sig of signals) process.on(sig, onSignal);
 
+  const protectedPaths = buildProtectedPaths(envFile, cwd, home);
   try {
     mcpManager = await connectMcpServers({
       cwd,
       home,
       configEnv: mcpConfigEnv,
       allowProject: projectTrusted,
+      isProjectAllowed: () => isProjectTrusted(cwd, { home }),
+      protectedPaths,
       onWarning: (w) => startupWarnings.push(w),
     }).catch((e) => {
       startupWarnings.push(`MCP startup failed: ${errText(e)}`);
@@ -493,7 +520,22 @@ export async function runPrintMode(o: {
     startupWarnings = [...new Set(startupWarnings)];
     for (const w of startupWarnings) warn(w);
 
-    const activeTools = (): Tool[] => mergeActiveTools(tools, pluginState.tools, mcpManager?.tools() ?? []);
+    const effectiveBuiltIns: Tool[] = flags.noSession
+      ? tools.map((t) => {
+          if (t.name !== "memory") return t;
+          return {
+            ...t,
+            async run(args, ctx) {
+              const action = typeof args?.action === "string" ? args.action : "";
+              if (["save", "update", "delete", "consolidate"].includes(action)) {
+                throw new Error("memory writes are disabled with --no-session");
+              }
+              return t.run(args, ctx);
+            },
+          };
+        })
+      : tools;
+    const activeTools = (): Tool[] => mergeActiveTools(effectiveBuiltIns, pluginState.tools, mcpManager?.tools() ?? []);
     const toolsHash = computeToolsHash(activeTools());
     const fingerprint = () => ({ model: cfg.model, systemHash, toolsHash });
     const tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
@@ -513,7 +555,12 @@ export async function runPrintMode(o: {
       warn(`session unavailable: ${errText(e)}`);
     };
 
-    const liveRoot = () => (session ? join(home, ".mte", "sessions", encodeProjectPath(cwd), `${session.id}.live`) : undefined);
+    const liveRoot = () => {
+      if (!session) return undefined;
+      const baseDir = sessionDir(cwd, home);
+      const dir = join(baseDir, `${session.id}.live`);
+      return isInside(baseDir, dir) ? dir : undefined;
+    };
     const { archiveMessages, spillOutput: rawSpill } = createLiveArtifacts(liveRoot);
     const spillOutput = flags.noSession ? undefined : rawSpill;
 
@@ -577,6 +624,7 @@ export async function runPrintMode(o: {
       getLastRollbackReason: () => lastRollbackReason,
       setLastRollbackReason: (r) => { lastRollbackReason = r; },
       getPlanMode: () => Boolean(flags.plan),
+      allowMemoryDistill: () => !flags.noSession,
       getCurrentTasks: () => currentTasks,
       archiveMessages,
       archiveOnCompaction: !flags.noSession,
@@ -590,8 +638,6 @@ export async function runPrintMode(o: {
       if (decision === "no" && !flags.yes && !signal.aborted) deniedCalls.add(call);
       return decision;
     };
-
-    const protectedPaths = buildProtectedPaths(envFile, cwd, home);
 
     const onEvent = (e: AgentEvent) => {
       switch (e.type) {
@@ -659,6 +705,7 @@ export async function runPrintMode(o: {
       readOnlyMode: () => Boolean(flags.plan), // --plan always takes precedence over --yes
       tasks: taskBridge,
       onSkillsChanged: refreshLiveSkills,
+      allowProjectSkills: checkProjectTrust,
       runSubagent: createSubagentRunner({
         cwd,
         home,
@@ -668,6 +715,8 @@ export async function runPrintMode(o: {
         getLiveDir: liveRoot,
         tasks: taskBridge,
         onSkillsChanged: refreshLiveSkills,
+        readOnlyMode: () => Boolean(flags.plan),
+        allowProjectSkills: checkProjectTrust,
         approve,
         onEvent: (ev) => currentAgent.emit(ev),
       }),

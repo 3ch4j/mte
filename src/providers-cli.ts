@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { errText } from "./agent.ts";
-import { EXTRA_BODY_JSON_HINT, parseExtraBody } from "./provider.ts";
+import { EXTRA_BODY_JSON_HINT, parseExtraBody, sanitizeUrlForError } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, hostOf, isProtocol, isValidProviderName, loadProviders, maskApiKey,
   presetByName, protocolOf, providersPath, removeProvider, saveProviders, setActiveProvider, upsertProvider,
@@ -61,10 +61,10 @@ export function headerFlags(list: string[] | undefined): Record<string, string> 
   const out: Record<string, string> = {};
   for (const raw of list ?? []) {
     const i = raw.indexOf(":");
-    if (i <= 0) throw new Error(`invalid --header "${raw}" (use name:value)`);
+    if (i <= 0) throw new Error("invalid --header (use name:value)");
     const name = raw.slice(0, i).trim();
     const value = raw.slice(i + 1).trim();
-    if (!name) throw new Error(`invalid --header "${raw}" (the name is empty)`);
+    if (!name) throw new Error("invalid --header (the name is empty)");
     const lower = name.toLowerCase();
     for (const k of Object.keys(out)) if (k.toLowerCase() === lower) delete out[k];
     out[name] = value;
@@ -400,7 +400,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     profile = next;
   } else {
     out(`Editing provider "${clean(base.name)}" (Enter keeps the value shown)\n`);
-    const url = await readLine(`base URL [${base.baseUrl}]: `);
+    const url = await readLine(`base URL [${clean(sanitizeUrlForError(base.baseUrl))}]: `);
     if (url === undefined) return 0;
     const key = await readMasked(`API key [${maskApiKey(base.apiKey)}]: `);
     if (key === undefined) return 0;

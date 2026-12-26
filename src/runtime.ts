@@ -15,7 +15,7 @@ import { providersPath } from "./providers.ts";
 import { SUMMARY_HEADER, formatCompactionMessage, type GitSnapshot, type SessionEntry, type SessionStore } from "./session.ts";
 import { runSubagent, type SubagentProfile } from "./subagent.ts";
 import { formatTasksForContext, type TaskBridge, type TaskItem } from "./tasks.ts";
-import { ensurePrivateDir, writePrivateFile, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { assertSafeLiveDir, ensurePrivateDir, writePrivateFile, type Tool, type ToolCtx } from "./tools/guard.ts";
 import type { SyncInResult, TranscriptSync, TranscriptWriter } from "./transcript.ts";
 import { trustedPath } from "./trust.ts";
 
@@ -33,11 +33,16 @@ export function buildProtectedPaths(envFile: string, cwd: string, home: string, 
 
 export function scrubProcessSecrets(values: readonly (string | undefined)[]): void {
   delete process.env.TAVILY_API_KEY;
+  const targets = new Set<string>();
   for (const raw of values) {
-    if (!raw || raw.length < 8) continue; // short placeholders (true, ollama) would wipe unrelated env vars
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v === raw) delete process.env[k];
-    }
+    if (!raw) continue;
+    if (raw.length >= 8) targets.add(raw);
+    const trimmed = raw.trim();
+    if (trimmed.length >= 8) targets.add(trimmed); // short placeholders (true, ollama) would wipe unrelated env vars
+  }
+  for (const [k, v] of Object.entries(process.env)) {
+    if (typeof v !== "string") continue;
+    if (targets.has(v) || targets.has(v.trim())) delete process.env[k];
   }
 }
 
@@ -45,12 +50,16 @@ export function mergeActiveTools(
   builtIns: readonly Tool[],
   pluginTools: readonly Tool[],
   mcpTools: readonly Tool[],
+  onWarning?: (msg: string) => void,
 ): Tool[] {
   const combined = [...builtIns, ...pluginTools, ...mcpTools];
   const seen = new Set<string>();
   const out: Tool[] = [];
   for (const t of combined) {
-    if (seen.has(t.name)) continue; // built-ins win; loaders already reject shadows, this is a final guard
+    if (seen.has(t.name)) {
+      onWarning?.(`duplicate tool "${t.name}" ignored (already registered)`);
+      continue; // built-ins win; loaders already reject shadows, this is a final guard
+    }
     seen.add(t.name);
     out.push(t);
   }
@@ -70,7 +79,7 @@ export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
   const archiveMessages = async (messages: readonly Message[]): Promise<void> => {
     const root = getLiveRoot();
     if (!root) return;
-    const dir = join(root, "archives");
+    const dir = assertSafeLiveDir(root, "archives");
     if (root !== archiveRoot) {
       archiveRoot = root;
       const names = await readdir(dir).catch(() => [] as string[]);
@@ -85,13 +94,14 @@ export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
     const root = getLiveRoot();
     if (!root) return undefined;
     try {
-      const dir = join(root, "outputs");
+      const dir = assertSafeLiveDir(root, "outputs");
       await ensurePrivateDir(dir);
       const base = `t${String(turn).padStart(3, "0")}_c${callIndex}`;
-      let path = join(dir, `${base}.txt`);
-      for (let n = 2; await Bun.file(path).exists(); n++) path = join(dir, `${base}-${n}.txt`);
-      await writePrivateFile(path, fullOutput);
-      return path;
+      let name = `${base}.txt`;
+      for (let n = 2; await Bun.file(join(dir, name)).exists(); n++) name = `${base}-${n}.txt`;
+      await writePrivateFile(join(dir, name), fullOutput);
+      // Preserve caller's `root` path spelling (e.g. Windows 8.3 short paths / macOS /var) after realpath check above.
+      return join(root, "outputs", name);
     } catch {
       return undefined;
     }
@@ -121,6 +131,7 @@ export function createSessionRuntime(o: {
   getLastRollbackReason: () => string | undefined;
   setLastRollbackReason: (reason: string | undefined) => void;
   getPlanMode: () => boolean;
+  allowMemoryDistill?: () => boolean;
   getCurrentTasks: () => readonly TaskItem[];
   archiveMessages: (messages: readonly Message[]) => Promise<void>;
   archiveOnCompaction?: boolean;
@@ -364,9 +375,11 @@ export function createSessionRuntime(o: {
       }
     }
     o.setPreviousSummary(res.summary || undefined);
-    const distilled = await distillMemoryFromSummary(o.cwd, res.summary, { home: o.home }).catch(() => undefined);
-    if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
-      o.onDistilled?.(distilled);
+    if (!o.getPlanMode() && o.allowMemoryDistill?.() !== false) {
+      const distilled = await distillMemoryFromSummary(o.cwd, res.summary, { home: o.home }).catch(() => undefined);
+      if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
+        o.onDistilled?.(distilled);
+      }
     }
     o.getTracker().reset();
     if (opts.emit !== false) {
@@ -529,7 +542,9 @@ export function createSubagentRunner(o: {
   getProtectedPaths: () => string[];
   getLiveDir: () => string | undefined;
   tasks: TaskBridge;
-  onSkillsChanged: () => void | Promise<void>;
+  onSkillsChanged: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>;
+  readOnlyMode?: () => boolean;
+  allowProjectSkills?: () => boolean | Promise<boolean>;
   approve: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent: (ev: AgentEvent) => void;
 }) {
@@ -575,6 +590,8 @@ export function createSubagentRunner(o: {
       liveDir: o.getLiveDir(),
       tasks: o.tasks,
       onSkillsChanged: o.onSkillsChanged,
+      ...(o.readOnlyMode && { readOnlyMode: o.readOnlyMode }),
+      ...(o.allowProjectSkills && { allowProjectSkills: o.allowProjectSkills }),
       signal: ctx.signal,
       approve: o.approve,
       onEvent: o.onEvent,

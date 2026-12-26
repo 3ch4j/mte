@@ -383,7 +383,7 @@ describe("L1 contract basics", () => {
     const shown = await cliRun(["show", "custom1"]);
     expect(shown.code).toBe(0);
     for (const part of ["name: custom1", "baseUrl: https://api.example.com/v1", `apiKey: ${maskApiKey(SECRET)}`, "authHeader: x-api-key",
-      "reasoningFormat: deepseek", "model: m-1", "headers: X-Org: acme, X-Trace: on"]) {
+      "reasoningFormat: deepseek", "model: m-1", "headers: X-Org: ••••, X-Trace: ••••"]) {
       expect(shown.out).toContain(part);
     }
     expect(shown.out).not.toContain(SECRET);
@@ -692,7 +692,7 @@ describe("L2 format and framing", () => {
     ]);
     expect(plain(formatProviderDetail(profile({ name: "raw", baseUrl: "http://h/v1", authScheme: "" }), false))).toContain("authScheme: (none)");
     expect(plain(formatProviderDetail(profile({ name: "keyed", baseUrl: "http://h/v1", authHeader: "x-api-key", headers: { "X-Org": "acme" } }), false)))
-      .toContain("headers: X-Org: acme");
+      .toContain("headers: X-Org: ••••");
 
     const presets = plain(formatPresetList(false));
     expect(presets.split("\n")).toHaveLength(PROVIDER_PRESETS.length);

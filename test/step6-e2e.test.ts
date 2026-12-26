@@ -143,6 +143,7 @@ describe("L1 E2E tasks, plan mode and skills", () => {
       { text: "hello3" },
     ]);
     routers.push(r);
+    await trustProject(dir, { home });
     const s = await repl(r.url);
     // /model is the built-in command, not the model.md skill; then /skill model falls back to the skill.
     const modelOut = await s.sendAnd("/model", /use \/model <name> to select/);
@@ -151,8 +152,11 @@ describe("L1 E2E tasks, plan mode and skills", () => {
     expect(r.bodies[0].messages.at(-1).content).toContain("[Skill: model]\n\nSkill model body");
     expect(r.bodies[0].messages[0].content).toContain("# Available Skills");
     expect(r.bodies[0].messages[0].content).toContain("- review");
-    // Save a skill mid-session: live registry updates, startup system prompt stays frozen.
-    await s.sendAnd("save a skill", /saved fresh/);
+    // Save a skill mid-session: approve [y]es [n]o, live registry updates, startup system prompt stays frozen.
+    const saveMark = s.out.length;
+    s.send("save a skill");
+    await s.waitOut(/\[y\]es \[n\]o/, saveMark);
+    await s.sendAnd("y", /saved fresh/);
     const list = await s.sendAnd("/skills list", /fresh/);
     expect(list).toContain("Fresh skill");
     await s.sendAnd("second turn", /hello2/);

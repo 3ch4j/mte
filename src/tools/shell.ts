@@ -1,10 +1,7 @@
-import { realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { cutAt, isInside, isProtectedReal, spawnTool, str, type Tool } from "./guard.ts";
+import { cutAt, hasProtectedEnvFileAbove, spawnTool, str, stripBunEnvFileFlags, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
 const GRACE_MS = 1_000; // after a stop, how long to wait for the pipes to close
-const ENV_GLOB = new Bun.Glob(".env*"); // one directory's candidates for the env files Bun auto-loads (links and dangling links included)
 const MAX_OUT = 1_000_000; // chars collected from both pipes together before the command is stopped
 const POSIX_BASH = process.platform !== "win32" ? Bun.which("bash") : null;
 
@@ -12,9 +9,19 @@ const POSIX_BASH = process.platform !== "win32" ? Bun.which("bash") : null;
 // `shell` may be marked [a]lways, but "never delete files" is absolute: the command is refused before it spawns.
 // Only direct command words are judged; hiding deletion behind an interpreter (`python -c`, `make clean`) is
 // deliberately out of scope for V1 (approval plus the system prompt still cover it).
-const DELETERS: Readonly<Record<string, true>> = { rm: true, rmdir: true, unlink: true, shred: true, del: true, erase: true, rd: true };
-const WRAPPERS: Readonly<Record<string, true>> = { sudo: true, env: true, command: true, nohup: true, time: true, nice: true, exec: true, builtin: true };
+const DELETERS: Readonly<Record<string, true>> = {
+  rm: true, rmdir: true, unlink: true, shred: true, del: true, erase: true, rd: true, "remove-item": true,
+};
+const POWERSHELL_DELETERS: Readonly<Record<string, true>> = { ...DELETERS, ri: true };
+const WRAPPERS: Readonly<Record<string, true>> = {
+  sudo: true, env: true, command: true, nohup: true, time: true, nice: true, exec: true, builtin: true,
+  timeout: true, setsid: true, stdbuf: true, ionice: true, busybox: true, doas: true,
+};
+const RESERVED_KEYWORDS: Readonly<Record<string, true>> = {
+  "!": true, if: true, then: true, elif: true, else: true, do: true, while: true, until: true, coproc: true,
+};
 const POSIX_SHELLS: Readonly<Record<string, true>> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, ash: true };
+const POWERSHELLS: Readonly<Record<string, true>> = { powershell: true, pwsh: true };
 const FIND_EXEC_FLAGS: Readonly<Record<string, true>> = { "-exec": true, "-execdir": true, "-ok": true, "-okdir": true };
 const NO_VALUE_FLAGS: Readonly<Record<string, true>> = {};
 // A wrapper flag that takes the next token as its value, so `sudo -u root rm` judges `rm`, not `root`.
@@ -24,10 +31,17 @@ const WRAPPER_VALUE_FLAGS: Readonly<Record<string, Readonly<Record<string, true>
     "-C": true, "--close-from": true, "-T": true, "--command-timeout": true, "-D": true, "--chdir": true,
     "-R": true, "--chroot": true, "-U": true, "--other-user": true, "-r": true, "--role": true, "-t": true, "--type": true,
   },
-  env: { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-S": true, "--split-string": true },
+  env: { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-a": true, "--argv0": true },
   time: { "-o": true, "--output": true, "-f": true, "--format": true },
   nice: { "-n": true, "--adjustment": true },
   exec: { "-a": true },
+  timeout: { "-k": true, "--kill-after": true, "-s": true, "--signal": true },
+  stdbuf: { "-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true },
+  ionice: { "-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true, "-P": true, "--pgid": true, "-u": true, "--uid": true },
+  doas: { "-u": true, "-C": true },
+};
+const POSIX_SHELL_VALUE_FLAGS: Readonly<Record<string, true>> = {
+  "-o": true, "+o": true, "-O": true, "+O": true, "--rcfile": true, "--init-file": true,
 };
 const XARGS_VALUE_FLAGS: Readonly<Record<string, true>> = {
   "-I": true, "-n": true, "-L": true, "-P": true, "-s": true, "-d": true, "-E": true, "-a": true,
@@ -37,58 +51,232 @@ const GIT_VALUE_FLAGS: Readonly<Record<string, true>> = {
   "-C": true, "--git-dir": true, "--work-tree": true, "-c": true, "--namespace": true, "--super-prefix": true, "--exec-path": true, "--config-env": true,
 };
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const REDIR_SELF = /^\d*(?:>&|<&)(?:\d+-?|-)$/;
+type SegTok = { text: string; redir?: boolean };
 
-// The executable word as it would run: quotes were already removed by the tokenizer; a Windows path keeps its
-// backslashes there, so the basename is taken after either separator. Case-folded for `RM`/`Rm` and `DEL`,
-// backslash-unescaped for `r\m`, and stripped of `.exe`/`.cmd`/`.bat`.
-const executable = (token: string) => {
-  const isWinPath = /^[A-Za-z]:\\|^\\\\/.test(token);
-  const norm = !isWinPath && !token.includes("/") ? token.replaceAll("\\", "") : token;
-  const base = norm.slice(Math.max(norm.lastIndexOf("/"), norm.lastIndexOf("\\")) + 1).toLowerCase();
-  return base.replace(/\.(?:exe|cmd|bat)$/, "");
+const stripBackslash = (token: string) => token.replaceAll("\\", "");
+const baseNameOf = (token: string) => token.slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, "");
+
+// Candidate executable names: both backslash-unescaped (`/bin/r\m`, `r\m`) and Windows-path basename (`.\rm.exe`, `bin\rm.exe`,
+// `System32\cmd.exe`) are inspected so neither POSIX escapes nor Windows relative paths bypass the guard.
+const executableCandidates = (token: string): string[] => {
+  const unescaped = baseNameOf(stripBackslash(token));
+  const winBase = baseNameOf(token);
+  return winBase === unescaped ? [unescaped] : [unescaped, winBase];
 };
 
+const executable = (token: string) => baseNameOf(token.includes("/") && !/^[A-Za-z]:\\|^\\\\/.test(token) ? stripBackslash(token) : token);
+
 // Skip a run of leading options; `values` names those whose value is the next token. `--` ends the options.
+// Follows POSIX getopt for short-flag clusters: the FIRST flag in a cluster that takes a value stops scanning the
+// cluster (any remaining chars in the same token are its attached argument, e.g. `sudo -uroot`, `git -Csrc`, `timeout -k1s`).
 function skipFlags(tokens: string[], start: number, values: Readonly<Record<string, true>>): number {
   let i = start;
   while (i < tokens.length) {
-    const t = tokens[i]!;
+    const t = stripBackslash(tokens[i]!);
     if (t === "--") return i + 1;
     if (!t.startsWith("-") || t === "-") return i;
-    i += values[t] === true ? 2 : 1;
+    if (values[t] === true) { i += 2; continue; }
+    if (!t.startsWith("--") && t.length > 1) {
+      let consumed = false;
+      for (let k = 1; k < t.length; k++) {
+        if (values[`-${t[k]}`] === true) {
+          i += k === t.length - 1 ? 2 : 1;
+          consumed = true;
+          break;
+        }
+      }
+      if (!consumed) i += 1;
+      continue;
+    }
+    i += 1;
   }
   return i;
 }
 
-// One command's words, judged for the executable and for the forms that hide it (`xargs`, git/find subcommands).
-// Returns the blocked command as the model wrote it, or undefined when the command is unrelated to deletion.
-function judgeSegment(tokens: string[]): string | undefined {
+// Split GNU `env -S` payloads into words, honoring quotes, `\_` (word separator / space), `\c` (stop), and escapes.
+function splitEnvString(s: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let has = false;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i]!;
+    if (c === "'") {
+      has = true;
+      i++;
+      while (i < s.length && s[i] !== "'") { cur += s[i]!; i++; }
+      if (i < s.length) i++;
+    } else if (c === '"') {
+      has = true;
+      i++;
+      while (i < s.length && s[i] !== '"') {
+        if (s[i] === "\\" && i + 1 < s.length) {
+          const n = s[i + 1]!;
+          cur += n === "_" ? " " : n;
+          i += 2;
+          continue;
+        }
+        cur += s[i]!;
+        i++;
+      }
+      if (i < s.length) i++;
+    } else if (c === "\\" && i + 1 < s.length) {
+      const n = s[i + 1]!;
+      if (n === "c") break; // GNU env -S stops parsing at \c
+      if (n === "_") {
+        if (has) { out.push(cur); cur = ""; has = false; }
+        i += 2;
+        continue;
+      }
+      has = true;
+      cur += n;
+      i += 2;
+    } else if (/\s/.test(c)) {
+      if (has) { out.push(cur); cur = ""; has = false; }
+      i++;
+    } else {
+      has = true;
+      cur += c;
+      i++;
+    }
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+function judgeEnv(tokens: string[], depth = 0, hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
+  if (depth > 4) return undefined;
   let i = 0;
-  const skipAssignments = () => {
-    while (i < tokens.length && ASSIGNMENT.test(tokens[i]!)) i++;
-  };
-  skipAssignments();
   while (i < tokens.length) {
-    const name = executable(tokens[i]!);
-    if (name === "xargs") return judgeXargs(tokens.slice(i + 1));
-    if (WRAPPERS[name] !== true) break;
+    const raw = tokens[i]!;
+    const t = stripBackslash(raw);
+    if (t === "--") { i++; break; }
+    if (t === "-") { i++; continue; } // GNU env treats bare "-" as -i
+    if (t === "-S" || t === "--split-string") {
+      if (i + 1 < tokens.length) {
+        const words = splitEnvString(tokens[i + 1]!);
+        return judgeEnv([...words, ...tokens.slice(i + 2)], depth + 1, hereStrings, prevPipeTokens);
+      }
+      i += 2;
+      continue;
+    }
+    if (t.startsWith("--split-string=")) {
+      const eq = raw.indexOf("=");
+      const payload = eq >= 0 ? raw.slice(eq + 1) : t.slice("--split-string=".length);
+      const words = splitEnvString(payload);
+      return judgeEnv([...words, ...tokens.slice(i + 1)], depth + 1, hereStrings, prevPipeTokens);
+    }
+    if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir" || t === "-a" || t === "--argv0") { i += 2; continue; }
+    if (t.startsWith("--")) { i++; continue; }
+    if (!t.startsWith("-")) break;
+    if (t.length > 1) {
+      let step = 1;
+      for (let k = 1; k < t.length; k++) {
+        const ch = t[k]!;
+        if (ch === "S") {
+          const sIdx = raw.indexOf("S");
+          const payload = k < t.length - 1
+            ? (sIdx >= 0 ? raw.slice(sIdx + 1) : t.slice(k + 1))
+            : tokens[i + 1];
+          const nextIdx = k < t.length - 1 ? i + 1 : i + 2;
+          if (payload !== undefined) {
+            const words = splitEnvString(payload);
+            return judgeEnv([...words, ...tokens.slice(nextIdx)], depth + 1, hereStrings, prevPipeTokens);
+          }
+          step = nextIdx - i;
+          break;
+        }
+        if (ch === "u" || ch === "C" || ch === "a") {
+          step = k < t.length - 1 ? 1 : 2;
+          break;
+        }
+      }
+      i += step;
+      continue;
+    }
     i++;
-    i = skipFlags(tokens, i, WRAPPER_VALUE_FLAGS[name] ?? NO_VALUE_FLAGS);
-    skipAssignments(); // `env FOO=1 rm` is still `rm`
+  }
+  while (i < tokens.length && ASSIGNMENT.test(tokens[i]!)) i++;
+  return i < tokens.length ? judgeSegment(tokens.slice(i), hereStrings, prevPipeTokens) : undefined;
+}
+
+function matchExe(token: string, table: Readonly<Record<string, true>>): string | undefined {
+  for (const name of executableCandidates(token)) {
+    if (table[name] === true) return name;
+  }
+  return undefined;
+}
+
+// Strip unquoted redirection operators (and their target words) across the entire segment, collecting here-strings.
+function stripRedirs(seg: SegTok[]): { tokens: string[]; hereStrings: string[] } {
+  const tokens: string[] = [];
+  const hereStrings: string[] = [];
+  for (let j = 0; j < seg.length; ) {
+    const tok = seg[j]!;
+    if (tok.redir) {
+      if (REDIR_SELF.test(tok.text)) {
+        j += 1;
+        continue;
+      }
+      if (/^\d*<<<$/.test(tok.text) && j + 1 < seg.length) {
+        hereStrings.push(seg[j + 1]!.text);
+      }
+      j += j + 1 < seg.length ? 2 : 1;
+      continue;
+    }
+    tokens.push(tok.text);
+    j++;
+  }
+  return { tokens, hereStrings };
+}
+
+// One command's words, judged for the executable and for the forms that hide it (`xargs`, git/find subcommands).
+// Redirections are already stripped at the segment boundary so only real unquoted operators are removed.
+// Returns the blocked command as the model wrote it, or undefined when the command is unrelated to deletion.
+function judgeSegment(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
+  let i = 0;
+  const skipPrefixes = () => {
+    while (i < tokens.length) {
+      const norm = stripBackslash(tokens[i]!);
+      if (ASSIGNMENT.test(norm)) { i++; continue; }
+      if (RESERVED_KEYWORDS[norm] === true) { i++; continue; }
+      break;
+    }
+  };
+  skipPrefixes();
+  while (i < tokens.length) {
+    const cands = executableCandidates(tokens[i]!);
+    if (cands.includes("xargs")) return judgeXargs(tokens.slice(i + 1));
+    if (cands.includes("env")) return judgeEnv(tokens.slice(i + 1), 0, hereStrings, prevPipeTokens);
+    const wrapper = matchExe(tokens[i]!, WRAPPERS);
+    if (!wrapper) break;
+    i++;
+    i = skipFlags(tokens, i, WRAPPER_VALUE_FLAGS[wrapper] ?? NO_VALUE_FLAGS);
+    if (wrapper === "timeout" && i < tokens.length) i++; // skip timeout duration token
+    skipPrefixes(); // `env FOO=1 rm` or `sudo if ...`
   }
   if (i >= tokens.length) return undefined;
-  const exe = executable(tokens[i]!);
-  if (DELETERS[exe] === true) return exe;
-  if (exe === "git") return judgeGit(tokens.slice(i + 1));
-  if (exe === "find") return judgeFind(tokens.slice(i + 1));
-  if (POSIX_SHELLS[exe] === true) return judgePosixShell(tokens.slice(i + 1));
-  if (exe === "cmd") return judgeCmd(tokens.slice(i + 1));
+  const exeTok = tokens[i]!;
+  const cleanRest = tokens.slice(i + 1);
+  const del = matchExe(exeTok, DELETERS);
+  if (del) return del;
+  const cands = executableCandidates(exeTok);
+  if (cands.includes("eval")) {
+    const start = cleanRest[0] && stripBackslash(cleanRest[0]) === "--" ? 1 : 0;
+    const body = cleanRest.slice(start).join(" ");
+    return body ? findDeleteCommand(body) : undefined;
+  }
+  if (cands.includes("git")) return judgeGit(cleanRest);
+  if (cands.includes("find")) return judgeFind(cleanRest);
+  if (cands.some((c) => POSIX_SHELLS[c] === true)) return judgePosixShell(cleanRest, hereStrings, prevPipeTokens);
+  if (cands.includes("cmd")) return judgeCmd(cleanRest);
+  if (cands.some((c) => POWERSHELLS[c] === true)) return judgePowerShell(cleanRest);
   return undefined;
 }
 
 function judgeFind(tokens: string[]): string | undefined {
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]!;
+    const t = stripBackslash(tokens[i]!);
     if (t === "-delete") return "find -delete";
     if (FIND_EXEC_FLAGS[t] === true) {
       const sub: string[] = [];
@@ -108,25 +296,196 @@ function judgeFind(tokens: string[]): string | undefined {
   return undefined;
 }
 
-function judgePosixShell(tokens: string[]): string | undefined {
+function unescapePrintf(s: string): string {
+  return s.replace(/\\(x[0-9a-fA-F]{2}|0?[0-7]{1,3}|n|r|t|\\)/g, (_m, g: string) => {
+    if (g === "n") return "\n";
+    if (g === "r") return "\r";
+    if (g === "t") return "\t";
+    if (g === "\\") return "\\";
+    if (g.startsWith("x")) return String.fromCharCode(parseInt(g.slice(1), 16));
+    return String.fromCharCode(parseInt(g, 8) & 0xff);
+  });
+}
+
+function renderPrintf(fmt: string, rest: string[]): string {
+  let idx = 0;
+  let out = "";
+  for (;;) {
+    const startIdx = idx;
+    const chunk = fmt.replace(/%%|%[-+ #0]*(\*|[1-9]\d*)?(?:\.(\*|\d+))?[a-zA-Z]/g, (spec, w?: string, p?: string) => {
+      if (spec === "%%") return "%";
+      if (w === "*") idx++;
+      if (p === "*") idx++;
+      return rest[idx++] ?? "";
+    });
+    out += unescapePrintf(chunk);
+    if (idx >= rest.length || idx === startIdx) break;
+  }
+  return out;
+}
+
+function judgePosixShell(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
+  let sawC = false;
+  let readStdin = false;
+  let operandIdx = tokens.length;
   for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i]!;
-    if (t === "--") break;
-    if (/^-[a-zA-Z]*c$/.test(t) && i + 1 < tokens.length) {
-      return findDeleteCommand(tokens[i + 1]!);
+    const t = stripBackslash(tokens[i]!);
+    if (t === "--" || t === "-") {
+      operandIdx = i + 1;
+      break;
     }
-    if (!t.startsWith("-") || t === "-") break;
+    if (POSIX_SHELL_VALUE_FLAGS[t] === true) {
+      i++;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      continue;
+    }
+    if (/^[-+][a-zA-Z]+$/.test(t)) {
+      if (t.startsWith("-") && t.includes("s")) readStdin = true;
+      if (t.startsWith("-") && t.includes("c")) sawC = true;
+      let valArgs = 0;
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "o" || t[k] === "O") valArgs++;
+      }
+      i += valArgs;
+      continue;
+    }
+    operandIdx = i;
+    break;
+  }
+  if (sawC) {
+    return operandIdx < tokens.length ? findDeleteCommand(tokens[operandIdx]!) : undefined;
+  }
+  const sawScript = !readStdin && operandIdx < tokens.length;
+  for (const hs of hereStrings) {
+    const hit = findDeleteCommand(hs);
+    if (hit) return hit;
+  }
+  if ((readStdin || !sawScript) && prevPipeTokens && prevPipeTokens.length >= 2) {
+    const pipeExe = executable(prevPipeTokens[0]!);
+    if (pipeExe === "echo") {
+      const start = skipFlags(prevPipeTokens, 1, NO_VALUE_FLAGS);
+      const payload = prevPipeTokens.slice(start).join(" ");
+      if (payload) {
+        const hit = findDeleteCommand(payload);
+        if (hit) return hit;
+      }
+    } else if (pipeExe === "printf") {
+      const start = skipFlags(prevPipeTokens, 1, { "-v": true });
+      const args = prevPipeTokens.slice(start);
+      if (args.length >= 1) {
+        const fmt = args[0]!;
+        const rest = args.slice(1);
+        const rendered = renderPrintf(fmt, rest);
+        const hitRendered = findDeleteCommand(rendered);
+        if (hitRendered) return hitRendered;
+        const hitFmt = findDeleteCommand(unescapePrintf(fmt));
+        if (hitFmt) return hitFmt;
+        if (rest.length >= 1) {
+          const hitJoined = findDeleteCommand(rest.join(" "));
+          if (hitJoined) return hitJoined;
+          for (const a of rest) {
+            const hit = findDeleteCommand(a);
+            if (hit) return hit;
+          }
+        }
+      }
+    }
   }
   return undefined;
 }
 
 function judgeCmd(tokens: string[]): string | undefined {
   for (let i = 0; i < tokens.length; i++) {
-    const lower = tokens[i]!.toLowerCase();
+    const t = tokens[i]!;
+    const lower = t.toLowerCase();
     if (lower === "/c" || lower === "/k") {
       const rest = tokens.slice(i + 1).join(" ");
       return rest ? findDeleteCommand(rest) : undefined;
     }
+    if ((lower.startsWith("/c") || lower.startsWith("/k")) && t.length > 2) {
+      const rest = [t.slice(2), ...tokens.slice(i + 1)].join(" ");
+      return rest ? findDeleteCommand(rest) : undefined;
+    }
+  }
+  return undefined;
+}
+
+function splitPowerShellSegments(s: string): string[] {
+  const parts: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < s.length; ) {
+    const c = s[i]!;
+    if (quote === "'") {
+      cur += c;
+      if (c === "'") {
+        if (s[i + 1] === "'") { cur += "'"; i += 2; continue; }
+        quote = undefined;
+      }
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      cur += c;
+      if (c === "`" && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
+      if (c === '"') {
+        if (s[i + 1] === '"') { cur += '"'; i += 2; continue; }
+        quote = undefined;
+      }
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      cur += c;
+      i++;
+      continue;
+    }
+    if (/[;\n|&{}()]/.test(c)) {
+      if (cur.trim()) parts.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += c;
+    i++;
+  }
+  if (cur.trim()) parts.push(cur);
+  return parts;
+}
+
+function judgePowerShell(tokens: string[]): string | undefined {
+  let cmdParts: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const raw = tokens[i]!;
+    const lower = stripBackslash(raw).toLowerCase();
+    if (lower === "-command" || lower === "-c") {
+      cmdParts = tokens.slice(i + 1);
+      break;
+    }
+    if (lower.startsWith("-command:") || lower.startsWith("-c:")) {
+      const colon = raw.indexOf(":");
+      cmdParts = [colon >= 0 ? raw.slice(colon + 1) : "", ...tokens.slice(i + 1)];
+      break;
+    }
+    if (lower === "-noprofile" || lower === "-noninteractive" || lower === "-nologo") continue;
+    if (lower === "-executionpolicy" || lower === "-ep" || lower === "-windowstyle" || lower === "-outputformat") { i++; continue; }
+    if (!lower.startsWith("-")) {
+      cmdParts = tokens.slice(i);
+      break;
+    }
+  }
+  const rest = cmdParts.join(" ");
+  if (!rest) return undefined;
+  const hit = findDeleteCommand(rest);
+  if (hit) return hit;
+  // PowerShell-only alias `ri` (collides with Ruby `ri` on POSIX, so checked only inside powershell/pwsh).
+  for (const part of splitPowerShellSegments(rest)) {
+    const rawFirst = part.trim().split(/\s+/)[0];
+    const first = rawFirst?.replace(/^["']|["']$/g, "");
+    if (first && matchExe(first, POWERSHELL_DELETERS)) return matchExe(first, POWERSHELL_DELETERS);
   }
   return undefined;
 }
@@ -143,26 +502,63 @@ function judgeXargs(tokens: string[]): string | undefined {
   return i < tokens.length ? judgeSegment(tokens.slice(i)) : undefined;
 }
 
-// `$(...)` bodies execute too: find the matching `)` while respecting quotes, escapes and nesting.
+// `$(...)` bodies execute too: find the matching `)` while respecting quotes, escapes, comments, `case ... esac`, and nesting.
 function readDollarParen(s: string, start: number): [string, number] {
   let i = start + 2; // past "$("
   let depth = 1;
+  let caseDepth = 0;
+  let inCasePattern = false;
+  let word = "";
+  let atWordStart = true;
   let inner = "";
+  const flushWord = () => {
+    if (!word) return;
+    if (word === "case") caseDepth++;
+    else if (caseDepth > 0 && word === "in") inCasePattern = true;
+    else if (caseDepth > 0 && word === "esac") { caseDepth--; inCasePattern = caseDepth > 0; }
+    word = "";
+  };
   while (i < s.length) {
     const c = s[i]!;
     if (c === "\\") {
+      if (s[i + 1] === "\n") { i += 2; continue; }
       inner += c + (s[i + 1] ?? "");
+      word += c + (s[i + 1] ?? "");
+      atWordStart = false;
       i += 2;
       continue;
     }
-    if (c === "'") {
-      const end = s.indexOf("'", i + 1);
-      const stop = end === -1 ? s.length : end + 1;
+    if (atWordStart && c === "#") {
+      const nl = s.indexOf("\n", i + 1);
+      const stop = nl === -1 ? s.length : nl;
       inner += s.slice(i, stop);
       i = stop;
       continue;
     }
+    if (c === "$" && s[i + 1] === "'") {
+      flushWord();
+      let j = i + 2;
+      while (j < s.length) {
+        if (s[j] === "\\") j += 2;
+        else if (s[j] === "'") { j++; break; }
+        else j++;
+      }
+      inner += s.slice(i, j);
+      atWordStart = false;
+      i = j;
+      continue;
+    }
+    if (c === "'") {
+      flushWord();
+      const end = s.indexOf("'", i + 1);
+      const stop = end === -1 ? s.length : end + 1;
+      inner += s.slice(i, stop);
+      atWordStart = false;
+      i = stop;
+      continue;
+    }
     if (c === '"' || c === "`") {
+      flushWord();
       // The closing quote may be escaped; `${...}` and nested substitutions keep their own quotes, which the
       // recursive scan parses again.
       let j = i + 1;
@@ -172,15 +568,62 @@ function readDollarParen(s: string, start: number): [string, number] {
         else j++;
       }
       inner += s.slice(i, j);
+      atWordStart = false;
       i = j;
       continue;
     }
-    if (c === "(") depth++;
+    if (caseDepth > 0 && c === ";") {
+      if (s.startsWith(";;&", i)) {
+        flushWord();
+        inner += ";;&";
+        inCasePattern = true;
+        atWordStart = true;
+        i += 3;
+        continue;
+      }
+      if (s.startsWith(";;", i) || s.startsWith(";&", i)) {
+        flushWord();
+        inner += s.slice(i, i + 2);
+        inCasePattern = true;
+        atWordStart = true;
+        i += 2;
+        continue;
+      }
+    }
+    if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "&" || c === "|") {
+      flushWord();
+      inner += c;
+      atWordStart = true;
+      i++;
+      continue;
+    }
+    if (c === "(") {
+      flushWord();
+      depth++;
+      inner += c;
+      atWordStart = true;
+      i++;
+      continue;
+    }
     if (c === ")") {
+      flushWord();
+      if (inCasePattern && depth === 1) {
+        inCasePattern = false;
+        inner += c;
+        atWordStart = true;
+        i++;
+        continue;
+      }
       depth--;
       if (depth === 0) return [inner, i + 1];
+      inner += c;
+      atWordStart = true;
+      i++;
+      continue;
     }
+    word += c;
     inner += c;
+    atWordStart = false;
     i++;
   }
   return [inner, s.length];
@@ -207,25 +650,62 @@ function readBacktick(s: string, start: number): [string, number] {
 // The deletion commands in a shell line, as written (e.g. "rm", "git rm", "find -delete"), or undefined.
 // Segments split on unquoted `; && || | & \n ( ) { }`; quotes hide words, but `$(...)` and backticks still run.
 export function findDeleteCommand(command: string): string | undefined {
-  let tokens: string[] = [];
+  let tokens: SegTok[] = [];
+  let prevPipeTokens: string[] | undefined;
   let word = "";
   let hasWord = false;
   const endWord = () => {
     if (!hasWord) return;
-    tokens.push(word);
+    tokens.push({ text: word });
     word = "";
     hasWord = false;
   };
-  const endSegment = (): string | undefined => {
+  const endSegment = (isSinglePipe = false): string | undefined => {
     endWord();
-    if (!tokens.length) return undefined;
-    const hit = judgeSegment(tokens);
+    if (!tokens.length) {
+      if (!isSinglePipe) prevPipeTokens = undefined;
+      return undefined;
+    }
+    const seg = tokens;
     tokens = [];
+    const { tokens: cleanTokens, hereStrings } = stripRedirs(seg);
+    const hit = judgeSegment(cleanTokens, hereStrings, prevPipeTokens);
+    prevPipeTokens = isSinglePipe ? cleanTokens : undefined;
     return hit;
   };
   for (let i = 0; i < command.length; ) {
     const c = command[i]!;
-    if (c === "'") {
+    if (c === "$" && command[i + 1] === "'") {
+      // ANSI-C quoting $'...'
+      hasWord = true;
+      i += 2;
+      while (i < command.length) {
+        const d = command[i]!;
+        if (d === "'") { i++; break; }
+        if (d === "\\" && i + 1 < command.length) {
+          const n = command[i + 1]!;
+          if (n === "x" && /^[0-9a-fA-F]{2}/.test(command.slice(i + 2, i + 4))) {
+            word += String.fromCharCode(parseInt(command.slice(i + 2, i + 4), 16));
+            i += 4;
+            continue;
+          }
+          if (/^[0-7]{1,3}/.test(command.slice(i + 1, i + 4))) {
+            const oct = /^[0-7]{1,3}/.exec(command.slice(i + 1, i + 4))![0];
+            word += String.fromCharCode(parseInt(oct, 8));
+            i += 1 + oct.length;
+            continue;
+          }
+          word += n === "n" ? "\n" : n === "t" ? "\t" : n === "r" ? "\r" : n;
+          i += 2;
+          continue;
+        }
+        word += d;
+        i++;
+      }
+    } else if (c === "$" && command[i + 1] === '"') {
+      // Locale double quoting $"..." — skip leading `$` and parse as normal double-quoted string.
+      i++;
+    } else if (c === "'") {
       const end = command.indexOf("'", i + 1);
       const stop = end === -1 ? command.length : end;
       word += command.slice(i + 1, stop); // single quotes: every character literal, no substitutions
@@ -242,7 +722,8 @@ export function findDeleteCommand(command: string): string | undefined {
         }
         if (d === "\\" && i + 1 < command.length) {
           const n = command[i + 1]!;
-          word += n === "$" || n === "`" || n === '"' || n === "\\" || n === "\n" ? n : d + n; // keep Windows path separators
+          if (n === "\n") { i += 2; continue; }
+          word += n === "$" || n === "`" || n === '"' || n === "\\" ? n : d + n; // keep Windows path separators
           i += 2;
           continue;
         }
@@ -266,6 +747,7 @@ export function findDeleteCommand(command: string): string | undefined {
         i++;
       }
     } else if (c === "\\") {
+      if (command[i + 1] === "\n") { i += 2; continue; } // line continuation
       word += c + (command[i + 1] ?? ""); // `\rm` reaches the basename check, `C:\bin\rm` keeps its separators
       hasWord = true;
       i += 2;
@@ -289,8 +771,37 @@ export function findDeleteCommand(command: string): string | undefined {
     } else if (!hasWord && c === "#") {
       const nl = command.indexOf("\n", i + 1);
       i = nl === -1 ? command.length : nl;
-    } else if (c === ";" || c === "&" || c === "|" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
-      const hit = endSegment();
+    } else if (
+      c === ">" || c === "<" || (c === "&" && command[i + 1] === ">")
+    ) {
+      // Tokenize redirection operators atomically BEFORE `&`/`|` segment splitting so `2>&1`, `>&2`, `>|`, `&>`, `<<<`
+      // never break the segment apart.
+      let op = "";
+      for (const cand of ["&>>", "&>", "<<<", "<<-", "<<", ">>", "<>", ">|", ">&", "<&", ">", "<"]) {
+        if (command.startsWith(cand, i)) { op = cand; break; }
+      }
+      let tok = op;
+      if (hasWord && /^\d+$/.test(word)) {
+        tok = word + op;
+        word = "";
+        hasWord = false;
+      } else {
+        endWord();
+      }
+      i += op.length;
+      if (op === ">&" || op === "<&") {
+        const m = /^(?:\d+-?|-)(?=$|[\s;|&()<>])/.exec(command.slice(i));
+        if (m) { tok += m[0]; i += m[0].length; }
+      }
+      tokens.push({ text: tok, redir: true });
+    } else if (c === "|") {
+      const isOr = command[i + 1] === "|";
+      const isPipeErr = command[i + 1] === "&";
+      const hit = endSegment(!isOr);
+      if (hit) return hit;
+      i += (isOr || isPipeErr) ? 2 : 1;
+    } else if (c === ";" || c === "&" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
+      const hit = endSegment(false);
       if (hit) return hit;
       i++;
     } else {
@@ -299,7 +810,7 @@ export function findDeleteCommand(command: string): string | undefined {
       i++;
     }
   }
-  return endSegment();
+  return endSegment(false);
 }
 
 
@@ -355,28 +866,10 @@ export const shell: Tool = {
     // shortcut: a descendant that escapes the tree (`start /b`, `server &`, setsid) keeps running and may hold the pipes; run() then waits GRACE_MS and returns what it has (a success if the command itself exited). Upgrade by tracking such children (job object / cgroup).
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     const posix = process.platform !== "win32";
-    // If the mte config lives inside cwd, Bun would auto-load it (and any cwd `.env`) into the child, exposing the
-    // key. Disable env-file loading in that case only: a config elsewhere leaves the project's own `.env` behavior alone.
-    const root = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
-    // `bun run <script>` also loads the `.env` files next to the nearest package.json above cwd, so an env file in cwd
-    // or any ancestor counts. It can be the config itself or a link to a config kept outside (dotfile managers,
-    // `--config` through a link): Bun loads the linked file just the same, so a Bun env-file name that resolves to a
-    // protected real path counts too.
-    const envFileAbove = () => {
-      if (!protectedPaths?.length) return false;
-      for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
-        let names: string[];
-        try { names = [...ENV_GLOB.scanSync({ cwd: dir, dot: true, onlyFiles: false })]; } catch { continue; } // absent or unreadable dir: nothing to load from it
-        const hit = names.some((n) => {
-          if (n !== ".env" && !n.startsWith(".env.")) return false;
-          try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; } // a dangling link loads nothing
-        });
-        if (hit) return true;
-      }
-      return false;
-    };
-    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p)) || envFileAbove();
-    const noEnv = configInside ? { BUN_OPTIONS: ["--no-env-file", process.env.BUN_OPTIONS].filter(Boolean).join(" ") } : undefined;
+    // If the mte config lives inside cwd (or a protected `.env*` exists in cwd or any ancestor), Bun would auto-load it
+    // into the child, exposing the key. Disable env-file loading in that case only.
+    const configInside = hasProtectedEnvFileAbove(cwd, protectedPaths);
+    const noEnv = configInside ? { BUN_OPTIONS: stripBunEnvFileFlags(process.env.BUN_OPTIONS) } : undefined;
     const argv = POSIX_BASH
       ? [POSIX_BASH, "-c", "--", command]
       : [process.execPath, ...(configInside ? ["--no-env-file"] : []), "exec", "--", command];

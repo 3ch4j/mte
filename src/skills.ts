@@ -3,7 +3,7 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { chmod, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { clip, cutAt, foldPath, isInside, isProtectedReal, realTarget, replaceFile } from "./tools/guard.ts";
 
 export const SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -146,7 +146,7 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
-async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]): Promise<string[]> {
+async function collectCompanionFiles(realDir: string, warnings: SkillWarning[], scope: SkillScope): Promise<string[]> {
   const out: string[] = [];
   async function walk(dir: string, relBase: string): Promise<void> {
     let entries;
@@ -168,6 +168,10 @@ async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]):
           warnings.push({ path: abs, reason: `symlink escapes the skill directory: ${rel}` });
           continue;
         }
+        if (scope === "project") {
+          warnings.push({ path: abs, reason: `symlink is not allowed in project skills: ${rel}` });
+          continue;
+        }
         const st = await stat(real).catch(() => undefined);
         if (st?.isFile()) out.push(rel);
         continue;
@@ -186,6 +190,38 @@ async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]):
 
 type Candidate = { entry: SkillEntry; kind: "dir" | "file"; source: string };
 
+// Ensure <base>/.mte and <base>/.mte/skills are non-symlink directories (when they exist) and that the resolved root
+// equals join(realBase, ".mte", "skills").
+function checkSkillsRootComponents(base: string, root: string): { ok: true; realRoot?: string } | { ok: false; reason: string } {
+  const realBase = tryRealpath(base) ?? resolve(base);
+  const mteDir = join(realBase, ".mte");
+  try {
+    const mteStat = lstatSync(mteDir);
+    if (mteStat.isSymbolicLink() || !mteStat.isDirectory()) {
+      return { ok: false, reason: "skills directory escapes the scope base (.mte must not be a symlink)" };
+    }
+  } catch (e) {
+    if (!isEnoent(e)) return { ok: false, reason: `cannot access .mte: ${errText(e)}` };
+    return { ok: true };
+  }
+  try {
+    const skillsStat = lstatSync(join(mteDir, "skills"));
+    if (skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) {
+      return { ok: false, reason: "skills directory escapes the scope base (must not be a symlink)" };
+    }
+  } catch (e) {
+    if (!isEnoent(e)) return { ok: false, reason: `cannot access skills directory: ${errText(e)}` };
+    return { ok: true };
+  }
+  const realRoot = tryRealpath(root);
+  if (!realRoot) return { ok: true };
+  const expected = join(realBase, ".mte", "skills");
+  if (!isInside(realBase, realRoot) || foldPath(realRoot) !== foldPath(expected)) {
+    return { ok: false, reason: "skills directory escapes the scope base" };
+  }
+  return { ok: true, realRoot };
+}
+
 async function scanScope(
   root: string,
   scope: SkillScope,
@@ -193,13 +229,13 @@ async function scanScope(
   base: string,
 ): Promise<Map<string, Candidate>> {
   const found = new Map<string, Candidate>();
-  const realRoot = tryRealpath(root);
-  if (!realRoot) return found;
-  const realBase = tryRealpath(base) ?? resolve(base);
-  if (!isInside(realBase, realRoot)) {
-    warnings.push({ path: root, reason: "skills directory escapes the scope base" });
+  const checked = checkSkillsRootComponents(base, root);
+  if (!checked.ok) {
+    warnings.push({ path: root, reason: checked.reason });
     return found;
   }
+  const realRoot = checked.realRoot;
+  if (!realRoot) return found;
 
   let dirents;
   try {
@@ -223,6 +259,10 @@ async function scanScope(
       }
       if (!isInside(realRoot, real)) {
         warnings.push({ path: abs, reason: "symlink escapes the skills directory" });
+        continue;
+      }
+      if (scope === "project") {
+        warnings.push({ path: abs, reason: "symlink is not allowed in project skills" });
         continue;
       }
       const st = await stat(real).catch(() => undefined);
@@ -291,6 +331,10 @@ async function scanScope(
       warnings.push({ path: entryPath, reason: "symlink escapes the skills directory" });
       continue;
     }
+    if (entryStat.isSymbolicLink() && scope === "project") {
+      warnings.push({ path: entryPath, reason: "symlink is not allowed in project skills" });
+      continue;
+    }
     if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
       const realStat = await stat(realEntry).catch(() => undefined);
       if (!realStat?.isFile()) {
@@ -315,14 +359,19 @@ async function scanScope(
       warnings.push({ path: entryPath, reason: "missing description in frontmatter" });
       continue;
     }
-    const skillName = parsed.data.name?.trim() || dirName;
+    const fmName = parsed.data.name?.trim();
+    if (fmName && fmName !== dirName) {
+      warnings.push({ path: entryPath, reason: `frontmatter name "${fmName}" does not match directory "${dirName}"` });
+      continue;
+    }
+    const skillName = dirName;
     if (!SKILL_NAME_RE.test(skillName)) {
       warnings.push({ path: entryPath, reason: `invalid skill name "${skillName}"` });
       continue;
     }
     const rawHint = normalizeLine(parsed.data["argument-hint"] ?? parsed.data.argumentHint ?? "");
     const argumentHint = rawHint ? clipText(rawHint, MAX_ARG_HINT_CHARS) : undefined;
-    const files = await collectCompanionFiles(realDir, warnings);
+    const files = await collectCompanionFiles(realDir, warnings, scope);
     const entry: SkillEntry = {
       name: skillName,
       description,
@@ -369,7 +418,12 @@ async function scanScope(
       warnings.push({ path: filePath, reason: parsed.error });
       continue;
     }
-    const skillName = parsed.data.name?.trim() || stem;
+    const fmName = parsed.data.name?.trim();
+    if (fmName && fmName !== stem) {
+      warnings.push({ path: filePath, reason: `frontmatter name "${fmName}" does not match file "${stem}.md"` });
+      continue;
+    }
+    const skillName = stem;
     if (!SKILL_NAME_RE.test(skillName)) {
       warnings.push({ path: filePath, reason: `invalid skill name "${skillName}"` });
       continue;
@@ -398,9 +452,21 @@ async function scanScope(
   return found;
 }
 
+export async function hasProjectSkills(cwd: string): Promise<boolean> {
+  const projectRoot = join(cwd, ".mte", "skills");
+  const checked = checkSkillsRootComponents(cwd, projectRoot);
+  if (!checked.ok || !checked.realRoot) return false;
+  try {
+    const entries = await readdir(checked.realRoot, { withFileTypes: true });
+    return entries.some((e) => !e.name.startsWith(".") && (e.isDirectory() || (e.isFile() && e.name.endsWith(".md"))));
+  } catch {
+    return false;
+  }
+}
+
 export async function discoverSkills(
   cwd: string,
-  opts: { home?: string } = {},
+  opts: { home?: string; allowProject?: boolean } = {},
 ): Promise<DiscoverResult> {
   const home = opts.home ?? homedir();
   const warnings: SkillWarning[] = [];
@@ -415,11 +481,18 @@ export async function discoverSkills(
     resolve(projectRoot) === resolve(globalRoot) ||
     (realGlobal !== undefined && realProject !== undefined && foldPath(realGlobal) === foldPath(realProject)) ||
     resolve(cwd) === resolve(join(home, ".mte"));
-  const projectMap = sameRoot ? new Map<string, Candidate>() : await scanScope(projectRoot, "project", warnings, cwd);
+  const projectMap = sameRoot || opts.allowProject !== true
+    ? new Map<string, Candidate>()
+    : await scanScope(projectRoot, "project", warnings, cwd);
 
   const merged = new Map<string, SkillEntry>();
   for (const [name, candidate] of globalMap) merged.set(name, candidate.entry);
-  for (const [name, candidate] of projectMap) merged.set(name, candidate.entry); // project overrides global
+  for (const [name, candidate] of projectMap) {
+    if (globalMap.has(name)) {
+      warnings.push({ path: candidate.entry.entryPath, reason: `project skill "${name}" shadows global skill` });
+    }
+    merged.set(name, candidate.entry); // project overrides global (with warning) when project is trusted
+  }
 
   const skills = [...merged.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return { skills, warnings };
@@ -461,11 +534,42 @@ export function formatSkillsIndex(skills: readonly SkillEntry[]): string | undef
   return `${out}${trailerFor(remaining)}`;
 }
 
+// Reject any symlink component between baseDir and targetPath (inclusive) for project-scope skills.
+function assertNoProjectSymlinkComponents(baseDir: string, targetPath: string, label: string): void {
+  const rel = relative(baseDir, targetPath);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return;
+  let cur = baseDir;
+  for (const seg of rel.split(/[/\\]/)) {
+    if (!seg || seg === ".") continue;
+    cur = join(cur, seg);
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch (e) {
+      if (isEnoent(e)) return;
+      throw e;
+    }
+    if (st.isSymbolicLink()) {
+      throw new Error(`symlink is not allowed in project skills: ${label}`);
+    }
+  }
+}
+
 export async function readSkill(entry: SkillEntry): Promise<string> {
   // Re-resolve at read time: a skill file replaced by a symlink after discovery must not escape the skill directory.
   const real = tryRealpath(entry.entryPath);
   if (!real || !isInside(entry.dirPath, real)) {
     throw new Error(`cannot read skill "${entry.name}": path escapes the skill directory`);
+  }
+  if (entry.scope === "project") {
+    try {
+      if (lstatSync(entry.dirPath).isSymbolicLink()) {
+        throw new Error(`symlink is not allowed in project skills: ${entry.name}`);
+      }
+    } catch (e) {
+      if (!isEnoent(e)) throw e;
+    }
+    assertNoProjectSymlinkComponents(entry.dirPath, entry.entryPath, entry.name);
   }
   let text: string;
   try {
@@ -511,6 +615,16 @@ export async function readSkillFile(
   }
   if (!isInside(entry.dirPath, real)) {
     throw new Error(`skill file path escapes the skill directory: ${relPath}`);
+  }
+  if (entry.scope === "project") {
+    try {
+      if (lstatSync(entry.dirPath).isSymbolicLink()) {
+        throw new Error(`symlink is not allowed in project skills: ${relPath}`);
+      }
+    } catch (e) {
+      if (!isEnoent(e)) throw e;
+    }
+    assertNoProjectSymlinkComponents(entry.dirPath, targetLex, relPath);
   }
   if (isProtectedReal(real, protectedPaths)) {
     throw new Error(`path is protected (mte config): ${relPath}`);
@@ -565,13 +679,18 @@ function skillsBase(cwd: string, scope: SkillScope, home?: string): string {
 }
 
 function assertSkillsRoot(root: string, base: string, scope: SkillScope): void {
+  const checked = checkSkillsRootComponents(base, root);
+  if (!checked.ok) throw new Error(`${checked.reason}: ${root}`);
   let realRoot: string;
   try {
     realRoot = realTarget(root);
   } catch (e) {
     throw new Error(`cannot resolve skills directory: ${errText(e)}`);
   }
-  if (!isInside(base, realRoot)) throw new Error(`skills directory escapes the ${scope} base: ${root}`);
+  const expected = join(tryRealpath(base) ?? resolve(base), ".mte", "skills");
+  if (!isInside(base, realRoot) || foldPath(realRoot) !== foldPath(expected)) {
+    throw new Error(`skills directory escapes the ${scope} base: ${root}`);
+  }
 }
 
 async function writePrivate(real: string, data: string): Promise<void> {
@@ -661,6 +780,9 @@ export async function saveSkill(
   if (!isInside(realRoot, realDirTarget)) {
     throw new Error(`skill path escapes the skills directory: ${input.name}`);
   }
+  if (scope === "project") {
+    assertNoProjectSymlinkComponents(realRoot, join(realRoot, input.name), input.name);
+  }
   try {
     await mkdir(realDirTarget, { recursive: true, mode: 0o700 });
   } catch (e) {
@@ -680,6 +802,9 @@ export async function saveSkill(
   if (!isInside(realDir, realEntry)) {
     throw new Error(`skill path escapes the skills directory: ${input.name}`);
   }
+  if (scope === "project") {
+    assertNoProjectSymlinkComponents(realDir, entryPath, input.name);
+  }
 
   const fm = ["---", `name: ${input.name}`, `description: ${yamlScalar(desc)}`];
   if (hint) fm.push(`argument-hint: ${yamlScalar(hint)}`);
@@ -688,7 +813,7 @@ export async function saveSkill(
   const fileText = `${fm.join("\n")}\n${body}\n`;
   await writePrivate(realEntry, fileText);
 
-  const files = await collectCompanionFiles(realDir, []);
+  const files = await collectCompanionFiles(realDir, [], scope);
   const entryFinal = tryRealpath(entryPath) ?? realEntry;
   return {
     name: input.name,
@@ -710,10 +835,11 @@ export async function deleteSkill(
   validateName(name);
   const scope: SkillScope = opts.scope ?? "project";
   const root = skillsRoot(cwd, scope, opts.home);
-  const realRoot = tryRealpath(root);
-  if (!realRoot) throw new Error(`no ${scope} skill "${name}" to delete`);
   const base = skillsBase(cwd, scope, opts.home);
-  if (!isInside(base, realRoot)) throw new Error(`skills directory escapes the ${scope} base: ${root}`);
+  const checked = checkSkillsRootComponents(base, root);
+  if (!checked.ok) throw new Error(`${checked.reason}: ${root}`);
+  const realRoot = checked.realRoot;
+  if (!realRoot) throw new Error(`no ${scope} skill "${name}" to delete`);
 
   const dirPath = join(realRoot, name);
   const filePath = join(realRoot, `${name}.md`);
@@ -734,6 +860,9 @@ export async function deleteSkill(
       const real = tryRealpath(dirPath);
       if (!real || !isInside(realRoot, real)) {
         throw new Error(`skill path escapes the skills directory: ${name}`);
+      }
+      if (scope === "project") {
+        throw new Error(`symlink is not allowed in project skills: ${name}`);
       }
       targets.push({ path: dirPath, kind: "link" });
     } else if (dirStat.isDirectory()) {
@@ -758,6 +887,9 @@ export async function deleteSkill(
       const real = tryRealpath(filePath);
       if (!real || !isInside(realRoot, real)) {
         throw new Error(`skill path escapes the skills directory: ${name}`);
+      }
+      if (scope === "project") {
+        throw new Error(`symlink is not allowed in project skills: ${name}`);
       }
       targets.push({ path: filePath, kind: "link" });
     } else if (fileStat.isFile()) {

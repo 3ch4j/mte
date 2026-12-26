@@ -39,7 +39,7 @@ function translate(messages: Message[], tools: ToolSchema[]): { instructions: st
     const nativeBlocks = Array.isArray(m.native_reasoning?.blocks) ? m.native_reasoning.blocks : [];
     if (m.native_reasoning?.protocol === "responses") {
       for (const raw of nativeBlocks) {
-        if (!isObj(raw)) continue;
+        if (!isObj(raw) || raw.type !== "reasoning") continue;
         const { status: _status, ...clean } = raw; // a stored item from an older turn may still carry the transient status
         input.push(clean);
       }

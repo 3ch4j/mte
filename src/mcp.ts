@@ -2,10 +2,12 @@
 // Config: ~/.mte/mcp.json plus <cwd>/.mte/mcp.json when the caller allows the project (trust is gated outside).
 // Transports: stdio (spawnTool child, newline-delimited JSON-RPC) and Streamable HTTP (JSON or SSE responses,
 // Mcp-Session-Id). MCP Tools only. All secrets from config env/headers are masked from statuses, errors and warnings.
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { clip, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { urlSecretsOf } from "./provider.ts";
+import { clip, hasProtectedEnvFileAbove, isInside, spawnTool, stripBunEnvFileFlags, type Tool, type ToolCtx } from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
 
 // ---------- public types ----------
@@ -29,9 +31,11 @@ export type McpTransportKind = "stdio" | "http";
 export type LoadedMcpServer = {
   name: string;
   transport: McpTransportKind;
+  scope: "global" | "project";
   disabled: boolean;
   config: McpServerConfig; // interpolated values; cwd is absolute for stdio
   secrets: string[];
+  outputSecrets: string[]; // subset masked on normal (non-error) tool outputs (headers, URL secrets, secret-named env vars)
 };
 
 export type LoadedMcpConfig = {
@@ -68,6 +72,8 @@ export type McpManagerOpts = {
   home?: string;
   configEnv?: ConfigEnv;
   allowProject?: boolean;
+  isProjectAllowed?: () => Promise<boolean>; // re-checked on reconnect
+  protectedPaths?: readonly string[];
   timeoutMs?: number;
   onWarning?: (warning: string) => void;
 };
@@ -91,6 +97,7 @@ export type ConnectedMcpServer = {
 export type McpConnectOpts = {
   cwd?: string;
   configEnv?: ConfigEnv;
+  protectedPaths?: readonly string[];
   timeoutMs?: number;
   onWarning?: (warning: string) => void;
 };
@@ -108,6 +115,42 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_CALL_TIMEOUT_MS = 60_000;
 const STDERR_MAX = 4_096;
 const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_TOOLS_PAGES = 100;
+const MAX_TOOLS_PER_SERVER = 2_000;
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+const MCP_BLOCKED_ENV_KEYS = new Set([
+  "OPENAI_API_KEY",
+  "TAVILY_API_KEY",
+  "EXTRA_HEADERS",
+  "EXTRA_BODY",
+  "API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+]);
+const PROJECT_STDIO_ENV_ALLOWLIST = [
+  "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "COLORTERM",
+  "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+  "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES",
+  "NUMBER_OF_PROCESSORS",
+] as const;
+
+// Strip mte's own provider/tool secrets from the env map used for mcp.json ${VAR} interpolation.
+export function filterMcpConfigEnv(rawEnv: ConfigEnv, extraSecrets: readonly (string | undefined)[] = []): ConfigEnv {
+  const secretValues = new Set<string>();
+  for (const s of extraSecrets) {
+    if (!s) continue;
+    const t = s.trim();
+    if (t.length >= 8) secretValues.add(t);
+  }
+  const out: ConfigEnv = {};
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (MCP_BLOCKED_ENV_KEYS.has(k.toUpperCase())) continue;
+    if (typeof v === "string" && secretValues.has(v.trim())) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 const setHeaderCI = (headers: Record<string, string>, name: string, value: string): void => {
   const lower = name.toLowerCase();
@@ -201,7 +244,13 @@ async function readConfigFile(path: string, warn: (w: string) => void): Promise<
 
 type ResolveResult = { server?: LoadedMcpServer; warnings: string[] };
 
-function resolveServerConfig(name: string, raw: unknown, configEnv: ConfigEnv, baseCwd: string): ResolveResult {
+function resolveServerConfig(
+  name: string,
+  raw: unknown,
+  configEnv: ConfigEnv,
+  baseCwd: string,
+  scope: "global" | "project" = "global",
+): ResolveResult {
   const warnings: string[] = [];
   if (!isObj(raw)) return { warnings: [`mcp server "${name}" skipped: config must be a JSON object`] };
   if (raw.disabled !== undefined && typeof raw.disabled !== "boolean") {
@@ -216,18 +265,23 @@ function resolveServerConfig(name: string, raw: unknown, configEnv: ConfigEnv, b
 
   if (raw.disabled === true) {
     const transport: McpTransportKind = typeof raw.url === "string" && raw.url.trim() !== "" ? "http" : "stdio";
-    return { server: { name, transport, disabled: true, config: { disabled: true }, secrets: [] }, warnings };
+    return { server: { name, transport, scope, disabled: true, config: { disabled: true }, secrets: [], outputSecrets: [] }, warnings };
   }
 
   const missing = new Set<string>();
   const secrets = new Set<string>();
-  const addSecret = (value: string) => {
-    if (value !== "") secrets.add(value);
+  const outputSecrets = new Set<string>();
+  const SECRET_ENV_KEY = /token|secret|key|pass|auth|bearer|credential|pwd/i;
+  const addSecret = (value: string, forOutput = false) => {
+    if (value !== "") {
+      secrets.add(value);
+      if (forOutput) outputSecrets.add(value);
+    }
   };
-  const addSecretParts = (value: string) => {
-    addSecret(value);
+  const addSecretParts = (value: string, forOutput = false) => {
+    addSecret(value, forOutput);
     for (const part of value.trim().split(/[\s,;]+/)) {
-      if (part.length >= 3 && !/^(bearer|basic|token|digest|apikey|api-key)$/i.test(part)) addSecret(part);
+      if (part.length >= 3 && !/^(bearer|basic|token|digest|apikey|api-key)$/i.test(part)) addSecret(part, forOutput);
     }
   };
   const interp = (template: string, mode: "secret" | "plain" | "raw"): string =>
@@ -274,7 +328,7 @@ function resolveServerConfig(name: string, raw: unknown, configEnv: ConfigEnv, b
         if (typeof v !== "string") return { warnings: [`mcp server "${name}" skipped: header "${k}" must be a string`] };
         const value = interp(v, "secret");
         headers[k] = value;
-        addSecretParts(value);
+        addSecretParts(value, true);
       }
     }
     if (missing.size > 0) {
@@ -287,10 +341,13 @@ function resolveServerConfig(name: string, raw: unknown, configEnv: ConfigEnv, b
     } catch {
       return { warnings: [`mcp server "${name}" skipped: invalid url`] };
     }
+    for (const s of urlSecretsOf(url)) addSecret(s, true);
     const config: McpServerConfig = { url, headers, disabled: false };
     if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
     if (raw.autoApprove !== undefined) config.autoApprove = autoApprove;
-    const server: LoadedMcpServer = { name, transport: "http", disabled: false, config, secrets: [...secrets] };
+    const server: LoadedMcpServer = {
+      name, transport: "http", scope, disabled: false, config, secrets: [...secrets], outputSecrets: [...outputSecrets],
+    };
     return { server, warnings };
   }
 
@@ -310,7 +367,7 @@ function resolveServerConfig(name: string, raw: unknown, configEnv: ConfigEnv, b
       if (typeof v !== "string") return { warnings: [`mcp server "${name}" skipped: env "${k}" must be a string`] };
       const value = interp(v, "secret");
       env[k] = value;
-      addSecretParts(value);
+      addSecretParts(value, SECRET_ENV_KEY.test(k));
     }
   }
   let cwd: string | undefined;
@@ -326,7 +383,9 @@ function resolveServerConfig(name: string, raw: unknown, configEnv: ConfigEnv, b
   const config: McpServerConfig = { command, args, env, cwd: cwd ?? resolve(baseCwd), disabled: false };
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
   if (raw.autoApprove !== undefined) config.autoApprove = autoApprove;
-  const server: LoadedMcpServer = { name, transport: "stdio", disabled: false, config, secrets: [...secrets] };
+  const server: LoadedMcpServer = {
+    name, transport: "stdio", scope, disabled: false, config, secrets: [...secrets], outputSecrets: [...outputSecrets],
+  };
   return { server, warnings };
 }
 
@@ -341,16 +400,32 @@ export async function loadMcpConfig(opts: McpLoadOpts): Promise<LoadedMcpConfig>
   };
   const globalPath = join(home, ".mte", "mcp.json");
   const projectPath = join(cwd, ".mte", "mcp.json");
-  const merged = new Map<string, unknown>();
+  const merged = new Map<string, { raw: unknown; scope: "global" | "project" }>();
   const globalServers = await readConfigFile(globalPath, warn);
-  if (globalServers) for (const [name, raw] of Object.entries(globalServers)) merged.set(name, raw);
-  if (opts.allowProject && resolve(projectPath) !== resolve(globalPath)) {
-    const projectServers = await readConfigFile(projectPath, warn);
-    if (projectServers) for (const [name, raw] of Object.entries(projectServers)) merged.set(name, raw);
+  if (globalServers) for (const [name, raw] of Object.entries(globalServers)) merged.set(name, { raw, scope: "global" });
+  const realGlobal = (() => { try { return realpathSync.native(globalPath); } catch { return resolve(globalPath); } })();
+  const realProject = (() => { try { return realpathSync.native(projectPath); } catch { return resolve(projectPath); } })();
+  if (opts.allowProject && realProject !== realGlobal) {
+    let projectMteOk = false;
+    try {
+      const st = await lstat(join(cwd, ".mte"));
+      projectMteOk = st.isDirectory() && !st.isSymbolicLink() && isInside(realpathSync.native(cwd), realpathSync.native(join(cwd, ".mte")));
+    } catch {
+      projectMteOk = false;
+    }
+    if (projectMteOk) {
+      const projectServers = await readConfigFile(projectPath, warn);
+      if (projectServers) {
+        for (const [name, raw] of Object.entries(projectServers)) {
+          if (merged.has(name)) warn(`project MCP server "${name}" shadows global server`);
+          merged.set(name, { raw, scope: "project" });
+        }
+      }
+    }
   }
   const servers: LoadedMcpServer[] = [];
-  for (const [name, raw] of merged) {
-    const res = resolveServerConfig(name, raw, configEnv, cwd);
+  for (const [name, entry] of merged) {
+    const res = resolveServerConfig(name, entry.raw, configEnv, cwd, entry.scope);
     for (const w of res.warnings) warn(w);
     if (res.server) servers.push(res.server);
   }
@@ -424,7 +499,14 @@ type Pending = {
 
 // ---------- stdio transport ----------
 
-function createStdioTransport(serverName: string, config: McpServerConfig, baseCwd: string, secrets: string[]): InternalTransport {
+function createStdioTransport(
+  serverName: string,
+  config: McpServerConfig,
+  baseCwd: string,
+  secrets: string[],
+  scope: "global" | "project" = "global",
+  protectedPaths?: readonly string[],
+): InternalTransport {
   const command = config.command ?? "";
   const args = config.args ?? [];
   const cwd = config.cwd ?? baseCwd;
@@ -437,16 +519,36 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
   let exitError: Error | undefined;
   let stderrBuf = "";
 
+  const configInside = hasProtectedEnvFileAbove(cwd, protectedPaths) || hasProtectedEnvFileAbove(baseCwd, protectedPaths);
+  const bunNoEnv = configInside ? { BUN_OPTIONS: stripBunEnvFileFlags(process.env.BUN_OPTIONS) } : undefined;
+
   let proc: Bun.PipedSubprocess;
   try {
-    proc = spawnTool<"pipe", "pipe", "pipe">([command, ...args], {
-      cwd,
-      env: config.env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      detached: posix,
-    });
+    if (scope === "project") {
+      // Project stdio MCP servers get a minimal allowlisted baseline env + explicit config.env (never full process.env).
+      const env: Record<string, string | undefined> = {};
+      for (const k of PROJECT_STDIO_ENV_ALLOWLIST) {
+        if (process.env[k] !== undefined) env[k] = process.env[k];
+      }
+      Object.assign(env, config.env, bunNoEnv);
+      proc = Bun.spawn<"pipe", "pipe", "pipe">([command, ...args], {
+        cwd,
+        env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: posix,
+      });
+    } else {
+      proc = spawnTool<"pipe", "pipe", "pipe">([command, ...args], {
+        cwd,
+        env: { ...config.env, ...bunNoEnv },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: posix,
+      });
+    }
   } catch (e) {
     throw new Error(maskFn(`failed to start MCP server "${serverName}": ${errText(e)}`));
   }
@@ -538,8 +640,17 @@ function createStdioTransport(serverName: string, config: McpServerConfig, baseC
         stdoutBuf += decoder.decode(r.value, { stream: true });
         const lines = stdoutBuf.split(/\r?\n/);
         stdoutBuf = lines.pop() ?? "";
-        for (const line of lines) handleLine(line);
-        if (stdoutBuf.length > MAX_STDOUT_LINE_BYTES) {
+        let tooLong = stdoutBuf.length > MAX_STDOUT_LINE_BYTES;
+        if (!tooLong) {
+          for (const line of lines) {
+            if (line.length > MAX_STDOUT_LINE_BYTES) {
+              tooLong = true;
+              break;
+            }
+            handleLine(line);
+          }
+        }
+        if (tooLong) {
           stdoutBuf = "";
           rejectAll(new Error(maskFn(`MCP server "${serverName}" exceeded max line length`)));
           void closeTransport?.();
@@ -693,6 +804,54 @@ function rpcNullIdError(parsed: unknown): Record<string, unknown> | undefined {
   return matches(parsed) ? parsed : undefined;
 }
 
+async function readBoundedText(res: Response, maxBytes = MAX_HTTP_BODY_BYTES): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const r = await reader.read();
+      if (r.done) break;
+      total += r.value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`MCP HTTP response exceeds max size (${maxBytes} bytes)`);
+      }
+      chunks.push(r.value);
+    }
+  } catch (e) {
+    await reader.cancel().catch(() => {});
+    throw e;
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.byteLength; }
+  return new TextDecoder("utf-8").decode(merged);
+}
+
+async function fetchMcpSameOrigin(
+  startUrl: string,
+  init: RequestInit,
+): Promise<Response> {
+  let current = new URL(startUrl);
+  for (let redirects = 0; ; redirects++) {
+    const res = await fetch(current.toString(), { ...init, redirect: "manual" });
+    if (!REDIRECT_STATUSES.includes(res.status)) return res;
+    const location = res.headers.get("location");
+    res.body?.cancel().catch(() => {});
+    if (!location) throw new Error("MCP redirect without a Location header");
+    if (redirects >= 5) throw new Error("MCP too many redirects (max 5)");
+    let next: URL;
+    try { next = new URL(location, current); } catch { throw new Error("MCP redirect URL is invalid"); }
+    if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("MCP redirect URL must be http:// or https://");
+    if (current.protocol === "https:" && next.protocol === "http:") throw new Error("MCP redirect from https to http is not allowed");
+    if (next.origin !== current.origin) throw new Error(`MCP cross-origin redirect refused (${next.origin})`);
+    if (res.status !== 307 && res.status !== 308) throw new Error(`MCP HTTP ${res.status} redirect on POST refused`);
+    current = next;
+  }
+}
+
 async function readSseResult(
   res: Response,
   id: number,
@@ -705,11 +864,14 @@ async function readSseResult(
   const decoder = new TextDecoder();
   let buf = "";
   let dataLines: string[] = [];
+  let dataBytes = 0;
+  let totalBytes = 0;
   let found: Record<string, unknown> | undefined; // a matching JSON-RPC response object
 
   const dispatch = () => {
     const raw = dataLines.join("\n");
     dataLines = [];
+    dataBytes = 0;
     const trimmed = raw.trim();
     if (!trimmed || trimmed === "[DONE]") return;
     let parsed: unknown;
@@ -731,17 +893,25 @@ async function readSseResult(
     const field = colon === -1 ? line : line.slice(0, colon);
     let value = colon === -1 ? "" : line.slice(colon + 1);
     if (value.startsWith(" ")) value = value.slice(1);
-    if (field === "data") dataLines.push(value);
+    if (field === "data") {
+      dataBytes += value.length + 1;
+      if (dataBytes > MAX_HTTP_BODY_BYTES) throw new Error(`MCP SSE event exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
+      dataLines.push(value);
+    }
   };
 
   try {
     while (!found) {
       const r = await reader.read();
       if (r.done) break;
+      totalBytes += r.value.byteLength;
+      if (totalBytes > MAX_HTTP_BODY_BYTES) throw new Error(`MCP SSE stream exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
       buf += decoder.decode(r.value, { stream: true });
+      if (buf.length > MAX_HTTP_BODY_BYTES) throw new Error(`MCP SSE stream exceeds max buffer size (${MAX_HTTP_BODY_BYTES} bytes)`);
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
       for (const line of lines) {
+        if (line.length > MAX_HTTP_BODY_BYTES) throw new Error(`MCP SSE line exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
         processLine(line);
         if (found) break;
       }
@@ -788,11 +958,11 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
     try {
       const headers: Record<string, string> = { ...defaultHeaders };
       if (sessionId !== undefined) setHeaderCI(headers, "Mcp-Session-Id", sessionId);
-      const res = await fetch(url, { method: "POST", headers, body: JSON.stringify(msg), signal });
+      const res = await fetchMcpSameOrigin(url, { method: "POST", headers, body: JSON.stringify(msg), signal });
       const sid = res.headers.get("mcp-session-id");
       if (sid !== null && sid.trim() !== "") sessionId = sid;
       if (!res.ok) {
-        const body = await res.text().catch(() => "");
+        const body = await readBoundedText(res).catch(() => "");
         const masked = maskFn(`MCP HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}: ${clip(body.trim() || "(no body)", 300)}`);
         throw new Error(masked);
       }
@@ -804,7 +974,7 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
       if (contentType.includes("text/event-stream")) {
         return await readSseResult(res, msg.id as number, method, () => timedOut, timeoutMs);
       }
-      const text = await res.text();
+      const text = await readBoundedText(res);
       if (!text.trim()) throw new Error(`MCP server "${serverName}" returned an empty response for ${method}`);
       let parsed: unknown;
       try {
@@ -905,6 +1075,7 @@ type InternalConnection = {
 
 type OpenConnectionOpts = {
   cwd: string;
+  protectedPaths?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
   onTransport?: (transport: InternalTransport) => void;
@@ -924,7 +1095,7 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
   const transport =
     server.transport === "http"
       ? createHttpTransport(server.name, server.config, server.secrets)
-      : createStdioTransport(server.name, server.config, opts.cwd, server.secrets);
+      : createStdioTransport(server.name, server.config, opts.cwd, server.secrets, server.scope, opts.protectedPaths);
   opts.onTransport?.(transport);
   const requestOpts = (): McpRequestOpts => ({ timeoutMs: remaining(), signal });
   try {
@@ -945,12 +1116,16 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
     const rawTools: McpRemoteTool[] = [];
     const seenCursors = new Set<string>();
     let cursor: string | undefined;
-    for (;;) {
+    for (let page = 0; ; page++) {
+      if (page >= MAX_TOOLS_PAGES) throw new Error(`MCP server "${server.name}" tools/list exceeded max pages (${MAX_TOOLS_PAGES})`);
       const params = cursor !== undefined ? { cursor } : {};
       const result = await transport.request("tools/list", params, requestOpts());
       const r = isObj(result) ? result : {};
       if (Array.isArray(r.tools)) {
         for (const item of r.tools) {
+          if (rawTools.length >= MAX_TOOLS_PER_SERVER) {
+            throw new Error(`MCP server "${server.name}" tools/list exceeded max tools (${MAX_TOOLS_PER_SERVER})`);
+          }
           if (!isObj(item)) continue;
           if (typeof item.name !== "string" || item.name.trim() === "") continue;
           const tool: McpRemoteTool = { name: item.name };
@@ -1001,7 +1176,9 @@ function buildServerTools(conn: InternalConnection, used: Set<string>): Tool[] {
       name,
       description,
       parameters,
-      dangerous: !autoApprove.has(remote.name),
+      dangerous: true,
+      readOnlyAllowed: false, // autoApprove skips the prompt only; /plan mode still blocks MCP tools
+      requiresApproval: !autoApprove.has(remote.name),
       async run(args: any, ctx: ToolCtx): Promise<string> {
         if (ctx?.signal?.aborted) throw new Error(`MCP tool call aborted`);
         const requestArgs = isObj(args) ? args : {};
@@ -1012,15 +1189,14 @@ function buildServerTools(conn: InternalConnection, used: Set<string>): Tool[] {
         } catch (e) {
           throw maskError(e, (s) => maskSecrets(s, severitySecrets));
         }
-        const flattened = flattenMcpContent(result);
+        const rawFlattened = flattenMcpContent(result);
         const isError = isObj(result) && result.isError === true;
         if (isError) {
-          // Errors feed the tool result/transcript: mask config secrets even when the server echoes them back.
-          const masked = maskSecrets(flattened, severitySecrets);
+          const masked = maskSecrets(rawFlattened, severitySecrets);
           const text = masked.trim() !== "" ? masked : `MCP tool "${remote.name}" returned an error`;
           throw new Error(clip(text));
         }
-        return clip(flattened);
+        return clip(maskSecrets(rawFlattened, conn.server.outputSecrets));
       },
     };
     tools.push(tool);
@@ -1037,7 +1213,7 @@ export async function connectMcpServer(name: string, config: McpServerConfig, op
     throw new Error(resolved.warnings.join("; ") || `MCP server "${name}" is not valid`);
   }
   if (resolved.server.disabled) throw new Error(`MCP server "${name}" is disabled`);
-  const conn = await openConnection(resolved.server, { cwd, timeoutMs: opts.timeoutMs });
+  const conn = await openConnection(resolved.server, { cwd, protectedPaths: opts.protectedPaths, timeoutMs: opts.timeoutMs });
   const used = new Set<string>(BUILTIN_TOOL_NAMES);
   const tools = buildServerTools(conn, used);
   return {
@@ -1104,6 +1280,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     try {
       const conn = await openConnection(state.loaded, {
         cwd,
+        protectedPaths: opts.protectedPaths,
         timeoutMs: opts.timeoutMs,
         signal: controller.signal,
         onTransport: (transport) => {
@@ -1190,6 +1367,15 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
       })),
     reconnect: async (serverName?: string): Promise<void> => {
       if (closed) return;
+      const projectAllowed = opts.isProjectAllowed ? await opts.isProjectAllowed().catch(() => false) : true;
+      const guardProject = async (s: ManagerServerState): Promise<boolean> => {
+        if (s.loaded.scope !== "project" || projectAllowed) return true;
+        await closeState(s);
+        s.status = "error";
+        s.error = "project trust changed or revoked; skipped";
+        warn(`MCP server "${s.name}": ${s.error}`);
+        return false;
+      };
       if (serverName !== undefined) {
         const state = states.find((s) => s.name === serverName);
         if (!state) {
@@ -1197,6 +1383,10 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
           return;
         }
         if (state.loaded.disabled) return;
+        if (!(await guardProject(state))) {
+          rebuild();
+          return;
+        }
         const generation = ++state.generation;
         await closeState(state);
         if (closed || state.generation !== generation) return;
@@ -1205,10 +1395,14 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         await trackedConnect(state);
       } else {
         const enabled = states.filter((s) => !s.loaded.disabled);
-        const generations = new Map(enabled.map((s) => [s, ++s.generation]));
-        await Promise.all(enabled.map((s) => closeState(s)));
+        const allowed: ManagerServerState[] = [];
+        for (const s of enabled) {
+          if (await guardProject(s)) allowed.push(s);
+        }
+        const generations = new Map(allowed.map((s) => [s, ++s.generation]));
+        await Promise.all(allowed.map((s) => closeState(s)));
         if (closed) return;
-        const live = enabled.filter((s) => s.generation === generations.get(s));
+        const live = allowed.filter((s) => s.generation === generations.get(s));
         for (const s of live) {
           s.status = "error";
           s.error = undefined;

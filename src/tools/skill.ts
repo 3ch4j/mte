@@ -35,6 +35,8 @@ export const skill: Tool = {
   name: "skill",
   description:
     "Discover, read, save or delete reusable skills (project or global scope). Skills wrap instructions and companion files, and can be invoked with /<name>.",
+  dangerous: (args) => args?.action === "save" || args?.action === "delete",
+  alwaysable: false,
   parameters: {
     type: "object",
     properties: {
@@ -56,8 +58,9 @@ export const skill: Tool = {
     const home = ctx.env?.HOME ?? ctx.env?.USERPROFILE ?? homedir();
     const scope = optScope(args);
 
+    const allowProject = ctx.allowProjectSkills ?? false;
     if (action === "list") {
-      const { skills, warnings } = await discoverSkills(ctx.cwd, { home });
+      const { skills, warnings } = await discoverSkills(ctx.cwd, { home, allowProject });
       const index = skills.length ? formatSkillsIndex(skills)! : "no skills available";
       if (!warnings.length) return index;
       return `${index}\n\nwarnings:\n${warnings.map((w) => `- ${w.path}: ${w.reason}`).join("\n")}`;
@@ -65,7 +68,7 @@ export const skill: Tool = {
 
     if (action === "read") {
       const name = str(args, "name");
-      const { skills } = await discoverSkills(ctx.cwd, { home });
+      const { skills } = await discoverSkills(ctx.cwd, { home, allowProject });
       const entry = skills.find((s) => s.name === name);
       if (!entry) throw new Error(`unknown skill "${name}"`);
       const file = optStr(args, "file");
@@ -91,7 +94,7 @@ export const skill: Tool = {
         },
         { home },
       );
-      await ctx.onSkillsChanged?.();
+      await ctx.onSkillsChanged?.({ action: "save", scope: saved.scope });
       return `saved ${saved.scope} skill "${saved.name}" (${saved.entryPath})`;
     }
 
@@ -99,7 +102,7 @@ export const skill: Tool = {
     const name = str(args, "name");
     const targetScope: SkillScope = scope ?? "project";
     await deleteSkill(ctx.cwd, name, { home, scope: targetScope });
-    await ctx.onSkillsChanged?.();
+    await ctx.onSkillsChanged?.({ action: "delete", scope: targetScope });
     return `deleted ${targetScope} skill "${name}"`;
   },
 };

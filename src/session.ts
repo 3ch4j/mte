@@ -1,12 +1,12 @@
 // Append-only session tree JSONL + shadow-index git snapshots. See docs/plan-memory-context.md §5.2.
 // Sessions live outside the project (`~/.mte/sessions/<encoded-cwd>/`), never inside cwd: git status stays clean.
-import { chmod, mkdir, readdir, rm, unlink, writeFile, appendFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rm, unlink, writeFile, appendFile } from "node:fs/promises";
 import { realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import type { Message, Usage } from "./provider.ts";
 import { validateTaskList, type TaskItem } from "./tasks.ts";
-import { cutAt, gitEnv, isInside, spawnTool } from "./tools/guard.ts";
+import { cutAt, gitEnv, isInside, realTarget, safeGitArgs, spawnTool } from "./tools/guard.ts";
 
 export type GitSnapshot = {
   head: string; // 40-char commit SHA, or "" for an unborn HEAD
@@ -88,7 +88,7 @@ export function encodeProjectPath(cwd: string): string {
   return `${slug}-${hash}`;
 }
 
-const sessionDir = (cwd: string, home: string) => join(home, ".mte", "sessions", encodeProjectPath(cwd));
+export const sessionDir = (cwd: string, home: string) => join(home, ".mte", "sessions", encodeProjectPath(cwd));
 
 const stamp = (d: Date) =>
   `${String(d.getFullYear()).padStart(4, "0")}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}` +
@@ -204,6 +204,12 @@ export async function createSession(opts: {
 }
 
 const invalid = (why: string) => new Error(`invalid session file: ${why}`);
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const GIT_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
+
+const isValidSessionId = (id: string): boolean => id !== "." && id !== ".." && SAFE_SESSION_ID_RE.test(id);
+const isValidGitTreeSha = (sha: unknown): sha is string => typeof sha === "string" && GIT_SHA_RE.test(sha);
+const isValidGitHeadSha = (sha: unknown): sha is string => sha === "" || (typeof sha === "string" && GIT_SHA_RE.test(sha));
 
 const isEntry = (v: unknown): v is SessionEntry => {
   if (v === null || typeof v !== "object" || !("id" in v) || !("ts" in v) || !("type" in v)) return false;
@@ -234,10 +240,17 @@ export async function loadSession(filePath: string): Promise<SessionStore> {
       if (parsed.type !== "session" || parsed.parentId !== null || typeof parsed.cwd !== "string" || typeof parsed.model !== "string" || parsed.version !== 1) {
         throw invalid("line 1 is not a valid session header");
       }
+      if (!isValidSessionId(parsed.id)) {
+        throw invalid(`line 1 has invalid session id ${JSON.stringify(parsed.id)}`);
+      }
     } else if (parsed.type === "message" && (typeof parsed.message !== "object" || parsed.message === null)) {
       throw invalid(`line ${i + 1} has no message`);
     } else if (parsed.type === "transcript" && !Array.isArray(parsed.messages)) {
       throw invalid(`line ${i + 1} has invalid transcript`);
+    } else if (parsed.type === "checkpoint" && parsed.git !== undefined) {
+      if (parsed.git === null || typeof parsed.git !== "object" || !isValidGitTreeSha(parsed.git.tree) || !isValidGitHeadSha(parsed.git.head)) {
+        throw invalid(`line ${i + 1} has invalid git checkpoint SHA`);
+      }
     }
     entries.push(parsed);
   }
@@ -524,10 +537,42 @@ export async function resolveSessionTarget(
   return matches[0]!;
 }
 
-async function git(cwd: string, args: string[], env?: Record<string, string | undefined>) {
-  const p = spawnTool(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe", env: { ...gitEnv(), ...env } });
+async function git(
+  cwd: string,
+  args: string[],
+  env?: Record<string, string | undefined>,
+  opts?: { stdin?: string },
+) {
+  const stdinOpt = opts?.stdin !== undefined ? new TextEncoder().encode(opts.stdin) : "ignore";
+  const p = spawnTool(["git", ...safeGitArgs(args)], {
+    cwd,
+    stdin: stdinOpt,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...gitEnv(), ...env },
+  });
   const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, stdout, stderr };
+}
+
+// Query filter.<driver>.(clean|smudge|process|required) keys across local + worktree + included/global config
+// (never executes filters) and disable them via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i so names
+// containing `=` work safely and required=true filters (e.g. Git LFS) do not abort snapshot/restore.
+async function filterDisableEnv(cwd: string): Promise<Record<string, string>> {
+  const r = await git(cwd, ["config", "--includes", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"]);
+  const keys = r.code === 0 && r.stdout
+    ? [...new Set(r.stdout.split("\0").filter(Boolean))]
+    : [];
+  const env: Record<string, string> = {
+    GIT_ATTR_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: String(keys.length),
+  };
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
+    env[`GIT_CONFIG_KEY_${i}`] = key;
+    env[`GIT_CONFIG_VALUE_${i}`] = key.toLowerCase().endsWith(".required") ? "false" : "";
+  }
+  return env;
 }
 
 const firstLine = (s: string) => s.trim().split("\n")[0] ?? "";
@@ -538,6 +583,22 @@ async function isWorkTree(cwd: string): Promise<boolean> {
     return r.code === 0 && r.stdout.trim() === "true";
   } catch {
     return false; // git is not installed
+  }
+}
+
+async function repoRootAndRel(cwd: string): Promise<{ root: string; relCwd: string } | undefined> {
+  try {
+    const r = await git(cwd, ["rev-parse", "--show-toplevel"]);
+    if (r.code !== 0) return undefined;
+    const rawTop = r.stdout.trim();
+    if (!rawTop) return undefined;
+    const root = (() => { try { return realpathSync.native(rawTop); } catch { return resolve(rawTop); } })();
+    const realCwd = (() => { try { return realpathSync.native(cwd); } catch { return resolve(cwd); } })();
+    const relCwd = relative(root, realCwd).replaceAll(sep, "/").replace(/\/+$/, "");
+    if (relCwd === ".." || relCwd.startsWith("../")) return undefined;
+    return { root, relCwd };
+  } catch {
+    return undefined;
   }
 }
 
@@ -554,36 +615,64 @@ async function headInfo(cwd: string): Promise<{ head: string; branch?: string }>
   return { head, ...(branch && { branch }) };
 }
 
-const shadowIndex = () => join(tmpdir(), `mte-idx-${crypto.randomUUID()}`); // never pre-created: git rejects a 0-byte index
-
-export async function captureGitSnapshot(cwd: string): Promise<GitSnapshot | undefined> {
-  if (!(await isWorkTree(cwd))) return undefined;
-  const { head, branch } = await headInfo(cwd);
-  const idx = shadowIndex();
+// Create a private 0o700 temp directory for GIT_INDEX_FILE so the index is never world-readable in shared /tmp.
+async function withShadowIndex<T>(fn: (idx: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), "mte-idx-"));
+  if (process.platform !== "win32") await chmod(dir, 0o700).catch(() => {});
+  const idx = join(dir, "index"); // never pre-created: git rejects a 0-byte index
   try {
-    // GIT_INDEX_FILE makes `add -A` read the working tree into a THROWAWAY index: the user's real .git/index is untouched.
-    const added = await git(cwd, ["add", "-A"], { GIT_INDEX_FILE: idx });
-    if (added.code !== 0) throw new Error(`git add -A failed: ${firstLine(added.stderr)}`);
-    const tree = await git(cwd, ["write-tree"], { GIT_INDEX_FILE: idx });
-    if (tree.code !== 0) throw new Error(`git write-tree failed: ${firstLine(tree.stderr)}`);
-    return { head, ...(branch && { branch }), tree: tree.stdout.trim() };
+    return await fn(idx);
   } finally {
-    await rm(idx, { force: true }).catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-async function treeFiles(cwd: string, tree: string): Promise<string[] | undefined> {
-  const r = await git(cwd, ["ls-tree", "-r", "-z", "--name-only", tree]);
+export async function captureGitSnapshot(cwd: string): Promise<GitSnapshot | undefined> {
+  if (!(await isWorkTree(cwd))) return undefined;
+  const scope = await repoRootAndRel(cwd);
+  const { head, branch } = await headInfo(cwd);
+  const filterEnv = await filterDisableEnv(cwd);
+  return withShadowIndex(async (idx) => {
+    // GIT_INDEX_FILE makes `add -A` read the working tree into a THROWAWAY index: the user's real .git/index is untouched.
+    // Scope to `.` when running inside a subdirectory so sibling repo directories are never captured or restored.
+    const env = { ...filterEnv, GIT_INDEX_FILE: idx };
+    const addArgs = scope && scope.relCwd ? ["add", "-A", "--", "."] : ["add", "-A"];
+    const added = await git(cwd, addArgs, env);
+    if (added.code !== 0) throw new Error(`git add -A failed: ${firstLine(added.stderr)}`);
+    const tree = await git(cwd, ["write-tree"], env);
+    if (tree.code !== 0) throw new Error(`git write-tree failed: ${firstLine(tree.stderr)}`);
+    return { head, ...(branch && { branch }), tree: tree.stdout.trim() };
+  });
+}
+
+async function treeFiles(cwd: string, tree: string, pathPrefix?: string): Promise<string[] | undefined> {
+  if (!isValidGitTreeSha(tree)) return undefined;
+  const args = pathPrefix
+    ? ["ls-tree", "-r", "-z", "--name-only", tree, "--", `:(literal)${pathPrefix}`]
+    : ["ls-tree", "-r", "-z", "--name-only", tree];
+  const r = await git(cwd, args);
   if (r.code !== 0) return undefined;
   return r.stdout.split("\0").filter(Boolean);
 }
+
+const inScopePrefix = (file: string, relCwd: string): boolean => {
+  if (!relCwd) return true;
+  return file === relCwd || file.startsWith(`${relCwd}/`);
+};
 
 export async function restoreGitSnapshot(
   cwd: string,
   snapshot: GitSnapshot,
   opts: { force?: boolean } = {},
 ): Promise<{ ok: boolean; restored: number; removed: number; warning?: string; reason?: string }> {
+  if (!isValidGitHeadSha(snapshot.head)) {
+    return { ok: false, restored: 0, removed: 0, reason: "invalid git checkpoint SHA" };
+  }
   if (!(await isWorkTree(cwd))) return { ok: false, restored: 0, removed: 0, reason: "not a git repository" };
+  const scope = await repoRootAndRel(cwd);
+  if (!scope) return { ok: false, restored: 0, removed: 0, reason: "could not determine git repository root" };
+  const { root, relCwd } = scope;
+  const realCwd = (() => { try { return realpathSync.native(cwd); } catch { return resolve(cwd); } })();
   const now = await headInfo(cwd);
   // Compared on the value, empty included: an unborn HEAD captured as "" must still refuse when a commit appeared since.
   if (now.head !== snapshot.head && !opts.force) {
@@ -594,22 +683,30 @@ export async function restoreGitSnapshot(
       reason: "git HEAD changed since checkpoint (external commits or branch switch); chat turn undone, files left untouched",
     };
   }
+  if (!isValidGitTreeSha(snapshot.tree)) {
+    return { ok: false, restored: 0, removed: 0, reason: "invalid git checkpoint SHA" };
+  }
   const current = await captureGitSnapshot(cwd);
   if (!current) return { ok: false, restored: 0, removed: 0, reason: "not a git repository" };
   if (current.tree === snapshot.tree) return { ok: true, restored: 0, removed: 0 };
 
-  const curFiles = await treeFiles(cwd, current.tree);
-  const targetFiles = await treeFiles(cwd, snapshot.tree);
-  if (!curFiles || !targetFiles) return { ok: false, restored: 0, removed: 0, reason: "could not read a git tree" };
+  const curFilesRaw = await treeFiles(root, current.tree, relCwd || undefined);
+  const targetFilesRaw = await treeFiles(root, snapshot.tree, relCwd || undefined);
+  if (!curFilesRaw || !targetFilesRaw) return { ok: false, restored: 0, removed: 0, reason: "could not read a git tree" };
+  const curFiles = curFilesRaw.filter((f) => inScopePrefix(f, relCwd));
+  const targetFiles = targetFilesRaw.filter((f) => inScopePrefix(f, relCwd));
   const target = new Set(targetFiles);
-  const cur = new Set(curFiles);
 
   let removed = 0;
   for (const file of curFiles) {
     if (target.has(file)) continue;
-    const abs = resolve(cwd, file);
-    if (!isInside(cwd, abs)) continue; // a tree path that would escape cwd is never followed
+    const abs = resolve(root, file);
+    if (!isInside(realCwd, abs)) continue; // never escape cwd
     try {
+      // Ensure parent directories do not traverse a symlink outside cwd; unlinking a symlink leaf itself is safe.
+      const parentReal = realTarget(dirname(abs));
+      if (!isInside(realCwd, parentReal)) continue;
+      await lstat(abs);
       await unlink(abs);
       removed++;
     } catch (e) {
@@ -619,19 +716,28 @@ export async function restoreGitSnapshot(
 
   // Files the target tree adds or changes (diff-tree, so a restored count is not just "all files in the tree").
   let restored = targetFiles.length;
-  const changed = await git(cwd, ["diff-tree", "-r", "-z", "--name-only", current.tree, snapshot.tree]);
-  if (changed.code === 0) restored = changed.stdout.split("\0").filter((f) => f && target.has(f)).length;
+  const diffArgs = relCwd
+    ? ["diff-tree", "-r", "-z", "--name-only", current.tree, snapshot.tree, "--", `:(literal)${relCwd}`]
+    : ["diff-tree", "-r", "-z", "--name-only", current.tree, snapshot.tree];
+  const changed = await git(root, diffArgs);
+  if (changed.code === 0) restored = changed.stdout.split("\0").filter((f) => f && inScopePrefix(f, relCwd) && target.has(f)).length;
 
-  const idx = shadowIndex();
-  try {
+  const filterEnv = await filterDisableEnv(root);
+  return withShadowIndex(async (idx) => {
     // read-tree + checkout-index under a shadow index writes the working tree without touching the real .git/index,
     // HEAD, the stash, or any .gitignore'd file (those are in neither tree).
-    const read = await git(cwd, ["read-tree", snapshot.tree], { GIT_INDEX_FILE: idx });
+    const env = { ...filterEnv, GIT_INDEX_FILE: idx };
+    const read = await git(root, ["read-tree", snapshot.tree], env);
     if (read.code !== 0) return { ok: false, restored: 0, removed, reason: `git read-tree failed: ${firstLine(read.stderr)}` };
-    const co = await git(cwd, ["checkout-index", "-a", "-f"], { GIT_INDEX_FILE: idx });
-    if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
-  } finally {
-    await rm(idx, { force: true }).catch(() => {});
-  }
-  return { ok: true, restored, removed };
+    if (relCwd) {
+      const co = targetFiles.length
+        ? await git(root, ["checkout-index", "-f", "-z", "--stdin"], env, { stdin: targetFiles.join("\0") })
+        : { code: 0, stdout: "", stderr: "" };
+      if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
+    } else {
+      const co = await git(root, ["checkout-index", "-a", "-f"], env);
+      if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
+    }
+    return { ok: true, restored, removed };
+  });
 }

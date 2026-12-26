@@ -147,21 +147,127 @@ export const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…
 // The key travels in a header, and a router may echo it back: a 401 body, a non-SSE 200 page, an SSE `error` event, a proxy
 // rejecting the URL. Every error text mte builds from router/transport prose passes through this, so the key never reaches
 // `err.message`, `err.body`, the CLI or a spilled log. An empty key is left alone (`"".split` would explode) and the key is
-// opaque, so this is a plain replace. A key is a TOKEN, not a substring: replacing `k` inside `deepseek` (a 1-char key, a
-// word the router really wrote) would corrupt the router's own words and the classifiers that read `err.body`.
+// opaque. Short secrets (< 8 chars) keep the standalone TOKEN_CHAR rule so a 1-char test key never corrupts words like
+// `deepseek`; longer secrets (>= 8 chars) are replaced unconditionally, including URL-encoded and JSON-escaped forms.
 const TOKEN_CHAR = /[A-Za-z0-9]/;
-export const redactSecret = (text: string, apiKey?: string): string => {
-  if (!apiKey) return text;
+const SENSITIVE_QUERY_PARAM = /^(?:key|api[_-]?key|token|access[_-]?token|secret|auth|password)$/i;
+const PUBLIC_HEADERS = new Set(["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta"]);
+
+export function urlSecretsOf(urlStr: string): string[] {
+  const u = URL.parse(urlStr);
+  if (!u) return [];
+  const out: string[] = [];
+  const add = (raw: string) => {
+    if (!raw) return;
+    out.push(raw);
+    try {
+      const dec = decodeURIComponent(raw);
+      if (dec && dec !== raw) out.push(dec);
+    } catch {}
+  };
+  if (u.password) add(u.password);
+  if (u.username && (u.password || u.username.length >= 8)) add(u.username);
+  for (const [k, v] of u.searchParams.entries()) {
+    if (SENSITIVE_QUERY_PARAM.test(k) && v) add(v);
+  }
+  return out;
+}
+
+export function sanitizeUrlForError(urlStr: string): string {
+  const u = URL.parse(urlStr);
+  if (!u) return urlStr;
+  if (u.password) u.password = "***";
+  if (u.username && u.username.length >= 8) u.username = "***";
+  let changed = false;
+  for (const [k, v] of [...u.searchParams.entries()]) {
+    if (SENSITIVE_QUERY_PARAM.test(k) && v) {
+      u.searchParams.set(k, "[redacted]");
+      changed = true;
+    }
+  }
+  return u.toString();
+}
+
+function headerSecretsOf(headers: Record<string, string>, apiKey?: string, url?: string): string[] {
+  const out: string[] = [];
+  if (apiKey) out.push(apiKey);
+  if (url) out.push(...urlSecretsOf(url));
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (!v || PUBLIC_HEADERS.has(lower) || lower.startsWith("x-stainless-")) continue;
+    out.push(v);
+    for (const part of v.trim().split(/[\s,;]+/)) {
+      if (part.length >= 8 && !/^(bearer|basic|token|digest|apikey|api-key)$/i.test(part)) out.push(part);
+    }
+  }
+  return out;
+}
+
+const replaceStandalone = (text: string, secret: string): string => {
   let out = "";
   let from = 0;
-  for (let at = text.indexOf(apiKey); at !== -1; at = text.indexOf(apiKey, from)) {
-    const end = at + apiKey.length;
+  for (let at = text.indexOf(secret, from); at !== -1; at = text.indexOf(secret, from)) {
+    const end = at + secret.length;
     const standalone = (at === 0 || !TOKEN_CHAR.test(text[at - 1]!)) && (end === text.length || !TOKEN_CHAR.test(text[end]!));
-    out += text.slice(from, at) + (standalone ? "[redacted]" : apiKey);
+    out += text.slice(from, at) + (standalone ? "[redacted]" : secret);
     from = end;
   }
   return out + text.slice(from);
 };
+
+export const redactSecret = (text: string, secret?: string | readonly (string | undefined)[]): string => {
+  if (!text || !secret) return text;
+  const rawList = typeof secret === "string" ? [secret] : secret;
+  const unique = [...new Set(rawList.filter((s): s is string => typeof s === "string" && s.length > 0))]
+    .sort((a, b) => b.length - a.length);
+  if (!unique.length) return text;
+  let out = text;
+  for (const s of unique) {
+    if (s.length < 8) {
+      out = replaceStandalone(out, s);
+      continue;
+    }
+    const variants = [s];
+    const encoded = encodeURIComponent(s);
+    if (encoded !== s) variants.push(encoded);
+    const jsonEscaped = JSON.stringify(s).slice(1, -1);
+    if (jsonEscaped !== s && jsonEscaped !== encoded) variants.push(jsonEscaped);
+    for (const v of variants) {
+      if (v) out = out.split(v).join("[redacted]");
+    }
+  }
+  return out;
+};
+
+const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+
+// Follow at most 5 redirects, strictly same-origin, never downgrading HTTPS -> HTTP, and refusing POST method/body drops.
+async function fetchSameOrigin(
+  startUrl: string,
+  init: RequestInit,
+  opts: { allowPostRedirect?: boolean } = {},
+): Promise<Response> {
+  let current = new URL(startUrl);
+  const method = (init.method ?? "GET").toUpperCase();
+  for (let redirects = 0; ; redirects++) {
+    const res = await fetch(current.toString(), { ...init, redirect: "manual" });
+    if (!REDIRECT_STATUSES.includes(res.status)) return res;
+    const location = res.headers.get("location");
+    res.body?.cancel().catch(() => {});
+    if (!location) throw new Error("redirect without a Location header");
+    if (redirects >= 5) throw new Error("too many redirects (max 5)");
+    let next: URL;
+    try { next = new URL(location, current); } catch { throw new Error("redirect URL is invalid"); }
+    if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("redirect URL must be http:// or https://");
+    if (current.protocol === "https:" && next.protocol === "http:") throw new Error("redirect from https to http is not allowed");
+    if (next.origin !== current.origin) throw new Error(`cross-origin redirect refused (${next.origin})`);
+    if (method === "POST" && !opts.allowPostRedirect) throw new Error(`HTTP ${res.status} redirect on POST refused`);
+    if (method === "POST" && res.status !== 307 && res.status !== 308) {
+      throw new Error(`HTTP ${res.status} redirect on POST refused`);
+    }
+    current = next;
+  }
+}
 
 function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = false): boolean {
   const e = err as { status?: unknown; body?: unknown; sentReasoningParams?: unknown } | null;
@@ -354,6 +460,7 @@ export async function openSse(opts: {
       onRetry?.(info);
     } catch {}
   };
+  const secrets = headerSecretsOf(opts.headers, opts.apiKey, opts.url);
   for (let attempt = 0; ; attempt++) {
     if (opts.signal.aborted) throw opts.signal.reason ?? abortError();
     // Stalled network: abort our own fetch. A user abort still comes through `signal`. Fresh per attempt: a retry
@@ -364,17 +471,17 @@ export async function openSse(opts: {
     const connect = watch(connectMs);
     let res: Response;
     try {
-      res = await fetch(opts.url, {
+      res = await fetchSameOrigin(opts.url, {
         method: "POST",
         headers: opts.headers,
         body: JSON.stringify(opts.body),
         signal: AbortSignal.any([opts.signal, idle.signal]),
-      });
+      }, { allowPostRedirect: true });
     } catch (e) {
       clearTimeout(connect);
       if (idle.signal.aborted) throw idleError(connectMs);
       if (opts.signal.aborted) throw e; // a user abort is not a router/proxy error to rebuild
-      const msg = redactSecret(e instanceof Error ? e.message : String(e), opts.apiKey);
+      const msg = redactSecret(e instanceof Error ? e.message : String(e), secrets);
       if (attempt < maxRetries && isRetryableNetworkError(e)) {
         const delayMs = computeRetryDelay(attempt + 1, { baseDelayMs, maxDelayMs, random });
         notify({
@@ -396,7 +503,7 @@ export async function openSse(opts: {
         throw e;
       }).finally(() => clearTimeout(t));
       if (opts.signal.aborted) throw opts.signal.reason ?? abortError(); // user abort: never retried
-      const text = redactSecret(raw, opts.apiKey); // before the hint and `httpError`: neither may carry the key
+      const text = redactSecret(raw, secrets); // before the hint and `httpError`: neither may carry the key
       const sentReasoningParams = isObj(opts.body) ? sentReasoningParamsOf(opts.body) : undefined;
       const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "", sentReasoningParams);
       if (attempt < maxRetries && isRetryableStatus(res.status)) {
@@ -409,7 +516,7 @@ export async function openSse(opts: {
       throw err;
     }
     if (!res.body) throw new Error("Stream closed with no data");
-    return { body: res.body, idle, idleError, watch, redact: (text) => redactSecret(text, opts.apiKey), idleMs, drainMs };
+    return { body: res.body, idle, idleError, watch, redact: (text) => redactSecret(text, secrets), idleMs, drainMs };
   }
 }
 
@@ -574,7 +681,7 @@ async function modelsPage(url: string, headers: Record<string, string>, signal: 
     ? setTimeout(() => timer.abort(), Math.min(timeoutMs, MAX_PAGE_TIMER))
     : undefined;
   try {
-    const res = await fetch(url, { headers, signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal });
+    const res = await fetchSameOrigin(url, { headers, signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${clip(body || res.statusText || "(no body)")}`);
@@ -611,16 +718,26 @@ export async function listModels(
   // Anthropic's /v1/models requires its version header; a profile header of the same name still wins.
   const defaults: Record<string, string> = { Accept: "application/json", ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}) };
   const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
-  const redact = (s: string) => redactSecret(s, cfg.apiKey); // whatever header carried it
+  const startUrl = modelsUrl(cfg.baseUrl);
+  const redact = (s: string) => redactSecret(s, headerSecretsOf(headers, cfg.apiKey, startUrl)); // whatever header/URL carried it
   try {
     const models: ModelInfo[] = [];
     const seenIds = new Set<string>();
     const seenUrls = new Set<string>();
-    const startUrl = modelsUrl(cfg.baseUrl);
-    const baseOrigin = new URL(startUrl).origin;
+    const startUrlObj = new URL(startUrl);
+    const baseOrigin = startUrlObj.origin;
+    const basePrefix = startUrlObj.pathname.slice(0, startUrlObj.pathname.lastIndexOf("/") + 1);
+    const assertSameBase = (nextUrl: URL) => {
+      if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") || nextUrl.origin !== baseOrigin) {
+        throw new Error(`pagination URL points to a different origin: ${sanitizeUrlForError(nextUrl.toString())}`);
+      }
+      if (nextUrl.pathname !== startUrlObj.pathname && !nextUrl.pathname.startsWith(basePrefix)) {
+        throw new Error(`pagination URL escapes configured base path: ${sanitizeUrlForError(nextUrl.toString())}`);
+      }
+    };
     let url = startUrl;
     for (;;) {
-      if (seenUrls.has(url)) throw new Error(`pagination looped at ${url}`);
+      if (seenUrls.has(url)) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
       seenUrls.add(url);
       const page = await modelsPage(url, headers, signal, timeoutMs);
       const native = protocol === "gemini" && Array.isArray(page?.models) ? page.models : undefined;
@@ -655,17 +772,14 @@ export async function listModels(
       if (protocol === "gemini" && typeof page?.nextPageToken === "string" && page.nextPageToken !== "") {
         const token = page.nextPageToken;
         // A token is normally opaque, but the same guard as every other cursor applies if a router makes it URL-like: the
-        // key must never follow it to another origin.
+        // key must never follow it to another origin or outside the configured base path.
         if (urlLike(token)) {
-          const nextUrl = new URL(token, url);
-          if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") || nextUrl.origin !== baseOrigin) {
-            throw new Error(`pagination URL points to a different origin: ${nextUrl.toString()}`);
-          }
+          assertSameBase(new URL(token, url));
         }
         const u = new URL(url);
         u.searchParams.set("pageToken", token);
         const next = u.toString();
-        if (next === url) throw new Error(`pagination looped at ${url}`);
+        if (next === url) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
         url = next;
         continue;
       }
@@ -680,10 +794,8 @@ export async function listModels(
       if (urlLike(cursor)) {
         const nextUrl = new URL(cursor, url);
         // The Authorization header belongs to the configured router only: a cursor may not move the next page, and the
-        // key with it, to another host, port or scheme.
-        if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") || nextUrl.origin !== baseOrigin) {
-          throw new Error(`pagination URL points to a different origin: ${nextUrl.toString()}`);
-        }
+        // key with it, to another host, port, scheme, or path outside the configured base prefix.
+        assertSameBase(nextUrl);
         next = nextUrl.toString();
       } else {
         const u = new URL(url);
@@ -693,7 +805,7 @@ export async function listModels(
         for (const name of CURSOR_PARAMS[field]!) u.searchParams.set(name, cursor);
         next = u.toString();
       }
-      if (next === url) throw new Error(`pagination looped at ${url}`);
+      if (next === url) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
       url = next;
     }
     return models;
