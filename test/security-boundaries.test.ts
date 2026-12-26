@@ -79,6 +79,20 @@ describe("L1 security contracts (A1–A4 basics)", () => {
 
       const trusted = await discoverSkills(cwd, { home, allowProject: true });
       expect(trusted.skills.map((s) => s.name)).toEqual(["global-one", "local-one"]);
+
+      const listDefault = await skill.run({ action: "list" }, { cwd, signal: new AbortController().signal, env: { HOME: home } });
+      expect(listDefault).toContain("global-one");
+      expect(listDefault).not.toContain("local-one");
+
+      await expect(
+        skill.run({ action: "read", name: "local-one" }, { cwd, signal: new AbortController().signal, env: { HOME: home } }),
+      ).rejects.toThrow(/unknown skill/);
+
+      const readAllowed = await skill.run(
+        { action: "read", name: "local-one" },
+        { cwd, signal: new AbortController().signal, env: { HOME: home }, allowProjectSkills: true },
+      );
+      expect(readAllowed).toBe("secret project instruction");
     });
   });
 
@@ -1522,5 +1536,11 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
     for (const cmd of allowed) {
       expect(findDeleteCommand(cmd), `expected allowed: ${cmd}`).toBeUndefined();
     }
+    // >64-pass padding must not truncate printf format reuse.
+    expect(findDeleteCommand(`printf "%s" ${'"" '.repeat(70)}r m " " foo | bash`)).toBeTruthy();
+    // Width zeros must not trigger quadratic regex backtracking across repeated passes.
+    const t0 = performance.now();
+    expect(findDeleteCommand(`printf "%s %${"0".repeat(5000)}!" ${"x ".repeat(64)}| bash`)).toBeUndefined();
+    expect(performance.now() - t0).toBeLessThan(500);
   });
 });

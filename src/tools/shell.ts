@@ -310,9 +310,9 @@ function unescapePrintf(s: string): string {
 function renderPrintf(fmt: string, rest: string[]): string {
   let idx = 0;
   let out = "";
-  for (let pass = 0; pass < 64; pass++) {
+  for (;;) {
     const startIdx = idx;
-    const chunk = fmt.replace(/%%|%[-+ #0]*(\*|\d+)?(?:\.(\*|\d+))?[a-zA-Z]/g, (spec, w?: string, p?: string) => {
+    const chunk = fmt.replace(/%%|%[-+ #0]*(\*|[1-9]\d*)?(?:\.(\*|\d+))?[a-zA-Z]/g, (spec, w?: string, p?: string) => {
       if (spec === "%%") return "%";
       if (w === "*") idx++;
       if (p === "*") idx++;
