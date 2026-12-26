@@ -136,6 +136,9 @@ export const gitEnv = (): Record<string, string | undefined> => ({
   GIT_WORK_TREE: undefined,
   GIT_COMMON_DIR: undefined,
   GIT_INDEX_FILE: undefined,
+  GIT_CONFIG: undefined,
+  GIT_CONFIG_PARAMETERS: undefined,
+  GIT_CONFIG_COUNT: undefined,
 });
 
 // Ensure a private (0o700 on POSIX) directory exists, tightening any newly created `.live` parent too.

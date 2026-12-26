@@ -94,7 +94,7 @@ function skipFlags(tokens: string[], start: number, values: Readonly<Record<stri
   return i;
 }
 
-// Split GNU `env -S` payloads into words, honoring single quotes, double quotes, and backslash escapes.
+// Split GNU `env -S` payloads into words, honoring quotes, `\_` (word separator / space), `\c` (stop), and escapes.
 function splitEnvString(s: string): string[] {
   const out: string[] = [];
   let cur = "";
@@ -110,14 +110,26 @@ function splitEnvString(s: string): string[] {
       has = true;
       i++;
       while (i < s.length && s[i] !== '"') {
-        if (s[i] === "\\" && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
+        if (s[i] === "\\" && i + 1 < s.length) {
+          const n = s[i + 1]!;
+          cur += n === "_" ? " " : n;
+          i += 2;
+          continue;
+        }
         cur += s[i]!;
         i++;
       }
       if (i < s.length) i++;
     } else if (c === "\\" && i + 1 < s.length) {
+      const n = s[i + 1]!;
+      if (n === "c") break; // GNU env -S stops parsing at \c
+      if (n === "_") {
+        if (has) { out.push(cur); cur = ""; has = false; }
+        i += 2;
+        continue;
+      }
       has = true;
-      cur += s[i + 1]!;
+      cur += n;
       i += 2;
     } else if (/\s/.test(c)) {
       if (has) { out.push(cur); cur = ""; has = false; }
@@ -132,24 +144,27 @@ function splitEnvString(s: string): string[] {
   return out;
 }
 
-function judgeEnv(tokens: string[], depth = 0): string | undefined {
+function judgeEnv(tokens: string[], depth = 0, hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
   if (depth > 4) return undefined;
   let i = 0;
   while (i < tokens.length) {
-    const t = stripBackslash(tokens[i]!);
+    const raw = tokens[i]!;
+    const t = stripBackslash(raw);
     if (t === "--") { i++; break; }
     if (t === "-") { i++; continue; } // GNU env treats bare "-" as -i
     if (t === "-S" || t === "--split-string") {
       if (i + 1 < tokens.length) {
         const words = splitEnvString(tokens[i + 1]!);
-        return judgeEnv([...words, ...tokens.slice(i + 2)], depth + 1);
+        return judgeEnv([...words, ...tokens.slice(i + 2)], depth + 1, hereStrings, prevPipeTokens);
       }
       i += 2;
       continue;
     }
     if (t.startsWith("--split-string=")) {
-      const words = splitEnvString(t.slice("--split-string=".length));
-      return judgeEnv([...words, ...tokens.slice(i + 1)], depth + 1);
+      const eq = raw.indexOf("=");
+      const payload = eq >= 0 ? raw.slice(eq + 1) : t.slice("--split-string=".length);
+      const words = splitEnvString(payload);
+      return judgeEnv([...words, ...tokens.slice(i + 1)], depth + 1, hereStrings, prevPipeTokens);
     }
     if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir" || t === "-a" || t === "--argv0") { i += 2; continue; }
     if (t.startsWith("--")) { i++; continue; }
@@ -159,11 +174,14 @@ function judgeEnv(tokens: string[], depth = 0): string | undefined {
       for (let k = 1; k < t.length; k++) {
         const ch = t[k]!;
         if (ch === "S") {
-          const payload = k < t.length - 1 ? t.slice(k + 1) : tokens[i + 1];
+          const sIdx = raw.indexOf("S");
+          const payload = k < t.length - 1
+            ? (sIdx >= 0 ? raw.slice(sIdx + 1) : t.slice(k + 1))
+            : tokens[i + 1];
           const nextIdx = k < t.length - 1 ? i + 1 : i + 2;
           if (payload !== undefined) {
             const words = splitEnvString(payload);
-            return judgeEnv([...words, ...tokens.slice(nextIdx)], depth + 1);
+            return judgeEnv([...words, ...tokens.slice(nextIdx)], depth + 1, hereStrings, prevPipeTokens);
           }
           step = nextIdx - i;
           break;
@@ -179,7 +197,7 @@ function judgeEnv(tokens: string[], depth = 0): string | undefined {
     i++;
   }
   while (i < tokens.length && ASSIGNMENT.test(tokens[i]!)) i++;
-  return i < tokens.length ? judgeSegment(tokens.slice(i)) : undefined;
+  return i < tokens.length ? judgeSegment(tokens.slice(i), hereStrings, prevPipeTokens) : undefined;
 }
 
 function matchExe(token: string, table: Readonly<Record<string, true>>): string | undefined {
@@ -229,7 +247,7 @@ function judgeSegment(tokens: string[], hereStrings: string[] = [], prevPipeToke
   while (i < tokens.length) {
     const cands = executableCandidates(tokens[i]!);
     if (cands.includes("xargs")) return judgeXargs(tokens.slice(i + 1));
-    if (cands.includes("env")) return judgeEnv(tokens.slice(i + 1));
+    if (cands.includes("env")) return judgeEnv(tokens.slice(i + 1), 0, hereStrings, prevPipeTokens);
     const wrapper = matchExe(tokens[i]!, WRAPPERS);
     if (!wrapper) break;
     i++;
@@ -279,22 +297,31 @@ function judgeFind(tokens: string[]): string | undefined {
 }
 
 function unescapePrintf(s: string): string {
-  return s.replace(/\\(x[0-9a-fA-F]{2}|n|r|t|\\)/g, (_m, g: string) => {
+  return s.replace(/\\(x[0-9a-fA-F]{2}|0?[0-7]{1,3}|n|r|t|\\)/g, (_m, g: string) => {
     if (g === "n") return "\n";
     if (g === "r") return "\r";
     if (g === "t") return "\t";
     if (g === "\\") return "\\";
-    return String.fromCharCode(parseInt(g.slice(1), 16));
+    if (g.startsWith("x")) return String.fromCharCode(parseInt(g.slice(1), 16));
+    return String.fromCharCode(parseInt(g, 8) & 0xff);
   });
 }
 
 function renderPrintf(fmt: string, rest: string[]): string {
   let idx = 0;
-  const substituted = fmt.replace(/%%|%[-+ #0]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[a-zA-Z]/g, (spec) => {
-    if (spec === "%%") return "%";
-    return rest[idx++] ?? "";
-  });
-  return unescapePrintf(substituted);
+  let out = "";
+  for (let pass = 0; pass < 64; pass++) {
+    const startIdx = idx;
+    const chunk = fmt.replace(/%%|%[-+ #0]*(\*|\d+)?(?:\.(\*|\d+))?[a-zA-Z]/g, (spec, w?: string, p?: string) => {
+      if (spec === "%%") return "%";
+      if (w === "*") idx++;
+      if (p === "*") idx++;
+      return rest[idx++] ?? "";
+    });
+    out += unescapePrintf(chunk);
+    if (idx >= rest.length || idx === startIdx) break;
+  }
+  return out;
 }
 
 function judgePosixShell(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
@@ -402,8 +429,11 @@ function splitPowerShellSegments(s: string): string[] {
     }
     if (quote === '"') {
       cur += c;
-      if ((c === "`" || c === "\\") && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
-      if (c === '"') quote = undefined;
+      if (c === "`" && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
+      if (c === '"') {
+        if (s[i + 1] === '"') { cur += '"'; i += 2; continue; }
+        quote = undefined;
+      }
       i++;
       continue;
     }
@@ -453,7 +483,8 @@ function judgePowerShell(tokens: string[]): string | undefined {
   if (hit) return hit;
   // PowerShell-only alias `ri` (collides with Ruby `ri` on POSIX, so checked only inside powershell/pwsh).
   for (const part of splitPowerShellSegments(rest)) {
-    const first = part.trim().split(/\s+/)[0];
+    const rawFirst = part.trim().split(/\s+/)[0];
+    const first = rawFirst?.replace(/^["']|["']$/g, "");
     if (first && matchExe(first, POWERSHELL_DELETERS)) return matchExe(first, POWERSHELL_DELETERS);
   }
   return undefined;

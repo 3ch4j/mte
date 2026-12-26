@@ -555,10 +555,11 @@ async function git(
   return { code, stdout, stderr };
 }
 
-// Query filter.<driver>.(clean|smudge|process) keys across local + worktree + included config (never executes filters)
-// and disable them via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i so names containing `=` work safely.
+// Query filter.<driver>.(clean|smudge|process|required) keys across local + worktree + included/global config
+// (never executes filters) and disable them via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i so names
+// containing `=` work safely and required=true filters (e.g. Git LFS) do not abort snapshot/restore.
 async function filterDisableEnv(cwd: string): Promise<Record<string, string>> {
-  const r = await git(cwd, ["config", "--includes", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process)$"]);
+  const r = await git(cwd, ["config", "--includes", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"]);
   const keys = r.code === 0 && r.stdout
     ? [...new Set(r.stdout.split("\0").filter(Boolean))]
     : [];
@@ -567,8 +568,9 @@ async function filterDisableEnv(cwd: string): Promise<Record<string, string>> {
     GIT_CONFIG_COUNT: String(keys.length),
   };
   for (let i = 0; i < keys.length; i++) {
-    env[`GIT_CONFIG_KEY_${i}`] = keys[i]!;
-    env[`GIT_CONFIG_VALUE_${i}`] = "";
+    const key = keys[i]!;
+    env[`GIT_CONFIG_KEY_${i}`] = key;
+    env[`GIT_CONFIG_VALUE_${i}`] = key.toLowerCase().endsWith(".required") ? "false" : "";
   }
   return env;
 }

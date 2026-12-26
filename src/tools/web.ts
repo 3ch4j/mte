@@ -28,6 +28,12 @@ export function pinnedFetch(
       reject(err);
     };
     const cleanupAbort = () => init.signal.removeEventListener("abort", onAbort);
+    const toErr = (r: unknown) => (r instanceof Error ? r : new Error(String(r)));
+    // Reject pre-aborted signals BEFORE creating req/socket so req.destroy() can never emit an uncaught 'error'.
+    if (init.signal.aborted) {
+      fail(toErr(init.signal.reason ?? new Error("aborted")));
+      return;
+    }
     const req = mod.request({
       protocol: url.protocol,
       hostname: host,
@@ -156,8 +162,7 @@ export function pinnedFetch(
       }
     });
     const onAbort = () => {
-      const reason = init.signal.reason ?? new Error("aborted");
-      const err = reason instanceof Error ? reason : new Error(String(reason));
+      const err = toErr(init.signal.reason ?? new Error("aborted"));
       if (activeRes) {
         if (streamEnded) return;
         streamEnded = true;
@@ -169,17 +174,13 @@ export function pinnedFetch(
       req.destroy(err);
       fail(err);
     };
-    if (init.signal.aborted) {
-      onAbort();
-      return;
-    }
-    init.signal.addEventListener("abort", onAbort, { once: true });
     req.on("error", (e) => {
       if (!settled) {
         cleanupAbort();
         fail(e);
       }
     });
+    init.signal.addEventListener("abort", onAbort, { once: true });
     req.end();
   });
 }

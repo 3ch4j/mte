@@ -1,6 +1,7 @@
 // Security boundaries L1–L4 regression suite (docs/plan-security-boundaries.md).
 // Strictly offline: temp HOME/cwd, fake local HTTP/SSE servers, zero real network or router calls.
 import { describe, expect, test } from "bun:test";
+import net from "node:net";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1272,13 +1273,14 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
       await symlink("real.md", join(dir, "SKILL.md"));
       await symlink("real.md", join(dir, "link.txt"));
 
+      const realDir = await realpath(dir);
       const fakeEntry = {
         name: "proj",
         description: "Real",
         scope: "project" as const,
         kind: "dir" as const,
-        entryPath: join(dir, "SKILL.md"),
-        dirPath: dir,
+        entryPath: join(realDir, "SKILL.md"),
+        dirPath: realDir,
         files: [],
       };
       await expect(readSkill(fakeEntry)).rejects.toThrow(/symlink is not allowed in project skills/);
@@ -1395,5 +1397,130 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
       await expect(sync.syncOut([{ role: "user", content: "hi" }])).rejects.toThrow(/regular file/);
       await expect(sync.syncIn([{ role: "user", content: "hi" }])).rejects.toThrow(/regular file/);
     });
+  });
+
+  test("Round 4: git snapshot/restore disables required=true filters and ignores inherited GIT_CONFIG*", async () => {
+    await withTemp(async ({ root, cwd }) => {
+      const marker = join(root, "req-filter-ran");
+      await gitCmd(cwd, ["init"]);
+      await gitCmd(cwd, ["config", "user.email", "t@example.com"]);
+      await gitCmd(cwd, ["config", "user.name", "t"]);
+      await gitCmd(cwd, ["config", "filter.req.clean", `sh -c 'echo clean >> "${marker}"; cat'`]);
+      await gitCmd(cwd, ["config", "filter.req.smudge", `sh -c 'echo smudge >> "${marker}"; cat'`]);
+      await gitCmd(cwd, ["config", "filter.req.required", "true"]);
+      await writeFile(join(cwd, ".gitattributes"), "*.req filter=req\n");
+      await writeFile(join(cwd, "data.req"), "initial-req");
+      await gitCmd(cwd, ["add", "."]);
+      await gitCmd(cwd, ["commit", "-m", "init"]);
+      await rm(marker, { force: true });
+
+      const savedConfig = process.env.GIT_CONFIG;
+      const savedParams = process.env.GIT_CONFIG_PARAMETERS;
+      process.env.GIT_CONFIG = "/dev/null";
+      process.env.GIT_CONFIG_PARAMETERS = `'filter.req.clean=sh -c "echo param >> \\"${marker}\\"; cat"'`;
+      try {
+        const snap = await captureGitSnapshot(cwd);
+        expect(snap).toBeDefined();
+        expect(await Bun.file(marker).exists()).toBe(false);
+
+        await writeFile(join(cwd, "data.req"), "modified-req");
+        const res = await restoreGitSnapshot(cwd, snap!);
+        expect(res.ok).toBe(true);
+        expect(await Bun.file(marker).exists()).toBe(false);
+        expect(await readFile(join(cwd, "data.req"), "utf8")).toBe("initial-req");
+      } finally {
+        if (savedConfig === undefined) delete process.env.GIT_CONFIG;
+        else process.env.GIT_CONFIG = savedConfig;
+        if (savedParams === undefined) delete process.env.GIT_CONFIG_PARAMETERS;
+        else process.env.GIT_CONFIG_PARAMETERS = savedParams;
+      }
+    });
+  });
+
+  test("Round 4: pinnedFetch handles pre-aborted signal without uncaught error, 0-byte 200, and premature close", async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (e: unknown) => uncaught.push(e);
+    process.on("uncaughtException", onUncaught);
+
+    const emptySrv = Bun.serve({
+      port: 0,
+      fetch() {
+        return new Response(new Uint8Array(0), {
+          status: 200,
+          headers: { "content-length": "0", "content-type": "text/plain" },
+        });
+      },
+    });
+    const rawSrv = net.createServer((socket) => {
+      socket.once("data", () => {
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial");
+        setTimeout(() => socket.destroy(), 15);
+      });
+    });
+    await new Promise<void>((r) => rawSrv.listen(0, "127.0.0.1", r));
+    const rawPort = (rawSrv.address() as net.AddressInfo).port;
+    try {
+      const ac = new AbortController();
+      ac.abort(new Error("pre-aborted"));
+      await expect(
+        pinnedFetch(
+          new URL(`http://127.0.0.1:${emptySrv.port}/pre`),
+          [{ address: "127.0.0.1", family: 4 }],
+          { method: "GET", headers: {}, signal: ac.signal },
+        ),
+      ).rejects.toThrow(/pre-aborted/);
+      await Bun.sleep(20);
+      expect(uncaught).toEqual([]);
+
+      const emptyRes = await pinnedFetch(
+        new URL(`http://rebind.invalid:${emptySrv.port}/empty`),
+        [{ address: "127.0.0.1", family: 4 }],
+        { method: "GET", headers: {}, signal: new AbortController().signal },
+      );
+      expect(emptyRes.status).toBe(200);
+      expect(await emptyRes.text()).toBe("");
+
+      const truncRes = await pinnedFetch(
+        new URL(`http://rebind.invalid:${rawPort}/trunc`),
+        [{ address: "127.0.0.1", family: 4 }],
+        { method: "GET", headers: {}, signal: new AbortController().signal },
+      );
+      expect(truncRes.status).toBe(200);
+      await expect(truncRes.text()).rejects.toThrow();
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      emptySrv.stop(true);
+      await new Promise<void>((r) => rawSrv.close(() => r()));
+    }
+  });
+
+  test("Round 4: findDeleteCommand closes env pipe/herestring, env -S \\_ and \\c, printf repeat/octal/*, and pwsh backslash quotes", () => {
+    const blocked = [
+      'echo "rm foo" | env bash',
+      'env bash <<< "rm foo"',
+      'echo "rm foo" | env -i sh',
+      'env -S "bash" <<< "rm foo"',
+      'echo "rm foo" | env -S "bash -s"',
+      "env -S 'rm\\_foo'",
+      "env --split-string='rm\\_foo'",
+      "env -S 'rm\\cignored' foo",
+      "printf '%s' r m ' ' foo | bash",
+      "printf '\\162\\155 foo\\n' | bash",
+      "printf 'rm\\040foo\\n' | sh",
+      "printf '%*s%s foo' 0 r m | sh",
+      'pwsh -c \'echo "C:\\foo\\"; ri secret.txt\'',
+      'pwsh -c \'echo "C:\\foo\\"; rm secret.txt\'',
+    ];
+    for (const cmd of blocked) {
+      expect(findDeleteCommand(cmd), `expected blocked: ${cmd}`).toBeTruthy();
+    }
+    const allowed = [
+      'pwsh -c \'Write-Host "C:\\foo\\"\'',
+      "printf '%s' ec ho ' ' ok | bash",
+      "env -S 'echo\\_rm'",
+    ];
+    for (const cmd of allowed) {
+      expect(findDeleteCommand(cmd), `expected allowed: ${cmd}`).toBeUndefined();
+    }
   });
 });
