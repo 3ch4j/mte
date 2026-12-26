@@ -8,7 +8,7 @@ import { clip, cutAt, MAX_RESULT, type Tool } from "./guard.ts";
 
 type PinnedAddress = { address: string; family: 4 | 6 };
 
-function pinnedFetch(
+export function pinnedFetch(
   url: URL,
   addresses: readonly PinnedAddress[],
   init: { method: string; headers: Record<string, string>; signal: AbortSignal },
@@ -30,9 +30,9 @@ function pinnedFetch(
       port: url.port ? Number(url.port) : undefined,
       path: `${url.pathname}${url.search}`,
       method: init.method,
-      headers: { ...init.headers, host: url.host },
+      headers: { ...init.headers, host: url.host, "accept-encoding": "identity" },
       agent: false, // never reuse sockets across hosts/redirects
-      ...(isHttps ? { servername: host, rejectUnauthorized: true } : {}),
+      ...(isHttps ? { ...(isIP(host) === 0 ? { servername: host } : {}), rejectUnauthorized: true } : {}),
       lookup(_h: string, lopts: unknown, cb: (...args: any[]) => void) {
         const all = typeof lopts === "object" && lopts !== null && (lopts as { all?: boolean }).all;
         if (all) cb(null, addresses.map((a) => ({ address: a.address, family: a.family })));
@@ -43,28 +43,53 @@ function pinnedFetch(
         res.destroy();
         return;
       }
-      settled = true;
+      res.pause(); // avoid buffering before open() checks MIME / redirect status
       init.signal.removeEventListener("abort", onAbort);
-      const headers = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) {
-        if (Array.isArray(v)) for (const item of v) headers.append(k, item);
-        else if (typeof v === "string") headers.set(k, v);
+      try {
+        const headers = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) {
+          if (Array.isArray(v)) for (const item of v) headers.append(k, item);
+          else if (typeof v === "string") headers.set(k, v);
+        }
+        const status = res.statusCode ?? 500;
+        const nullBody = status === 204 || status === 205 || status === 304;
+        let ended = false;
+        const body = nullBody
+          ? null
+          : new ReadableStream<Uint8Array>({
+              start(controller) {
+                res.on("data", (chunk: Buffer | Uint8Array) => {
+                  try {
+                    controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+                    if ((controller.desiredSize ?? 0) <= 0) res.pause();
+                  } catch {
+                    res.destroy();
+                  }
+                });
+                res.on("end", () => {
+                  ended = true;
+                  try { controller.close(); } catch {}
+                });
+                res.on("error", (e) => {
+                  ended = true;
+                  try { controller.error(e); } catch {}
+                });
+              },
+              pull() {
+                if (!ended) res.resume();
+              },
+              cancel() {
+                ended = true;
+                res.destroy();
+              },
+            });
+        const response = new Response(body, { status, headers });
+        settled = true;
+        resolve(response);
+      } catch (e) {
+        res.destroy();
+        fail(e);
       }
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          res.on("data", (chunk: Buffer | Uint8Array) => {
-            try { controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk)); } catch {}
-          });
-          res.on("end", () => { try { controller.close(); } catch {} });
-          res.on("error", (e) => { try { controller.error(e); } catch {} });
-        },
-        cancel() {
-          res.destroy();
-        },
-      });
-      const status = res.statusCode ?? 500;
-      const nullBody = status === 204 || status === 205 || status === 304;
-      resolve(new Response(nullBody ? null : body, { status, headers }));
     });
     const onAbort = () => {
       const reason = init.signal.reason ?? new Error("aborted");

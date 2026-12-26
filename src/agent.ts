@@ -86,8 +86,8 @@ export function createAgent(o: {
   onMessage?: (message: Message, usage?: Usage) => void | Promise<void>; // persistence hook (session JSONL)
   readOnlyMode?: () => boolean; // step 6a: /plan fail-closed gate checked before approve() and every bypass
   tasks?: TaskBridge; // step 6a: shared by the task tool and the session
-  onSkillsChanged?: () => void | Promise<void>; // step 6b: live skill registry refreshed after save/delete
-  allowProjectSkills?: () => boolean; // trusted project skills allowed for skill list/read
+  onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // step 6b: live skill registry refreshed after save/delete
+  allowProjectSkills?: () => boolean | Promise<boolean>; // trusted project skills allowed for skill list/read
   runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
@@ -265,6 +265,10 @@ export function createAgent(o: {
       if (answer === "always" && tool.alwaysable !== false) always.add(tool.name);
       else if (answer !== "yes" && answer !== "always") return ["Error: denied: the user declined to run this tool", true];
     }
+    let allowProjectSkills = false;
+    if (o.allowProjectSkills) {
+      try { allowProjectSkills = Boolean(await o.allowProjectSkills()); } catch { allowProjectSkills = false; }
+    }
     emit({ type: "tool_start", call: c });
     try {
       const pending = Promise.resolve(tool.run(args, {
@@ -276,7 +280,7 @@ export function createAgent(o: {
         allowedWritePaths: o.allowedWritePaths?.(),
         tasks: o.tasks,
         onSkillsChanged: o.onSkillsChanged,
-        allowProjectSkills: o.allowProjectSkills?.() ?? false,
+        allowProjectSkills,
         runSubagent: o.runSubagent,
       }));
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);

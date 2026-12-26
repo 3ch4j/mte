@@ -262,9 +262,7 @@ export async function loadProviders(filePath: string): Promise<LoadedProviders> 
   if (typeof raw.active === "string" && !seen.has(raw.active)) throw fail(`invalid schema: active names an unknown provider "${raw.active}"`);
   const mode = process.platform !== "win32" ? (fileStatMode(filePath) ?? 0) : 0;
   const warning = process.platform !== "win32" && (mode & 0o077)
-    ? (mode & 0o044)
-      ? `providers file is readable by other users; chmod 600 ${filePath}`
-      : `providers file is writable by other users; chmod 600 ${filePath}`
+    ? `providers file is ${(mode & 0o044) ? "readable" : (mode & 0o022) ? "writable" : "accessible"} by other users; chmod 600 ${filePath}`
     : undefined;
   return { store: { version: 1, active: raw.active, providers }, exists: true, warning };
 }

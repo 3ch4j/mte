@@ -120,7 +120,7 @@ async function main() {
   }
   const envFileStat = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
   if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o077)) {
-    const kind = (envFileStat.mode & 0o044) ? "readable" : "writable";
+    const kind = (envFileStat.mode & 0o044) ? "readable" : (envFileStat.mode & 0o022) ? "writable" : "accessible";
     out(`config file is ${kind} by other users; chmod 600 ${envFile}\n`);
   }
   scrubProcessSecrets([cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})]);
@@ -224,7 +224,16 @@ async function main() {
       try { agent?.emit({ type: "tasks", tasks: next }); } catch {}
     },
   };
-  const refreshLiveSkills = async (): Promise<void> => {
+  const checkProjectTrust = async (): Promise<boolean> => {
+    projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
+    return projectTrusted;
+  };
+  const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }): Promise<void> => {
+    // Only auto-refresh trust hash when the project was ALREADY trusted before a user-approved project skill edit.
+    if (change?.scope === "project" && projectTrusted) {
+      await trustProject(cwd, { home: configHome }).catch(() => {});
+    }
+    projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
     const r = await discoverSkills(cwd, { home: configHome, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
     skillList = r.skills;
     skillWarnings = r.warnings;
@@ -805,7 +814,7 @@ async function main() {
     readOnlyMode: () => planMode,
     tasks: taskBridge,
     onSkillsChanged: refreshLiveSkills,
-    allowProjectSkills: () => projectTrusted,
+    allowProjectSkills: checkProjectTrust,
     runSubagent: createSubagentRunner({
       cwd,
       home: configHome,
@@ -816,7 +825,7 @@ async function main() {
       tasks: taskBridge,
       onSkillsChanged: refreshLiveSkills,
       readOnlyMode: () => planMode,
-      allowProjectSkills: () => projectTrusted,
+      allowProjectSkills: checkProjectTrust,
       approve,
       onEvent: (ev) => agent.emit(ev),
     }),

@@ -21,7 +21,7 @@ import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
 import { tools } from "./tools/index.ts";
 import { isInside, type Tool } from "./tools/guard.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
-import { isProjectTrusted } from "./trust.ts";
+import { isProjectTrusted, trustProject } from "./trust.ts";
 import { clean } from "./ui.ts";
 
 export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
@@ -394,7 +394,7 @@ export async function runPrintMode(o: {
     throw e;
   });
   if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o077)) {
-    const kind = (envFileStat.mode & 0o044) ? "readable" : "writable";
+    const kind = (envFileStat.mode & 0o044) ? "readable" : (envFileStat.mode & 0o022) ? "writable" : "accessible";
     warn(`config file is ${kind} by other users; chmod 600 ${envFile}`);
   }
 
@@ -423,14 +423,22 @@ export async function runPrintMode(o: {
   const projectPluginList = (await pluginFiles(cwd, home)).filter((f) => f.scope === "project");
   const hasProjectSkillFiles = await hasProjectSkills(cwd);
   const hasProjectArtifacts = hasProjectMcp || projectPluginList.length > 0 || hasProjectSkillFiles;
-  const projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+  let projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
   if (hasProjectArtifacts && !projectTrusted) {
     startupWarnings.push("untrusted project .mte config/plugins/skills skipped (run mte interactively to trust)");
   }
 
   let skillList: SkillEntry[] = [];
   let skillWarnings: SkillWarning[] = [];
-  const refreshLiveSkills = async () => {
+  const checkProjectTrust = async (): Promise<boolean> => {
+    projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
+    return projectTrusted;
+  };
+  const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }) => {
+    if (change?.scope === "project" && projectTrusted) {
+      await trustProject(cwd, { home }).catch(() => {});
+    }
+    projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
     const r = await discoverSkills(cwd, { home, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
     skillList = r.skills;
     skillWarnings = r.warnings;
@@ -688,7 +696,7 @@ export async function runPrintMode(o: {
       readOnlyMode: () => Boolean(flags.plan), // --plan always takes precedence over --yes
       tasks: taskBridge,
       onSkillsChanged: refreshLiveSkills,
-      allowProjectSkills: () => projectTrusted,
+      allowProjectSkills: checkProjectTrust,
       runSubagent: createSubagentRunner({
         cwd,
         home,
@@ -699,7 +707,7 @@ export async function runPrintMode(o: {
         tasks: taskBridge,
         onSkillsChanged: refreshLiveSkills,
         readOnlyMode: () => Boolean(flags.plan),
-        allowProjectSkills: () => projectTrusted,
+        allowProjectSkills: checkProjectTrust,
         approve,
         onEvent: (ev) => currentAgent.emit(ev),
       }),

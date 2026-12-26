@@ -2,7 +2,7 @@
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { errText } from "./agent.ts";
-import { EXTRA_BODY_JSON_HINT, parseExtraBody } from "./provider.ts";
+import { EXTRA_BODY_JSON_HINT, parseExtraBody, sanitizeUrlForError } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, hostOf, isProtocol, isValidProviderName, loadProviders, maskApiKey,
   presetByName, protocolOf, providersPath, removeProvider, saveProviders, setActiveProvider, upsertProvider,
@@ -400,7 +400,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     profile = next;
   } else {
     out(`Editing provider "${clean(base.name)}" (Enter keeps the value shown)\n`);
-    const url = await readLine(`base URL [${base.baseUrl}]: `);
+    const url = await readLine(`base URL [${clean(sanitizeUrlForError(base.baseUrl))}]: `);
     if (url === undefined) return 0;
     const key = await readMasked(`API key [${maskApiKey(base.apiKey)}]: `);
     if (key === undefined) return 0;

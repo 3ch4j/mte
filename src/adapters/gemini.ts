@@ -132,11 +132,10 @@ export async function* streamGemini(
   applyExtraBody(body, cfg.extraBody, owned);
   // Active `/thinking` wins `thinkingConfig` even when `extraBody` replaced or nulled `generationConfig`.
   if (thinking) {
-    if (isObj(body.generation_config)) delete body.generation_config;
-    body.generationConfig = {
-      ...(isObj(body.generationConfig) ? body.generationConfig : {}),
-      thinkingConfig: thinking,
-    };
+    delete body.generation_config;
+    const baseGen = isObj(body.generationConfig) ? { ...body.generationConfig } : {};
+    delete baseGen.thinking_config;
+    body.generationConfig = { ...baseGen, thinkingConfig: thinking };
   }
   const headers = buildAuthHeaders(cfg, { "Content-Type": "application/json" });
   const conn = await openSse({

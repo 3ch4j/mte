@@ -5,7 +5,7 @@
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { lstat, readFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { urlSecretsOf } from "./provider.ts";
 import { clip, isInside, isProtectedReal, spawnTool, type Tool, type ToolCtx } from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
@@ -168,10 +168,15 @@ const stripBunEnvFileFlags = (opts: string | undefined): string => {
   return kept.join(" ");
 };
 
+const isEnvBasename = (p: string): boolean => {
+  const b = basename(p);
+  return b === ".env" || b.startsWith(".env.");
+};
+
 const hasProtectedEnvFileAbove = (cwd: string, protectedPaths?: readonly string[]): boolean => {
   if (!protectedPaths?.length) return false;
   const root = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
-  if (protectedPaths.some((p) => isInside(root, p))) return true;
+  if (protectedPaths.some((p) => isInside(root, p) && isEnvBasename(p))) return true;
   for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
     let names: string[];
     try { names = [...ENV_GLOB.scanSync({ cwd: dir, dot: true, onlyFiles: false })]; } catch { continue; }
@@ -897,6 +902,7 @@ async function readSseResult(
   let buf = "";
   let dataLines: string[] = [];
   let dataBytes = 0;
+  let totalBytes = 0;
   let found: Record<string, unknown> | undefined; // a matching JSON-RPC response object
 
   const dispatch = () => {
@@ -935,6 +941,8 @@ async function readSseResult(
     while (!found) {
       const r = await reader.read();
       if (r.done) break;
+      totalBytes += r.value.byteLength;
+      if (totalBytes > MAX_HTTP_BODY_BYTES) throw new Error(`MCP SSE stream exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
       buf += decoder.decode(r.value, { stream: true });
       if (buf.length > MAX_HTTP_BODY_BYTES) throw new Error(`MCP SSE stream exceeds max buffer size (${MAX_HTTP_BODY_BYTES} bytes)`);
       const lines = buf.split(/\r?\n/);

@@ -1,4 +1,4 @@
-import { isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
+import { exactRealPath, foldPath, isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
 
 export const edit: Tool = {
   name: "edit",
@@ -34,7 +34,8 @@ export const edit: Tool = {
     // Read and write the one real target that was judged (links already followed, config refused); not the lexical path,
     // which the OS would resolve through links again.
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
-    const isPrivate = !isInside(realTarget(cwd), real);
+    const isPrivate = !isInside(realTarget(cwd), real)
+      || (allowedWritePaths ?? []).some((a) => foldPath(exactRealPath(a)) === foldPath(real));
     const file = Bun.file(real);
 
     // exists() is false for a directory too: stat tells "missing" from "not a regular file" (and never opens a FIFO).

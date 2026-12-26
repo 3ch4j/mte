@@ -1,4 +1,4 @@
-import { isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
+import { exactRealPath, foldPath, isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
 
 export const write: Tool = {
   name: "write",
@@ -17,7 +17,8 @@ export const write: Tool = {
     const path = str(args, "path");
     const content = str(args, "content");
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
-    const isPrivate = !isInside(realTarget(cwd), real);
+    const isPrivate = !isInside(realTarget(cwd), real)
+      || (allowedWritePaths ?? []).some((a) => foldPath(exactRealPath(a)) === foldPath(real));
     const n = await replaceFile(real, content, isPrivate ? { private: true } : undefined); // temp file + rename; creates parent dirs
     return `wrote ${n} bytes to ${path}`;
   },

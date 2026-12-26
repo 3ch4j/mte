@@ -322,8 +322,9 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
     if (Object.keys(parsed).some((k) => k !== "MODEL" && !(k in before))) continue;
     const tmp = `${envFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
-      await Bun.write(tmp, next, { mode: 0o600 });
+      await writeFile(tmp, "", { mode: 0o600, flag: "wx" });
       if (process.platform !== "win32") chmodSync(tmp, 0o600);
+      await Bun.write(tmp, next); // written under 0o600: secrets are never briefly world-readable
       renameSync(tmp, envFile);
       return undefined;
     } catch (e) {

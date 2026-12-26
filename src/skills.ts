@@ -146,7 +146,7 @@ function yamlScalar(value: string): string {
   return JSON.stringify(value);
 }
 
-async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]): Promise<string[]> {
+async function collectCompanionFiles(realDir: string, warnings: SkillWarning[], scope: SkillScope): Promise<string[]> {
   const out: string[] = [];
   async function walk(dir: string, relBase: string): Promise<void> {
     let entries;
@@ -166,6 +166,10 @@ async function collectCompanionFiles(realDir: string, warnings: SkillWarning[]):
         const real = tryRealpath(abs);
         if (!real || !isInside(realDir, real)) {
           warnings.push({ path: abs, reason: `symlink escapes the skill directory: ${rel}` });
+          continue;
+        }
+        if (scope === "project") {
+          warnings.push({ path: abs, reason: `symlink is not allowed in project skills: ${rel}` });
           continue;
         }
         const st = await stat(real).catch(() => undefined);
@@ -257,6 +261,10 @@ async function scanScope(
         warnings.push({ path: abs, reason: "symlink escapes the skills directory" });
         continue;
       }
+      if (scope === "project") {
+        warnings.push({ path: abs, reason: "symlink is not allowed in project skills" });
+        continue;
+      }
       const st = await stat(real).catch(() => undefined);
       if (st?.isDirectory()) dirs.push(abs);
       else if (st?.isFile() && dirent.name.endsWith(".md")) files.push(abs);
@@ -323,6 +331,10 @@ async function scanScope(
       warnings.push({ path: entryPath, reason: "symlink escapes the skills directory" });
       continue;
     }
+    if (entryStat.isSymbolicLink() && scope === "project") {
+      warnings.push({ path: entryPath, reason: "symlink is not allowed in project skills" });
+      continue;
+    }
     if (entryStat.isSymbolicLink() || !entryStat.isFile()) {
       const realStat = await stat(realEntry).catch(() => undefined);
       if (!realStat?.isFile()) {
@@ -359,7 +371,7 @@ async function scanScope(
     }
     const rawHint = normalizeLine(parsed.data["argument-hint"] ?? parsed.data.argumentHint ?? "");
     const argumentHint = rawHint ? clipText(rawHint, MAX_ARG_HINT_CHARS) : undefined;
-    const files = await collectCompanionFiles(realDir, warnings);
+    const files = await collectCompanionFiles(realDir, warnings, scope);
     const entry: SkillEntry = {
       name: skillName,
       description,
@@ -754,7 +766,7 @@ export async function saveSkill(
   const fileText = `${fm.join("\n")}\n${body}\n`;
   await writePrivate(realEntry, fileText);
 
-  const files = await collectCompanionFiles(realDir, []);
+  const files = await collectCompanionFiles(realDir, [], scope);
   const entryFinal = tryRealpath(entryPath) ?? realEntry;
   return {
     name: input.name,
@@ -802,6 +814,9 @@ export async function deleteSkill(
       if (!real || !isInside(realRoot, real)) {
         throw new Error(`skill path escapes the skills directory: ${name}`);
       }
+      if (scope === "project") {
+        throw new Error(`symlink is not allowed in project skills: ${name}`);
+      }
       targets.push({ path: dirPath, kind: "link" });
     } else if (dirStat.isDirectory()) {
       const real = tryRealpath(dirPath);
@@ -825,6 +840,9 @@ export async function deleteSkill(
       const real = tryRealpath(filePath);
       if (!real || !isInside(realRoot, real)) {
         throw new Error(`skill path escapes the skills directory: ${name}`);
+      }
+      if (scope === "project") {
+        throw new Error(`symlink is not allowed in project skills: ${name}`);
       }
       targets.push({ path: filePath, kind: "link" });
     } else if (fileStat.isFile()) {

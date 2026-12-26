@@ -94,7 +94,7 @@ export const skill: Tool = {
         },
         { home },
       );
-      await ctx.onSkillsChanged?.();
+      await ctx.onSkillsChanged?.({ action: "save", scope: saved.scope });
       return `saved ${saved.scope} skill "${saved.name}" (${saved.entryPath})`;
     }
 
@@ -102,7 +102,7 @@ export const skill: Tool = {
     const name = str(args, "name");
     const targetScope: SkillScope = scope ?? "project";
     await deleteSkill(ctx.cwd, name, { home, scope: targetScope });
-    await ctx.onSkillsChanged?.();
+    await ctx.onSkillsChanged?.({ action: "delete", scope: targetScope });
     return `deleted ${targetScope} skill "${name}"`;
   },
 };

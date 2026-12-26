@@ -541,9 +541,9 @@ export function createSubagentRunner(o: {
   getProtectedPaths: () => string[];
   getLiveDir: () => string | undefined;
   tasks: TaskBridge;
-  onSkillsChanged: () => void | Promise<void>;
+  onSkillsChanged: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>;
   readOnlyMode?: () => boolean;
-  allowProjectSkills?: () => boolean;
+  allowProjectSkills?: () => boolean | Promise<boolean>;
   approve: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent: (ev: AgentEvent) => void;
 }) {

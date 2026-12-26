@@ -13,7 +13,7 @@ export type ToolCtx = {
   allowedReadDirs?: string[]; // real directories outside cwd that read() may read (the session's .live/)
   allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (the live transcript.json)
   tasks?: TaskBridge; // step 6a: the live task list bridge (task tool)
-  onSkillsChanged?: () => void | Promise<void>; // step 6b: called after skill save/delete so the live registry refreshes
+  onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // step 6b: called after skill save/delete so the live registry refreshes
   allowProjectSkills?: boolean; // trusted project skills allowed for skill list/read
   runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner owned by the session
 };

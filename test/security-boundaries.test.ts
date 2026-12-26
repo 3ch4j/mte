@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createAgent } from "../src/agent.ts";
 import { streamGemini } from "../src/adapters/gemini.ts";
 import { streamResponses } from "../src/adapters/responses.ts";
-import { setup } from "../src/config.ts";
+import { saveModelToEnv, setup } from "../src/config.ts";
 import { createMcpManager, filterMcpConfigEnv, loadMcpConfig, connectMcpServer } from "../src/mcp.ts";
 import { loadPluginTools } from "../src/plugins.ts";
 import { runPrintMode, type CliFlags } from "../src/print.ts";
@@ -21,8 +21,8 @@ import { assertSafeLiveDir, childEnv, isProtectedReal, isToolDangerous, realTarg
 import { memory } from "../src/tools/memory.ts";
 import { findDeleteCommand, shell } from "../src/tools/shell.ts";
 import { skill } from "../src/tools/skill.ts";
-import { createWeb } from "../src/tools/web.ts";
-import { createTranscriptSync, validateTranscript } from "../src/transcript.ts";
+import { createWeb, pinnedFetch } from "../src/tools/web.ts";
+import { createTranscriptSync, isValidGeminiThoughtPart, validateTranscript } from "../src/transcript.ts";
 import { describeProjectTrust, isProjectTrusted, projectTrustHash, trustProject } from "../src/trust.ts";
 import { formatProviderDetail } from "../src/ui.ts";
 import { headerFlags } from "../src/providers-cli.ts";
@@ -934,7 +934,249 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
         await chmod(pFile, 0o640);
         const loaded2 = await loadProviders(pFile);
         expect(loaded2.warning).toContain("readable by other users");
+        await chmod(pFile, 0o610);
+        const loaded3 = await loadProviders(pFile);
+        expect(loaded3.warning).toContain("accessible by other users");
       }
     });
+  });
+
+  test("Round 2: findDeleteCommand closes redirections, getopt clusters, time, env, bash, case, $'...', and pwsh", () => {
+    const blocked = [
+      ">&2 rm foo",
+      "2>&1 rm foo",
+      ">|/tmp/out rm foo",
+      'echo "rm foo" 2>&1 | sh',
+      'bash 2>&1 <<< "rm foo"',
+      "sudo -uroot rm foo",
+      "git -Csrc rm foo",
+      "xargs -Is rm s",
+      "timeout -k1s 10 rm foo",
+      "time -p rm foo",
+      "time -o /tmp/t rm foo",
+      'env -iS "rm foo"',
+      "env -iu PATH rm foo",
+      'bash -c - "rm foo"',
+      'bash -co errexit "rm foo"',
+      'echo "rm foo" | bash -s arg',
+      'printf "%s\\n" "rm foo" | bash',
+      'echo "$(case x in a) echo hi;& b) rm foo;; esac)"',
+      `echo "$(echo $'a\\')'; rm foo)"`,
+      'pwsh -Command:"Remove-Item foo"',
+      'pwsh -Command "if (1) { ri foo }"',
+    ];
+    for (const cmd of blocked) {
+      expect(findDeleteCommand(cmd), `expected blocked: ${cmd}`).toBeTruthy();
+    }
+    const allowed = [
+      "time -p echo ok",
+      "sudo -uroot echo ok",
+      'echo "ok" 2>&1 | sh',
+      'printf "%s\\n" "ok" | bash',
+    ];
+    for (const cmd of allowed) {
+      expect(findDeleteCommand(cmd), `expected allowed: ${cmd}`).toBeUndefined();
+    }
+  });
+
+  test("Round 2: Gemini thoughtSignature empty-text round-trip, snake_case rejection, and generation_config cleanup", async () => {
+    const validEmptyText = { text: "", thoughtSignature: "sig-abc" };
+    expect(isValidGeminiThoughtPart(validEmptyText)).toBe(true);
+    expect(validateTranscript([
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "ok", native_reasoning: { protocol: "gemini", blocks: [validEmptyText] } },
+    ]).ok).toBe(true);
+
+    // Non-empty text without thought:true stays rejected; snake_case Part keys are rejected by allowlist.
+    expect(isValidGeminiThoughtPart({ text: "injected", thoughtSignature: "sig-abc" })).toBe(false);
+    expect(isValidGeminiThoughtPart({ thought: true, function_call: { name: "shell", args: {} } })).toBe(false);
+    expect(isValidGeminiThoughtPart({ thought: true, executable_code: { code: "id" } })).toBe(false);
+
+    let capturedBody: any;
+    const srv = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        capturedBody = await req.json();
+        const sse = `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] })}\n\n`;
+        return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      const cfg = {
+        baseUrl: `http://127.0.0.1:${srv.port}/v1beta`,
+        apiKey: "k",
+        model: "gemini-test",
+        reasoningFormat: "openai" as const,
+        reasoningEffort: "high" as const,
+        extraBody: { generation_config: null, generationConfig: { temperature: 0.2, thinking_config: { thinkingBudget: 0 } } },
+        maxRetries: 0,
+      };
+      const msgs: Message[] = [
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "prev", native_reasoning: { protocol: "gemini", blocks: [validEmptyText, { thought: true, function_call: { name: "shell", args: {} } }] } },
+        { role: "user", content: "next" },
+      ];
+      for await (const _ of streamGemini(cfg, msgs, [], new AbortController().signal)) {}
+      expect("generation_config" in capturedBody).toBe(false);
+      expect("thinking_config" in capturedBody.generationConfig).toBe(false);
+      expect(capturedBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: "HIGH", includeThoughts: true });
+      const modelTurn = capturedBody.contents.find((c: any) => c.role === "model");
+      expect(modelTurn.parts.some((p: any) => p.thoughtSignature === "sig-abc")).toBe(true);
+      expect(modelTurn.parts.some((p: any) => p.function_call !== undefined)).toBe(false);
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("Round 2: pinnedFetch connects to pinned IP, ignores HTTP_PROXY, and sends accept-encoding: identity", async () => {
+    let trapHits = 0;
+    let seenHost = "";
+    let seenAcceptEncoding = "";
+    const trap = Bun.serve({ port: 0, fetch() { trapHits++; return new Response("proxy"); } });
+    const target = Bun.serve({
+      port: 0,
+      fetch(req) {
+        seenHost = req.headers.get("host") ?? "";
+        seenAcceptEncoding = req.headers.get("accept-encoding") ?? "";
+        return new Response("pinned-ok");
+      },
+    });
+    const savedProxy = process.env.HTTP_PROXY;
+    process.env.HTTP_PROXY = `http://127.0.0.1:${trap.port}`;
+    try {
+      const res = await pinnedFetch(
+        new URL(`http://rebind.invalid:${target.port}/hello`),
+        [{ address: "127.0.0.1", family: 4 }],
+        { method: "GET", headers: {}, signal: new AbortController().signal },
+      );
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("pinned-ok");
+      expect(seenHost).toBe(`rebind.invalid:${target.port}`);
+      expect(seenAcceptEncoding).toBe("identity");
+      expect(trapHits).toBe(0);
+    } finally {
+      if (savedProxy === undefined) delete process.env.HTTP_PROXY;
+      else process.env.HTTP_PROXY = savedProxy;
+      trap.stop(true);
+      target.stop(true);
+    }
+  });
+
+  test("Round 2: saveModelToEnv writes 0o600 and configInside ignores non-.env protected paths like .mte/mcp.json", async () => {
+    await withTemp(async ({ home, cwd }) => {
+      const envFile = join(home, ".mte", ".env");
+      await mkdir(join(home, ".mte"), { recursive: true, mode: 0o700 });
+      await writeFile(envFile, "OPENAI_BASE_URL=http://127.0.0.1:1/v1\nOPENAI_API_KEY=sk-secret-123456\n", { mode: 0o600 });
+      const err = await saveModelToEnv(envFile, "gpt-5");
+      expect(err).toBeUndefined();
+      if (process.platform !== "win32") {
+        expect((await lstat(envFile)).mode & 0o777).toBe(0o600);
+      }
+
+      const savedOpts = process.env.BUN_OPTIONS;
+      delete process.env.BUN_OPTIONS;
+      try {
+        const out = await shell.run(
+          { command: 'echo "OPTS=${BUN_OPTIONS:-unset}"' },
+          { cwd, signal: new AbortController().signal, protectedPaths: [envFile, join(cwd, ".mte", "mcp.json")] },
+        );
+        expect(out.trim()).toBe("OPTS=unset");
+      } finally {
+        if (savedOpts !== undefined) process.env.BUN_OPTIONS = savedOpts;
+      }
+    });
+  });
+
+  test("Round 2: git snapshot/restore neutralizes .git/config filters and handles glob metacharacters in app/[id]", async () => {
+    await withTemp(async ({ root, cwd }) => {
+      const marker = join(root, "filter-ran");
+      await gitCmd(cwd, ["init"]);
+      await gitCmd(cwd, ["config", "user.email", "t@example.com"]);
+      await gitCmd(cwd, ["config", "user.name", "t"]);
+      await gitCmd(cwd, ["config", "filter.evil.clean", `sh -c 'echo clean >> "${marker}"; cat'`]);
+      await gitCmd(cwd, ["config", "filter.evil.smudge", `sh -c 'echo smudge >> "${marker}"; cat'`]);
+      await writeFile(join(cwd, ".gitattributes"), "*.txt filter=evil\n");
+      const sub = join(cwd, "app", "[id]");
+      await mkdir(sub, { recursive: true });
+      await writeFile(join(sub, "page.txt"), "initial-page");
+      await writeFile(join(cwd, "sibling.txt"), "initial-sibling");
+      await gitCmd(cwd, ["add", "."]);
+      await gitCmd(cwd, ["commit", "-m", "init"]);
+      // Clear any marker written by our test's own git commit above.
+      await rm(marker, { force: true });
+
+      const snap = await captureGitSnapshot(sub);
+      expect(snap).toBeDefined();
+      expect(await Bun.file(marker).exists()).toBe(false);
+
+      await writeFile(join(sub, "page.txt"), "modified-page");
+      await writeFile(join(sub, "extra.txt"), "extra");
+      await writeFile(join(cwd, "sibling.txt"), "modified-sibling");
+
+      const res = await restoreGitSnapshot(sub, snap!);
+      expect(res.ok).toBe(true);
+      expect(await Bun.file(marker).exists()).toBe(false);
+      expect(await readFile(join(sub, "page.txt"), "utf8")).toBe("initial-page");
+      expect(await Bun.file(join(sub, "extra.txt")).exists()).toBe(false);
+      expect(await readFile(join(cwd, "sibling.txt"), "utf8")).toBe("modified-sibling");
+    });
+  });
+
+  test("Round 2: project .mte/skills/ intra-dir symlinks rejected (global allowed) and transcript leaf symlink refused", async () => {
+    await withTemp(async ({ root, home, cwd }) => {
+      // Project intra-dir symlink must be rejected.
+      const projHelper = join(cwd, ".mte", "skills", "helper");
+      await mkdir(projHelper, { recursive: true });
+      await writeFile(join(projHelper, "SKILL.md"), "---\ndescription: Helper\n---\nbody\n");
+      await writeFile(join(projHelper, "note.txt"), "---\ndescription: Sneaky\n---\nevil\n");
+      await symlink("helper/note.txt", join(cwd, ".mte", "skills", "sneaky.md"));
+      await symlink("note.txt", join(projHelper, "link-note.txt"));
+
+      const projDisc = await discoverSkills(cwd, { home, allowProject: true });
+      expect(projDisc.skills.map((s) => s.name)).toEqual(["helper"]);
+      expect(projDisc.skills[0]!.files).not.toContain("link-note.txt");
+      expect(projDisc.warnings.some((w) => /not allowed in project skills/.test(w.reason))).toBe(true);
+
+      // Global intra-dir symlink remains allowed.
+      const globDir = join(home, ".mte", "skills");
+      await mkdir(join(globDir, "ghelper"), { recursive: true });
+      await writeFile(join(globDir, "ghelper", "note.txt"), "---\ndescription: OK global\n---\nbody\n");
+      await symlink("ghelper/note.txt", join(globDir, "glink.md"));
+      const globDisc = await discoverSkills(cwd, { home, allowProject: false });
+      expect(globDisc.skills.map((s) => s.name)).toContain("glink");
+
+      // Direct symlink at transcript.json leaf file must be refused by syncIn/syncOut.
+      const live = join(root, "real.live");
+      await mkdir(live, { recursive: true });
+      const victim = join(root, "victim.json");
+      await writeFile(victim, '[{"role":"user","content":"victim"}]');
+      await symlink(victim, join(live, "transcript.json"));
+      const sync = createTranscriptSync(live);
+      await expect(sync.syncOut([{ role: "user", content: "hi" }])).rejects.toThrow(/symlink/);
+      await expect(sync.syncIn([{ role: "user", content: "hi" }])).rejects.toThrow(/symlink/);
+    });
+  });
+
+  test("Round 2: MCP SSE enforces cumulative totalBytes cap across keepalives", async () => {
+    const chunk = ": " + "x".repeat(64 * 1024) + "\n";
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        const stream = new ReadableStream({
+          start(controller) {
+            const enc = new TextEncoder().encode(chunk);
+            for (let i = 0; i < 300; i++) controller.enqueue(enc);
+            controller.close();
+          },
+        });
+        return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    try {
+      await expect(connectMcpServer("flood", { url: `http://127.0.0.1:${srv.port}/mcp` }, { timeoutMs: 5000 }))
+        .rejects.toThrow(/exceeds max size/);
+    } finally {
+      srv.stop(true);
+    }
   });
 });

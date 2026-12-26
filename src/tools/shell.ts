@@ -1,5 +1,5 @@
 import { realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { cutAt, isInside, isProtectedReal, spawnTool, str, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
@@ -21,7 +21,7 @@ const WRAPPERS: Readonly<Record<string, true>> = {
   timeout: true, setsid: true, stdbuf: true, ionice: true, busybox: true, doas: true,
 };
 const RESERVED_KEYWORDS: Readonly<Record<string, true>> = {
-  "!": true, if: true, then: true, elif: true, else: true, do: true, while: true, until: true, coproc: true, time: true,
+  "!": true, if: true, then: true, elif: true, else: true, do: true, while: true, until: true, coproc: true,
 };
 const POSIX_SHELLS: Readonly<Record<string, true>> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, ash: true };
 const POWERSHELLS: Readonly<Record<string, true>> = { powershell: true, pwsh: true };
@@ -54,7 +54,13 @@ const GIT_VALUE_FLAGS: Readonly<Record<string, true>> = {
   "-C": true, "--git-dir": true, "--work-tree": true, "-c": true, "--namespace": true, "--super-prefix": true, "--exec-path": true, "--config-env": true,
 };
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const REDIR_TOKEN = /^(?:\d*(?:>>?|<<?<?|<>|>&|<&|>\||&>>?)|&>)(.*)$/;
+const REDIR_SELF = /^\d*(?:>&|<&)(?:\d+|-)$/;
+const REDIR_OP = /^\d*(?:&>>?|<<<|<<-|<<|<>|>\||>>|>|<|>&|<&)$/;
+const REDIR_TOKEN = /^(?:\d*(?:&>>?|<<<|<<-|<<|<>|>\||>>|>|<|>&|<&))(.*)$/;
+const isEnvBasename = (p: string): boolean => {
+  const b = basename(p);
+  return b === ".env" || b.startsWith(".env.");
+};
 
 const stripBackslash = (token: string) => token.replaceAll("\\", "");
 const baseNameOf = (token: string) => token.slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, "");
@@ -70,7 +76,8 @@ const executableCandidates = (token: string): string[] => {
 const executable = (token: string) => baseNameOf(token.includes("/") && !/^[A-Za-z]:\\|^\\\\/.test(token) ? stripBackslash(token) : token);
 
 // Skip a run of leading options; `values` names those whose value is the next token. `--` ends the options.
-// Also handles combined short flag clusters ending in a value flag (e.g. `xargs -0n 1 rm`, `sudo -Eu root rm`).
+// Follows POSIX getopt for short-flag clusters: the FIRST flag in a cluster that takes a value stops scanning the
+// cluster (any remaining chars in the same token are its attached argument, e.g. `sudo -uroot`, `git -Csrc`, `timeout -k1s`).
 function skipFlags(tokens: string[], start: number, values: Readonly<Record<string, true>>): number {
   let i = start;
   while (i < tokens.length) {
@@ -78,7 +85,18 @@ function skipFlags(tokens: string[], start: number, values: Readonly<Record<stri
     if (t === "--") return i + 1;
     if (!t.startsWith("-") || t === "-") return i;
     if (values[t] === true) { i += 2; continue; }
-    if (!t.startsWith("--") && t.length > 2 && values[`-${t[t.length - 1]}`] === true) { i += 2; continue; }
+    if (!t.startsWith("--") && t.length > 1) {
+      let consumed = false;
+      for (let k = 1; k < t.length; k++) {
+        if (values[`-${t[k]}`] === true) {
+          i += k === t.length - 1 ? 2 : 1;
+          consumed = true;
+          break;
+        }
+      }
+      if (!consumed) i += 1;
+      continue;
+    }
     i += 1;
   }
   return i;
@@ -103,14 +121,29 @@ function judgeEnv(tokens: string[]): string | undefined {
       i++;
       continue;
     }
-    if (t.startsWith("-S") && t.length > 2) {
-      const hit = findDeleteCommand(t.slice(2));
-      if (hit) return hit;
-      i++;
-      continue;
-    }
     if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir") { i += 2; continue; }
     if (!t.startsWith("-") || t === "-") break;
+    if (!t.startsWith("--") && t.length > 1) {
+      let step = 1;
+      for (let k = 1; k < t.length; k++) {
+        const ch = t[k]!;
+        if (ch === "S") {
+          const payload = k < t.length - 1 ? t.slice(k + 1) : tokens[i + 1];
+          if (payload !== undefined) {
+            const hit = findDeleteCommand(payload);
+            if (hit) return hit;
+          }
+          step = k < t.length - 1 ? 1 : 2;
+          break;
+        }
+        if (ch === "u" || ch === "C") {
+          step = k < t.length - 1 ? 1 : 2;
+          break;
+        }
+      }
+      i += step;
+      continue;
+    }
     i++;
   }
   while (i < tokens.length && ASSIGNMENT.test(tokens[i]!)) i++;
@@ -124,6 +157,29 @@ function matchExe(token: string, table: Readonly<Record<string, true>>): string 
   return undefined;
 }
 
+// Consume one redirection starting at tokens[i] (if present). Returns tokens consumed (0 if not a redirection).
+function consumeRedir(tokens: string[], i: number, hereStrings?: string[]): number {
+  const norm = stripBackslash(tokens[i]!);
+  if (REDIR_SELF.test(norm)) return 1;
+  if (REDIR_OP.test(norm)) {
+    const isHereStr = norm.startsWith("<<<") || /^\d+<<</.test(norm);
+    if (isHereStr && hereStrings && i + 1 < tokens.length) hereStrings.push(tokens[i + 1]!);
+    return i + 1 < tokens.length ? 2 : 1;
+  }
+  const redir = REDIR_TOKEN.exec(norm);
+  if (redir) {
+    const isHereStr = norm.startsWith("<<<") || /^\d+<<</.test(norm);
+    const rest = redir[1] ?? "";
+    if (rest.length > 0) {
+      if (isHereStr && hereStrings) hereStrings.push(rest);
+      return 1;
+    }
+    if (isHereStr && hereStrings && i + 1 < tokens.length) hereStrings.push(tokens[i + 1]!);
+    return i + 1 < tokens.length ? 2 : 1;
+  }
+  return 0;
+}
+
 // One command's words, judged for the executable and for the forms that hide it (`xargs`, git/find subcommands).
 // Returns the blocked command as the model wrote it, or undefined when the command is unrelated to deletion.
 function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | undefined {
@@ -131,24 +187,11 @@ function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | und
   const hereStrings: string[] = [];
   const skipPrefixes = () => {
     while (i < tokens.length) {
-      const raw = tokens[i]!;
-      const norm = stripBackslash(raw);
+      const norm = stripBackslash(tokens[i]!);
       if (ASSIGNMENT.test(norm)) { i++; continue; }
       if (RESERVED_KEYWORDS[norm] === true) { i++; continue; }
-      const redir = REDIR_TOKEN.exec(norm);
-      if (redir && !norm.startsWith("2>&1") && norm !== "1>&2") {
-        const isHereStr = norm.startsWith("<<<") || /^\d+<<</.test(norm);
-        const rest = redir[1] ?? "";
-        if (rest.length > 0) {
-          if (isHereStr) hereStrings.push(rest);
-          i++;
-        } else {
-          if (isHereStr && i + 1 < tokens.length) hereStrings.push(tokens[i + 1]!);
-          i += 2;
-        }
-        continue;
-      }
-      if (norm === "2>&1" || norm === "1>&2") { i++; continue; }
+      const redirLen = consumeRedir(tokens, i, hereStrings);
+      if (redirLen > 0) { i += redirLen; continue; }
       break;
     }
   };
@@ -167,21 +210,24 @@ function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | und
   if (i >= tokens.length) return undefined;
   const exeTok = tokens[i]!;
   const rest = tokens.slice(i + 1);
-  // Also strip trailing redirections that carry here-strings (e.g. `bash <<< "rm foo"`).
+  // Strip mid/trailing redirections and collect here-strings (e.g. `bash 2>&1 <<< "rm foo"`).
   const cleanRest: string[] = [];
-  for (let j = 0; j < rest.length; j++) {
-    const norm = stripBackslash(rest[j]!);
-    if (norm === "<<<" && j + 1 < rest.length) {
-      hereStrings.push(rest[j + 1]!);
-      j++;
-      continue;
-    }
-    if (norm.startsWith("<<<")) {
-      hereStrings.push(norm.slice(3));
-      continue;
-    }
+  for (let j = 0; j < rest.length; ) {
+    const redirLen = consumeRedir(rest, j, hereStrings);
+    if (redirLen > 0) { j += redirLen; continue; }
     cleanRest.push(rest[j]!);
+    j++;
   }
+  const cleanPrev = prevPipeTokens ? (() => {
+    const out: string[] = [];
+    for (let j = 0; j < prevPipeTokens.length; ) {
+      const redirLen = consumeRedir(prevPipeTokens, j);
+      if (redirLen > 0) { j += redirLen; continue; }
+      out.push(prevPipeTokens[j]!);
+      j++;
+    }
+    return out;
+  })() : undefined;
   const del = matchExe(exeTok, DELETERS);
   if (del) return del;
   const cands = executableCandidates(exeTok);
@@ -192,7 +238,7 @@ function judgeSegment(tokens: string[], prevPipeTokens?: string[]): string | und
   }
   if (cands.includes("git")) return judgeGit(cleanRest);
   if (cands.includes("find")) return judgeFind(cleanRest);
-  if (cands.some((c) => POSIX_SHELLS[c] === true)) return judgePosixShell(cleanRest, hereStrings, prevPipeTokens);
+  if (cands.some((c) => POSIX_SHELLS[c] === true)) return judgePosixShell(cleanRest, hereStrings, cleanPrev);
   if (cands.includes("cmd")) return judgeCmd(cleanRest);
   if (cands.some((c) => POWERSHELLS[c] === true)) return judgePowerShell(cleanRest);
   return undefined;
@@ -222,38 +268,67 @@ function judgeFind(tokens: string[]): string | undefined {
 
 function judgePosixShell(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
   let sawScript = false;
+  let readStdin = false;
   for (let i = 0; i < tokens.length; i++) {
     const t = stripBackslash(tokens[i]!);
-    if (t === "--") {
-      if (i + 1 < tokens.length) sawScript = true;
+    if (t === "--" || t === "-") {
+      if (!readStdin && i + 1 < tokens.length) sawScript = true;
       break;
     }
     if (POSIX_SHELL_VALUE_FLAGS[t] === true) {
       i++;
       continue;
     }
-    if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(t)) {
-      let next = i + 1;
-      if (next < tokens.length && stripBackslash(tokens[next]!) === "--") next++;
-      if (next < tokens.length) return findDeleteCommand(tokens[next]!);
-      return undefined;
+    if (/^-[a-zA-Z]+$/.test(t)) {
+      if (t.includes("s")) readStdin = true;
+      let valArgs = 0;
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "o" || t[k] === "O") valArgs++;
+      }
+      if (t.includes("c")) {
+        let next = i + 1 + valArgs;
+        while (next < tokens.length) {
+          const opt = stripBackslash(tokens[next]!);
+          if (opt === "--" || opt === "-") next++;
+          else break;
+        }
+        if (next < tokens.length) return findDeleteCommand(tokens[next]!);
+        return undefined;
+      }
+      i += valArgs;
+      continue;
     }
-    if (t.startsWith("-") || t.startsWith("+")) continue;
-    sawScript = true;
+    if (t.startsWith("+")) continue;
+    if (!readStdin) sawScript = true;
     break;
   }
   for (const hs of hereStrings) {
     const hit = findDeleteCommand(hs);
     if (hit) return hit;
   }
-  if (!sawScript && prevPipeTokens && prevPipeTokens.length >= 2) {
+  if ((readStdin || !sawScript) && prevPipeTokens && prevPipeTokens.length >= 2) {
     const pipeExe = executable(prevPipeTokens[0]!);
-    if (pipeExe === "echo" || pipeExe === "printf") {
-      const start = pipeExe === "echo" ? skipFlags(prevPipeTokens, 1, NO_VALUE_FLAGS) : 1;
+    if (pipeExe === "echo") {
+      const start = skipFlags(prevPipeTokens, 1, NO_VALUE_FLAGS);
       const payload = prevPipeTokens.slice(start).join(" ");
       if (payload) {
         const hit = findDeleteCommand(payload);
         if (hit) return hit;
+      }
+    } else if (pipeExe === "printf") {
+      const start = skipFlags(prevPipeTokens, 1, { "-v": true });
+      const args = prevPipeTokens.slice(start);
+      if (args.length === 1) {
+        const hit = findDeleteCommand(args[0]!);
+        if (hit) return hit;
+      } else if (args.length >= 2) {
+        const joined = args.slice(1).join(" ");
+        const hitJoined = findDeleteCommand(joined);
+        if (hitJoined) return hitJoined;
+        for (const a of args.slice(1)) {
+          const hit = findDeleteCommand(a);
+          if (hit) return hit;
+        }
       }
     }
   }
@@ -279,9 +354,18 @@ function judgeCmd(tokens: string[]): string | undefined {
 function judgePowerShell(tokens: string[]): string | undefined {
   let cmdParts: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
-    const lower = stripBackslash(tokens[i]!).toLowerCase();
+    const raw = tokens[i]!;
+    const lower = stripBackslash(raw).toLowerCase();
     if (lower === "-command" || lower === "-c") {
       cmdParts = tokens.slice(i + 1);
+      break;
+    }
+    if (lower.startsWith("-command:")) {
+      cmdParts = [raw.slice("-command:".length), ...tokens.slice(i + 1)];
+      break;
+    }
+    if (lower.startsWith("-c:")) {
+      cmdParts = [raw.slice("-c:".length), ...tokens.slice(i + 1)];
       break;
     }
     if (lower === "-noprofile" || lower === "-noninteractive" || lower === "-nologo") continue;
@@ -296,7 +380,7 @@ function judgePowerShell(tokens: string[]): string | undefined {
   const hit = findDeleteCommand(rest);
   if (hit) return hit;
   // PowerShell-only alias `ri` (collides with Ruby `ri` on POSIX, so checked only inside powershell/pwsh).
-  for (const part of rest.split(/[;\n|&]+/)) {
+  for (const part of rest.split(/[;\n|&{}()]+/)) {
     const first = part.trim().split(/\s+/)[0];
     if (first && matchExe(first, POWERSHELL_DELETERS)) return matchExe(first, POWERSHELL_DELETERS);
   }
@@ -348,6 +432,19 @@ function readDollarParen(s: string, start: number): [string, number] {
       i = stop;
       continue;
     }
+    if (c === "$" && s[i + 1] === "'") {
+      flushWord();
+      let j = i + 2;
+      while (j < s.length) {
+        if (s[j] === "\\") j += 2;
+        else if (s[j] === "'") { j++; break; }
+        else j++;
+      }
+      inner += s.slice(i, j);
+      atWordStart = false;
+      i = j;
+      continue;
+    }
     if (c === "'") {
       flushWord();
       const end = s.indexOf("'", i + 1);
@@ -372,13 +469,23 @@ function readDollarParen(s: string, start: number): [string, number] {
       i = j;
       continue;
     }
-    if (c === ";" && s[i + 1] === ";" && caseDepth > 0) {
-      flushWord();
-      inner += ";;";
-      inCasePattern = true;
-      atWordStart = true;
-      i += 2;
-      continue;
+    if (caseDepth > 0 && c === ";") {
+      if (s.startsWith(";;&", i)) {
+        flushWord();
+        inner += ";;&";
+        inCasePattern = true;
+        atWordStart = true;
+        i += 3;
+        continue;
+      }
+      if (s.startsWith(";;", i) || s.startsWith(";&", i)) {
+        flushWord();
+        inner += s.slice(i, i + 2);
+        inCasePattern = true;
+        atWordStart = true;
+        i += 2;
+        continue;
+      }
     }
     if (c === " " || c === "\t" || c === "\r" || c === "\n" || c === ";" || c === "&" || c === "|") {
       flushWord();
@@ -560,6 +667,30 @@ export function findDeleteCommand(command: string): string | undefined {
     } else if (!hasWord && c === "#") {
       const nl = command.indexOf("\n", i + 1);
       i = nl === -1 ? command.length : nl;
+    } else if (
+      c === ">" || c === "<" || (c === "&" && command[i + 1] === ">")
+    ) {
+      // Tokenize redirection operators atomically BEFORE `&`/`|` segment splitting so `2>&1`, `>&2`, `>|`, `&>`, `<<<`
+      // never break the segment apart.
+      let op = "";
+      for (const cand of ["&>>", "&>", "<<<", "<<-", "<<", ">>", "<>", ">|", ">&", "<&", ">", "<"]) {
+        if (command.startsWith(cand, i)) { op = cand; break; }
+      }
+      let tok = op;
+      if (hasWord && /^\d+$/.test(word)) {
+        tok = word + op;
+        word = "";
+        hasWord = false;
+      } else {
+        endWord();
+      }
+      i += op.length;
+      if (op === ">&" || op === "<&") {
+        let j = i;
+        while (j < command.length && /[0-9-]/.test(command[j]!)) j++;
+        if (j > i) { tok += command.slice(i, j); i = j; }
+      }
+      tokens.push(tok);
     } else if (c === "|") {
       const isDouble = command[i + 1] === "|";
       const hit = endSegment(!isDouble);
@@ -651,7 +782,7 @@ export const shell: Tool = {
       }
       return false;
     };
-    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p)) || envFileAbove();
+    const configInside = (protectedPaths ?? []).some((p) => isInside(root, p) && isEnvBasename(p)) || envFileAbove();
     const stripEnvFile = (opts: string | undefined): string => {
       if (!opts) return "--no-env-file";
       const kept: string[] = [];

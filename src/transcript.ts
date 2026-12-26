@@ -1,6 +1,7 @@
 // Live editable transcript (plan-editable-transcript §3.1): a plain JSON Message[] in `<session>.live/transcript.json`, strict
 // protocol validation, and an automatic rollback to `<session>.live/transcript.last_good.json` when an edit breaks the protocol.
 // Leaf module: provider types and node builtins only.
+import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { Message } from "./provider.ts";
 import { isObj } from "./reasoning.ts";
@@ -13,24 +14,22 @@ export type TranscriptValidation =
 const invalid = (i: number, why: string): TranscriptValidation => ({ ok: false, reason: `message[${i}]: ${why}` });
 const nonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 
-const GEMINI_FORBIDDEN_PART_KEYS = [
-  "functionCall",
-  "functionResponse",
-  "fileData",
-  "inlineData",
-  "executableCode",
-  "codeExecutionResult",
-] as const;
+const ALLOWED_GEMINI_THOUGHT_KEYS = new Set(["thought", "text", "thoughtSignature", "thought_signature"]);
 
 export function isValidGeminiThoughtPart(block: unknown): block is Record<string, unknown> {
   if (!isObj(block)) return false;
-  for (const k of GEMINI_FORBIDDEN_PART_KEYS) {
-    if (k in block && block[k] !== undefined) return false;
+  for (const k of Object.keys(block)) {
+    if (!ALLOWED_GEMINI_THOUGHT_KEYS.has(k)) return false;
   }
+  if (block.thought !== undefined && typeof block.thought !== "boolean") return false;
+  if (block.text !== undefined && typeof block.text !== "string") return false;
+  if (block.thoughtSignature !== undefined && typeof block.thoughtSignature !== "string") return false;
+  if (block.thought_signature !== undefined && typeof block.thought_signature !== "string") return false;
   const isThought = block.thought === true;
-  const hasSig = typeof block.thoughtSignature === "string" && block.thoughtSignature.length > 0;
+  const hasSig = (typeof block.thoughtSignature === "string" && block.thoughtSignature.length > 0)
+    || (typeof block.thought_signature === "string" && block.thought_signature.length > 0);
   if (!isThought && !hasSig) return false;
-  if (!isThought && "text" in block && block.text !== undefined) return false;
+  if (!isThought && typeof block.text === "string" && block.text.length > 0) return false;
   return true;
 }
 
@@ -139,6 +138,15 @@ const serialize = (messages: readonly Message[]) => JSON.stringify(messages, nul
 // session it belongs to. Best-effort callers catch the throw; the sync itself never swallows a disk error.
 const writePrivate = writePrivateFile;
 
+const assertNotSymlinkFile = (path: string, label: string): void => {
+  try {
+    if (lstatSync(path).isSymbolicLink()) throw new Error(`${label} must not be a symlink`);
+  } catch (e) {
+    if (typeof e === "object" && e !== null && "code" in e && e.code === "ENOENT") return;
+    throw e;
+  }
+};
+
 export function createTranscriptSync(liveDir: string): TranscriptSync {
   const transcriptPath = join(liveDir, "transcript.json");
   const lastGoodPath = join(liveDir, "transcript.last_good.json");
@@ -149,6 +157,9 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
   let lastSyncedCount = 0;
 
   const rollback = async (reason: string, currentMessages: readonly Message[]): Promise<SyncInResult> => {
+    assertSafeLiveDir(liveDir);
+    assertNotSymlinkFile(lastGoodPath, "transcript.last_good.json");
+    assertNotSymlinkFile(transcriptPath, "transcript.json");
     // The snapshot from just before the broken edit is preferred; an absent or unreadable/unusable last-good falls back to the
     // live history, so a rollback never leaves the file broken.
     let restored: string | undefined;
@@ -171,6 +182,8 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
     lastGoodPath,
     async syncOut(messages) {
       assertSafeLiveDir(liveDir);
+      assertNotSymlinkFile(lastGoodPath, "transcript.last_good.json");
+      assertNotSymlinkFile(transcriptPath, "transcript.json");
       const text = serialize(messages);
       // last-good first: if the process dies between the two renames, the rollback target is at worst one sync ahead of the
       // visible transcript, never behind it.
@@ -181,6 +194,8 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
     },
     async syncIn(currentMessages) {
       assertSafeLiveDir(liveDir);
+      assertNotSymlinkFile(transcriptPath, "transcript.json");
+      assertNotSymlinkFile(lastGoodPath, "transcript.last_good.json");
       let text: string;
       try {
         text = await Bun.file(transcriptPath).text();

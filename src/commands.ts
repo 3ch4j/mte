@@ -920,9 +920,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         if (!skillList.length) print("no skills available\n");
         else {
           const rows = skillList.map((sk) => {
-            const hint = sk.argumentHint ? ` ${sk.argumentHint}` : "";
-            const row = `- ${sk.name}${hint} [${sk.scope}]: ${sk.description}`;
-            return BUILTIN_SLASH_NAMES.has(sk.name) ? `${row} (use /skill ${sk.name})` : row;
+            const hint = sk.argumentHint ? ` ${clean(sk.argumentHint)}` : "";
+            const name = clean(sk.name);
+            const row = `- ${name}${hint} [${sk.scope}]: ${clean(sk.description)}`;
+            return BUILTIN_SLASH_NAMES.has(sk.name) ? `${row} (use /skill ${name})` : row;
           });
           print(`${rows.join("\n")}\n`);
         }

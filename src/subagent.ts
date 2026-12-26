@@ -49,9 +49,9 @@ export type SubagentOpts = {
   home?: string;
   liveDir?: string;
   tasks?: TaskBridge; // parent's live task bridge, so a worker's task tool updates the parent session
-  onSkillsChanged?: () => void | Promise<void>; // parent's live skill registry refresh hook
+  onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // parent's live skill registry refresh hook
   readOnlyMode?: () => boolean; // parent's live /plan toggle, enforced on workers too
-  allowProjectSkills?: () => boolean;
+  allowProjectSkills?: () => boolean | Promise<boolean>;
   signal?: AbortSignal;
   approve?: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent?: (e: AgentEvent) => void;
