@@ -101,7 +101,12 @@ const writeEnv = (url: string) => {
   return file;
 };
 
-const homeTree = () => (existsSync(home) ? readdirSync(home, { recursive: true }) : []);
+const homeTree = () =>
+  existsSync(home)
+    ? readdirSync(home, { recursive: true })
+        .map(String)
+        .filter((p) => p !== ".bun" && !p.startsWith(".bun/") && !p.startsWith(".bun\\"))
+    : [];
 
 describe("L1 version contract", () => {
   test("package.json is the version source and is bumped to 0.1.0", async () => {
