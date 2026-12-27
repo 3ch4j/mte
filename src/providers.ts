@@ -120,14 +120,20 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => {
 };
 
 // Names only in the error: a value may carry a key or a prompt fragment that must not reach the terminal.
-export function validateExtraBody(value: unknown, label = "EXTRA_BODY", protocol?: Protocol): string | undefined {
+export function validateExtraBody(
+  value: unknown,
+  label = "EXTRA_BODY",
+  protocol?: Protocol,
+  opts?: { safeErrors?: boolean },
+): string | undefined {
   if (value === undefined) return undefined;
   if (!isPlainObject(value)) return `${label} must be a JSON object`;
   const owned = ownedBodyFor(protocol);
+  const safe = opts?.safeErrors === true;
   for (const k of Object.keys(value)) {
     const shown = JSON.stringify(k); // quoted and escaped, so a control character cannot split the one-line error
-    if (k === "__proto__" || k === "") return `${label} key ${shown} is not allowed`;
-    if (owned.has(k)) return `${label} cannot set ${shown}: mte sets it on every request`;
+    if (k === "__proto__" || k === "") return safe ? `${label} key is not allowed` : `${label} key ${shown} is not allowed`;
+    if (owned.has(k)) return safe ? `${label} cannot set an mte-owned key: mte sets it on every request` : `${label} cannot set ${shown}: mte sets it on every request`;
   }
   return undefined;
 }
@@ -137,17 +143,26 @@ export function validateExtraBody(value: unknown, label = "EXTRA_BODY", protocol
 export const shownName = (name: string) => JSON.stringify(name).slice(1, -1);
 
 // One line naming the first bad field, or undefined when the profile is usable. Never includes the apiKey in the message.
-export function validateProfile(p: ProviderProfile): string | undefined {
-  if (typeof p?.name !== "string" || !isValidProviderName(p.name)) return `invalid provider name "${String(p?.name ?? "")}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
+export function validateProfile(p: ProviderProfile, opts?: { safeErrors?: boolean }): string | undefined {
+  const safe = opts?.safeErrors === true;
+  if (typeof p?.name !== "string" || !isValidProviderName(p.name)) {
+    return safe
+      ? "invalid provider name (lowercase letters, digits, dot, dash, underscore; max 48)"
+      : `invalid provider name "${String(p?.name ?? "")}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
+  }
   // Never echo the URL: userinfo or a query parameter may carry a credential (plan-print-redaction-completion).
   if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl)) return "invalid baseUrl (must be an http:// or https:// URL)";
   if (typeof p.apiKey !== "string") return "invalid apiKey (must be a string)";
   if (!TRANSMITTABLE.test(p.apiKey)) return "invalid apiKey (contains CR, LF or a non-ASCII character; a header cannot carry it)";
   if (p.protocol !== undefined && (typeof p.protocol !== "string" || !isProtocol(p.protocol))) {
-    return `invalid protocol "${String(p.protocol)}" (use chat-completions, responses, anthropic or gemini)`;
+    return safe
+      ? "invalid protocol (use chat-completions, responses, anthropic or gemini)"
+      : `invalid protocol "${String(p.protocol)}" (use chat-completions, responses, anthropic or gemini)`;
   }
   if (p.authHeader !== undefined && (typeof p.authHeader !== "string" || !isHeaderName(p.authHeader))) {
-    return `invalid authHeader "${String(p.authHeader)}" (must be a valid HTTP header name, not Content-Length, Transfer-Encoding or "__proto__")`;
+    return safe
+      ? 'invalid authHeader (must be a valid HTTP header name, not Content-Length, Transfer-Encoding or "__proto__")'
+      : `invalid authHeader "${String(p.authHeader)}" (must be a valid HTTP header name, not Content-Length, Transfer-Encoding or "__proto__")`;
   }
   if (p.authScheme !== undefined && (typeof p.authScheme !== "string" || !TRANSMITTABLE.test(p.authScheme))) {
     return "invalid authScheme (must be plain ASCII without CR or LF)";
@@ -156,18 +171,22 @@ export function validateProfile(p: ProviderProfile): string | undefined {
     if (typeof p.headers !== "object" || p.headers === null || Array.isArray(p.headers)) return "invalid headers (must be an object of header names to values)";
     const seen = new Set<string>();
     for (const [k, v] of Object.entries(p.headers)) {
-      if (!isHeaderName(k)) return `invalid header name "${k}" (not Content-Length, Transfer-Encoding or "__proto__")`;
+      if (!isHeaderName(k)) return safe ? 'invalid header name (not Content-Length, Transfer-Encoding or "__proto__")' : `invalid header name "${k}" (not Content-Length, Transfer-Encoding or "__proto__")`;
       const lower = k.toLowerCase();
-      if (seen.has(lower)) return `duplicate header "${k}" (header names are case-insensitive)`;
+      if (seen.has(lower)) return safe ? "duplicate header (header names are case-insensitive)" : `duplicate header "${k}" (header names are case-insensitive)`;
       seen.add(lower);
-      if (typeof v !== "string" || !TRANSMITTABLE.test(v)) return `invalid value for header "${k}" (must be plain ASCII without CR or LF)`;
+      if (typeof v !== "string" || !TRANSMITTABLE.test(v)) return safe ? "invalid header value (must be plain ASCII without CR or LF)" : `invalid value for header "${k}" (must be plain ASCII without CR or LF)`;
     }
   }
   if (p.extraBody !== undefined) {
-    const err = validateExtraBody(p.extraBody, "extraBody", p.protocol);
+    const err = validateExtraBody(p.extraBody, "extraBody", p.protocol, opts);
     if (err) return err;
   }
-  if (typeof p.reasoningFormat !== "string" || !isFormat(p.reasoningFormat)) return `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;
+  if (typeof p.reasoningFormat !== "string" || !isFormat(p.reasoningFormat)) {
+    return safe
+      ? "invalid reasoningFormat (use openai, deepseek or openrouter)"
+      : `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;
+  }
   if (p.model !== undefined && (typeof p.model !== "string" || /[\r\n]/.test(p.model))) return "invalid model (must be one line)";
   return undefined;
 }
@@ -224,8 +243,9 @@ export type LoadedProviders = { store: ProvidersStore; exists: boolean; warning?
 
 // A missing file is an empty store, not an error (first run). A corrupt or invalid file is ONE line naming the path: it is never
 // silently replaced, or a typo in a hand-made file would delete every profile.
-export async function loadProviders(filePath: string): Promise<LoadedProviders> {
+export async function loadProviders(filePath: string, opts?: { safeErrors?: boolean }): Promise<LoadedProviders> {
   const fail = (why: string) => new Error(`${filePath}: ${why}`);
+  const safe = opts?.safeErrors === true;
   const file = Bun.file(filePath);
   let text: string;
   try {
@@ -246,21 +266,21 @@ export async function loadProviders(filePath: string): Promise<LoadedProviders> 
     throw fail(`invalid JSON${at ? ` near character ${at[1]}` : ""} (the file is not valid JSON; fix or delete it)`);
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw fail("invalid schema: expected an object");
-  if (raw.version !== 1) throw fail(`invalid schema: unsupported version ${JSON.stringify(raw.version)} (expected 1)`);
+  if (raw.version !== 1) throw fail(safe ? "invalid schema: unsupported version (expected 1)" : `invalid schema: unsupported version ${JSON.stringify(raw.version)} (expected 1)`);
   if (!Array.isArray(raw.providers)) throw fail("invalid schema: providers must be an array");
   const seen = new Set<string>();
   const providers: ProviderProfile[] = [];
   for (const item of raw.providers) {
     if (typeof item !== "object" || item === null || Array.isArray(item)) throw fail("invalid schema: a provider is not an object");
-    const err = validateProfile(item as ProviderProfile);
+    const err = validateProfile(item as ProviderProfile, opts);
     if (err) throw fail(`invalid schema: ${err}`);
     const p = item as ProviderProfile;
-    if (seen.has(p.name)) throw fail(`invalid schema: duplicate provider "${p.name}"`);
+    if (seen.has(p.name)) throw fail(safe ? "invalid schema: duplicate provider name" : `invalid schema: duplicate provider "${p.name}"`);
     seen.add(p.name);
     providers.push(cleanProfile(p));
   }
   if (raw.active !== null && typeof raw.active !== "string") throw fail("invalid schema: active must be a name or null");
-  if (typeof raw.active === "string" && !seen.has(raw.active)) throw fail(`invalid schema: active names an unknown provider "${raw.active}"`);
+  if (typeof raw.active === "string" && !seen.has(raw.active)) throw fail(safe ? "invalid schema: active names an unknown provider" : `invalid schema: active names an unknown provider "${raw.active}"`);
   const mode = process.platform !== "win32" ? (fileStatMode(filePath) ?? 0) : 0;
   const warning = process.platform !== "win32" && (mode & 0o077)
     ? `providers file is ${(mode & 0o044) ? "readable" : (mode & 0o022) ? "writable" : "accessible"} by other users; chmod 600 ${filePath}`

@@ -927,11 +927,12 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
 }
 
 // Parse SHOW_REASONING from mte's .env. Empty/unset defaults to off.
-export function parseShowReasoning(raw: string | undefined): boolean {
+export function parseShowReasoning(raw: string | undefined, opts?: { safeErrors?: boolean }): boolean {
   const v = raw?.trim().toLowerCase() ?? "";
   if (v === "" || v === "0" || v === "false" || v === "off" || v === "no") return false;
   if (v === "1" || v === "true" || v === "on" || v === "yes") return true;
-  throw new Error(`SHOW_REASONING must be on/off (or true/false/1/0) (got "${raw!.trim()}")`);
+  const rule = "SHOW_REASONING must be on/off (or true/false/1/0)";
+  throw new Error(opts?.safeErrors ? rule : `${rule} (got "${raw!.trim()}")`);
 }
 
 export type ReasoningStream = {

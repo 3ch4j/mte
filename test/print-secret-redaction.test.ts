@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatNdjsonEvent, redactSecrets, runPrintMode, type CliFlags } from "../src/print.ts";
+import { loadConfig, loadProfileConfig } from "../src/config.ts";
+import { createAnsiDecoder, formatNdjsonEvent, redactSecrets, runPrintMode, type CliFlags } from "../src/print.ts";
 import { redactSecret } from "../src/provider.ts";
-import { validateProfile } from "../src/providers.ts";
+import { loadProviders, validateProfile } from "../src/providers.ts";
 
 const marker = "[REDACTED]";
 const entry = join(import.meta.dir, "..", "src", "index.ts");
@@ -121,6 +122,163 @@ function printCfg(baseUrl: string, opts: {
     subagentModel: undefined,
     ...(opts.headers && { extraHeaders: opts.headers }),
   };
+}
+
+function withDeadline<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), Math.max(1, ms));
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+type ByteReader = { read(): Promise<{ value?: Uint8Array; done: boolean }>; cancel(): Promise<void> };
+
+async function readWithDeadline(reader: ByteReader, ms: number, message: string) {
+  return withDeadline(reader.read(), ms, message);
+}
+
+async function reapChild(child: ReturnType<typeof Bun.spawn> | undefined, exited: () => boolean, ms = 2_000) {
+  if (!child) return;
+  if (!exited()) {
+    try { child.kill("SIGKILL"); } catch {}
+  }
+  await withDeadline(child.exited.catch(() => -1), ms, "child did not exit").catch(() => {});
+}
+
+async function withGatedPrint(opts: {
+  key: string;
+  before: Array<Record<string, unknown>>;
+  after?: Array<Record<string, unknown>>;
+  json?: boolean;
+  showReasoning?: boolean;
+}, fn: (ctx: {
+  stdout: () => string;
+  stderr: () => string;
+  waitFor: (pred: (stdout: string, stderr: string) => boolean, ms: number, message: string) => Promise<void>;
+  release: () => void;
+  finish: () => Promise<{ code: 0 | 1; stdout: string; stderr: string }>;
+}) => Promise<void>) {
+  const root = mkdtempSync(join(tmpdir(), "mte-print-gated-"));
+  const home = join(root, "home");
+  const cwd = join(root, "work");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  const enc = new TextEncoder();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let requestSeen = false;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "local" }] });
+      requestSeen = true;
+      const stream = new ReadableStream({
+        async start(c) {
+          const send = (delta: Record<string, unknown>) =>
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`));
+          for (const delta of opts.before) send(delta);
+          await gate;
+          for (const delta of opts.after ?? []) send(delta);
+          c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`));
+          c.enqueue(enc.encode("data: [DONE]\n\n"));
+          c.close();
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  let stdout = "";
+  let stderr = "";
+  let wake: Array<() => void> = [];
+  const notify = () => { const w = wake; wake = []; for (const fn of w) fn(); };
+  let run: Promise<0 | 1> | undefined;
+  const finish = async () => {
+    release();
+    if (!run) throw new Error("run was not started");
+    const code = await withDeadline(run, 3_000, "gated print run did not finish");
+    return { code, stdout, stderr };
+  };
+  try {
+    run = runPrintMode({
+      flags: { print: true, noSession: true, ...(opts.json ? { json: true } : {}), positionals: ["hi"] } as CliFlags,
+      prompt: "hi",
+      cwd,
+      home,
+      resolveConfig: async () => ({
+        cfg: printCfg(`http://127.0.0.1:${server.port}/v1`, { key: opts.key, showReasoning: opts.showReasoning }) as any,
+        envFile: join(home, ".env"),
+      }),
+      stdout: (s) => { stdout += s; notify(); },
+      stderr: (s) => { stderr += s; notify(); },
+    });
+    const waitFor = async (pred: (out: string, err: string) => boolean, ms: number, message: string) => {
+      const deadline = Date.now() + ms;
+      while (!pred(stdout, stderr)) {
+        const left = deadline - Date.now();
+        if (left <= 0) throw new Error(message);
+        await new Promise<void>((resolve) => {
+          let done = false;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const wakeUp = () => {
+            if (done) return;
+            done = true;
+            if (timer !== undefined) clearTimeout(timer);
+            resolve();
+          };
+          timer = setTimeout(wakeUp, left);
+          wake.push(wakeUp);
+        });
+      }
+    };
+    await fn({
+      stdout: () => stdout,
+      stderr: () => stderr,
+      waitFor,
+      release,
+      finish,
+    });
+    expect(requestSeen).toBe(true);
+  } finally {
+    release();
+    if (run) await withDeadline(run.catch(() => 0), 3_000, "gated print run did not stop").catch(() => {});
+    server.stop(true);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function runConfigCli(cfgName: string, cfgText: string, args: string[]) {
+  const root = mkdtempSync(join(tmpdir(), "mte-print-config-"));
+  const home = join(root, "home");
+  const cwd = join(root, "work");
+  mkdirSync(home, { recursive: true });
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(join(cwd, cfgName), cfgText, { mode: 0o600 });
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let exited = false;
+  try {
+    child = Bun.spawn([process.execPath, "--no-env-file", entry, ...args], {
+      cwd,
+      env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    child.exited.then(() => { exited = true; }, () => { exited = true; });
+    const [stdout, stderr, code] = await Promise.all([
+      withDeadline(new Response(child.stdout as ReadableStream<Uint8Array>).text(), 4_000, "config CLI stdout timed out"),
+      withDeadline(new Response(child.stderr as ReadableStream<Uint8Array>).text(), 4_000, "config CLI stderr timed out"),
+      withDeadline(child.exited, 4_000, "config CLI exit timed out"),
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    await reapChild(child, () => exited, 2_000);
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 function sseScriptServer(turns: ScriptTurn[]) {
@@ -248,6 +406,26 @@ describe("L1 redaction policy edges", () => {
     const error = JSON.parse(formatNdjsonEvent({ type: "error", message: "text" }, ["error", "text"]));
     expect(error).toEqual({ type: "error", message: "[REDACTED]" });
   });
+  test("marker-prefixed credentials always win over marker idempotence", () => {
+    const upper = "[REDACTED]-synthetic";
+    const lower = "[redacted]-tok-999";
+    expect(redactSecrets(upper, [upper])).toBe(marker);
+    expect(redactSecrets(lower, [lower])).toBe(marker);
+    expect(redactSecret(upper, upper)).toBe("[redacted]");
+    expect(redactSecret(lower, lower)).toBe("[redacted]");
+    expect(redactSecrets("[redacted]", ["[redacted]"])).toBe(marker);
+    expect(redactSecret("[REDACTED]", "[REDACTED]")).toBe("[redacted]");
+    expect(redactSecret("[redacted]", "[redacted]")).toBe("[redacted]");
+    // A credential starting inside a marker and extending past it is never skipped.
+    expect(redactSecrets("[REDACTED]-synthetic", ["REDACTED]-synthetic"])).toBe(`[${marker}`);
+    expect(redactSecret("[REDACTED]-synthetic", "REDACTED]-synthetic")).toBe("[[redacted]");
+    // Credentials wholly inside a real marker keep it unchanged on a second pass.
+    expect(redactSecrets("[REDACTED]", ["REDACTED"])).toBe("[REDACTED]");
+    expect(redactSecrets("provider [redacted] redacted", ["redacted"])).toBe("provider [redacted] [REDACTED]");
+    expect(redactSecret("provider [redacted] redacted", "redacted")).toBe("provider [redacted] [redacted]");
+    const once = redactSecrets("x REDACTED", ["REDACTED"]);
+    expect(redactSecrets(once, ["REDACTED"])).toBe("x [REDACTED]");
+  });
 });
 
 describe("L2 split-invariant streaming", () => {
@@ -355,6 +533,140 @@ describe("L2 split-invariant streaming", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+  test("marker-prefixed credentials stream split-invariantly in plain and NDJSON", async () => {
+    const cases = [
+      { key: "[REDACTED]-synthetic", raw: "a [REDACTED]-synthetic b", expected: `a ${marker} b` },
+      { key: "[redacted]-tok-999", raw: "a [redacted]-tok-999 b", expected: `a ${marker} b` },
+      { key: "redacted", raw: "provider [redacted] redacted", expected: "provider [redacted] [REDACTED]" },
+    ];
+    for (const { key, raw, expected } of cases) {
+      const splits: Array<Array<{ content: string }>> = [[{ content: raw }]];
+      for (let i = 1; i < raw.length; i++) splits.push([{ content: raw.slice(0, i) }, { content: raw.slice(i) }]);
+      splits.push([...raw].map((content) => ({ content })));
+      for (const deltas of splits) {
+        const plain = await runInProcess({ key, turns: [{ deltas }], json: false });
+        expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
+          code: 0, stdout: `${expected}\n`, stderr: "",
+        });
+        const json = await runInProcess({ key, turns: [{ deltas }], json: true });
+        expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
+        expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+        expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
+        expect(json.events.filter((e) => e.type === "result")).toHaveLength(1);
+      }
+    }
+  });
+
+  test("plain mode redacts the post-ANSI visible stream for split long and SGR-wrapped short secrets", async () => {
+    const cases = [
+      { key: "abcdefgh", raw: "abcd\x1b[31mefgh", expected: marker },
+      { key: "pin", raw: "\x1b[31mpin\x1b[0m", expected: marker },
+    ];
+    for (const { key, raw, expected } of cases) {
+      const splits: string[][] = [[raw]];
+      for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
+      splits.push([...raw]);
+      for (const parts of splits) {
+        const res = await runInProcess({ key, turns: [{ deltas: parts.map((content) => ({ content })) }], json: false });
+        expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
+          code: 0, stdout: `${expected}\n`, stderr: "",
+        });
+      }
+    }
+    // --json never applies ANSI stripping; a key hidden across escapes stays raw text there.
+    const json = await runInProcess({
+      key: "abcdefgh",
+      json: true,
+      turns: [{ deltas: [{ content: "abcd\x1b[31mefgh" }] }],
+    });
+    expect(json.code).toBe(0);
+    expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("abcd\\x1b[31mefgh");
+    expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: "abcd\\x1b[31mefgh", exitCode: 0 });
+  });
+
+  test("safe incomplete marker prefixes stream immediately for text and visible reasoning", async () => {
+    await withGatedPrint({
+      key: "x",
+      before: [{ content: "safe [REDACTE" }],
+      after: [{ content: "D] done" }],
+    }, async (ctx) => {
+      await ctx.waitFor((out) => out.includes("safe [REDACTE"), 2_500, "safe text prefix was not delivered before EOF");
+      expect(ctx.stdout()).toBe("safe [REDACTE");
+      const done = await ctx.finish();
+      expect({ code: done.code, stdout: done.stdout, stderr: done.stderr }).toEqual({
+        code: 0, stdout: "safe [REDACTED] done\n", stderr: "",
+      });
+    });
+
+    await withGatedPrint({
+      key: "x",
+      json: true,
+      showReasoning: true,
+      before: [{ reasoning_content: "safe [REDACTE" }],
+      after: [{ reasoning_content: "D] done" }, { content: "ok" }],
+    }, async (ctx) => {
+      await ctx.waitFor((out) => out.includes('"delta":"safe [REDACTE"'), 2_500, "safe reasoning prefix was not delivered before EOF");
+      const before = parseNdjsonLines(ctx.stdout());
+      expect(before.filter((e) => e.type === "reasoning").map((e) => e.delta).join("")).toBe("safe [REDACTE");
+      const done = await ctx.finish();
+      expect({ code: done.code, stderr: done.stderr }).toEqual({ code: 0, stderr: "" });
+      const events = parseNdjsonLines(done.stdout);
+      expect(events.filter((e) => e.type === "reasoning").map((e) => e.delta).join("")).toBe("safe [REDACTED] done");
+      expect(events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("ok");
+      expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "ok", exitCode: 0 });
+    });
+  });
+
+  test("ANSI decoder recovers from malformed CSI and keeps unclosed string state bounded", async () => {
+    const out: string[] = [];
+    const dec = createAnsiDecoder((s) => out.push(s));
+    dec.feed("\x1b[31\nhello");
+    expect(out.join("")).toBe("\nhello");
+    dec.end();
+
+    const calls: string[] = [];
+    const osc = createAnsiDecoder((s) => calls.push(s));
+    osc.feed("before\x1b]");
+    for (let i = 0; i < 5000; i++) osc.feed(String.fromCharCode(65 + (i % 26)));
+    expect(calls).toEqual(["before"]);
+    osc.feed("\x07after");
+    expect(calls.join("")).toBe("beforeafter");
+    osc.end();
+
+    for (const intro of ["]", "P", "X", "^", "_"]) {
+      const seen: string[] = [];
+      const d = createAnsiDecoder((s) => seen.push(s));
+      d.feed(`pre\x1b${intro}payload\x1b\\post`);
+      expect(seen.join("")).toBe("prepost");
+      d.end();
+    }
+    const tail: string[] = [];
+    const open = createAnsiDecoder((s) => tail.push(s));
+    open.feed("pre\x1b]unclosed");
+    open.end();
+    expect(tail.join("")).toBe("pre");
+
+    await withGatedPrint({
+      key: "x",
+      before: [{ content: "\x1b[31\nhello" }],
+      after: [{ content: " tail" }],
+    }, async (ctx) => {
+      await ctx.waitFor((o) => o.includes("hello"), 2_500, "malformed CSI stalled output until EOF");
+      expect(ctx.stdout()).toBe("\nhello");
+      const done = await ctx.finish();
+      expect(done.stdout).toBe("\nhello tail\n");
+    });
+    await withGatedPrint({
+      key: "x",
+      before: [{ content: "before\x1b]" }],
+      after: [{ content: "ignored\x07after" }],
+    }, async (ctx) => {
+      await ctx.waitFor((o) => o.includes("before"), 2_500, "prefix before unclosed OSC was not delivered");
+      expect(ctx.stdout()).toBe("before");
+      const done = await ctx.finish();
+      expect(done.stdout).toBe("beforeafter\n");
+    });
+  });
 });
 
 describe("L3 failure paths", () => {
@@ -456,9 +768,11 @@ describe("L3 failure paths", () => {
     expect(denied.events.some((e) => e.type === "tool_end" && e.error === true)).toBe(true);
   });
 
-  test.skipIf(process.platform === "win32")("mid-stream abort preserves the benign incomplete prefix and one final result", async () => {
+  test("mid-stream abort preserves the benign incomplete prefix and one final result", async () => {
     const key = "synthetic-secret-123";
     const enc = new TextEncoder();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -468,7 +782,9 @@ describe("L3 failure paths", () => {
         const stream = new ReadableStream({
           async start(c) {
             c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "prefix synthetic-sec" } }] })}\n\n`));
-            await Bun.sleep(20_000);
+            await gate;
+            c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`));
+            c.enqueue(enc.encode("data: [DONE]\n\n"));
             c.close();
           },
         });
@@ -485,30 +801,68 @@ describe("L3 failure paths", () => {
       `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1`,
       `OPENAI_API_KEY=${key}`, "MODEL=local", `EXTRA_HEADERS={}`,
     ].join("\n"), { mode: 0o600 });
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let reader: ByteReader | undefined;
+    let stderrDrain: Promise<string> | undefined;
+    let childExited = false;
+    let stdout = "";
     try {
-      const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--config", envFile, "-p", "--json", "--no-session", "hi"], {
+      const preloadPath = process.platform === "win32" ? join(root, "abort-preload.ts") : undefined;
+      const flagFile = join(root, "abort.flag");
+      if (preloadPath) {
+        writeFileSync(preloadPath, `
+import { existsSync, watch } from "node:fs";
+const file = ${JSON.stringify(flagFile)};
+let fired = false;
+const check = () => {
+  if (fired || !existsSync(file)) return;
+  fired = true;
+  process.emit("SIGTERM" as any);
+};
+watch(${JSON.stringify(root)}, check);
+const timer = setInterval(check, 20);
+if (typeof (timer as any).unref === "function") (timer as any).unref();
+check();
+`, { mode: 0o600 });
+      }
+      const args = [
+        process.execPath, "--no-env-file",
+        ...(preloadPath ? ["--preload", preloadPath] : []),
+        entry, "--config", envFile, "-p", "--json", "--no-session", "hi",
+      ];
+      child = Bun.spawn(args, {
         cwd,
         env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1" },
         stdin: "ignore", stdout: "pipe", stderr: "pipe",
       });
-      const reader = proc.stdout.getReader();
-      let stdout = "";
+      const spawned = child;
+      spawned.exited.then(() => { childExited = true; }, () => { childExited = true; });
+      stderrDrain = new Response(spawned.stderr as ReadableStream<Uint8Array>).text();
+      const stdoutReader = (spawned.stdout as ReadableStream<Uint8Array>).getReader();
+      reader = stdoutReader;
       const decoder = new TextDecoder();
-      const deadline = Date.now() + 8_000;
-      while (!stdout.includes('"delta":"prefix "') && Date.now() < deadline) {
-        const { value, done } = await reader.read();
+      const overallDeadline = Date.now() + 4_000;
+      const remainingMs = () => Math.max(1, overallDeadline - Date.now());
+      while (!stdout.includes('"delta":"prefix "') && Date.now() < overallDeadline) {
+        const remaining = overallDeadline - Date.now();
+        if (remaining <= 0) break;
+        const { value, done } = await readWithDeadline(stdoutReader, remaining, "timed out waiting for child stdout");
         if (done) break;
         stdout += decoder.decode(value, { stream: true });
       }
       expect(stdout).toContain('"delta":"prefix "');
-      proc.kill("SIGTERM");
+      if (preloadPath) writeFileSync(flagFile, "abort\n");
+      else spawned.kill("SIGTERM");
       for (;;) {
-        const { value, done } = await reader.read();
+        const remaining = overallDeadline - Date.now();
+        if (remaining <= 0) throw new Error("timed out draining child stdout after abort");
+        const { value, done } = await readWithDeadline(stdoutReader, remaining, "timed out draining child stdout after abort");
         if (done) break;
         stdout += decoder.decode(value, { stream: true });
       }
-      const code = await proc.exited;
-      const stderr = await new Response(proc.stderr).text();
+      stdout += decoder.decode();
+      const code = await withDeadline(spawned.exited, remainingMs(), "timed out waiting for child exit");
+      const stderr = await withDeadline(stderrDrain, remainingMs(), "timed out draining child stderr");
       expect(code).toBe(1);
       expect(stderr).not.toContain(key);
       expect(stdout).not.toContain(key);
@@ -518,9 +872,38 @@ describe("L3 failure paths", () => {
       expect(events.at(-1)).toEqual({ type: "result", ok: false, text: "prefix synthetic-sec", exitCode: 1 });
       expect(events.filter((e) => e.type === "result")).toHaveLength(1);
     } finally {
+      release();
+      if (reader) await reader.cancel().catch(() => {});
+      await reapChild(child, () => childExited, 2_000);
+      if (stderrDrain) await withDeadline(stderrDrain.catch(() => ""), 2_000, "stderr drain timed out").catch(() => {});
       server.stop(true);
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("bounded read deadline and child reaping clean up a silent child on failure", async () => {
+    const root = mkdtempSync(join(tmpdir(), "mte-print-silent-"));
+    let child: ReturnType<typeof Bun.spawn> | undefined;
+    let reader: ByteReader | undefined;
+    let childExited = false;
+    try {
+      writeFileSync(join(root, "fixture"), "x");
+      child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
+        cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+      });
+      child.exited.then(() => { childExited = true; }, () => { childExited = true; });
+      const silentReader = (child.stdout as ReadableStream<Uint8Array>).getReader();
+      reader = silentReader;
+      await expect(readWithDeadline(silentReader, 120, "silent child read deadline"))
+        .rejects.toThrow("silent child read deadline");
+      expect(existsSync(root)).toBe(true);
+    } finally {
+      if (reader) await reader.cancel().catch(() => {});
+      await reapChild(child, () => childExited, 2_000);
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect(childExited).toBe(true);
+    expect(existsSync(root)).toBe(false);
   });
 });
 
@@ -722,5 +1105,205 @@ describe("L4 realistic combinations", () => {
     expect(redactSecrets("abcdefghij!", ["abcdefgh", "abcdefghij"])).toBe("[REDACTED]!");
     expect(redactSecrets("xabcdefghij!", ["abcdefgh", "abcdefghij"])).toBe("x[REDACTED]!");
     expect(redactSecrets("abcdefghijkl", ["abcdefgh", "abcdefghij"])).toBe("[REDACTED]kl");
+  });
+
+  test("generated replacement markers are not fed back through the matcher", async () => {
+    const key = "abcdefgh";
+    const markerLikeSecret = `x${marker}y`;
+    for (const json of [false, true]) {
+      const res = await runInProcess({
+        key,
+        tavily: markerLikeSecret,
+        json,
+        turns: [{ deltas: [{ content: "xabcdefghy" }] }],
+      });
+      expect(res.code).toBe(0);
+      expect(res.stderr).toBe("");
+      if (json) {
+        expect(res.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(`x${marker}y`);
+        expect(res.events.at(-1)).toEqual({ type: "result", ok: true, text: `x${marker}y`, exitCode: 0 });
+      } else {
+        expect(res.stdout).toBe(`x${marker}y\n`);
+      }
+    }
+  });
+});
+
+
+describe("L1 print config diagnostics", () => {
+  test("direct loader diagnostics keep rejected values while safe print diagnostics omit them", () => {
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", API_PROTOCOL: "auto" }))
+      .toThrow('API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (got "auto")');
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_FORMAT: "bogus" }))
+      .toThrow('REASONING_FORMAT must be one of openai, deepseek, openrouter (got "bogus")');
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_EFFORT: "hgih" }))
+      .toThrow(/REASONING_EFFORT must be one of .* \(got "hgih"\)/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", MAX_RETRIES: "-1" }))
+      .toThrow(/MAX_RETRIES must be an integer >= 0 \(got "-1"\)/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", API_PROTOCOL: "auto" }, { safeErrors: true }))
+      .toThrow(/^API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini$/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_FORMAT: "bogus" }, { safeErrors: true }))
+      .toThrow(/^REASONING_FORMAT must be one of openai, deepseek, openrouter$/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_EFFORT: "hgih" }, { safeErrors: true }))
+      .toThrow(/^REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max$/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", MAX_RETRIES: "-1" }, { safeErrors: true }))
+      .toThrow(/^MAX_RETRIES must be an integer >= 0$/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", SHOW_REASONING: "maybe" }, { safeErrors: true }))
+      .toThrow(/^SHOW_REASONING must be on\/off \(or true\/false\/1\/0\)$/);
+    expect(validateProfile({ name: "bad name", baseUrl: "http://h/v1", apiKey: "", reasoningFormat: "openai" }))
+      .toContain('invalid provider name "bad name"');
+    expect(validateProfile({ name: "bad name", baseUrl: "http://h/v1", apiKey: "", reasoningFormat: "openai" }, { safeErrors: true }))
+      .toBe("invalid provider name (lowercase letters, digits, dot, dash, underscore; max 48)");
+  });
+});
+
+describe("L2 print config diagnostics framing", () => {
+  test("plain and NDJSON config failure output shapes match the contract", async () => {
+    const cfg = "OPENAI_BASE_URL=http://127.0.0.1:1/v1\nAPI_PROTOCOL=auto\nMODEL=test-model\n";
+    const diagnostic = "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)";
+    const plain = await runConfigCli("bad.env", cfg, ["--config", "bad.env", "-p", "hello"]);
+    expect(plain).toEqual({ code: 1, stdout: "", stderr: `Error: ${diagnostic}\n` });
+    const json = await runConfigCli("bad.env", cfg, ["--config", "bad.env", "-p", "--json", "hello"]);
+    expect(json).toEqual({
+      code: 1,
+      stderr: "",
+      stdout: `${JSON.stringify({ type: "error", message: diagnostic })}\n${JSON.stringify({ type: "result", ok: false, text: "", exitCode: 1 })}\n`,
+    });
+    const lines = json.stdout.trimEnd().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(JSON.parse(lines[0]!)).toEqual({ type: "error", message: diagnostic });
+    expect(JSON.parse(lines[1]!)).toEqual({ type: "result", ok: false, text: "", exitCode: 1 });
+  });
+});
+
+describe("L3 print config diagnostics failures", () => {
+  test("invalid protocol, format, effort and numeric settings fail before any network request", async () => {
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        requests++;
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    try {
+      const base = `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1\nMODEL=test-model\n`;
+      const cases: Array<[string, string]> = [
+        ["API_PROTOCOL=auto", "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini"],
+        ["REASONING_FORMAT=bogus", "REASONING_FORMAT must be one of openai, deepseek, openrouter"],
+        ["REASONING_EFFORT=hgih", "REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max"],
+        ["MAX_RETRIES=-1", "MAX_RETRIES must be an integer >= 0"],
+        ["CONTEXT_WINDOW=0", "CONTEXT_WINDOW must be an integer >= 1"],
+        ["SHOW_REASONING=maybe", "SHOW_REASONING must be on/off (or true/false/1/0)"],
+      ];
+      for (const [line, rule] of cases) {
+        const res = await runConfigCli("bad.env", `${base}${line}\n`, ["--config", "bad.env", "-p", "hello"]);
+        expect(res.code).toBe(1);
+        expect(res.stdout).toBe("");
+        expect(res.stderr).toBe(`Error: ${rule} (bad.env)\n`);
+        expect(res.stderr).not.toContain("(got ");
+      }
+      expect(requests).toBe(0);
+      const missing = await runConfigCli("bad.env", base, ["--config", "missing.env", "-p", "hello"]);
+      expect(missing.code).toBe(1);
+      expect(missing.stderr).toContain("config file not found; use --setup to create it");
+      expect(missing.stderr).toContain("missing.env");
+    } finally {
+      server.stop(true);
+    }
+  });
+});
+
+describe("L4 print config diagnostics edges", () => {
+  test("rejected punctuation values and invalid profile settings stay value-free", async () => {
+    const punct = "auto!;$(x)";
+    const cfg = `OPENAI_BASE_URL=http://127.0.0.1:1/v1\nAPI_PROTOCOL=${punct}\nMODEL=test-model\n`;
+    const res = await runConfigCli("bad.env", cfg, ["--config", "bad.env", "-p", "--json", "hello"]);
+    expect(res.code).toBe(1);
+    expect(res.stderr).toBe("");
+    const events = parseNdjsonLines(res.stdout);
+    expect(events[0]?.message).toBe("API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)");
+    expect(res.stdout).not.toContain(punct);
+    expect(res.stdout).not.toContain("got ");
+    expect(events.at(-1)).toEqual({ type: "result", ok: false, text: "", exitCode: 1 });
+
+    const profile = { name: "p", baseUrl: "http://127.0.0.1:1/v1", apiKey: "", protocol: "chat-completions" as const, reasoningFormat: "openai" as const };
+    expect(() => loadProfileConfig({ REASONING_EFFORT: "hi!gh?" }, profile, { safeErrors: true }))
+      .toThrow(/^REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max$/);
+    expect(() => loadProfileConfig({ REASONING_EFFORT: "hi!gh?" }, profile))
+      .toThrow(/\(got "hi!gh\?"\)/);
+
+    const root = mkdtempSync(join(tmpdir(), "mte-print-profile-"));
+    try {
+      const file = join(root, "providers.json");
+      writeFileSync(file, JSON.stringify({
+        version: 1,
+        active: null,
+        providers: [{ name: "p", baseUrl: "http://127.0.0.1:1/v1", apiKey: "", protocol: "auto!;", reasoningFormat: "openai" }],
+      }), { mode: 0o600 });
+      const detailed = (await loadProviders(file).catch((e) => e)) as Error;
+      expect(detailed.message).toContain('invalid protocol "auto!;"');
+      const safe = (await loadProviders(file, { safeErrors: true }).catch((e) => e)) as Error;
+      expect(safe.message).toContain("invalid protocol (use chat-completions, responses, anthropic or gemini)");
+      expect(safe.message).not.toContain("auto!;");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+
+    for (const json of [false, true]) {
+      const root2 = mkdtempSync(join(tmpdir(), "mte-print-warnfail-"));
+      const home = join(root2, "home");
+      const cwd = join(root2, "work");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(cwd, { recursive: true });
+      let stdout = "";
+      let stderr = "";
+      try {
+        const code = await runPrintMode({
+          flags: { print: true, noSession: true, ...(json ? { json: true } : {}), positionals: ["hi"] } as CliFlags,
+          prompt: "hi",
+          cwd,
+          home,
+          resolveConfig: async (_flags, _ask, cfgOpts) => {
+            cfgOpts?.onWarning?.("warning: API_PROTOCOL=auto!bad");
+            throw new Error("API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)");
+          },
+          stdout: (s) => { stdout += s; },
+          stderr: (s) => { stderr += s; },
+        });
+        expect(code).toBe(1);
+        expect(stdout).not.toContain("auto!bad");
+        expect(stderr).not.toContain("auto!bad");
+        if (json) {
+          expect(stderr).toBe("");
+          const evs = parseNdjsonLines(stdout);
+          expect(evs).toHaveLength(2);
+          expect(evs[0]).toEqual({ type: "error", message: "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)" });
+          expect(evs[1]).toEqual({ type: "result", ok: false, text: "", exitCode: 1 });
+        } else {
+          expect(stdout).toBe("");
+          expect(stderr).toBe("Error: API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)\n");
+        }
+      } finally {
+        rmSync(root2, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("plain and JSON keep raw credentials with control characters masked", async () => {
+    const key = "ctrl\x1b[31m-tail";
+    const raw = `a ${key} b`;
+    for (const json of [false, true]) {
+      const res = await runInProcess({ key: "stub", tavily: key, json, turns: [{ deltas: [{ content: raw }] }] });
+      expect(res.code).toBe(0);
+      expect(res.stderr).toBe("");
+      if (json) {
+        expect(res.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("a [REDACTED] b");
+        expect(res.events.at(-1)).toEqual({ type: "result", ok: true, text: "a [REDACTED] b", exitCode: 0 });
+      } else {
+        expect(res.stdout).toBe("a [REDACTED] b\n");
+      }
+    }
   });
 });

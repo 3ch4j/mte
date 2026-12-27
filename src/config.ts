@@ -11,7 +11,7 @@ import {
   DEFAULT_PROTOCOL, PROTOCOLS, emptyStore, getActiveProvider, isProtocol, loadProviders, protocolOf,
   providersPath, validateProfile, type Protocol, type ProviderProfile, type ProvidersStore,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, EFFORTS, isEffort, isFormat } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import type { RetryInfo } from "./retry.ts";
 import { canonicalPath, gitEnv, safeGitArgs, spawnTool } from "./tools/guard.ts";
 import { clean, parseApproval, parseShowReasoning } from "./ui.ts";
@@ -37,7 +37,18 @@ const defaultDie = (e: unknown, where = ""): never => {
   process.exit(1);
 };
 
-export function loadConfig(env: Env) {
+type ConfigErrorOptions = { safeErrors?: boolean };
+const invalidChoice = (name: string, choices: readonly string[], value: string, safe: boolean) => {
+  const rule = `${name} must be one of ${choices.join(", ")}`;
+  return safe ? rule : `${rule} (got "${value}")`;
+};
+const invalidInteger = (name: string, min: number, value: string, safe: boolean) => {
+  const rule = `${name} must be an integer >= ${min}`;
+  return safe ? rule : `${rule} (got "${value}")`;
+};
+
+export function loadConfig(env: Env, opts?: ConfigErrorOptions) {
+  const safe = opts?.safeErrors === true;
   const need = (name: string) => {
     const v = env[name]?.trim();
     if (!v) throw new Error(`${name} is not set`);
@@ -48,13 +59,13 @@ export function loadConfig(env: Env) {
   // API_PROTOCOL picks the wire protocol. It is env-only in .env mode; a saved profile supplies its own fixed protocol.
   const rawProtocol = env.API_PROTOCOL?.trim() ?? "";
   const protocol = (rawProtocol.toLowerCase() || DEFAULT_PROTOCOL) as Protocol;
-  if (!isProtocol(protocol)) throw new Error(`API_PROTOCOL must be one of ${PROTOCOLS.join(", ")} (got "${rawProtocol}")`);
+  if (!isProtocol(protocol)) throw new Error(invalidChoice("API_PROTOCOL", PROTOCOLS, rawProtocol, safe));
   // REASONING_FORMAT picks the SHAPE of the body (env-only in .env mode: a session cannot switch it by accident).
   const reasoningFormat = env.REASONING_FORMAT?.trim().toLowerCase() || DEFAULT_FORMAT;
-  if (!isFormat(reasoningFormat)) throw new Error(`REASONING_FORMAT must be one of ${["openai", "deepseek", "openrouter"].join(", ")} (got "${reasoningFormat}")`);
+  if (!isFormat(reasoningFormat)) throw new Error(invalidChoice("REASONING_FORMAT", FORMATS, reasoningFormat, safe));
   // Router-specific extras exist only in this mode: a profile-driven session takes them from the profile, never from .env.
-  const extraHeaders = parseExtraHeaders(env.EXTRA_HEADERS);
-  const extraBody = parseExtraBody(env.EXTRA_BODY, "EXTRA_BODY", undefined, protocol);
+  const extraHeaders = parseExtraHeaders(env.EXTRA_HEADERS, opts);
+  const extraBody = parseExtraBody(env.EXTRA_BODY, "EXTRA_BODY", undefined, protocol, opts);
   return {
     baseUrl,
     apiKey: env.OPENAI_API_KEY?.trim() ?? "", // local routers need none
@@ -63,22 +74,23 @@ export function loadConfig(env: Env) {
     reasoningFormat,
     ...(Object.keys(extraHeaders).length && { extraHeaders }),
     ...(Object.keys(extraBody).length && { extraBody }),
-    ...settingsOf(env),
+    ...settingsOf(env, opts),
   };
 }
 
 // Everything that is NOT part of a provider profile. A provider profile supplies the router, the key and the reasoning format;
 // these settings still come from mte's own .env, or their defaults when the file does not exist (a profile alone is enough).
-function settingsOf(env: Env) {
+function settingsOf(env: Env, opts?: ConfigErrorOptions) {
+  const safe = opts?.safeErrors === true;
   const int = (name: string, min: number) => {
     const v = env[name]?.trim();
     if (!v) return undefined;
-    if (!/^\d+$/.test(v) || +v < min) throw new Error(`${name} must be an integer >= ${min} (got "${v}")`);
+    if (!/^\d+$/.test(v) || +v < min) throw new Error(invalidInteger(name, min, v, safe));
     return +v;
   };
   // REASONING_EFFORT is only the STARTING level; /thinking overrides it. Empty or `default` means "send no field".
   const reasoningEffort = env.REASONING_EFFORT?.trim().toLowerCase() || "default";
-  if (!isEffort(reasoningEffort)) throw new Error(`REASONING_EFFORT must be one of ${EFFORTS.join(", ")} (got "${reasoningEffort}")`);
+  if (!isEffort(reasoningEffort)) throw new Error(invalidChoice("REASONING_EFFORT", EFFORTS, reasoningEffort, safe));
   // CONTEXT_WINDOW is an optional override: unset means the limit follows the model the router reports (flex context), while
   // a set value pins one ceiling for every model, exactly as before.
   const contextWindowOverride = int("CONTEXT_WINDOW", 1);
@@ -91,7 +103,7 @@ function settingsOf(env: Env) {
     retryBaseDelayMs: int("RETRY_BASE_MS", 0),
     retryMaxDelayMs: int("RETRY_MAX_MS", 0),
     reasoningEffort,
-    showReasoning: parseShowReasoning(env.SHOW_REASONING),
+    showReasoning: parseShowReasoning(env.SHOW_REASONING, opts),
     tavilyApiKey: env.TAVILY_API_KEY?.trim() ?? "", // optional: without it only url mode works
     subagentModel: env.SUBAGENT_MODEL?.trim() || undefined, // optional step 6d model override for subagents
   };
@@ -133,9 +145,9 @@ export function findCachedModel(cache: ReadonlyMap<string, ModelInfo>, model: st
 
 // A session driven by an active provider profile: the profile supplies everything router-specific, and .env (when it exists)
 // only adds the optional settings above. The profile was validated when the store was loaded.
-export function loadProfileConfig(env: Env, profile: ProviderProfile): Config {
-  const err = validateProfile(profile);
-  if (err) throw new Error(`provider "${profile.name}": ${err}`);
+export function loadProfileConfig(env: Env, profile: ProviderProfile, opts?: ConfigErrorOptions): Config {
+  const err = validateProfile(profile, opts);
+  if (err) throw new Error(opts?.safeErrors ? `provider profile: ${err}` : `provider "${profile.name}": ${err}`);
   return {
     baseUrl: profile.baseUrl,
     apiKey: profile.apiKey, // never trimmed: a key is opaque
@@ -146,7 +158,7 @@ export function loadProfileConfig(env: Env, profile: ProviderProfile): Config {
     ...(profile.authScheme !== undefined && { authScheme: profile.authScheme }),
     ...(profile.headers && Object.keys(profile.headers).length && { extraHeaders: { ...profile.headers } }),
     ...(profile.extraBody && Object.keys(profile.extraBody).length && { extraBody: { ...profile.extraBody } }),
-    ...settingsOf(env),
+    ...settingsOf(env, opts),
   };
 }
 
@@ -340,11 +352,12 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
 export async function resolveConfig(
   flags: { config?: string; setup?: boolean },
   ask: Ask,
-  opts?: { nonInteractive?: boolean; onWarning?: (msg: string) => void; write?: (s: string) => void },
+  opts?: { nonInteractive?: boolean; print?: boolean; onWarning?: (msg: string) => void; write?: (s: string) => void },
 ) {
   const envFile = flags.config ?? join(import.meta.dir, "..", ".env");
   const write = opts?.write ?? defaultWrite;
   const warn = opts?.onWarning ?? ((msg: string) => write(`⚠ ${msg}\n`));
+  const configOpts = opts?.print ? { safeErrors: true } : undefined;
   try {
     const st = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
     if (st && !st.isFile()) throw new Error("config path is not a file");
@@ -353,27 +366,27 @@ export async function resolveConfig(
       if (st && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0);
       ensureWritable(envFile);
       await setup(envFile, ask, write);
-      if (flags.config !== undefined) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: undefined, mode: "env" as const };
+      if (flags.config !== undefined) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: undefined, mode: "env" as const };
       const ppNow = providersPath();
       let saved: { store: ProvidersStore; exists: boolean; warning?: string } | undefined;
       try {
-        saved = await loadProviders(ppNow);
+        saved = await loadProviders(ppNow, configOpts);
       } catch (e) {
         write(`⚠ ${clean(errText(e))}\n`);
       }
       if (saved?.warning) write(`⚠ ${saved.warning}\n`);
       return {
-        cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile,
+        cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile,
         providers: { path: ppNow, store: saved?.store ?? emptyStore() }, mode: "env" as const,
       };
     }
     if (flags.config !== undefined) {
-      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: undefined, mode: "env" as const };
+      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: undefined, mode: "env" as const };
     }
     const pp = providersPath();
     let store: { store: ProvidersStore; exists: boolean; warning?: string };
     try {
-      store = await loadProviders(pp);
+      store = await loadProviders(pp, configOpts);
     } catch (e) {
       warn(clean(errText(e)));
       store = { store: emptyStore(), exists: true };
@@ -382,13 +395,13 @@ export async function resolveConfig(
     const active = getActiveProvider(store.store);
     if (active) {
       const env = st ? parseEnv(await Bun.file(envFile).text()) : {};
-      return { cfg: loadProfileConfig(env, active), envFile, providers: { path: pp, store: store.store }, mode: "profile" as const };
+      return { cfg: loadProfileConfig(env, active, configOpts), envFile, providers: { path: pp, store: store.store }, mode: "profile" as const };
     }
-    if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
+    if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
     if (opts?.nonInteractive) throw new Error("config file not found; use --setup to create it or configure a provider profile");
     ensureWritable(envFile);
     await setup(envFile, ask, write);
-    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text())), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
+    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
   } catch (e) {
     if (opts?.nonInteractive) throw new Error(`${errText(e)} (${envFile})`);
     return defaultDie(e, ` (${envFile})`);

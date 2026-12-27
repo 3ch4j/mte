@@ -16,7 +16,7 @@ At implementation handoff, refresh the issue, PR head and merge base. If #81 is 
 
 ## Output contract
 
-After config resolution, protect the API key, Tavily key, existing full extra-header values, provider-recognized header credential parts and `urlSecretsOf(cfg.baseUrl)` values. Collect before replaying config warnings. Ignore empty and duplicate values. Before resolution succeeds there is no reliable credential list: keep config failures value-free at their source. Do not read additional files or environment variables to discover secrets.
+After config resolution, protect the API key, Tavily key, existing full extra-header values, provider-recognized header credential parts and `urlSecretsOf(cfg.baseUrl)` values. Collect before replaying config warnings. Ignore empty and duplicate values. Before resolution succeeds there is no reliable credential list. In print mode, validation errors before resolution succeeds keep the field name, validation guidance (allowed choices or bounds), output channel, exit status and config path, but never the rejected value or queued warnings that could echo one (including invalid protocol, format, effort, integer and profile fields). Direct `loadConfig` and interactive diagnostics keep their existing detailed messages. Do not read additional files or environment variables to discover secrets.
 
 | Input | Required behavior |
 | --- | --- |
@@ -24,7 +24,7 @@ After config resolution, protect the API key, Tavily key, existing full extra-he
 | Secret length ≥8 | Match literal, `encodeURIComponent` and JSON string contents without outer quotes, including inside other text. If URI encoding throws on malformed UTF-16, still handle literal and JSON forms. |
 | Plain `-p` | Stream answer text only, preserve ANSI stripping and trailing newline rules. Warnings, `Error: <message>` and denial hints remain on stderr. |
 | `-p --json` | Valid NDJSON only on stdout. Mask text, enabled reasoning, nested tool data, error messages and final text. Preserve schema keys, event discriminators and `call.type` even when a short key equals `text`, `result` or `function`. Warnings stay on stderr. |
-| Completion, failure or abort | Preserve existing messages and exit codes (success 0, runtime/config error or abort 1, usage 2). Redact raw messages **before** collapsing whitespace. For a started JSON run emit exactly one terminal `result`; its `text` equals joined sanitized text deltas, excluding reasoning. No output follows it. |
+| Completion, failure or abort | Preserve existing messages (except pre-resolution print-mode config validation errors, which stay value-free as specified above) and exit codes (success 0, runtime/config error or abort 1, usage 2). Redact raw messages **before** collapsing whitespace once credentials are known. For a started JSON run emit exactly one terminal `result`; its `text` equals joined sanitized text deltas, excluding reasoning. No output follows it. |
 
 Use `[REDACTED]` for print replacements and preserve the provider's `[redacted]` default. Do not rematch generated markers. No changes to provider requests, session storage, approvals, reasoning visibility, process/MCP environment policy or detection of arbitrary unconfigured secrets.
 

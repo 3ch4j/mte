@@ -8,7 +8,7 @@ import { createContextTracker } from "./context.ts";
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
-import { collectSecretPatterns, createProvider, headerSecretsOf, redactSecret, scanRedact, type Message, type ToolCall, type Usage } from "./provider.ts";
+import { collectSecretPatterns, createProvider, headerSecretsOf, redactSecret, scanRedactPieces, TOKEN_CHAR, type Message, type ToolCall, type Usage } from "./provider.ts";
 import {
   buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner,
   mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
@@ -76,7 +76,7 @@ export type PrintNdjsonEvent =
 export type ResolveConfigFn = (
   flags: { config?: string; setup?: boolean },
   ask: (q: string, eof?: string) => Promise<string>,
-  opts?: { nonInteractive?: boolean; onWarning?: (msg: string) => void },
+  opts?: { nonInteractive?: boolean; print?: boolean; onWarning?: (msg: string) => void },
 ) => Promise<{ cfg: Config; envFile: string }>;
 
 export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags {
@@ -204,16 +204,19 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   return redactSecret(text, secrets, REDACTED_MARKER);
 }
 
-function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk: string) => void) {
+function createPieceStream(
+  getSecrets: () => readonly string[],
+  onPiece: (piece: { text: string; replacement: boolean }) => void,
+) {
   let buf = "";
   let leftIsTokenChar = false;
   const emit = (final: boolean) => {
     if (!buf) return;
     const patterns = collectSecretPatterns(getSecrets());
-    const res = scanRedact(buf, patterns, REDACTED_MARKER, { leftIsTokenChar, final });
+    const res = scanRedactPieces(buf, patterns, REDACTED_MARKER, { leftIsTokenChar, final });
     buf = final ? "" : res.remainder;
     leftIsTokenChar = res.leftIsTokenChar;
-    if (res.output) onChunk(res.output);
+    for (const piece of res.pieces) onPiece(piece);
   };
   return {
     push(delta: string) {
@@ -224,29 +227,98 @@ function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk
     flush() {
       emit(true);
     },
+    // Insert an already-safe replacement marker without feeding it back through the matcher. Pending input before the
+    // marker is settled first so ordering is preserved and a credential cannot match across the marker.
+    inject(text: string) {
+      if (buf) emit(true);
+      if (!text) return;
+      leftIsTokenChar = TOKEN_CHAR.test(text[text.length - 1]!);
+      onPiece({ text, replacement: true });
+    },
   };
 }
 
-// Index of a trailing incomplete ANSI escape sequence in `s`, or -1 when nothing has to be held back.
-function incompleteAnsiTailStart(s: string): number {
-  const start = s.lastIndexOf("\x1b");
-  if (start === -1) return -1;
-  const next = s[start + 1];
-  if (next === undefined) return start;
-  if (next === "[") {
-    let i = start + 2;
-    while (i < s.length && s.charCodeAt(i) >= 0x20 && s.charCodeAt(i) <= 0x3f) i++;
-    if (i >= s.length) return start;
-    const final = s.charCodeAt(i);
-    return final >= 0x40 && final <= 0x7e ? -1 : start;
-  }
-  if (next === "]" || next === "P" || next === "X" || next === "^" || next === "_") {
-    for (let i = start + 2; i < s.length; i++) {
-      if (s.charCodeAt(i) === 0x07 || (s[i] === "\x1b" && s[i + 1] === "\\")) return -1;
-    }
-    return start;
-  }
-  return -1;
+function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk: string) => void) {
+  const stream = createPieceStream(getSecrets, (piece) => onChunk(piece.text));
+  return {
+    push(delta: string) {
+      stream.push(delta);
+    },
+    flush() {
+      stream.flush();
+    },
+    inject(text: string) {
+      stream.inject(text);
+    },
+  };
+}
+
+// A bounded, incremental ANSI decoder. Each character is handled once with constant state (no payload buffer):
+// CSI sequences end on a final byte, OSC/DCS/APC/PM/SOS strings on BEL or ST (ESC \), and malformed sequences recover by
+// reprocessing the offending character as visible text. Incomplete sequences at EOF are dropped.
+export function createAnsiDecoder(onVisible: (text: string) => void) {
+  type State = "ground" | "esc" | "escIntermediate" | "csi" | "string" | "stringEsc";
+  let state: State = "ground";
+  return {
+    feed(chunk: string) {
+      let out = "";
+      for (let k = 0; k < chunk.length; k++) {
+        const ch = chunk[k]!;
+        const code = ch.charCodeAt(0);
+        switch (state) {
+          case "ground":
+            if (ch === "\x1b") state = "esc";
+            else out += ch;
+            break;
+          case "esc":
+            if (ch === "[") state = "csi";
+            else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
+            else if (ch === "\\") state = "ground";
+            else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
+            else if (code >= 0x30 && code <= 0x7e) state = "ground";
+            else if (ch === "\x1b") state = "esc";
+            else {
+              state = "ground";
+              out += ch;
+            }
+            break;
+          case "escIntermediate":
+            if (code >= 0x20 && code <= 0x2f) {
+              // more intermediates
+            } else if (code >= 0x30 && code <= 0x7e) state = "ground";
+            else if (ch === "\x1b") state = "esc";
+            else {
+              state = "ground";
+              out += ch;
+            }
+            break;
+          case "csi":
+            if (code >= 0x20 && code <= 0x3f) {
+              // parameter/intermediate bytes
+            } else if (code >= 0x40 && code <= 0x7e) state = "ground";
+            else if (ch === "\x1b") state = "esc";
+            else {
+              state = "ground";
+              out += ch;
+            }
+            break;
+          case "string":
+            if (code === 0x07) state = "ground";
+            else if (ch === "\x1b") state = "stringEsc";
+            break;
+          case "stringEsc":
+            if (ch === "\\" || code === 0x07) state = "ground";
+            else if (ch === "\x1b") state = "stringEsc";
+            else state = "string";
+            break;
+        }
+      }
+      if (out) onVisible(out);
+    },
+    end() {
+      state = "ground";
+    },
+  };
 }
 
 const PROTOCOL_CONSTANT_PATHS = new Set(["type", "call.type"]);
@@ -291,7 +363,6 @@ export async function runPrintMode(o: {
   let redactedText = "";
   let plainEmitted = false;
   let plainLastChar = "";
-  let plainAnsiPending = "";
 
   const emitPlain = (chunk: string) => {
     if (!chunk) return;
@@ -300,39 +371,43 @@ export async function runPrintMode(o: {
     writeStdout(chunk);
   };
 
-  const pushPlain = (chunk: string) => {
-    if (!chunk) return;
-    const combined = plainAnsiPending + chunk;
-    const incomplete = incompleteAnsiTailStart(combined);
-    if (incomplete === -1) {
-      plainAnsiPending = "";
-      emitPlain(Bun.stripANSI(combined));
-      return;
-    }
-    const ready = combined.slice(0, incomplete);
-    plainAnsiPending = combined.slice(incomplete);
-    emitPlain(Bun.stripANSI(ready));
-  };
-
-  const flushPlain = () => {
-    if (!plainAnsiPending) return;
-    const pending = plainAnsiPending;
-    plainAnsiPending = "";
-    emitPlain(Bun.stripANSI(pending));
-  };
-
-  const textStream = createSecretStream(
-    () => secrets,
-    (chunk) => {
-      if (!chunk) return;
-      redactedText += chunk;
-      if (flags.json) {
-        writeStdout(formatNdjsonEvent({ type: "text", delta: chunk }, []));
-      } else {
-        pushPlain(chunk);
-      }
-    },
-  );
+  const textStream = flags.json
+    ? createSecretStream(
+        () => secrets,
+        (chunk) => {
+          if (!chunk) return;
+          redactedText += chunk;
+          writeStdout(formatNdjsonEvent({ type: "text", delta: chunk }, []));
+        },
+      )
+    : (() => {
+        const visible = createSecretStream(
+          () => secrets,
+          (chunk) => {
+            if (!chunk) return;
+            redactedText += chunk;
+            emitPlain(chunk);
+          },
+        );
+        const ansi = createAnsiDecoder((text) => visible.push(text));
+        const raw = createPieceStream(
+          () => secrets,
+          (piece) => {
+            if (piece.replacement) visible.inject(piece.text);
+            else ansi.feed(piece.text);
+          },
+        );
+        return {
+          push(delta: string) {
+            raw.push(delta);
+          },
+          flush() {
+            raw.flush();
+            ansi.end();
+            visible.flush();
+          },
+        };
+      })();
 
   let showReasoning = false;
   const reasoningStream = createSecretStream(
@@ -356,9 +431,9 @@ export async function runPrintMode(o: {
     if (finalized) return;
     hadError = true;
     flushStreams();
+    emittedError = true;
     const normalized = clean(redactSecrets(msg, secrets).replace(/\s+/g, " ").trim());
     if (flags.json) {
-      emittedError = true;
       writeStdout(formatNdjsonEvent({ type: "error", message: normalized }, []));
     } else {
       writeStderr(`Error: ${normalized}\n`);
@@ -369,7 +444,6 @@ export async function runPrintMode(o: {
     if (finalized) return;
     finalized = true;
     flushStreams();
-    flushPlain();
     if (!flags.json && plainEmitted && plainLastChar !== "\n") {
       writeStdout("\n");
       plainLastChar = "\n";
@@ -391,12 +465,12 @@ export async function runPrintMode(o: {
     const resolved = await o.resolveConfig(
       { config: flags.config, setup: false },
       async () => { throw new Error("interactive prompt is disabled in --print mode"); },
-      { nonInteractive: true, onWarning: (msg) => configWarnings.push(msg) },
+      { nonInteractive: true, print: true, onWarning: (msg) => configWarnings.push(msg) },
     );
     cfg = resolved.cfg;
     envFile = resolved.envFile;
   } catch (e) {
-    for (const w of configWarnings) warn(w);
+    // No credential list exists before resolution; queued warnings could echo a rejected config value.
     emitError(errText(e));
     finalize(1);
     return 1;

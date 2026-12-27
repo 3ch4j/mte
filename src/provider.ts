@@ -235,74 +235,163 @@ export function collectSecretPatterns(secret?: string | readonly (string | undef
     .sort((a, b) => b.text.length - a.text.length || Number(a.standalone) - Number(b.standalone));
 }
 
+export type RedactPiece = { text: string; replacement: boolean };
+
+export function scanRedactPieces(
+  text: string,
+  patterns: readonly SecretPattern[],
+  marker = "[redacted]",
+  opts?: { leftIsTokenChar?: boolean; final?: boolean },
+): { pieces: RedactPiece[]; remainder: string; leftIsTokenChar: boolean } {
+  let leftIsTokenChar = opts?.leftIsTokenChar ?? false;
+  const isFinal = opts?.final ?? true;
+  if (!text || !patterns.length) {
+    const last = text ? text[text.length - 1] : undefined;
+    return {
+      pieces: text ? [{ text, replacement: false }] : [],
+      remainder: "",
+      leftIsTokenChar: last !== undefined ? TOKEN_CHAR.test(last) : leftIsTokenChar,
+    };
+  }
+  const len = text.length;
+  // Generated markers are atomic for idempotence, but a configured credential starting at or overlapping one always wins.
+  const markers = [...new Set([marker, "[redacted]", "[REDACTED]"])].filter(Boolean);
+  const pieces: RedactPiece[] = [];
+  const append = (s: string, replacement = false) => {
+    if (!s) return;
+    const last = pieces[pieces.length - 1];
+    if (last && last.replacement === replacement) last.text += s;
+    else pieces.push({ text: s, replacement });
+  };
+  const leftTokenAt = (i: number) => (i === 0 ? leftIsTokenChar : TOKEN_CHAR.test(text[i - 1]!));
+  const matchAt = (i: number): number => {
+    let best = 0;
+    for (const p of patterns) {
+      const plen = p.text.length;
+      if (plen <= best || plen > len - i) continue;
+      if (!text.startsWith(p.text, i)) continue;
+      if (p.standalone) {
+        if (leftTokenAt(i)) continue;
+        const end = i + plen;
+        if (end < len) {
+          if (TOKEN_CHAR.test(text[end]!)) continue;
+        } else if (!isFinal) {
+          continue;
+        }
+      }
+      best = plen;
+    }
+    return best;
+  };
+  const pendingAt = (i: number): boolean => {
+    if (isFinal) return false;
+    const rem = len - i;
+    const suffix = text.slice(i);
+    for (const p of patterns) {
+      const plen = p.text.length;
+      if (p.standalone && leftTokenAt(i)) continue;
+      if (plen > rem) {
+        if (p.text.startsWith(suffix)) return true;
+        continue;
+      }
+      if (!text.startsWith(p.text, i)) continue;
+      if (p.standalone && i + plen === len) return true; // right boundary not known yet
+    }
+    return false;
+  };
+  // While a partial marker could still complete, hold it only when a configured credential could match inside the
+  // completed marker (in which case the marker may win for a contained match, or be preempted for a longer one).
+  const markerPendingAt = (i: number): boolean => {
+    if (isFinal) return false;
+    const rem = len - i;
+    const suffix = text.slice(i);
+    for (const m of markers) {
+      if (m.length <= rem || !m.startsWith(suffix)) continue;
+      for (let j = 0; j < m.length; j++) {
+        const leftToken = j === 0 ? leftTokenAt(i) : TOKEN_CHAR.test(m[j - 1]!);
+        for (const p of patterns) {
+          if (p.standalone && leftToken) continue;
+          const available = m.length - j;
+          if (p.text.length <= available) {
+            if (!m.startsWith(p.text, j)) continue;
+            if (p.standalone) {
+              const end = j + p.text.length;
+              if (end < m.length && TOKEN_CHAR.test(m[end]!)) continue;
+            }
+            return true;
+          }
+          const part = p.text.slice(0, available);
+          if (m.startsWith(part, j)) return true;
+        }
+      }
+    }
+    return false;
+  };
+  const markerAt = (i: number): string | undefined => {
+    let best: string | undefined;
+    for (const m of markers) {
+      if ((!best || m.length > best.length) && text.startsWith(m, i)) best = m;
+    }
+    return best;
+  };
+  // A marker must not skip over a credential that starts inside it and extends beyond its end. Credentials wholly inside
+  // a marker stay ignored so a second pass over generated/provider markers remains idempotent.
+  const markerPreempted = (i: number, mlen: number): boolean => {
+    const markerEnd = i + mlen;
+    for (let j = i + 1; j < markerEnd; j++) {
+      const rem = len - j;
+      for (const p of patterns) {
+        const plen = p.text.length;
+        if (j + plen <= markerEnd) continue;
+        if (p.standalone && TOKEN_CHAR.test(text[j - 1]!)) continue;
+        if (plen > rem) {
+          if (p.text.startsWith(text.slice(j))) return true;
+          continue;
+        }
+        if (!text.startsWith(p.text, j)) continue;
+        if (p.standalone) {
+          const end = j + plen;
+          if (end < len && TOKEN_CHAR.test(text[end]!)) continue;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  let i = 0;
+  while (i < len) {
+    if (!isFinal && (pendingAt(i) || markerPendingAt(i))) break;
+    const markerMatch = markerAt(i);
+    const credLen = matchAt(i);
+    if (markerMatch && !markerPreempted(i, markerMatch.length) && (credLen === 0 || markerMatch.length > credLen)) {
+      append(markerMatch, false);
+      i += markerMatch.length;
+      leftIsTokenChar = TOKEN_CHAR.test(markerMatch[markerMatch.length - 1]!);
+      continue;
+    }
+    if (credLen > 0) {
+      append(marker, true);
+      i += credLen;
+      // The boundary context of the next input character is the last raw input character, not the replacement marker.
+      leftIsTokenChar = TOKEN_CHAR.test(text[i - 1]!);
+      continue;
+    }
+    const ch = text[i]!;
+    append(ch, false);
+    leftIsTokenChar = TOKEN_CHAR.test(ch);
+    i += 1;
+  }
+  return { pieces, remainder: text.slice(i), leftIsTokenChar };
+}
+
 export function scanRedact(
   text: string,
   patterns: readonly SecretPattern[],
   marker = "[redacted]",
   opts?: { leftIsTokenChar?: boolean; final?: boolean },
 ): { output: string; remainder: string; leftIsTokenChar: boolean } {
-  let leftIsTokenChar = opts?.leftIsTokenChar ?? false;
-  const isFinal = opts?.final ?? true;
-  if (!text || !patterns.length) {
-    const last = text ? text[text.length - 1] : undefined;
-    return { output: text, remainder: "", leftIsTokenChar: last !== undefined ? TOKEN_CHAR.test(last) : leftIsTokenChar };
-  }
-  const maxLen = patterns[0]!.text.length;
-  // Generated markers are atomic: a second pass (or a provider-scrubbed message reaching print) never re-matches them.
-  const markers = [...new Set([marker, "[redacted]", "[REDACTED]"])].filter(Boolean);
-  const markerMaxLen = Math.max(...markers.map((m) => m.length));
-  const len = text.length;
-  let output = "";
-  let i = 0;
-
-  outer: while (i < len) {
-    const rem = len - i;
-    if (!isFinal && rem < markerMaxLen) {
-      const rest = text.slice(i);
-      for (const m of markers) {
-        if (m.length > rem && m.startsWith(rest)) break outer;
-      }
-    }
-    if (!isFinal && rem < maxLen) {
-      for (const p of patterns) {
-        if (p.text.length <= rem) break;
-        if (p.standalone && leftIsTokenChar) continue;
-        if (p.text.startsWith(text.slice(i))) break outer;
-      }
-    }
-    for (const m of markers) {
-      if (m.length <= rem && text.startsWith(m, i)) {
-        output += m;
-        i += m.length;
-        leftIsTokenChar = TOKEN_CHAR.test(m[m.length - 1]!);
-        continue outer;
-      }
-    }
-    for (const p of patterns) {
-      if (p.text.length > rem) continue;
-      if (!text.startsWith(p.text, i)) continue;
-      if (p.standalone) {
-        if (leftIsTokenChar) continue;
-        const end = i + p.text.length;
-        if (end === len) {
-          if (!isFinal) break outer;
-        } else if (TOKEN_CHAR.test(text[end]!)) {
-          continue;
-        }
-      }
-      output += marker;
-      i += p.text.length;
-      // The boundary context of the next input character is the last character of the matched raw input, not the marker.
-      leftIsTokenChar = TOKEN_CHAR.test(p.text[p.text.length - 1]!);
-      continue outer;
-    }
-    const ch = text[i]!;
-    output += ch;
-    leftIsTokenChar = TOKEN_CHAR.test(ch);
-    i += 1;
-  }
-
-  return { output, remainder: text.slice(i), leftIsTokenChar };
+  const res = scanRedactPieces(text, patterns, marker, opts);
+  return { output: res.pieces.map((p) => p.text).join(""), remainder: res.remainder, leftIsTokenChar: res.leftIsTokenChar };
 }
 
 export const redactSecret = (text: string, secret?: string | readonly (string | undefined)[], marker = "[redacted]"): string => {
@@ -391,7 +480,13 @@ export const EXTRA_BODY_JSON_HINT = '(expected a JSON object like {"top_p":0.9})
 
 // The .env / --config form of the body override: one line of JSON, never echoed back. `label` and `hint` are overridden by
 // the profile forms (the TUI prompt and the `--extra-body` flag), which are not .env values.
-export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hint = ENV_JSON_HINT, protocol?: Protocol): Record<string, unknown> {
+export function parseExtraBody(
+  raw: string | undefined,
+  label = "EXTRA_BODY",
+  hint = ENV_JSON_HINT,
+  protocol?: Protocol,
+  opts?: { safeErrors?: boolean },
+): Record<string, unknown> {
   const text = raw?.trim() ?? "";
   if (!text) return {};
   let value: unknown;
@@ -400,14 +495,14 @@ export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hi
   } catch {
     throw new Error(`${label} is not valid JSON ${hint}`);
   }
-  const err = validateExtraBody(value, label, protocol);
+  const err = validateExtraBody(value, label, protocol, opts);
   if (err) throw new Error(err);
   return value as Record<string, unknown>;
 }
 
 // The .env / --config header form. Same rules as a profile's `headers`: an RFC 9110 token, a value Bun can transmit, no header
 // the HTTP client owns, and no two names that differ only by case.
-export function parseExtraHeaders(raw: string | undefined): Record<string, string> {
+export function parseExtraHeaders(raw: string | undefined, opts?: { safeErrors?: boolean }): Record<string, string> {
   const text = raw?.trim() ?? "";
   if (!text) return {};
   let value: unknown;
@@ -417,19 +512,20 @@ export function parseExtraHeaders(raw: string | undefined): Record<string, strin
     throw new Error("EXTRA_HEADERS is not valid JSON (quote the value with single quotes, see .env.example)");
   }
   if (!isObj(value)) throw new Error("EXTRA_HEADERS must be a JSON object of header names and string values");
+  const safe = opts?.safeErrors === true;
   const out: Record<string, string> = {};
   const seen = new Set<string>();
   for (const [k, v] of Object.entries(value)) {
     // `__proto__` is a valid token but an own-property assignment would silently set the prototype instead of the header.
     // The name goes through JSON.stringify so a control character can never turn the one-line error into two.
     const shown = JSON.stringify(k);
-    if (k === "__proto__" || !HEADER_NAME.test(k)) throw new Error(`EXTRA_HEADERS name ${shown} is not a valid HTTP header name`);
-    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(`EXTRA_HEADERS cannot set ${shown}: the HTTP client sets it`);
+    if (k === "__proto__" || !HEADER_NAME.test(k)) throw new Error(safe ? "EXTRA_HEADERS has an invalid HTTP header name" : `EXTRA_HEADERS name ${shown} is not a valid HTTP header name`);
+    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(safe ? "EXTRA_HEADERS cannot set a header the HTTP client sets" : `EXTRA_HEADERS cannot set ${shown}: the HTTP client sets it`);
     const lower = k.toLowerCase();
-    if (seen.has(lower)) throw new Error(`EXTRA_HEADERS sets ${shown} more than once`);
+    if (seen.has(lower)) throw new Error(safe ? "EXTRA_HEADERS sets a header more than once" : `EXTRA_HEADERS sets ${shown} more than once`);
     seen.add(lower);
-    if (typeof v !== "string") throw new Error(`EXTRA_HEADERS value for ${shown} must be a string`);
-    if (!TRANSMITTABLE.test(v)) throw new Error(`EXTRA_HEADERS value for ${shown} must be plain ASCII text`);
+    if (typeof v !== "string") throw new Error(safe ? "EXTRA_HEADERS values must be strings" : `EXTRA_HEADERS value for ${shown} must be a string`);
+    if (!TRANSMITTABLE.test(v)) throw new Error(safe ? "EXTRA_HEADERS values must be plain ASCII text" : `EXTRA_HEADERS value for ${shown} must be plain ASCII text`);
     out[k] = v;
   }
   return out;
