@@ -20,7 +20,7 @@ import type { Tool, ToolCtx } from "../src/tools/guard.ts";
 const enc = new TextEncoder();
 
 const fakeScriptSource = `
-import { readFileSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, appendFileSync } from "node:fs";
 
 const statePath = process.argv[2];
 const loadState = () => {
@@ -50,6 +50,17 @@ const handle = async (msg) => {
   if (st.stderr && msg.method === "initialize") process.stderr.write(String(st.stderr));
   if (st.silent) return;
   if (msg.method === "initialize") {
+    if (st.initArrivedPath) appendFileSync(st.initArrivedPath, String(process.pid) + "\\n");
+    if (st.initReleasePath) {
+      const deadline = Date.now() + 30000;
+      while (!existsSync(st.initReleasePath)) {
+        if (Date.now() >= deadline) {
+          process.stderr.write("init gate release timeout\\n");
+          process.exit(1);
+        }
+        await Bun.sleep(5);
+      }
+    }
     if (st.initDelayMs) await Bun.sleep(Number(st.initDelayMs));
     if (st.exitOnInit) {
       const extra = st.stderrEnv && process.env[st.stderrEnv] ? " " + process.env[st.stderrEnv] : "";
@@ -664,15 +675,59 @@ describe("L3 errors, security and recovery", () => {
   });
 
   test("two slow stdio servers connect in parallel, not serially", async () => {
-    const a = fakeServer("a", { tools: [], initDelayMs: 400 });
-    const b = fakeServer("b", { tools: [], initDelayMs: 400 });
+    const arrivedA = join(caseRoot, "a-arrived");
+    const arrivedB = join(caseRoot, "b-arrived");
+    const release = join(caseRoot, "release");
+    const a = fakeServer("a", {
+      tools: [],
+      initArrivedPath: arrivedA,
+      initReleasePath: release,
+    });
+    const b = fakeServer("b", {
+      tools: [],
+      initArrivedPath: arrivedB,
+      initReleasePath: release,
+    });
     writeGlobal({ a: a.config, b: b.config });
-    const started = Date.now();
-    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 2000 }));
-    const elapsed = Date.now() - started;
-    expect(m.servers().every((s) => s.status === "connected")).toBe(true);
-    expect(elapsed).toBeLessThan(760); // serial would take at least 800ms plus startup
-  });
+    const connecting = connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 9000 });
+    const pidAt = (path: string): number => {
+      try {
+        const pid = Number(readFileSync(path, "utf8").trim().split("\n")[0]);
+        return Number.isSafeInteger(pid) && pid > 0 ? pid : 0;
+      } catch {
+        return 0;
+      }
+    };
+    let released = false;
+    let m: McpManager | undefined;
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !(existsSync(arrivedA) && existsSync(arrivedB))) await Bun.sleep(10);
+      expect(existsSync(arrivedA) && existsSync(arrivedB)).toBe(true);
+      writeFileSync(release, "go");
+      released = true;
+      m = track(await connecting);
+      expect(m.servers().map((s) => s.status)).toEqual(["connected", "connected"]);
+    } finally {
+      if (!released) writeFileSync(release, "go");
+      if (!m) {
+        m = await Promise.race([connecting.catch(() => undefined), Bun.sleep(2000).then(() => undefined)]);
+        if (m) track(m);
+        else {
+          for (const path of [arrivedA, arrivedB]) {
+            const pid = pidAt(path);
+            if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch {}
+          }
+          const settled = await Promise.race([connecting.catch(() => undefined), Bun.sleep(1000).then(() => undefined)]);
+          if (settled) {
+            track(settled);
+            m = settled;
+          }
+        }
+      }
+      if (m) await m.close().catch(() => {});
+    }
+  }, 20_000);
 
   test("secrets from env/headers and stderr never appear in status, errors or warnings", async () => {
     // stdio: child writes the secret to stderr and exits during initialize.
