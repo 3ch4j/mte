@@ -149,7 +149,7 @@ export const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…
 // `err.message`, `err.body`, the CLI or a spilled log. An empty key is left alone (`"".split` would explode) and the key is
 // opaque. Short secrets (< 8 chars) keep the standalone TOKEN_CHAR rule so a 1-char test key never corrupts words like
 // `deepseek`; longer secrets (>= 8 chars) are replaced unconditionally, including URL-encoded and JSON-escaped forms.
-const TOKEN_CHAR = /[A-Za-z0-9]/;
+export const TOKEN_CHAR = /[A-Za-z0-9]/;
 const SENSITIVE_QUERY_PARAM = /^(?:key|api[_-]?key|token|access[_-]?token|secret|auth|password)$/i;
 const PUBLIC_HEADERS = new Set(["content-type", "accept", "user-agent", "anthropic-version", "anthropic-beta"]);
 
@@ -188,7 +188,7 @@ export function sanitizeUrlForError(urlStr: string): string {
   return u.toString();
 }
 
-function headerSecretsOf(headers: Record<string, string>, apiKey?: string, url?: string): string[] {
+export function headerSecretsOf(headers: Record<string, string>, apiKey?: string, url?: string): string[] {
   const out: string[] = [];
   if (apiKey) out.push(apiKey);
   if (url) out.push(...urlSecretsOf(url));
@@ -203,40 +203,95 @@ function headerSecretsOf(headers: Record<string, string>, apiKey?: string, url?:
   return out;
 }
 
-const replaceStandalone = (text: string, secret: string): string => {
-  let out = "";
-  let from = 0;
-  for (let at = text.indexOf(secret, from); at !== -1; at = text.indexOf(secret, from)) {
-    const end = at + secret.length;
-    const standalone = (at === 0 || !TOKEN_CHAR.test(text[at - 1]!)) && (end === text.length || !TOKEN_CHAR.test(text[end]!));
-    out += text.slice(from, at) + (standalone ? "[redacted]" : secret);
-    from = end;
-  }
-  return out + text.slice(from);
-};
+export type SecretPattern = { text: string; standalone: boolean };
 
-export const redactSecret = (text: string, secret?: string | readonly (string | undefined)[]): string => {
-  if (!text || !secret) return text;
+function secretVariants(s: string): string[] {
+  const variants = [s];
+  try {
+    const encoded = encodeURIComponent(s);
+    if (encoded && encoded !== s) variants.push(encoded);
+  } catch {}
+  const jsonEscaped = JSON.stringify(s).slice(1, -1);
+  if (jsonEscaped && !variants.includes(jsonEscaped)) variants.push(jsonEscaped);
+  return variants;
+}
+
+export function collectSecretPatterns(secret?: string | readonly (string | undefined)[]): SecretPattern[] {
+  if (!secret) return [];
   const rawList = typeof secret === "string" ? [secret] : secret;
-  const unique = [...new Set(rawList.filter((s): s is string => typeof s === "string" && s.length > 0))]
-    .sort((a, b) => b.length - a.length);
-  if (!unique.length) return text;
-  let out = text;
-  for (const s of unique) {
+  const byText = new Map<string, boolean>();
+  for (const s of rawList) {
+    if (typeof s !== "string" || !s.length) continue;
     if (s.length < 8) {
-      out = replaceStandalone(out, s);
+      if (!byText.has(s)) byText.set(s, true);
       continue;
     }
-    const variants = [s];
-    const encoded = encodeURIComponent(s);
-    if (encoded !== s) variants.push(encoded);
-    const jsonEscaped = JSON.stringify(s).slice(1, -1);
-    if (jsonEscaped !== s && jsonEscaped !== encoded) variants.push(jsonEscaped);
-    for (const v of variants) {
-      if (v) out = out.split(v).join("[redacted]");
+    for (const v of secretVariants(s)) {
+      if (v) byText.set(v, false);
     }
   }
-  return out;
+  return [...byText.entries()]
+    .map(([text, standalone]) => ({ text, standalone }))
+    .sort((a, b) => b.text.length - a.text.length || Number(a.standalone) - Number(b.standalone));
+}
+
+export function scanRedact(
+  text: string,
+  patterns: readonly SecretPattern[],
+  marker = "[redacted]",
+  opts?: { leftIsTokenChar?: boolean; final?: boolean },
+): { output: string; remainder: string; leftIsTokenChar: boolean } {
+  let leftIsTokenChar = opts?.leftIsTokenChar ?? false;
+  const isFinal = opts?.final ?? true;
+  if (!text || !patterns.length) {
+    const last = text ? text[text.length - 1] : undefined;
+    return { output: text, remainder: "", leftIsTokenChar: last !== undefined ? TOKEN_CHAR.test(last) : leftIsTokenChar };
+  }
+  const maxLen = patterns[0]!.text.length;
+  const len = text.length;
+  let output = "";
+  let i = 0;
+
+  outer: while (i < len) {
+    const rem = len - i;
+    if (!isFinal && rem < maxLen) {
+      for (const p of patterns) {
+        if (p.text.length <= rem) break;
+        if (p.standalone && leftIsTokenChar) continue;
+        if (p.text.startsWith(text.slice(i))) break outer;
+      }
+    }
+    for (const p of patterns) {
+      if (p.text.length > rem) continue;
+      if (!text.startsWith(p.text, i)) continue;
+      if (p.standalone) {
+        if (leftIsTokenChar) continue;
+        const end = i + p.text.length;
+        if (end === len) {
+          if (!isFinal) break outer;
+        } else if (TOKEN_CHAR.test(text[end]!)) {
+          continue;
+        }
+      }
+      output += marker;
+      i += p.text.length;
+      leftIsTokenChar = false;
+      continue outer;
+    }
+    const ch = text[i]!;
+    output += ch;
+    leftIsTokenChar = TOKEN_CHAR.test(ch);
+    i += 1;
+  }
+
+  return { output, remainder: text.slice(i), leftIsTokenChar };
+}
+
+export const redactSecret = (text: string, secret?: string | readonly (string | undefined)[], marker = "[redacted]"): string => {
+  if (!text || !secret) return text;
+  const patterns = collectSecretPatterns(secret);
+  if (!patterns.length) return text;
+  return scanRedact(text, patterns, marker).output;
 };
 
 const REDIRECT_STATUSES = [301, 302, 303, 307, 308];

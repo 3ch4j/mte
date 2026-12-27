@@ -70,7 +70,7 @@ Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trac
 - `--plan` always wins over `--yes`: `readOnlyMode: () => Boolean(flags.plan)`.
 - Protected paths (`.env`, `providers.json`, `mcp.json`, `trusted.json`) remain blocked by `agent.ts` / `tools/guard.ts` even when `--yes` is passed.
 - Untrusted project plugins / `.mte/mcp.json` are never prompted for trust in `-p` mode; they remain skipped and any warning goes to stderr (never stdout).
-- Secrets (`cfg.apiKey`, `cfg.tavilyApiKey`, and any `cfg.extraHeaders` values of length >= 8) are redacted (`[REDACTED]`) from all stdout, stderr, and `--json` error/tool/text output written by print mode. `process.env` is scrubbed of `TAVILY_API_KEY` and keys of length >= 8 exactly like interactive mode.
+- Secrets share the provider's redaction rules (`apiKey`, `tavilyApiKey`, URL credentials/query secrets, and non-public `extraHeaders` values/credential parts): short secrets (`< 8` chars) are masked only as standalone tokens, and longer secrets (`>= 8` chars) are masked in literal, URI-component encoded, and JSON-escaped forms (`[REDACTED]`) across all stdout, stderr, and `--json` output written by print mode. `process.env` is scrubbed of `TAVILY_API_KEY` and keys of length >= 8 exactly like interactive mode.
 
 ### 3.4 Config & Startup in `-p` Mode
 

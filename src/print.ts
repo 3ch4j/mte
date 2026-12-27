@@ -8,7 +8,7 @@ import { createContextTracker } from "./context.ts";
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
-import { createProvider, type Message, type ToolCall, type Usage } from "./provider.ts";
+import { collectSecretPatterns, createProvider, headerSecretsOf, redactSecret, scanRedact, type Message, type ToolCall, type Usage } from "./provider.ts";
 import {
   buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner,
   mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
@@ -197,54 +197,23 @@ export function createPrintApprove(yes: boolean): (call: ToolCall, tool: Tool, s
   return async () => (yes ? "yes" : "no");
 }
 
-function normalizedSecrets(secrets: readonly string[]): string[] {
-  return [...new Set(secrets.filter((s) => typeof s === "string" && s.length >= 8))].sort((a, b) => b.length - a.length);
-}
+const REDACTED_MARKER = "[REDACTED]";
 
 export function redactSecrets(text: string, secrets: readonly string[]): string {
   if (!text || secrets.length === 0) return text;
-  const list = normalizedSecrets(secrets);
-  if (list.length === 0) return text;
-  let out = text;
-  for (const secret of list) out = out.split(secret).join("[REDACTED]");
-  return out;
-}
-
-function pendingSecretPrefixLen(text: string, list: readonly string[]): number {
-  let maxKeep = 0;
-  for (const secret of list) {
-    const limit = Math.min(secret.length - 1, text.length);
-    for (let k = limit; k > maxKeep; k--) {
-      if (text.endsWith(secret.slice(0, k))) {
-        maxKeep = k;
-        break;
-      }
-    }
-  }
-  return maxKeep;
+  return redactSecret(text, secrets, REDACTED_MARKER);
 }
 
 function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk: string) => void) {
   let buf = "";
+  let leftIsTokenChar = false;
   const emit = (final: boolean) => {
     if (!buf) return;
-    const list = normalizedSecrets(getSecrets());
-    if (list.length === 0) {
-      const out = buf;
-      buf = "";
-      onChunk(out);
-      return;
-    }
-    const redacted = redactSecrets(buf, list);
-    if (final) {
-      buf = "";
-      onChunk(redacted);
-      return;
-    }
-    const keep = pendingSecretPrefixLen(redacted, list);
-    const ready = keep > 0 ? redacted.slice(0, -keep) : redacted;
-    buf = keep > 0 ? redacted.slice(-keep) : "";
-    if (ready) onChunk(ready);
+    const patterns = collectSecretPatterns(getSecrets());
+    const res = scanRedact(buf, patterns, REDACTED_MARKER, { leftIsTokenChar, final });
+    buf = final ? "" : res.remainder;
+    leftIsTokenChar = res.leftIsTokenChar;
+    if (res.output) onChunk(res.output);
   };
   return {
     push(delta: string) {
@@ -291,7 +260,7 @@ export async function runPrintMode(o: {
   let aborted = false;
   let emittedError = false;
   let finalized = false;
-  let fullText = "";
+  let redactedText = "";
   let plainEmitted = false;
   let plainLastChar = "";
 
@@ -299,8 +268,9 @@ export async function runPrintMode(o: {
     () => secrets,
     (chunk) => {
       if (!chunk) return;
+      redactedText += chunk;
       if (flags.json) {
-        writeStdout(formatNdjsonEvent({ type: "text", delta: chunk }, secrets));
+        writeStdout(formatNdjsonEvent({ type: "text", delta: chunk }, []));
       } else {
         const cleanChunk = Bun.stripANSI(chunk);
         if (!cleanChunk) return;
@@ -316,7 +286,7 @@ export async function runPrintMode(o: {
     () => secrets,
     (chunk) => {
       if (!chunk || !flags.json || !showReasoning) return;
-      writeStdout(formatNdjsonEvent({ type: "reasoning", delta: chunk }, secrets));
+      writeStdout(formatNdjsonEvent({ type: "reasoning", delta: chunk }, []));
     },
   );
 
@@ -331,10 +301,10 @@ export async function runPrintMode(o: {
 
   const emitError = (msg: string) => {
     hadError = true;
-    const normalized = clean(redactSecrets(msg.replace(/\s+/g, " ").trim(), secrets));
+    const normalized = clean(redactSecrets(msg, secrets).replace(/\s+/g, " ").trim());
     if (flags.json) {
       emittedError = true;
-      writeStdout(formatNdjsonEvent({ type: "error", message: normalized }, secrets));
+      writeStdout(formatNdjsonEvent({ type: "error", message: normalized }, []));
     } else {
       writeStderr(`Error: ${normalized}\n`);
     }
@@ -352,9 +322,9 @@ export async function runPrintMode(o: {
       writeStdout(formatNdjsonEvent({
         type: "result",
         ok: code === 0,
-        text: clean(redactSecrets(fullText, secrets)),
+        text: clean(redactedText),
         exitCode: code,
-      }, secrets));
+      }, []));
     }
   };
 
@@ -376,7 +346,10 @@ export async function runPrintMode(o: {
     return 1;
   }
 
-  secrets = [cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})];
+  secrets = [
+    ...headerSecretsOf(cfg.extraHeaders ?? {}, cfg.apiKey, cfg.baseUrl),
+    ...(cfg.tavilyApiKey ? [cfg.tavilyApiKey] : []),
+  ];
   showReasoning = cfg.showReasoning;
   for (const w of configWarnings) warn(w);
 
@@ -644,7 +617,6 @@ export async function runPrintMode(o: {
         case "text":
           if (!e.delta) break;
           reasoningStream.flush();
-          fullText += e.delta;
           textStream.push(e.delta);
           break;
         case "reasoning":
