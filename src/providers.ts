@@ -139,7 +139,8 @@ export const shownName = (name: string) => JSON.stringify(name).slice(1, -1);
 // One line naming the first bad field, or undefined when the profile is usable. Never includes the apiKey in the message.
 export function validateProfile(p: ProviderProfile): string | undefined {
   if (typeof p?.name !== "string" || !isValidProviderName(p.name)) return `invalid provider name "${String(p?.name ?? "")}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
-  if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl)) return `invalid baseUrl "${String(p.baseUrl ?? "")}" (must be an http:// or https:// URL)`;
+  // Never echo the URL: userinfo or a query parameter may carry a credential (plan-print-redaction-completion).
+  if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl)) return "invalid baseUrl (must be an http:// or https:// URL)";
   if (typeof p.apiKey !== "string") return "invalid apiKey (must be a string)";
   if (!TRANSMITTABLE.test(p.apiKey)) return "invalid apiKey (contains CR, LF or a non-ASCII character; a header cannot carry it)";
   if (p.protocol !== undefined && (typeof p.protocol !== "string" || !isProtocol(p.protocol))) {

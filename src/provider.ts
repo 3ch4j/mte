@@ -248,17 +248,34 @@ export function scanRedact(
     return { output: text, remainder: "", leftIsTokenChar: last !== undefined ? TOKEN_CHAR.test(last) : leftIsTokenChar };
   }
   const maxLen = patterns[0]!.text.length;
+  // Generated markers are atomic: a second pass (or a provider-scrubbed message reaching print) never re-matches them.
+  const markers = [...new Set([marker, "[redacted]", "[REDACTED]"])].filter(Boolean);
+  const markerMaxLen = Math.max(...markers.map((m) => m.length));
   const len = text.length;
   let output = "";
   let i = 0;
 
   outer: while (i < len) {
     const rem = len - i;
+    if (!isFinal && rem < markerMaxLen) {
+      const rest = text.slice(i);
+      for (const m of markers) {
+        if (m.length > rem && m.startsWith(rest)) break outer;
+      }
+    }
     if (!isFinal && rem < maxLen) {
       for (const p of patterns) {
         if (p.text.length <= rem) break;
         if (p.standalone && leftIsTokenChar) continue;
         if (p.text.startsWith(text.slice(i))) break outer;
+      }
+    }
+    for (const m of markers) {
+      if (m.length <= rem && text.startsWith(m, i)) {
+        output += m;
+        i += m.length;
+        leftIsTokenChar = TOKEN_CHAR.test(m[m.length - 1]!);
+        continue outer;
       }
     }
     for (const p of patterns) {
@@ -275,7 +292,8 @@ export function scanRedact(
       }
       output += marker;
       i += p.text.length;
-      leftIsTokenChar = false;
+      // The boundary context of the next input character is the last character of the matched raw input, not the marker.
+      leftIsTokenChar = TOKEN_CHAR.test(p.text[p.text.length - 1]!);
       continue outer;
     }
     const ch = text[i]!;

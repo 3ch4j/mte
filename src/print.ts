@@ -227,12 +227,39 @@ function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk
   };
 }
 
-function sanitizeValue<T>(value: T, secrets: readonly string[]): T {
-  if (typeof value === "string") return clean(redactSecrets(value, secrets)) as T;
-  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, secrets)) as T;
+// Index of a trailing incomplete ANSI escape sequence in `s`, or -1 when nothing has to be held back.
+function incompleteAnsiTailStart(s: string): number {
+  const start = s.lastIndexOf("\x1b");
+  if (start === -1) return -1;
+  const next = s[start + 1];
+  if (next === undefined) return start;
+  if (next === "[") {
+    let i = start + 2;
+    while (i < s.length && s.charCodeAt(i) >= 0x20 && s.charCodeAt(i) <= 0x3f) i++;
+    if (i >= s.length) return start;
+    const final = s.charCodeAt(i);
+    return final >= 0x40 && final <= 0x7e ? -1 : start;
+  }
+  if (next === "]" || next === "P" || next === "X" || next === "^" || next === "_") {
+    for (let i = start + 2; i < s.length; i++) {
+      if (s.charCodeAt(i) === 0x07 || (s[i] === "\x1b" && s[i + 1] === "\\")) return -1;
+    }
+    return start;
+  }
+  return -1;
+}
+
+const PROTOCOL_CONSTANT_PATHS = new Set(["type", "call.type"]);
+
+function sanitizeValue<T>(value: T, secrets: readonly string[], path = ""): T {
+  if (typeof value === "string") {
+    if (PROTOCOL_CONSTANT_PATHS.has(path)) return clean(value) as T;
+    return clean(redactSecrets(value, secrets)) as T;
+  }
+  if (Array.isArray(value)) return value.map((item, i) => sanitizeValue(item, secrets, `${path}[${i}]`)) as T;
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = sanitizeValue(v, secrets);
+    for (const [k, v] of Object.entries(value)) out[k] = sanitizeValue(v, secrets, path ? `${path}.${k}` : k);
     return out as T;
   }
   return value;
@@ -256,6 +283,7 @@ export async function runPrintMode(o: {
   const writeStderr = o.stderr ?? ((s: string) => { void process.stderr.write(s); });
 
   let secrets: string[] = [];
+  let processSecrets: string[] = [];
   let hadError = false;
   let aborted = false;
   let emittedError = false;
@@ -263,6 +291,35 @@ export async function runPrintMode(o: {
   let redactedText = "";
   let plainEmitted = false;
   let plainLastChar = "";
+  let plainAnsiPending = "";
+
+  const emitPlain = (chunk: string) => {
+    if (!chunk) return;
+    plainEmitted = true;
+    plainLastChar = chunk.at(-1) ?? plainLastChar;
+    writeStdout(chunk);
+  };
+
+  const pushPlain = (chunk: string) => {
+    if (!chunk) return;
+    const combined = plainAnsiPending + chunk;
+    const incomplete = incompleteAnsiTailStart(combined);
+    if (incomplete === -1) {
+      plainAnsiPending = "";
+      emitPlain(Bun.stripANSI(combined));
+      return;
+    }
+    const ready = combined.slice(0, incomplete);
+    plainAnsiPending = combined.slice(incomplete);
+    emitPlain(Bun.stripANSI(ready));
+  };
+
+  const flushPlain = () => {
+    if (!plainAnsiPending) return;
+    const pending = plainAnsiPending;
+    plainAnsiPending = "";
+    emitPlain(Bun.stripANSI(pending));
+  };
 
   const textStream = createSecretStream(
     () => secrets,
@@ -272,11 +329,7 @@ export async function runPrintMode(o: {
       if (flags.json) {
         writeStdout(formatNdjsonEvent({ type: "text", delta: chunk }, []));
       } else {
-        const cleanChunk = Bun.stripANSI(chunk);
-        if (!cleanChunk) return;
-        plainEmitted = true;
-        plainLastChar = cleanChunk.at(-1) ?? plainLastChar;
-        writeStdout(cleanChunk);
+        pushPlain(chunk);
       }
     },
   );
@@ -300,7 +353,9 @@ export async function runPrintMode(o: {
   };
 
   const emitError = (msg: string) => {
+    if (finalized) return;
     hadError = true;
+    flushStreams();
     const normalized = clean(redactSecrets(msg, secrets).replace(/\s+/g, " ").trim());
     if (flags.json) {
       emittedError = true;
@@ -314,6 +369,7 @@ export async function runPrintMode(o: {
     if (finalized) return;
     finalized = true;
     flushStreams();
+    flushPlain();
     if (!flags.json && plainEmitted && plainLastChar !== "\n") {
       writeStdout("\n");
       plainLastChar = "\n";
@@ -346,10 +402,27 @@ export async function runPrintMode(o: {
     return 1;
   }
 
-  secrets = [
-    ...headerSecretsOf(cfg.extraHeaders ?? {}, cfg.apiKey, cfg.baseUrl),
-    ...(cfg.tavilyApiKey ? [cfg.tavilyApiKey] : []),
-  ];
+  const uniqueSecrets = (values: readonly (string | undefined)[]): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const v of values) {
+      if (typeof v !== "string" || v.length === 0 || seen.has(v)) continue;
+      seen.add(v);
+      out.push(v);
+    }
+    return out;
+  };
+  const extraHeaders = cfg.extraHeaders ?? {};
+  const headerValues = Object.values(extraHeaders);
+  // Output discovery includes provider-recognized header parts and URL secrets; the process/MCP env policy keeps its
+  // original inputs (full API/Tavily keys and full extra-header values) unchanged.
+  processSecrets = uniqueSecrets([cfg.apiKey, cfg.tavilyApiKey, ...headerValues]);
+  secrets = uniqueSecrets([
+    cfg.apiKey,
+    cfg.tavilyApiKey,
+    ...headerValues,
+    ...headerSecretsOf(extraHeaders, undefined, cfg.baseUrl),
+  ]);
   showReasoning = cfg.showReasoning;
   for (const w of configWarnings) warn(w);
 
@@ -360,7 +433,7 @@ export async function runPrintMode(o: {
     return 1;
   }
 
-  scrubProcessSecrets(secrets);
+  scrubProcessSecrets(processSecrets);
 
   const envFileStat = await Bun.file(envFile).stat().catch((e: any) => {
     if (e?.code === "ENOENT") return undefined;
@@ -373,7 +446,7 @@ export async function runPrintMode(o: {
 
   let mcpConfigEnv: Record<string, string | undefined> = {};
   try {
-    mcpConfigEnv = filterMcpConfigEnv(parseEnv(await Bun.file(envFile).text()), secrets);
+    mcpConfigEnv = filterMcpConfigEnv(parseEnv(await Bun.file(envFile).text()), processSecrets);
   } catch {
     mcpConfigEnv = {};
   }
@@ -459,7 +532,7 @@ export async function runPrintMode(o: {
   };
 
   const onSignal = () => {
-    if (closing) return;
+    if (closing || finalized) return;
     aborted = true;
     hadError = true;
     agent?.abort();
@@ -616,20 +689,16 @@ export async function runPrintMode(o: {
       switch (e.type) {
         case "text":
           if (!e.delta) break;
-          reasoningStream.flush();
           textStream.push(e.delta);
           break;
         case "reasoning":
           if (!flags.json || !showReasoning || !e.delta) break;
-          textStream.flush();
           reasoningStream.push(e.delta);
           break;
         case "tool_start":
-          flushStreams();
           if (flags.json) writeStdout(formatNdjsonEvent({ type: "tool_start", call: e.call }, secrets));
           break;
         case "tool_end": {
-          flushStreams();
           const wasDenied = deniedCalls.has(e.call);
           if (wasDenied) deniedCalls.delete(e.call);
           const result = wasDenied ? `Error: ${DENY_HINT}` : e.result;
@@ -645,11 +714,9 @@ export async function runPrintMode(o: {
           if (flags.json) writeStdout(formatNdjsonEvent({ type: "usage", usage: e.usage }, secrets));
           break;
         case "error":
-          flushStreams();
           emitError(errText(e.error));
           break;
         case "end":
-          flushStreams();
           break;
       }
     };
