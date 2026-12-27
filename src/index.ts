@@ -20,7 +20,7 @@ import { createMarkdownStream } from "./md.ts";
 import { createModelCatalog, type CatalogConnection, type CatalogSnapshot } from "./model-catalog.ts";
 import { formatModelDetails, formatModelHeading, nextEffortFor, validateManualModelId } from "./model-info.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
-import { USAGE, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
+import { USAGE, packageVersion, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
 import { buildSystem } from "./prompt.ts";
 import {
   createProvider, listModels, makeDiscoveryError,
@@ -76,6 +76,10 @@ async function main() {
   } catch (e) {
     console.error(`Error: ${clean(errText(e))}`);
     process.exit(2);
+  }
+  if (flags.version) {
+    process.stdout.write(`${packageVersion()}\n`);
+    process.exit(0);
   }
   if (flags.help) {
     process.stdout.write(`${USAGE}\n`);

@@ -1,5 +1,5 @@
 // Headless single-turn print mode (`mte -p` / `--print`). See docs/plan-print-mode.md.
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
@@ -28,25 +28,48 @@ export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MCP_CLOSE_TIMEOUT_MS = 1_000;
 const DENY_HINT = "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)";
 
-export const USAGE = [
-  "usage: mte [--config <file>] [--setup] [-c | -r <id>]",
-  "       mte -p | --print [options] [prompt...]",
-  "       mte providers [list | presets | show [name] | use <name> | add … | edit … | remove …]",
-  "",
-  "options:",
-  "  --config <file>     Override config .env path",
-  "  --setup             Run interactive setup wizard",
-  "  -c, --continue      Resume the most recent session for this project",
-  "  -r, --resume <id>   Resume a saved session by id or unique prefix",
-  "  -p, --print         Run one non-interactive turn and exit",
-  "  --model <name>      Override model for this invocation (requires --print)",
-  "  --plan              Read-only plan mode; overrides --yes (requires --print)",
-  "  -y, --yes           Auto-approve dangerous tools (requires --print)",
-  "  --json              Emit NDJSON events on stdout (requires --print)",
-  "  --max-turns <n>     Positive integer turn limit (requires --print)",
-  "  --no-session        Do not write session or .live files (requires --print)",
-  "  -h, --help          Show this help text and exit",
-].join("\n");
+// package.json is the single version source. Read from the install root next to src/, never from cwd, so `mte --version`
+// works from any project and never touches config, onboarding, or the network.
+function readPackageVersion(): string | undefined {
+  try {
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" && pkg.version.trim() ? pkg.version.trim() : undefined;
+  } catch {
+    return undefined; // only an incomplete source copy: --version/--help report the version when package.json is present
+  }
+}
+
+export function packageVersion(): string {
+  const v = readPackageVersion();
+  if (!v) throw new Error("package.json has no version");
+  return v;
+}
+
+export function formatUsage(version: string = packageVersion()): string {
+  return [
+    `mte ${version}`,
+    "usage: mte [--config <file>] [--setup] [-c | -r <id>]",
+    "       mte -p | --print [options] [prompt...]",
+    "       mte providers [list | presets | show [name] | use <name> | add … | edit … | remove …]",
+    "",
+    "options:",
+    "  --config <file>     Override config .env path",
+    "  --setup             Run interactive setup wizard",
+    "  -c, --continue      Resume the most recent session for this project",
+    "  -r, --resume <id>   Resume a saved session by id or unique prefix",
+    "  -p, --print         Run one non-interactive turn and exit",
+    "  --model <name>      Override model for this invocation (requires --print)",
+    "  --plan              Read-only plan mode; overrides --yes (requires --print)",
+    "  -y, --yes           Auto-approve dangerous tools (requires --print)",
+    "  --json              Emit NDJSON events on stdout (requires --print)",
+    "  --max-turns <n>     Positive integer turn limit (requires --print)",
+    "  --no-session        Do not write session or .live files (requires --print)",
+    "  -v, --version       Print the mte version and exit",
+    "  -h, --help          Show this help text and exit",
+  ].join("\n");
+}
+
+export const USAGE = formatUsage(readPackageVersion() ?? "unknown");
 
 export type CliFlags = {
   config?: string;
@@ -60,6 +83,7 @@ export type CliFlags = {
   json?: boolean;
   maxTurns?: number;
   noSession?: boolean;
+  version?: boolean;
   help?: boolean;
   positionals: string[];
 };
@@ -96,13 +120,15 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
       json: { type: "boolean" },
       "max-turns": { type: "string" },
       "no-session": { type: "boolean" },
+      version: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
     },
   });
 
-  if (values.help) {
+  if (values.help || values.version) {
     return {
-      help: true,
+      ...(values.help && { help: true }),
+      ...(values.version && { version: true }),
       config: values.config,
       setup: values.setup,
       continue: values.continue,
