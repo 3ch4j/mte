@@ -2,8 +2,8 @@
 // No provider SDK: plain fetch + the shared SSE reader. Thinking is effort-based (`adaptive` + `output_config.effort`),
 // never a hardcoded budget table, so a new model works without a code edit.
 import {
-  MAX_TOKENS, anthropicMessagesUrl, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, retryOf, transportOf,
+  MAX_TOKENS, anthropicMessagesUrl, applyExtraBody, clipSegments, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
+  nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, retryOf, segmentedError, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -249,12 +249,12 @@ export async function* streamAnthropic(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
+      throw segmentedError([{ text: "Bad JSON in stream: ", generated: false }, ...clipSegments(conn.redactSegments(data), 200)]);
     }
     const type = event || (typeof chunk?.type === "string" ? chunk.type : "");
     event = "";
     if (chunk?.type === "error" || type === "error") {
-      throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk?.error ?? chunk)))}`);
+      throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(chunk?.error ?? chunk)))]);
     }
     switch (type) {
       case "message_start":
