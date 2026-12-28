@@ -10,7 +10,7 @@ A lightweight terminal coding agent for **Mechatronics, Robotics, and AI**. Buil
 - **Agent capabilities**: structured task tracking (`/tasks`) with `/plan` read-only mode, dual-scope skills (`~/.mte/skills/`, `<cwd>/.mte/skills/`) runnable as `/<skill-name>`, local Bun TS/JS plugins (`~/.mte/tools/`, `<cwd>/.mte/tools/`), built-in zero-dep MCP client (`stdio` + Streamable HTTP), and sequential `research`/`worker` subagents.
 - **Memory & sessions**: startup `AGENTS.md` (`~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`), dual-scope sharded memory (`project` + `_global`) with `search`/`recall`/CRUD, append-only JSONL sessions (`/resume`), and shadow-index git checkpoints (`/undo`).
 - **Multi-provider & reasoning**: named provider profiles in `~/.mte/providers.json` with per-profile protocol, custom auth headers, `extraBody`, and live switching, plus reasoning format and effort controls.
-- **Interactive terminal UI**: streaming Markdown, live mid-turn steering, `>>` follow-up queue, and a bottom-pinned status/context bar.
+- **Interactive terminal UI**: inline-scrollback terminal interface based on Vercel's [`fx`](https://fx.sh) coding agent harness, with streaming Markdown, live mid-turn steering, `>>` follow-up queue, and a bottom-pinned status/context bar.
 
 ## Quick start
 
@@ -104,6 +104,10 @@ Example redacted profile fragment (`~/.mte/providers.json`):
 ## Documentation
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design and module reference.
+
+## Credits
+
+`mte`'s terminal UI is based on Vercel's [`fx`](https://fx.sh) coding agent harness.
 
 ## License
 

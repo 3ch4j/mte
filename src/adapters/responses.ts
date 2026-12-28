@@ -2,8 +2,8 @@
 // Strictly stateless: `store: false` and the full `input` every turn, because mte mutates local history (/undo, /compact,
 // /resume, live transcript edits). Encrypted reasoning items are opaque and replayed only to this same protocol.
 import {
-  MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, retryOf, transportOf,
+  MAX_TOKENS, applyExtraBody, clipSegments, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
+  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, retryOf, segmentedError, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -372,7 +372,7 @@ export async function* streamResponses(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
+      throw segmentedError([{ text: "Bad JSON in stream: ", generated: false }, ...clipSegments(conn.redactSegments(data), 200)]);
     }
     const type = event || (typeof chunk?.type === "string" ? chunk.type : "");
     event = "";
@@ -473,7 +473,7 @@ export async function* streamResponses(
       case "response.incomplete": {
         const response = isObj(chunk?.response) ? chunk.response : {};
         if (response.status === "failed" || response.status === "cancelled") {
-          throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(response.error ?? chunk)))}`);
+          throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(response.error ?? chunk)))]);
         }
         if (type === "response.incomplete" || response.status === "incomplete") {
           const reason = response.incomplete_details?.reason;
@@ -504,7 +504,7 @@ export async function* streamResponses(
       case "response.failed":
       case "response.cancelled":
       case "error":
-        throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk)))}`);
+        throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk)))]);
       default:
         break; // unknown event: forward compatible, never throw
     }

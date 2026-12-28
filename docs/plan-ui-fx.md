@@ -1,8 +1,8 @@
-# Plan: `feat/ui-fx` — Compact `fx`-Inspired Terminal UI
+# Plan: `feat/ui-fx` — Compact Terminal UI (Based on Vercel's `fx` Harness)
 
 ## 1. Goal
 
-Replace `mte`'s §7c terminal UI (shaded grey tool blocks, `◆` assistant prefix, `hello guys !` header, top-border spinner, text-only approval prompt, raw unformatted assistant text) with a compact, monochrome, inline-scrollback UI inspired by `fx`, while keeping:
+Replace `mte`'s §7c terminal UI (shaded grey tool blocks, `◆` assistant prefix, `hello guys !` header, top-border spinner, text-only approval prompt, raw unformatted assistant text) with a compact, monochrome, inline-scrollback UI based on Vercel's [`fx`](https://fx.sh) coding agent harness, while keeping:
 - Zero external dependencies (Bun + git only).
 - `src/agent.ts` untouched (UI and agent loop meet only via `onEvent` / `approve`).
 - Inline terminal scrollback (no alternate screen).

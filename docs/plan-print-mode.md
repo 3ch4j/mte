@@ -70,7 +70,7 @@ Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trac
 - `--plan` always wins over `--yes`: `readOnlyMode: () => Boolean(flags.plan)`.
 - Protected paths (`.env`, `providers.json`, `mcp.json`, `trusted.json`) remain blocked by `agent.ts` / `tools/guard.ts` even when `--yes` is passed.
 - Untrusted project plugins / `.mte/mcp.json` are never prompted for trust in `-p` mode; they remain skipped and any warning goes to stderr (never stdout).
-- Secrets (`cfg.apiKey`, `cfg.tavilyApiKey`, and any `cfg.extraHeaders` values of length >= 8) are redacted (`[REDACTED]`) from all stdout, stderr, and `--json` error/tool/text output written by print mode. `process.env` is scrubbed of `TAVILY_API_KEY` and keys of length >= 8 exactly like interactive mode.
+- Secrets share the provider's redaction rules. After config resolution succeeds, print output protects the API key, the Tavily key, existing full `extraHeaders` values, the provider-recognized header credential parts (`headerSecretsOf`) and `urlSecretsOf(cfg.baseUrl)` values; empty and duplicate values are ignored. Config warnings are replayed only after that list is collected, and config failures stay value-free at their source because no reliable credential list exists before resolution. No additional files or environment variables are read to discover secrets. Short secrets (`< 8` chars) are masked only when neither neighbor is ASCII alphanumeric; longer secrets (`>= 8` chars) are masked in literal, URI-component encoded, and JSON-escaped forms (`[REDACTED]`) across all stdout, stderr, and `--json` output written by print mode, without rematching generated markers. The provider's default `[redacted]` marker is unchanged. `process.env` scrubbing and MCP config-env filtering keep their original inputs (full API/Tavily keys and full header values), unchanged from interactive mode.
 
 ### 3.4 Config & Startup in `-p` Mode
 
@@ -100,7 +100,9 @@ Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trac
   - `{ "type": "error", "message": string }`
   - Final line (always emitted, including on error/abort):
     `{ "type": "result", "ok": boolean, "text": string, "exitCode": 0 | 1 }`
-- All string fields in NDJSON events pass through `clean()` and secret redaction.
+- All string *fields* in NDJSON events pass through `clean()` and secret redaction; schema keys, event `type` discriminators and `call.type` are preserved even when a configured secret equals one of those values. Warnings stay on stderr.
+- Streamed text and shown reasoning are redacted split-invariantly: each channel keeps only the undecided raw suffix (bounded by the longest secret variant, plus the left-token context needed for short secrets) and emits safe prefixes immediately. Usage, tool events and channel switches do not flush a pending suffix; per-channel order is preserved. Pending input is drained once on completion, error or abort before the terminal record. A credential split across deltas, events or chunks never appears in plain stdout or any NDJSON field.
+- Error messages are redacted raw before whitespace is collapsed. A started JSON run emits exactly one terminal `result`, whose `text` equals the joined sanitized text deltas (excluding reasoning), and nothing follows it. Plain mode keeps streaming the answer text only.
 - **stderr**: only CLI usage errors (before entering agent run) or startup warnings. On agent/config/provider errors after `-p` starts (once flags are valid), `--json` emits `{ "type": "error", "message": ... }` and `{ "type": "result", "ok": false, "text": ..., "exitCode": 1 }` on stdout.
 
 #### Exit codes

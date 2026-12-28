@@ -1,8 +1,8 @@
 // Google Gemini native (`POST /v1beta/models/<model>:streamGenerateContent?alt=sse`). See docs/plan-native-endpoints.md §3.7.
 // Level-based thinking (`thinkingLevel`), schema sanitizing for v1beta, and opaque thought/thoughtSignature replay.
 import {
-  MAX_TOKENS, applyExtraBody, clip, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls,
-  geminiStreamUrl, lines, nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, retryOf, transportOf,
+  MAX_TOKENS, applyExtraBody, clipSegments, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls,
+  geminiStreamUrl, lines, nativeReasoningHint, openSse, ownedBodyFor, parseToolArgs, retryOf, segmentedError, transportOf,
   type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
@@ -179,9 +179,9 @@ export async function* streamGemini(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
+      throw segmentedError([{ text: "Bad JSON in stream: ", generated: false }, ...clipSegments(conn.redactSegments(data), 200)]);
     }
-    if (chunk?.error) throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk.error)))}`);
+    if (chunk?.error) throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(chunk.error)))]);
 
     const u = chunk?.usageMetadata;
     if (isObj(u)) {
