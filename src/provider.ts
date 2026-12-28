@@ -477,7 +477,7 @@ export function clipSegments(segments: readonly SanitizedSegment[], n = 500): Sa
       left = 0;
     }
   }
-  out.push({ text: "…", generated: true });
+  out.push({ text: "…", generated: false });
   return out;
 }
 

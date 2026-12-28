@@ -253,6 +253,29 @@ function createPieceStream(
     flush() {
       emit(true);
     },
+    pending() {
+      return buf;
+    },
+    // Use bounded pending input from an upstream stage as non-consuming lookahead: settle only the leading source
+    // bytes owned by this stream that the lookahead already rules out, never emitting lookahead bytes themselves.
+    settle(lookahead: string) {
+      if (!buf || !lookahead) return;
+      const owned = buf;
+      const patterns = collectSecretPatterns(getSecrets());
+      const res = scanRedactPieces(owned + lookahead, patterns, REDACTED_MARKER, { leftIsTokenChar, final: false });
+      const out: RedactPiece[] = [];
+      let src = 0;
+      for (const piece of res.pieces) {
+        const srcLen = piece.replacement ? (piece.sourceText?.length ?? piece.text.length) : piece.text.length;
+        if (src + srcLen > owned.length) break;
+        out.push(piece);
+        src += srcLen;
+      }
+      if (!out.length) return;
+      buf = owned.slice(src);
+      leftIsTokenChar = src > 0 ? TOKEN_CHAR.test(owned[src - 1]!) : leftIsTokenChar;
+      for (const piece of out) onPiece(piece);
+    },
     // Insert an already-safe replacement marker without feeding it back through the matcher. Pending input before the
     // marker is settled first using the raw match's first-character boundary so a short token next to the match keeps
     // the same classification as a single-pass scan; the marker is then a continuation of the raw match's last char.
@@ -282,20 +305,29 @@ function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk
     inject(text: string, boundary?: { firstIsTokenChar?: boolean; lastIsTokenChar?: boolean }) {
       stream.inject(text, boundary);
     },
+    settle(lookahead: string) {
+      stream.settle(lookahead);
+    },
   };
 }
 
 // A bounded, incremental ANSI decoder. Each character is handled once with constant state (no payload buffer):
-// CSI sequences end on a final byte, OSC/DCS/APC/PM/SOS strings on BEL or ST (ESC \ or C1 ST), 8-bit C1 introducers are
-// handled alongside their ESC forms, CAN/SUB cancel an in-progress sequence, and a fresh ESC sequence interrupts a
+// CSI sequences end on a final byte with DEL padding ignored, OSC strings on BEL or ST (ESC \ or C1 ST), other
+// control strings (DCS/SOS/PM/APC) only on ST, 8-bit C1 introducers are handled alongside their ESC forms, CAN/SUB
+// cancel an in-progress sequence, a C1 ST ends ESC/CSI without becoming visible, and a fresh ESC sequence interrupts a
 // control string. Malformed sequences recover by reprocessing the offending character as visible text. Incomplete
 // sequences at EOF are dropped.
 export function createAnsiDecoder(onVisible: (text: string) => void) {
   type State = "ground" | "esc" | "escIntermediate" | "csi" | "string" | "stringEsc";
   type MaskedSpan = { visible: boolean; firstChar?: string; lastChar?: string };
   let state: State = "ground";
+  let stringIsOsc = false;
   const isC1String = (code: number) => code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f;
   const isCancel = (code: number) => code === 0x18 || code === 0x1a;
+  const startString = (ch: string, code: number) => {
+    state = "string";
+    stringIsOsc = ch === "]" || code === 0x9d;
+  };
   const process = (chunk: string, emit: boolean, span?: MaskedSpan): string => {
     let out = "";
     const put = (ch: string) => {
@@ -313,65 +345,67 @@ export function createAnsiDecoder(onVisible: (text: string) => void) {
         case "ground":
           if (ch === "\x1b") state = "esc";
           else if (code === 0x9b) state = "csi";
-          else if (isC1String(code)) state = "string";
+          else if (isC1String(code)) startString(ch, code);
           else put(ch);
           break;
         case "esc":
-          if (isCancel(code)) state = "ground";
+          if (isCancel(code) || code === 0x9c) state = "ground";
           else if (ch === "[") state = "csi";
-          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
+          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") startString(ch, code);
           else if (ch === "\\") state = "ground";
           else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
           else if (code >= 0x30 && code <= 0x7e) state = "ground";
           else if (ch === "\x1b") state = "esc";
           else if (code === 0x9b) state = "csi";
-          else if (isC1String(code)) state = "string";
+          else if (isC1String(code)) startString(ch, code);
           else {
             state = "ground";
             put(ch);
           }
           break;
         case "escIntermediate":
-          if (isCancel(code)) state = "ground";
+          if (isCancel(code) || code === 0x9c) state = "ground";
           else if (code >= 0x20 && code <= 0x2f) {
             // more intermediates
           } else if (code >= 0x30 && code <= 0x7e) state = "ground";
           else if (ch === "\x1b") state = "esc";
           else if (code === 0x9b) state = "csi";
-          else if (isC1String(code)) state = "string";
+          else if (isC1String(code)) startString(ch, code);
           else {
             state = "ground";
             put(ch);
           }
           break;
         case "csi":
-          if (isCancel(code)) state = "ground";
-          else if (code >= 0x20 && code <= 0x3f) {
-            // parameter/intermediate bytes
+          if (isCancel(code) || code === 0x9c) state = "ground";
+          else if ((code >= 0x20 && code <= 0x3f) || code === 0x7f) {
+            // parameter/intermediate bytes and DEL padding
           } else if (code >= 0x40 && code <= 0x7e) state = "ground";
           else if (ch === "\x1b") state = "esc";
           else if (code === 0x9b) state = "csi";
-          else if (isC1String(code)) state = "string";
+          else if (isC1String(code)) startString(ch, code);
           else {
             state = "ground";
             put(ch);
           }
           break;
         case "string":
-          if (isCancel(code) || code === 0x07 || code === 0x9c) state = "ground";
+          if (isCancel(code) || code === 0x9c || (stringIsOsc && code === 0x07)) state = "ground";
           else if (ch === "\x1b") state = "stringEsc";
           break;
         case "stringEsc":
           // ESC may terminate the string (ST: ESC \), interrupt it with a fresh sequence (ESC \[ -> CSI), or start
-          // another control string. BEL/C1 ST/CAN/SUB end it without printing the control byte.
-          if (ch === "\\" || code === 0x07 || code === 0x9c || isCancel(code)) state = "ground";
+          // another control string. BEL ends only OSC; C1 ST/CAN/SUB end any string without printing the control byte.
+          if (ch === "\\" || code === 0x9c || isCancel(code)) state = "ground";
+          else if (stringIsOsc && code === 0x07) state = "ground";
+          else if (code === 0x07) state = "string";
           else if (ch === "[") state = "csi";
-          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
+          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") startString(ch, code);
           else if (ch === "\x1b") state = "stringEsc";
           else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
           else if (code >= 0x30 && code <= 0x7e) state = "ground";
           else if (code === 0x9b) state = "csi";
-          else if (isC1String(code)) state = "string";
+          else if (isC1String(code)) startString(ch, code);
           else {
             state = "ground";
             put(ch);
@@ -385,6 +419,15 @@ export function createAnsiDecoder(onVisible: (text: string) => void) {
     feed(chunk: string) {
       const out = process(chunk, true);
       if (out) onVisible(out);
+    },
+    // Decode pending input as visible lookahead without consuming it or disturbing live decoder state.
+    preview(chunk: string): string {
+      const savedState = state;
+      const savedOsc = stringIsOsc;
+      const out = process(chunk, true);
+      state = savedState;
+      stringIsOsc = savedOsc;
+      return out;
     },
     // Consume a matched raw span without emitting its characters. Reports whether the span contains any visible
     // character and the token classes of its first/last visible original characters, so replacement markers only
@@ -493,6 +536,11 @@ export async function runPrintMode(o: {
         return {
           push(delta: string) {
             raw.push(delta);
+            const pendingRaw = raw.pending();
+            if (pendingRaw) {
+              const lookahead = ansi.preview(pendingRaw);
+              if (lookahead) visible.settle(lookahead);
+            }
           },
           flush() {
             raw.flush();
