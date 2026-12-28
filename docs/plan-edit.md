@@ -262,7 +262,6 @@ edit src/app.ts
 2. Làm theo thứ tự: `edit.ts` → `index.ts` → `ui.ts` → `system.md` / README / architecture / roadmap.
 3. Sau mỗi bước: `bun test` và `bun run typecheck`. Test cũ (ngoài hai file trên) không được đỏ.
 4. Chạy tay một lần: `harness` trong một thư mục tạm, bảo model sửa một dòng, và xem khối duyệt hiện đúng như §8.3.
-5. Commit theo slice (`feat(tools): …`, `feat(ui): …`, `docs: …`), hoặc gộp một commit nếu nhỏ. Kết thúc commit message bằng dòng `Co-Authored-By` theo hướng dẫn hiện hành.
 6. Push branch (PR #12), rồi báo coordinator. Owner chạy `/simplify` và `/code-review`.
 7. Thấy plan, test hay finding nào sai thì **nói với coordinator**, không lặng lẽ làm khác. Không tự sửa hay xoá coordinator test.
 
