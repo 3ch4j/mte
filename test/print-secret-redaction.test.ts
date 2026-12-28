@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, loadProfileConfig } from "../src/config.ts";
@@ -150,6 +150,7 @@ async function reapChild(child: ReturnType<typeof Bun.spawn> | undefined, exited
 
 async function withGatedPrint(opts: {
   key: string;
+  tavily?: string;
   before: Array<Record<string, unknown>>;
   after?: Array<Record<string, unknown>>;
   json?: boolean;
@@ -210,7 +211,7 @@ async function withGatedPrint(opts: {
       cwd,
       home,
       resolveConfig: async () => ({
-        cfg: printCfg(`http://127.0.0.1:${server.port}/v1`, { key: opts.key, showReasoning: opts.showReasoning }) as any,
+        cfg: printCfg(`http://127.0.0.1:${server.port}/v1`, opts) as any,
         envFile: join(home, ".env"),
       }),
       stdout: (s) => { stdout += s; notify(); },
@@ -1486,7 +1487,11 @@ async function runPrintCliIsolated(opts: { home: string; cwd: string; args: stri
   let child: ReturnType<typeof Bun.spawn> | undefined;
   let exited = false;
   try {
-    child = Bun.spawn([process.execPath, "--no-env-file", entry, ...opts.args], {
+    // The default .env lives beside the installation, not in HOME or cwd. Use a private install for case H.
+    const install = join(opts.home, "install");
+    const isolatedEntry = join(install, "src", "index.ts");
+    if (!existsSync(isolatedEntry)) cpSync(join(import.meta.dir, "..", "src"), join(install, "src"), { recursive: true });
+    child = Bun.spawn([process.execPath, "--no-env-file", isolatedEntry, ...opts.args], {
       cwd: opts.cwd,
       env: { ...process.env, HOME: opts.home, USERPROFILE: opts.home, NO_COLOR: "1" },
       stdin: "ignore",
@@ -1700,6 +1705,47 @@ describe("L3 provider marker provenance G", () => {
         expect(res.stdout).toBe("");
         expect(res.stderr).toBe("Error: HTTP 401: [REDACTED]tail [redacted]\n");
       }
+    }
+  });
+});
+
+describe("L2 plain output at ANSI and pending credential boundaries", () => {
+  test("non-OSC strings ignore embedded BEL until ST", async () => {
+    for (const intro of ["\x1bP", "\x1bX", "\x1b^", "\x1b_", "\x90", "\x98", "\x9e", "\x9f"]) {
+      await expectPlainStreamInvariant({ key: "stub", raw: `a${intro}qz\x07hidden\x1b\\b`, expected: "ab" });
+    }
+  });
+  test("DEL padding inside CSI does not end the sequence", async () => {
+    await expectPlainStreamInvariant({ key: "stub", raw: "a\x1b[31\x7fmb", expected: "ab" });
+  });
+  test("C1 ST interrupting ESC or CSI does not become visible", async () => {
+    for (const intro of ["\x1b", "\x1b[31", "\x9b31"]) {
+      await expectPlainStreamInvariant({ key: "stub", raw: `a${intro}\x9cmb`, expected: "amb" });
+    }
+  });
+  test("a pending credential does not delay already safe plain text", async () => {
+    await withGatedPrint({ key: "abcdefgh", tavily: "Xylophone", before: [{ content: "abcdX" }], after: [{ content: "ylophone" }] }, async (ctx) => {
+      await ctx.waitFor((out) => out.includes("abcd"), 2_500, "safe answer prefix withheld");
+      expect(ctx.stdout()).toBe("abcd");
+      expect(await ctx.finish()).toEqual({ code: 0, stdout: `abcd${marker}\n`, stderr: "" });
+    });
+  });
+});
+
+describe("L3 provider clipping boundaries", () => {
+  test("a clipping ellipsis cannot complete a print-only secret in the output", async () => {
+    const tavily = "secretX…";
+    const pad = "x".repeat(493);
+    const message = `HTTP 401: ${pad}${marker}`;
+    for (const json of [false, true]) {
+      const res = await runInProcess({ tavily, json, turns: [{ status: 401, errorBody: `${pad}${tavily}more` }] });
+      expect(res.code).toBe(1);
+      expect(res.stderr).toBe(json ? "" : `Error: ${message}\n`);
+      if (json) expect(res.events).toEqual([
+        { type: "error", message },
+        { type: "result", text: "", ok: false, exitCode: 1 },
+      ]);
+      else expect(res.stdout).toBe("");
     }
   });
 });
