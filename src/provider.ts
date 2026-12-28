@@ -4,6 +4,11 @@ import { streamAnthropic } from "./adapters/anthropic.ts";
 import { streamGemini } from "./adapters/gemini.ts";
 import { streamResponses } from "./adapters/responses.ts";
 import {
+  isSafeModelId, parseModelMetadata, validateDiscoveryUrl,
+  type DiscoveryErrorCode, type DiscoveryErrorInfo, type ModelInfo,
+} from "./model-info.ts";
+export type { ModelInfo };
+import {
   DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
   buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
 } from "./providers.ts";
@@ -548,7 +553,6 @@ export function modelsUrl(baseUrl: string): string {
   return u.toString();
 }
 
-export type ModelInfo = { id: string; ownedBy?: string; contextWindow?: number };
 
 // The chat endpoint that goes with one base URL. Like modelsUrl: trim trailing `/`, drop ONE trailing `/chat/completions`, append
 // `/chat/completions`, and keep the query string (`?api-version=...`), so a base URL that already names an endpoint or a path
@@ -673,6 +677,147 @@ const CURSOR_PARAMS: Record<string, string[]> = {
 };
 const urlLike = (v: string) => /^(?:https?:)?\/\//i.test(v) || v.startsWith("/") || v.startsWith("./") || v.startsWith("../") || v.startsWith("?");
 
+const isDiscoveryErrorInfo = (v: unknown): v is DiscoveryErrorInfo =>
+  isObj(v) && typeof v.code === "string" && typeof v.message === "string"
+  && typeof v.transient === "boolean" && typeof v.authFailure === "boolean";
+
+export type DiscoveryError = Error & {
+  discovery: DiscoveryErrorInfo;
+  status?: number;
+  retryAfterMs?: number;
+};
+
+export function makeDiscoveryError(
+  code: DiscoveryErrorCode,
+  opts?: { status?: number; retryAfterMs?: number },
+): DiscoveryError {
+  let message: string;
+  let transient = false;
+  let authFailure = false;
+  const status = opts?.status;
+  const retryAfterMs = opts?.retryAfterMs;
+  switch (code) {
+    case "http": {
+      const st = status ?? 0;
+      if (st === 401 || st === 403) {
+        message = `model discovery: HTTP ${st}; check key and auth header`;
+        authFailure = true;
+      } else if (st === 404) {
+        message = "model discovery: HTTP 404; check API base path";
+      } else if (st === 408 || st === 429 || (st >= 500 && st <= 599)) {
+        message = `model discovery: HTTP ${st}`;
+        transient = true;
+      } else {
+        message = `model discovery: HTTP ${st}`;
+      }
+      break;
+    }
+    case "timeout":
+      message = "model discovery: timed out";
+      transient = true;
+      break;
+    case "invalid_catalog":
+      message = "model discovery: invalid catalog";
+      transient = true;
+      break;
+    case "unsafe_destination":
+      message = "model discovery: unsafe destination";
+      break;
+    case "connection_failed":
+      message = "model discovery: connection failed";
+      transient = true;
+      break;
+    case "no_compatible_models":
+      message = "model discovery: no compatible models";
+      break;
+    case "retry_later":
+      message = "model discovery: retry later";
+      transient = true;
+      break;
+    case "aborted":
+      message = "model discovery: aborted";
+      break;
+  }
+  const info: DiscoveryErrorInfo = {
+    code,
+    message,
+    ...(status !== undefined ? { status } : {}),
+    ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+    transient,
+    authFailure,
+  };
+  const err = new Error(message) as DiscoveryError;
+  err.name = "DiscoveryError";
+  err.discovery = info;
+  if (status !== undefined) err.status = status;
+  if (retryAfterMs !== undefined) err.retryAfterMs = retryAfterMs;
+  return err;
+}
+
+export function isDiscoveryError(err: unknown): err is DiscoveryError {
+  return err instanceof Error && isDiscoveryErrorInfo((err as { discovery?: unknown }).discovery);
+}
+
+export function classifyDiscoveryError(err: unknown): DiscoveryErrorInfo {
+  if (isDiscoveryError(err)) return err.discovery;
+  const msg = msgOf(err);
+  if (/^aborted$/i.test(msg.trim())) return makeDiscoveryError("aborted").discovery;
+  const httpMatch = /\bHTTP (\d{3})\b/.exec(msg);
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    return makeDiscoveryError("http", { status }).discovery;
+  }
+  if (/timed out/i.test(msg)) return makeDiscoveryError("timeout").discovery;
+  if (/cross-origin|redirect|different origin|escapes configured base path|invalid provider URL|unsafe/i.test(msg)) {
+    return makeDiscoveryError("unsafe_destination").discovery;
+  }
+  if (/invalid JSON|no model list|has_more|pagination looped/i.test(msg)) {
+    return makeDiscoveryError("invalid_catalog").discovery;
+  }
+  return makeDiscoveryError("connection_failed").discovery;
+}
+
+function nextPaginationUrl(
+  url: string,
+  page: any,
+  protocol: Protocol,
+  assertSameBase: (nextUrl: URL) => void,
+): string | undefined {
+  if (protocol === "gemini" && typeof page?.nextPageToken === "string" && page.nextPageToken !== "") {
+    const token = page.nextPageToken;
+    // A token is normally opaque, but the same guard as every other cursor applies if a router makes it URL-like: the
+    // key must never follow it to another origin or outside the configured base path.
+    if (urlLike(token)) assertSameBase(new URL(token, url));
+    const u = new URL(url);
+    u.searchParams.set("pageToken", token);
+    const next = u.toString();
+    if (next === url) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
+    return next;
+  }
+  if (page?.has_more !== true) return undefined;
+  const field = ["last_id", "next_cursor", "next_page"].find((k) => {
+    const v = page?.[k];
+    return (typeof v === "string" && v !== "") || typeof v === "number";
+  });
+  if (!field) throw new Error("has_more is true but there is no cursor (last_id, next_cursor or next_page)");
+  const cursor = String(page[field]);
+  let next: string;
+  if (urlLike(cursor)) {
+    const nextUrl = new URL(cursor, url);
+    assertSameBase(nextUrl);
+    next = nextUrl.toString();
+  } else {
+    const u = new URL(url);
+    // A page carries ONE cursor family: the aliases of every family go first, or an old next_cursor would compete
+    // with the newest last_id on the next page.
+    for (const name of Object.values(CURSOR_PARAMS).flat()) u.searchParams.delete(name);
+    for (const name of CURSOR_PARAMS[field]!) u.searchParams.set(name, cursor);
+    next = u.toString();
+  }
+  if (next === url) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
+  return next;
+}
+
 // One page of the list endpoint. The timeout covers the headers and the body; a user abort always wins over the timer.
 async function modelsPage(url: string, headers: Record<string, string>, signal: AbortSignal | undefined, timeoutMs: number): Promise<any> {
   if (signal?.aborted) throw new Error("aborted");
@@ -699,6 +844,22 @@ async function modelsPage(url: string, headers: Record<string, string>, signal: 
   } finally {
     clearTimeout(t);
   }
+}
+
+function modelListFromPage(page: any, protocol: Protocol): any[] | undefined {
+  if (Array.isArray(page)) return page;
+  if (!isObj(page)) return undefined;
+  if (protocol === "gemini" && Array.isArray(page.models)) return page.models;
+  if (Array.isArray(page.data)) return page.data;
+  return undefined;
+}
+
+function isGeminiCompatible(item: any, protocol: Protocol): boolean {
+  if (protocol !== "gemini") return true;
+  if (!Array.isArray(item?.supportedGenerationMethods) || !item.supportedGenerationMethods.length) return true;
+  if (item.supportedGenerationMethods.every((m: unknown) => typeof m === "string")
+    && !item.supportedGenerationMethods.includes("generateContent")) return false;
+  return true;
 }
 
 // Every model the router lists that this protocol can use, in the router's order. No page or item count is capped: a router
@@ -735,13 +896,12 @@ export async function listModels(
         throw new Error(`pagination URL escapes configured base path: ${sanitizeUrlForError(nextUrl.toString())}`);
       }
     };
-    let url = startUrl;
-    for (;;) {
+    let url: string | undefined = startUrl;
+    while (url !== undefined) {
       if (seenUrls.has(url)) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
       seenUrls.add(url);
       const page = await modelsPage(url, headers, signal, timeoutMs);
-      const native = protocol === "gemini" && Array.isArray(page?.models) ? page.models : undefined;
-      const data = Array.isArray(page) ? page : native ?? (Array.isArray(page?.data) ? page.data : undefined);
+      const data = modelListFromPage(page, protocol);
       if (!data) {
         throw new Error(protocol === "gemini"
           ? "response has no model list (expected { models: [...] }, { data: [...] } or an array)"
@@ -753,65 +913,168 @@ export async function listModels(
         if (!id || seenIds.has(id)) continue;
         // Filtered BEFORE the id is marked seen: an endpoint-only entry never hides a usable model of the same id later.
         if (!supportsProtocolEndpoint(item, protocol)) continue;
-        // Google's native catalog says which generation methods a model supports: a model that cannot generateContent is
-        // an embedding/image model, not something `/model` can chat with.
-        if (protocol === "gemini" && Array.isArray(item?.supportedGenerationMethods) && item.supportedGenerationMethods.length) {
-          // Only a real string array is a restriction this filter can read; a mixed/odd shape restricts nothing.
-          if (item.supportedGenerationMethods.every((m: unknown) => typeof m === "string")
-            && !item.supportedGenerationMethods.includes("generateContent")) continue;
-        }
+        if (!isGeminiCompatible(item, protocol)) continue;
         seenIds.add(id);
-        const ownedBy = typeof item?.owned_by === "string" && item.owned_by ? item.owned_by : undefined;
-        const contextWindow = extractContextWindow(item);
-        models.push({
-          id,
-          ...(ownedBy && { ownedBy }),
-          ...(contextWindow !== undefined && { contextWindow }),
-        });
+        models.push({ id, ...parseModelMetadata(item, protocol, extractContextWindow) });
       }
-      if (protocol === "gemini" && typeof page?.nextPageToken === "string" && page.nextPageToken !== "") {
-        const token = page.nextPageToken;
-        // A token is normally opaque, but the same guard as every other cursor applies if a router makes it URL-like: the
-        // key must never follow it to another origin or outside the configured base path.
-        if (urlLike(token)) {
-          assertSameBase(new URL(token, url));
-        }
-        const u = new URL(url);
-        u.searchParams.set("pageToken", token);
-        const next = u.toString();
-        if (next === url) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
-        url = next;
-        continue;
-      }
-      if (page?.has_more !== true) break;
-      const field = ["last_id", "next_cursor", "next_page"].find((k) => {
-        const v = page?.[k];
-        return (typeof v === "string" && v !== "") || typeof v === "number";
-      });
-      if (!field) throw new Error("has_more is true but there is no cursor (last_id, next_cursor or next_page)");
-      const cursor = String(page[field]);
-      let next: string;
-      if (urlLike(cursor)) {
-        const nextUrl = new URL(cursor, url);
-        // The Authorization header belongs to the configured router only: a cursor may not move the next page, and the
-        // key with it, to another host, port, scheme, or path outside the configured base prefix.
-        assertSameBase(nextUrl);
-        next = nextUrl.toString();
-      } else {
-        const u = new URL(url);
-        // A page carries ONE cursor family: the aliases of every family go first, or an old next_cursor would compete
-        // with the newest last_id on the next page.
-        for (const name of Object.values(CURSOR_PARAMS).flat()) u.searchParams.delete(name);
-        for (const name of CURSOR_PARAMS[field]!) u.searchParams.set(name, cursor);
-        next = u.toString();
-      }
-      if (next === url) throw new Error(`pagination looped at ${sanitizeUrlForError(url)}`);
-      url = next;
+      url = nextPaginationUrl(url, page, protocol, assertSameBase);
     }
     return models;
   } catch (e) {
     // Every failure is one line: an HTTP body may carry newlines, and the CLI prints this straight into the bar.
     throw new Error(redact(msgOf(e)).replace(/\s+/g, " ").trim());
+  }
+}
+
+export type DiscoverModelsOptions = {
+  signal?: AbortSignal;
+  protocol?: Protocol;
+  totalTimeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+};
+
+// Strict discovery transport for the Custom wizard and opted-in live catalogs (R02/R03):
+// - Validates HTTPS or loopback HTTP, no userinfo/fragments BEFORE any I/O
+// - Refuses ALL redirects (301/302/303/307/308), including same-origin 303, with zero follow-up traffic
+// - Refuses cross-origin, scheme/port-changing, userinfo/fragment, or path-escaping pagination cursors
+// - Rejects 204, HTML/invalid JSON, missing list / error envelopes, wholly-invalid arrays, and incomplete paging
+// - Carries typed HTTP status and parsed Retry-After delay from ANY failing page (never inferred from strings)
+// - Skips control-bearing / unsafe model IDs (`isSafeModelId`)
+// - Never includes raw headers, keys, queries, or response bodies in error messages
+export async function discoverModels(
+  cfg: {
+    baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number;
+    authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string>;
+  },
+  opts: DiscoverModelsOptions = {},
+): Promise<ModelInfo[]> {
+  const protocol = opts.protocol ?? DEFAULT_PROTOCOL;
+  const validated = validateDiscoveryUrl(cfg.baseUrl);
+  if (!validated.ok) throw makeDiscoveryError("unsafe_destination");
+  const signal = opts.signal;
+  if (signal?.aborted) throw makeDiscoveryError("aborted");
+
+  const pageTimeoutMs = cfg.connectTimeoutMs ?? cfg.idleTimeoutMs ?? 30_000;
+  const totalTimeoutMs = opts.totalTimeoutMs ?? 60_000;
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const now = opts.now ?? Date.now;
+
+  const defaults: Record<string, string> = {
+    Accept: "application/json",
+    ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}),
+  };
+  const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
+  const startUrl = validated.catalogUrl;
+  const startUrlObj = new URL(startUrl);
+  const baseOrigin = startUrlObj.origin;
+  const basePrefix = startUrlObj.pathname.slice(0, startUrlObj.pathname.lastIndexOf("/") + 1);
+
+  const totalCtl = new AbortController();
+  const totalTimer = totalTimeoutMs > 0 && Number.isFinite(totalTimeoutMs)
+    ? setTimeout(() => totalCtl.abort(), Math.min(totalTimeoutMs, MAX_PAGE_TIMER))
+    : undefined;
+  const refreshSignal = signal ? AbortSignal.any([signal, totalCtl.signal]) : totalCtl.signal;
+
+  const assertSameBase = (nextUrl: URL) => {
+    if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:")
+      || nextUrl.origin !== baseOrigin
+      || nextUrl.username || nextUrl.password || nextUrl.hash) {
+      throw makeDiscoveryError("unsafe_destination");
+    }
+    if (nextUrl.pathname !== startUrlObj.pathname && !nextUrl.pathname.startsWith(basePrefix)) {
+      throw makeDiscoveryError("unsafe_destination");
+    }
+  };
+
+  try {
+    const models: ModelInfo[] = [];
+    const seenIds = new Set<string>();
+    const seenUrls = new Set<string>();
+    let url: string | undefined = startUrl;
+    while (url !== undefined) {
+      if (signal?.aborted) throw makeDiscoveryError("aborted");
+      if (totalCtl.signal.aborted) throw makeDiscoveryError("timeout");
+      if (seenUrls.has(url)) throw makeDiscoveryError("invalid_catalog");
+      seenUrls.add(url);
+
+      const pageCtl = new AbortController();
+      const pageTimer = pageTimeoutMs > 0 && Number.isFinite(pageTimeoutMs)
+        ? setTimeout(() => pageCtl.abort(), Math.min(pageTimeoutMs, MAX_PAGE_TIMER))
+        : undefined;
+      let page: any;
+      try {
+        const res = await fetchImpl(url, {
+          method: "GET",
+          headers,
+          redirect: "manual",
+          signal: AbortSignal.any([refreshSignal, pageCtl.signal]),
+        });
+        if (REDIRECT_STATUSES.includes(res.status)) {
+          res.body?.cancel().catch(() => {});
+          throw makeDiscoveryError("unsafe_destination");
+        }
+        if (!res.ok) {
+          const retryAfterMs = res.status === 429 ? parseRetryAfter(res.headers.get("retry-after"), now) : undefined;
+          res.body?.cancel().catch(() => {});
+          throw makeDiscoveryError("http", { status: res.status, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
+        }
+        if (res.status === 204) {
+          res.body?.cancel().catch(() => {});
+          throw makeDiscoveryError("invalid_catalog");
+        }
+        const text = await res.text();
+        if (!text.trim()) throw makeDiscoveryError("invalid_catalog");
+        try {
+          page = JSON.parse(text);
+        } catch {
+          throw makeDiscoveryError("invalid_catalog");
+        }
+      } catch (e) {
+        if (isDiscoveryError(e)) throw e;
+        if (signal?.aborted) throw makeDiscoveryError("aborted");
+        if (totalCtl.signal.aborted || pageCtl.signal.aborted) throw makeDiscoveryError("timeout");
+        throw makeDiscoveryError("connection_failed");
+      } finally {
+        clearTimeout(pageTimer);
+      }
+
+      const data = modelListFromPage(page, protocol);
+      if (!data) throw makeDiscoveryError("invalid_catalog");
+      let sawValidRow = false;
+      for (const item of data) {
+        if (!isObj(item)) continue;
+        const rawId = protocol === "gemini" && typeof item.name === "string"
+          ? item.name
+          : typeof item.id === "string"
+            ? item.id
+            : "";
+        const id = protocol === "gemini" ? rawId.trim().replace(/^models\//, "") : rawId.trim();
+        if (!id) continue;
+        sawValidRow = true;
+        if (!isSafeModelId(id) || seenIds.has(id)) continue;
+        if (!supportsProtocolEndpoint(item, protocol)) continue;
+        if (!isGeminiCompatible(item, protocol)) continue;
+        seenIds.add(id);
+        models.push({ id, ...parseModelMetadata(item, protocol, extractContextWindow) });
+      }
+      if (data.length > 0 && !sawValidRow) throw makeDiscoveryError("invalid_catalog");
+
+      try {
+        url = nextPaginationUrl(url, page, protocol, assertSameBase);
+      } catch (e) {
+        if (isDiscoveryError(e)) throw e;
+        throw makeDiscoveryError("invalid_catalog");
+      }
+    }
+    return models;
+  } catch (e) {
+    if (isDiscoveryError(e)) throw e;
+    if (signal?.aborted) throw makeDiscoveryError("aborted");
+    if (totalCtl.signal.aborted) throw makeDiscoveryError("timeout");
+    throw classifyDiscoveryError(e);
+  } finally {
+    clearTimeout(totalTimer);
   }
 }
 

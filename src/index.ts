@@ -9,7 +9,7 @@ import { parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
 import { runSlashCommand, type CommandCtx } from "./commands.ts";
 import {
-  checkGit, findCachedModel, loadConfig, loadProfileConfig, realOrResolve, resolveConfig, saveModelToEnv,
+  checkGit, findCachedModel, findExactCachedModel, loadConfig, loadProfileConfig, realOrResolve, resolveConfig, saveModelToEnv,
   type Ask, type Config, type ContextSource, type Env,
 } from "./config.ts";
 import {
@@ -17,16 +17,20 @@ import {
 } from "./context.ts";
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { createMarkdownStream } from "./md.ts";
+import { createModelCatalog, type CatalogConnection, type CatalogSnapshot } from "./model-catalog.ts";
+import { formatModelDetails, formatModelHeading, nextEffortFor } from "./model-info.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { USAGE, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
 import { buildSystem } from "./prompt.ts";
-import { createProvider, listModels, type Message, type ModelInfo, type ToolCall, type Usage } from "./provider.ts";
 import {
-  DEFAULT_PROTOCOL, emptyStore, getActiveProvider, hostOf, loadProviders, providersPath, saveProviders, setProviderModel,
-  type ProviderProfile, type ProvidersStore,
+  createProvider, listModels, makeDiscoveryError,
+  type Message, type ModelInfo, type ToolCall, type Usage,
+} from "./provider.ts";
+import {
+  DEFAULT_PROTOCOL, PROVIDER_CHANGED_MESSAGE, emptyStore, getActiveProvider, hostOf, loadProviders, protocolOf,
+  providersPath, sameProviderIdentity, saveProviders, setProviderModel, type ProviderProfile, type ProvidersStore,
 } from "./providers.ts";
 import { providersCli } from "./providers-cli.ts";
-import { EFFORTS } from "./reasoning.ts";
 import {
   buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner, extraProtectedPaths,
   mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
@@ -441,6 +445,41 @@ async function main() {
   let contextGen = 0;
   let routerGen = 0;
   const bg = new AbortController();
+  const modelCatalog = createModelCatalog({
+    onUpdate: (snap) => {
+      if (snap.generation !== modelCatalog.getGeneration()) return;
+      if (snap.pausedAuth) {
+        modelCache.clear();
+        return;
+      }
+      if (snap.hasComplete && !snap.stale) {
+        modelCache.clear();
+        for (const m of snap.models) modelCache.set(m.id, m);
+      }
+    },
+  });
+  const connectionOfProfile = (profile: ProviderProfile): CatalogConnection => ({
+    baseUrl: profile.baseUrl,
+    apiKey: profile.apiKey,
+    protocol: protocolOf(profile),
+    ...(profile.authHeader !== undefined ? { authHeader: profile.authHeader } : {}),
+    ...(profile.authScheme !== undefined ? { authScheme: profile.authScheme } : {}),
+    ...(profile.headers && Object.keys(profile.headers).length ? { extraHeaders: { ...profile.headers } } : {}),
+    autoDiscover: profile.autoDiscover === true,
+    ...(cfg.connectTimeoutMs !== undefined ? { connectTimeoutMs: cfg.connectTimeoutMs } : {}),
+    ...(cfg.idleTimeoutMs !== undefined ? { idleTimeoutMs: cfg.idleTimeoutMs } : {}),
+  });
+  const syncCatalogConnection = (profile: ProviderProfile | undefined, opts?: { fetch?: boolean }) => {
+    if (mode === "profile" && !configOnly && profile) {
+      modelCatalog.setConnection(connectionOfProfile(profile), opts);
+    } else {
+      modelCatalog.setConnection(undefined, { fetch: false });
+    }
+  };
+  const getCapabilityModel = (): ModelInfo | undefined =>
+    modelCatalog.isOptedIn()
+      ? modelCatalog.getModel(cfg.model)
+      : findExactCachedModel(modelCache, cfg.model);
   const autoMode = () => contextSource === "default" || contextSource === "router";
   const applyContext = (limit: number, source: ContextSource) => {
     cfg.contextWindow = limit;
@@ -464,6 +503,16 @@ async function main() {
   const loadContextInBackground = (startModel: string) => {
     const gen = contextGen;
     const router = routerGen;
+    if (modelCatalog.isOptedIn()) {
+      const catGen = modelCatalog.getGeneration();
+      void modelCatalog.refresh({ manual: false }).then((res) => {
+        if (bg.signal.aborted || !res.ok || res.generation !== catGen || modelCatalog.getGeneration() !== catGen) return;
+        if (router !== routerGen || gen !== contextGen || !autoMode() || cfg.model !== startModel) return;
+        const next = autoContextFor(cfg.model);
+        applyContext(next.limit, next.source);
+      });
+      return;
+    }
     void listModels(cfg, bg.signal, cfg.protocol ?? DEFAULT_PROTOCOL)
       .then((models) => {
         if (router !== routerGen) return;
@@ -478,6 +527,7 @@ async function main() {
   const loadContextForSwitch = async (startModel: string) => {
     const gen = contextGen;
     const router = routerGen;
+    const catGen = modelCatalog.getGeneration();
     const ctl = new AbortController();
     cmdAbort = ctl;
     busy = true;
@@ -485,6 +535,16 @@ async function main() {
     term?.setActivity("Loading models");
     const timer = setTimeout(() => ctl.abort(), 5_000);
     try {
+      if (modelCatalog.isOptedIn()) {
+        const res = await modelCatalog.refresh({ manual: true, signal: AbortSignal.any([bg.signal, ctl.signal]) });
+        if (ctl.signal.aborted || bg.signal.aborted || router !== routerGen || modelCatalog.getGeneration() !== catGen) return;
+        if (res.ok && res.generation === catGen) {
+          if (gen === contextGen && autoMode() && cfg.model === startModel) resolveModelContext();
+        } else if (!res.ok && res.error.authFailure) {
+          print(`⚠ ${clean(res.error.message)}\n`);
+        }
+        return;
+      }
       const models = await listModels(cfg, AbortSignal.any([bg.signal, ctl.signal]), cfg.protocol ?? DEFAULT_PROTOCOL);
       if (router !== routerGen) return;
       modelCache.clear();
@@ -495,10 +555,13 @@ async function main() {
       if (!ctl.signal.aborted) warnIfModelListRefused(e, router);
     } finally {
       clearTimeout(timer);
-      cmdAbort = undefined;
-      busy = false;
-      term?.setActivity(undefined);
-      term?.setBusy(false);
+      // R04: never clear another command's abort handle or busy state.
+      if (cmdAbort === ctl) {
+        cmdAbort = undefined;
+        busy = false;
+        term?.setActivity(undefined);
+        term?.setBusy(false);
+      }
     }
   };
   const loadModels = async (): Promise<ModelInfo[] | undefined> => {
@@ -568,15 +631,43 @@ async function main() {
   const configOnly = Boolean(flags.config !== undefined);
   const providerFileReal = () => realOrResolve(storePath);
 
-  const saveModel = async (model: string): Promise<string | undefined> => {
-    if (mode === "env") return saveModelToEnv(envFile, model);
-    const name = activeProvider?.name;
-    if (!name) return "no active provider; use /providers use <name> first";
+  const saveModel = async (
+    model: string,
+    opts?: {
+      expectedProfile?: ProviderProfile;
+      expectedCatalogGen?: number;
+      requireCatalogMember?: boolean;
+      beforeWrite?: () => void;
+    },
+  ): Promise<string | undefined> => {
+    if (mode === "env") {
+      opts?.beforeWrite?.();
+      return saveModelToEnv(envFile, model);
+    }
+    const targetProfile = opts?.expectedProfile ?? activeProvider;
+    const name = targetProfile?.name;
+    if (!name || !targetProfile) return "no active provider; use /providers use <name> first";
     try {
-      const next = setProviderModel(await loadProviders(storePath).then((l) => (store = l.store)), name, model);
+      const loaded = await loadProviders(storePath);
+      store = loaded.store;
+      const latestProfile = store.providers.find((x) => x.name === name);
+      if (!latestProfile || !sameProviderIdentity(targetProfile, latestProfile)) {
+        return PROVIDER_CHANGED_MESSAGE;
+      }
+      // R05: recheck catalog generation and membership AFTER awaiting disk read, before applying or writing.
+      if (opts?.expectedCatalogGen !== undefined) {
+        if (modelCatalog.getGeneration() !== opts.expectedCatalogGen) return "model list changed; select again";
+        if (opts.requireCatalogMember && !modelCatalog.getSnapshot().byId.has(model)) {
+          return "model list changed; select again";
+        }
+      }
+      opts?.beforeWrite?.();
+      const next = setProviderModel(store, name, model);
       store = next;
       await saveProviders(storePath, next);
-      activeProvider = getActiveProvider(next);
+      if (activeProvider?.name === name && sameProviderIdentity(activeProvider, targetProfile)) {
+        activeProvider = next.providers.find((x) => x.name === name);
+      }
       return undefined;
     } catch (e) {
       return `could not save model to ${storePath}: ${clean(errText(e))}`;
@@ -586,8 +677,123 @@ async function main() {
     if (mode === "profile") return activeProvider?.model ?? "";
     try { return parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { return cfg.model; }
   };
+  const noticeForCatalog = (snap: CatalogSnapshot): string | undefined => {
+    const parts: string[] = [];
+    if (snap.stale) parts.push(`stale catalog${snap.error ? `: ${snap.error.message}` : ""}`);
+    if (snap.hasComplete && cfg.model.trim() && !snap.byId.has(cfg.model.trim())) {
+      parts.push("current model is no longer listed for this key");
+    }
+    return parts.length ? parts.join(" · ") : undefined;
+  };
   const chooseModel = async (startup = false) => {
     if (busy) { refuseBusy("model"); return; }
+    if (modelCatalog.isOptedIn()) {
+      const ctl = new AbortController();
+      cmdAbort = ctl;
+      const spinner = Boolean(term);
+      if (spinner) {
+        busy = true;
+        term!.setBusy(true);
+        term!.setActivity("Loading models");
+      }
+      let res;
+      try {
+        res = await modelCatalog.refresh({ manual: true, signal: ctl.signal });
+      } finally {
+        cmdAbort = undefined;
+        if (spinner) {
+          busy = false;
+          term!.setActivity(undefined);
+          term!.setBusy(false);
+        }
+      }
+      if (ctl.signal.aborted) { print("model list cancelled\n"); return; }
+      const snap = res.snapshot;
+      if (!res.ok) {
+        // F04: distinguish stale empty snapshot from no snapshot (never claim delisted before a complete response).
+        if (!snap.hasComplete || !snap.stale || !snap.models.length) {
+          if (snap.hasComplete && snap.stale && snap.models.length === 0) {
+            const notice = noticeForCatalog(snap);
+            if (notice) print(`⚠ ${clean(notice)}\n`);
+            print(`${clean(res.error.message)}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`);
+          } else {
+            print(`${clean(res.error.message)}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`);
+          }
+          return;
+        }
+      } else if (!snap.models.length) {
+        const notice = noticeForCatalog(snap);
+        if (notice) print(`⚠ ${clean(notice)}\n`);
+        print(`${makeDiscoveryError("no_compatible_models").message}\nuse /model <name> to set one manually\n`);
+        return;
+      }
+      const notice = noticeForCatalog(snap);
+      if (!term) {
+        print(`model: ${cfg.model ? clean(cfg.model) : "(none)"}\n`);
+        if (notice) print(`⚠ ${clean(notice)}\n`);
+        print(`${snap.models.map((m, i) => `${i + 1}. ${clean(formatModelDetails(m))}`).join("\n")}\nuse /model <name> to select\n`);
+        return;
+      }
+      const pickerGen = snap.generation;
+      const pickerProfile = activeProvider;
+      const saved = await savedModel();
+      const buildItems = (models: readonly ModelInfo[]) =>
+        models.map((m) => ({
+          value: m.id,
+          label: formatModelHeading(m),
+          detail: formatModelDetails(m),
+        }));
+      const picked = await term.pick({
+        title: "Select model",
+        items: buildItems(snap.models),
+        selected: Math.max(0, snap.models.findIndex((m) => m.id === cfg.model)),
+        searchable: true,
+        saved,
+        notice,
+        status: !res.ok && res.error.code === "retry_later" ? res.error.message : undefined,
+        hint: "↑/↓ move · Enter select · Ctrl+S save default · Esc cancel",
+        subscribe: (update) => modelCatalog.subscribe((nextSnap) => {
+          if (nextSnap.generation !== pickerGen) return;
+          update({
+            items: buildItems(nextSnap.models),
+            notice: noticeForCatalog(nextSnap),
+            ...(nextSnap.error && !nextSnap.loading ? { status: nextSnap.error.message } : {}),
+          });
+        }),
+        canConfirm: (v) => modelCatalog.getGeneration() === pickerGen && modelCatalog.getSnapshot().byId.has(v),
+        onSave: async (v: string) => {
+          const warning = await saveModel(v, {
+            expectedProfile: pickerProfile,
+            expectedCatalogGen: pickerGen,
+            requireCatalogMember: true,
+          });
+          if (warning) throw new Error(warning);
+          return "saved as default";
+        },
+      });
+      if (!picked) {
+        if (startup && !cfg.model) print(`${NO_MODEL}\n`);
+        return;
+      }
+      let applied = false;
+      const warning = await saveModel(picked, {
+        expectedProfile: pickerProfile,
+        expectedCatalogGen: pickerGen,
+        requireCatalogMember: true,
+        beforeWrite: () => {
+          applied = true;
+          cfg.model = picked;
+          term?.setModel(picked);
+          contextGen++;
+          resolveModelContext();
+        },
+      });
+      if (applied) {
+        print(`model: ${clean(picked)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
+      }
+      if (warning) print(`⚠ ${clean(warning)}\n`);
+      return;
+    }
     const models = await loadModels();
     if (!models) { print("use /model <name> to set one manually\n"); return; }
     modelCache.clear();
@@ -601,7 +807,11 @@ async function main() {
     const saved = await savedModel();
     const picked = await term.pick({
       title: "Select model",
-      items: models.map((m) => ({ value: m.id, label: `${clean(m.id)}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}` })),
+      items: models.map((m) => ({
+        value: m.id,
+        label: `${clean(m.id)}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}`,
+        detail: formatModelDetails(m),
+      })),
       selected: Math.max(0, models.findIndex((m) => m.id === cfg.model)),
       searchable: true,
       saved,
@@ -847,7 +1057,14 @@ async function main() {
   cfg.onRetry = (info) => agent.emit({ type: "retry", ...info });
   await refreshTranscriptSync();
 
-  if (cfg.model !== "" && contextSource !== "env") loadContextInBackground(cfg.model);
+  if (mode === "profile" && !configOnly && activeProvider?.autoDiscover === true) {
+    // Opted-in live catalog refreshes on session entry even when context is pinned or model is unset.
+    syncCatalogConnection(activeProvider, { fetch: false });
+    if (cfg.model !== "" && contextSource !== "env") loadContextInBackground(cfg.model);
+    else void modelCatalog.refresh({ manual: false });
+  } else if (cfg.model !== "" && contextSource !== "env") {
+    loadContextInBackground(cfg.model);
+  }
 
   let closing: Promise<void> | undefined;
   let exitCode = 0;
@@ -855,6 +1072,7 @@ async function main() {
     exitCode = Math.max(exitCode, code);
     return (closing ??= (async () => {
       bg.abort();
+      modelCatalog.dispose();
       agent.abort();
       await Promise.race([last, Bun.sleep(2_000)]);
       if (mcpManager) await Promise.race([mcpManager.close().catch(() => {}), Bun.sleep(1_000)]);
@@ -903,7 +1121,7 @@ async function main() {
       },
       onExit: () => void shutdown(0),
       onCtrlT: () => {
-        const next = EFFORTS[(EFFORTS.indexOf(cfg.reasoningEffort) + 1) % EFFORTS.length]!;
+        const next = nextEffortFor(cfg.reasoningEffort, getCapabilityModel(), cfg.protocol ?? DEFAULT_PROTOCOL);
         cfg.reasoningEffort = next;
         term?.setEffort(next);
       },
@@ -1049,7 +1267,9 @@ async function main() {
     getActiveProvider: () => activeProvider,
     setActiveProvider: (p) => { activeProvider = p; },
     getContextSource: () => contextSource,
+    getContextGen: () => contextGen,
     bumpContextGen: () => ++contextGen,
+    getRouterGen: () => routerGen,
     bumpRouterGen: () => ++routerGen,
     getSoftCap: () => softCap,
     setSoftCap: (cap) => { softCap = cap; },
@@ -1094,6 +1314,12 @@ async function main() {
     loadModels,
     chooseModel,
     saveModel,
+    syncCatalogConnection,
+    getCatalogSnapshot: () => modelCatalog.getSnapshot(),
+    getCapabilityModel,
+    refreshCatalog: (opts) => modelCatalog.refresh(opts),
+    subscribeCatalog: (fn) => modelCatalog.subscribe(fn),
+    isCatalogOptedIn: () => modelCatalog.isOptedIn(),
     seat,
     startSession,
     liveRoot,

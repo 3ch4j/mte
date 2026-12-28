@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import {
   PROVIDER_PRESETS, buildAuthHeaders, effectiveScheme, emptyStore, getActiveProvider, hostOf, isValidProviderName, loadProviders,
-  maskApiKey, presetByName, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
+  maskApiKey, mergeEditedProfile, presetByName, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
   validateProfile, type ProviderProfile, type ProvidersStore,
 } from "../src/providers.ts";
 import { completionsUrl, createProvider, modelsUrl, type Message } from "../src/provider.ts";
@@ -420,9 +420,11 @@ describe("L1 contract basics", () => {
   }, 40_000);
 
   test("the wizard asks every field and saves the answers (piped stdin)", async () => {
-    // preset/name <<enter>> name <<enter>> URL <<enter>> key <<enter>> header <<enter>> scheme <<enter>> protocol <<enter>>
-    // format <<enter>> model
-    const r = await cliRun(["add"], "custom\ncustom-router\nhttps://api.example.com/v1\ntop-secret-key-123\nx-api-key\nToken\n\ndeepseek\nm-9\n");
+    // Custom wizard: preset -> URL -> name -> key -> advanced(y) -> header -> scheme -> headers -> protocol -> format -> extraBody -> manual(2) -> model ID -> confirm(y)
+    const r = await cliRun(
+      ["add"],
+      "custom\nhttps://api.example.com/v1\ncustom-router\ntop-secret-key-123\ny\nx-api-key\nToken\n\n\ndeepseek\n\n2\nm-9\n\ny\n",
+    );
     expect(r.code).toBe(0);
     const stored = (await loadProviders(storeFile())).store;
     expect(stored.active).toBe("custom-router");
@@ -431,6 +433,7 @@ describe("L1 contract basics", () => {
       authHeader: "x-api-key", authScheme: "Token", reasoningFormat: "deepseek", model: "m-9",
     });
     expect(r.out).not.toContain("top-secret-key-123");
+    expect(r.out).toContain("destination: api.example.com/v1/models");
   }, 30_000);
 
   test("the add wizard resets a native preset's raw-key authScheme only when the auth header changes", async () => {
@@ -457,10 +460,10 @@ describe("L1 contract basics", () => {
     const c = ttyCli(["add"]);
     await c.wait(/preset or name/);
     await c.type("custom\r");
-    await c.wait(/name:/);
-    await c.type("tty-router\r");
-    await c.wait(/base URL/);
+    await c.wait(/base URL:/);
     await c.type("https://api.example.com/v1\r");
+    await c.wait(/name \[/);
+    await c.type("tty-router\r");
     await c.wait(/API key \(hidden/);
     await c.type(SECRET);
     await c.wait(/•/);
@@ -469,16 +472,28 @@ describe("L1 contract basics", () => {
     expect(plain(c.raw())).toContain("•".repeat(SECRET.length));
     await c.type("\r");
     // The prompts after the masked one still read their lines: readline was detached and re-created cleanly.
+    await c.wait(/advanced options/);
+    await c.type("y\r");
     await c.wait(/auth header \[Authorization\]/);
     await c.type("x-api-key\r");
     await c.wait(/auth scheme/);
     await c.type("Token\r");
+    await c.wait(/extra headers JSON/);
+    await c.type("\r");
     await c.wait(/protocol \[chat-completions\]/);
     await c.type("\r");
     await c.wait(/format \[openai\]/);
     await c.type("deepseek\r");
-    await c.wait(/default model/);
+    await c.wait(/extra body JSON/);
+    await c.type("\r");
+    await c.wait(/choice \[1\]/);
+    await c.type("2\r");
+    await c.wait(/model ID:/);
     await c.type("m-tty\r");
+    await c.wait(/Auto-refresh model list/);
+    await c.type("\r");
+    await c.wait(/save provider "tty-router"/);
+    await c.type("y\r");
     expect(await c.done()).toBe(0);
     const saved = (await loadProviders(storeFile())).store.providers[0]!;
     expect(saved).toMatchObject({ name: "tty-router", baseUrl: "https://api.example.com/v1", apiKey: SECRET, authHeader: "x-api-key", authScheme: "Token", reasoningFormat: "deepseek", model: "m-tty" });
@@ -1735,5 +1750,80 @@ describe("L4 real-world edges", () => {
     expect(betaModels).toBe(1);
     expect(alphaModels).toBe(1);
     expect(await s.exit()).toBe(0);
+  }, 30_000);
+
+  test("E01/E03: autoDiscover validation, round-trip, flag preservation, and mergeEditedProfile conflict guard", async () => {
+    const p = profile({ name: "disc", baseUrl: "https://api.example.com/v1", apiKey: "k-1", autoDiscover: true, model: "demo-a" });
+    expect(validateProfile(p)).toBeUndefined();
+    expect(validateProfile({ ...p, autoDiscover: "yes" as any })).toBe("autoDiscover must be a boolean");
+
+    // Non-boolean autoDiscover in store fails cleanly without rewriting the file
+    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    const badJson = '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"https://h.example/v1","apiKey":"","reasoningFormat":"openai","autoDiscover":"true"}]}\n';
+    writeFileSync(storeFile(), badJson, { mode: 0o600 });
+    await expect(loadProviders(storeFile())).rejects.toThrow("autoDiscover must be a boolean");
+    expect(readFileSync(storeFile(), "utf8")).toBe(badJson);
+
+    // CLI add with --auto-discover, edit unrelated field keeps flag, --no-auto-discover clears it
+    writeStore(emptyStore());
+    expect((await cliRun(["add", "disc", "--url", "https://api.example.com/v1", "--key", "k-1", "--auto-discover"])).code).toBe(0);
+    expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(true);
+    expect((await cliRun(["edit", "disc", "--model", "demo-b"])).code).toBe(0);
+    expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(true);
+    expect((await cliRun(["edit", "disc", "--no-auto-discover"])).code).toBe(0);
+    expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(false);
+
+    // mergeEditedProfile preserves unrelated disk updates, rejects external identity changes
+    const original = profile({ name: "disc", baseUrl: "https://a.example/v1", apiKey: "k-1", model: "m-1", autoDiscover: true });
+    const latestOk = { ...original, model: "m-from-other-process" };
+    const edited = { ...original, reasoningFormat: "deepseek" as const };
+    const merged = mergeEditedProfile(original, latestOk, edited);
+    expect(merged).toEqual({ ...original, model: "m-from-other-process", reasoningFormat: "deepseek" });
+
+    const latestChangedId = { ...original, apiKey: "k-rotated" };
+    expect(mergeEditedProfile(original, latestChangedId, edited)).toBe("provider changed; reopen provider settings");
+    expect(mergeEditedProfile(original, undefined, edited)).toBe("provider changed; reopen provider settings");
+  });
+
+  test("Custom CLI wizard: rejects remote HTTP, discovers models with details, persists autoDiscover: true (and F02 toggle Off saves false)", async () => {
+    const srv = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        return Response.json({
+          data: [{
+            id: "demo-a",
+            display_name: "Demo",
+            context_length: 128000,
+            max_output_tokens: 8192,
+            supports_reasoning: true,
+            supported_reasoning_efforts: ["low", "high"],
+          }],
+        });
+      }
+      return sse({ text: "ok" });
+    });
+    const r = await cliRun(
+      ["add"],
+      `custom\nhttp://remote.example.com/v1\n${srv}/chat/completions\ndemo-gw\n\n\n1\n1\n\ny\n`,
+    );
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("invalid provider URL: use HTTPS or loopback HTTP");
+    expect(r.out).toContain("Demo (demo-a) | context 128000 | output 8192 | thinking yes | effort low, high | max high | reasoning tokens unknown");
+    expect(r.out).toContain("Auto-refresh model list about once a minute while active: On");
+    const saved = (await loadProviders(storeFile())).store.providers[0]!;
+    expect(saved).toMatchObject({
+      name: "demo-gw",
+      baseUrl: srv,
+      model: "demo-a",
+      autoDiscover: true,
+    });
+
+    // F02: user discovers models, toggles refresh Off before saving -> autoDiscover: false
+    const rOff = await cliRun(
+      ["add"],
+      `custom\n${srv}/v1\ndemo-off\n\n\n1\n1\noff\ny\n`,
+    );
+    expect(rOff.code).toBe(0);
+    const savedOff = (await loadProviders(storeFile())).store.providers.find((p) => p.name === "demo-off")!;
+    expect(savedOff.autoDiscover).toBe(false);
   }, 30_000);
 });

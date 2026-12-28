@@ -597,9 +597,16 @@ function buildRow(text: string, g: Layout, i: number, head: string) {
 // Generic inline picker (e.g. /thinking effort selector): windowed around `selected` so it always fits `room` rows.
 // `searchable` adds a case-insensitive filter: every space-separated word must occur in the label or the value. The
 // controller owns the typed query; the renderer only mirrors it. `onSave` (Ctrl+S) is handled by createTerm.
+export type PickUpdate = {
+  items?: PickRequest["items"];
+  status?: string;
+  notice?: string;
+  hint?: string;
+  title?: string;
+};
 export type PickRequest = {
   title: string;
-  items: { value: string; label: string }[];
+  items: { value: string; label: string; detail?: string }[];
   selected: number;
   hint?: string;
   searchable?: boolean;
@@ -607,6 +614,9 @@ export type PickRequest = {
   filter?: string; // searchable: the current query, shown in the title
   saved?: string; // searchable: the value that carries the (default) label
   status?: string; // one short line under the list, e.g. "saved as default"
+  notice?: string; // optional status/banner line above items (e.g. stale or delisted active model)
+  subscribe?: (update: (patch: PickUpdate) => void) => (() => void) | void; // live refresh hook
+  canConfirm?: (value: string) => boolean | string; // recheck selection on Enter before closing
 };
 const pickMatches = (p: { items: PickRequest["items"]; searchable?: boolean; filter?: string }) => {
   if (!p.searchable) return p.items;
@@ -710,7 +720,10 @@ function pickerRows(p: PickRequest, cols: number, room: number, color: boolean):
     ? `${p.title} (${q ? `${shown.length}/${p.items.length}` : `${p.items.length}`})${q ? ` · filter: ${q}` : " · type to filter"}`
     : p.title;
   const title = clip(flat(clean(titleText)), w); // one row per entry: clean keeps \n and \t, flat makes them spaces
-  if (!p.items.length) return [theme.bright(title, color)];
+  if (!p.items.length) {
+    if (p.notice && room >= 2) return [theme.bright(title, color), theme.warn(clip(flat(clean(p.notice)), w), color)];
+    return [theme.bright(title, color)];
+  }
   const hint = clip(flat(clean([p.status, p.hint ?? "↑/↓ move · Enter select · Esc cancel"].filter(Boolean).join(" · "))), w);
   if (!shown.length) {
     const none = theme.dim(clip("no matches", w), color);
@@ -718,17 +731,26 @@ function pickerRows(p: PickRequest, cols: number, room: number, color: boolean):
     if (room === 2) return [theme.bright(title, color), none];
     return [theme.bright(title, color), none, theme.dim(hint, color)];
   }
-  const sel = Math.max(0, Math.min(shown.length - 1, p.selected));
+  const cleared = p.selected < 0;
+  const sel = cleared ? -1 : Math.max(0, Math.min(shown.length - 1, p.selected));
+  const anchor = cleared ? 0 : sel;
   const rowOf = (i: number) => {
     const raw = clip(`${i === sel ? "▸" : " "} ${flat(clean(pickLabel(p, shown[i]!)))}`, w);
     return i === sel ? theme.accent(raw, color) : raw;
   };
-  if (room <= 1) return [rowOf(sel)];
-  if (room === 2) return [theme.bright(title, color), rowOf(sel)];
-  const maxItems = Math.min(shown.length, room - 2);
-  const start = Math.max(0, Math.min(sel - Math.floor(maxItems / 2), shown.length - maxItems));
+  if (room <= 1) return [rowOf(anchor)];
+  if (room === 2) return [theme.bright(title, color), rowOf(anchor)];
+  const noticeRow = p.notice && room >= 4 ? theme.dim(clip(flat(clean(p.notice)), w), color) : undefined;
+  const highlighted = sel >= 0 ? shown[sel] : undefined;
+  const detailText = highlighted?.detail ? flat(clean(highlighted.detail)) : undefined;
+  const detailRow = detailText && room >= (noticeRow ? 5 : 4) ? theme.dim(clip(detailText, w), color) : undefined;
+  const overhead = 2 + (noticeRow ? 1 : 0) + (detailRow ? 1 : 0);
+  const maxItems = Math.max(1, Math.min(shown.length, room - overhead));
+  const start = Math.max(0, Math.min(anchor - Math.floor(maxItems / 2), shown.length - maxItems));
   const rows: string[] = [theme.bright(title, color)];
+  if (noticeRow) rows.push(noticeRow);
   for (let i = start; i < start + maxItems; i++) rows.push(rowOf(i));
+  if (detailRow) rows.push(detailRow);
   rows.push(theme.dim(hint, color));
   return rows;
 }
@@ -856,7 +878,16 @@ export function createTerm(o: {
   } | undefined;
   // Active inline picker (e.g. /thinking effort selector): stashes draft, hides cursor, resolves to chosen value or undefined.
   // The controller owns the typed filter and the saved-default value; the renderer gets only a view of them.
-  let picker: (PickRequest & { id: number; resolve: (v: string | undefined) => void; filter: string; saving?: boolean }) | undefined;
+  let picker: (PickRequest & {
+    id: number;
+    resolve: (v: string | undefined) => void;
+    filter: string;
+    saving?: boolean;
+    selectedValue?: string;
+    selectionCleared?: boolean;
+    updateVersion: number;
+    unsubscribe?: () => void;
+  }) | undefined;
   // Active inline prompt (a provider name, a URL, an API key): its value is kept here only, never in ed.history and never in
   // the scroll region. `stash` holds the draft, exactly as the picker and the selector do.
   let prompt: { req: PromptRequest; state: PromptState; resolve: (v: string | undefined) => void } | undefined;
@@ -916,13 +947,14 @@ export function createTerm(o: {
       ? {
           title: picker.title, items: picker.items, selected: picker.selected, hint: picker.hint,
           searchable: picker.searchable, filter: picker.filter, saved: picker.saved, status: picker.status,
+          notice: picker.notice,
         }
       : undefined;
     const promptView = !approval && !pickView && prompt ? { req: prompt.req, state: prompt.state } : undefined;
     const approvalKey = approval
       ? `a\u0000${approval.question}\u0000${approval.tool}\u0000${approval.alwaysable}\u0000${approval.selected}`
       : pickView
-        ? `p\u0000${picker!.id}\u0000${pickView.selected}\u0000${picker!.filter}\u0000${picker!.saved ?? ""}\u0000${picker!.status ?? ""}` // the id owns title/hint; the filter and saved default are state
+        ? `p\u0000${picker!.id}\u0000${picker!.updateVersion}\u0000${pickView.selected}\u0000${picker!.filter}\u0000${picker!.saved ?? ""}\u0000${picker!.status ?? ""}\u0000${picker!.notice ?? ""}` // the id owns title/hint; updateVersion tracks live item refreshes
         : promptView
           ? `t\u0000${promptId}\u0000${promptView.state.text}\u0000${promptView.state.cursor}`
           : "";
@@ -1123,6 +1155,9 @@ export function createTerm(o: {
     const p = picker;
     if (!p) return;
     picker = undefined;
+    const unsub = p.unsubscribe;
+    p.unsubscribe = undefined;
+    if (unsub) { try { unsub(); } catch {} }
     raw(`${ESC}?25h`);
     if (stash) { ed = stash; stash = undefined; }
     p.resolve(v);
@@ -1145,23 +1180,45 @@ export function createTerm(o: {
   // picker stays open and the highlighted item stays where it was; a failed save keeps the old (default) label.
   const savePicked = async () => {
     const p = picker;
-    if (!p || !p.onSave || p.saving) return;
+    if (!p || !p.onSave || p.saving || p.selectionCleared || p.selected < 0) return;
     const item = pickMatches(p)[p.selected];
     if (!item) return;
+    if (p.canConfirm) {
+      const check = p.canConfirm(item.value);
+      if (check === false) {
+        p.selectionCleared = true;
+        p.selected = -1;
+        p.selectedValue = undefined;
+        p.status = "model list changed; select again";
+        p.updateVersion++;
+        draw();
+        return;
+      }
+      if (typeof check === "string") {
+        p.status = check;
+        p.updateVersion++;
+        draw();
+        return;
+      }
+    }
+    const targetValue = item.value;
     p.saving = true;
     p.status = "saving...";
     draw();
     let status: string;
+    let ok = false;
     try {
-      const r = await p.onSave(item.value);
+      const r = await p.onSave(targetValue);
       status = typeof r === "string" && r ? r : "saved as default";
-      p.saved = item.value;
+      ok = true;
     } catch (e) {
       status = `save failed: ${e instanceof Error ? e.message : String(e)}`;
     }
+    if (picker !== p) return; // the picker closed or was replaced while the save ran
     p.saving = false;
-    if (picker !== p) return; // the picker closed while the save ran
+    if (ok) p.saved = targetValue;
     p.status = clean(status);
+    p.updateVersion++;
     draw();
   };
 
@@ -1190,13 +1247,50 @@ export function createTerm(o: {
       const n = shown.length;
       if (k.kind === "ctrlC") { resolvePicker(undefined); return; }
       if (k.kind === "ctrlS") { void savePicked(); return; }
-      if (k.kind === "up" && n) { p.selected = (p.selected - 1 + n) % n; draw(); return; }
-      if ((k.kind === "down" || k.kind === "ctrlT") && n) { p.selected = (p.selected + 1) % n; draw(); return; }
+      if (k.kind === "up" && n) {
+        p.selected = p.selectionCleared || p.selected < 0 ? n - 1 : (p.selected - 1 + n) % n;
+        p.selectionCleared = false;
+        p.selectedValue = shown[p.selected]?.value;
+        draw();
+        return;
+      }
+      if ((k.kind === "down" || k.kind === "ctrlT") && n) {
+        p.selected = p.selectionCleared || p.selected < 0 ? 0 : (p.selected + 1) % n;
+        p.selectionCleared = false;
+        p.selectedValue = shown[p.selected]?.value;
+        draw();
+        return;
+      }
       if (k.kind === "enter") {
         // A searchable picker with no matches has nothing to select: Enter must not close it and cancel the command.
         // Backspace edits the query, and only Esc/Ctrl+C leave the picker.
         if (p.searchable && n === 0) return;
-        resolvePicker(shown[p.selected]?.value);
+        if (p.selectionCleared || p.selected < 0 || !shown[p.selected]) {
+          p.status = "model list changed; select again";
+          p.updateVersion++;
+          draw();
+          return;
+        }
+        const value = shown[p.selected]!.value;
+        if (p.canConfirm) {
+          const check = p.canConfirm(value);
+          if (check === false) {
+            p.selectionCleared = true;
+            p.selected = -1;
+            p.selectedValue = undefined;
+            p.status = "model list changed; select again";
+            p.updateVersion++;
+            draw();
+            return;
+          }
+          if (typeof check === "string") {
+            p.status = check;
+            p.updateVersion++;
+            draw();
+            return;
+          }
+        }
+        resolvePicker(value);
         return;
       }
       if (k.kind === "backspace" && p.searchable) {
@@ -1204,6 +1298,8 @@ export function createTerm(o: {
           const b = at(p.filter, p.filter.length, true); // one grapheme, not one UTF-16 unit
           p.filter = b ? p.filter.slice(0, b.start) : "";
           p.selected = 0;
+          p.selectionCleared = false;
+          p.selectedValue = pickMatches(p)[0]?.value;
           p.status = undefined;
           draw();
         }
@@ -1214,17 +1310,36 @@ export function createTerm(o: {
           let typed = "";
           let moved = false;
           for (const ch of k.text) {
-            if (ch === "\t") { if (n) { p.selected = (p.selected + 1) % n; moved = true; } }
-            else typed += ch;
+            if (ch === "\t") {
+              if (n) {
+                p.selected = p.selectionCleared || p.selected < 0 ? 0 : (p.selected + 1) % n;
+                p.selectionCleared = false;
+                p.selectedValue = shown[p.selected]?.value;
+                moved = true;
+              }
+            } else typed += ch;
           }
-          if (typed) { p.filter += typed; p.selected = 0; p.status = undefined; }
+          if (typed) {
+            p.filter += typed;
+            p.selected = 0;
+            p.selectionCleared = false;
+            p.selectedValue = pickMatches(p)[0]?.value;
+            p.status = undefined;
+          }
           if (typed || moved) draw();
           return;
         }
         if (n) {
           const was = p.selected;
-          for (const ch of k.text) if (ch === "\t") p.selected = (p.selected + 1) % n;
-          if (p.selected !== was) draw();
+          const wasCleared = p.selectionCleared;
+          for (const ch of k.text) {
+            if (ch === "\t") {
+              p.selected = p.selectionCleared || p.selected < 0 ? 0 : (p.selected + 1) % n;
+              p.selectionCleared = false;
+              p.selectedValue = shown[p.selected]?.value;
+            }
+          }
+          if (p.selected !== was || p.selectionCleared !== wasCleared) draw();
         }
       }
       return;
@@ -1580,6 +1695,9 @@ export function createTerm(o: {
     if (picker) {
       const p = picker;
       picker = undefined;
+      const unsub = p.unsubscribe;
+      p.unsubscribe = undefined;
+      if (unsub) { try { unsub(); } catch {} }
       raw(`${ESC}?25h`);
       p.resolve(undefined);
     }
@@ -1647,7 +1765,58 @@ export function createTerm(o: {
       const selected = Math.max(0, Math.min(Math.max(0, shown.length - 1), req.selected));
       // An old caller may already mark its default in the label; a new one passes `saved` explicitly.
       const saved = req.saved ?? req.items.find((i) => / \(default\)$/.test(i.label))?.value;
-      picker = { ...req, id: ++pickerId, selected, filter, saved, resolve };
+      const p: NonNullable<typeof picker> = {
+        ...req,
+        id: ++pickerId,
+        selected,
+        filter,
+        saved,
+        selectedValue: shown[selected]?.value,
+        selectionCleared: false,
+        updateVersion: 0,
+        resolve,
+      };
+      picker = p;
+      if (req.subscribe) {
+        try {
+          const unsub = req.subscribe((patch) => {
+            if (picker !== p || closed) return;
+            if (patch.title !== undefined) p.title = patch.title;
+            if (patch.hint !== undefined) p.hint = patch.hint;
+            if (patch.notice !== undefined) p.notice = patch.notice;
+            if (patch.status !== undefined) p.status = patch.status;
+            if (patch.items !== undefined) {
+              p.items = patch.items;
+              const nextShown = pickMatches(p);
+              if (p.selectionCleared) {
+                // F03: once cleared, never auto-select even if the same ID reappears; user must pick again.
+                p.selected = -1;
+                p.selectedValue = undefined;
+              } else if (p.selectedValue !== undefined) {
+                const idx = nextShown.findIndex((item) => item.value === p.selectedValue);
+                if (idx >= 0) {
+                  p.selected = idx;
+                  p.selectionCleared = false;
+                } else if (!p.items.some((item) => item.value === p.selectedValue)) {
+                  p.selected = -1;
+                  p.selectedValue = undefined;
+                  p.selectionCleared = true;
+                  p.status = "model list changed; select again";
+                } else {
+                  p.selected = nextShown.length ? 0 : -1;
+                  p.selectionCleared = false;
+                }
+              } else {
+                p.selected = nextShown.length ? Math.max(0, Math.min(nextShown.length - 1, p.selected)) : -1;
+                p.selectedValue = p.selected >= 0 ? nextShown[p.selected]?.value : undefined;
+              }
+            }
+            p.updateVersion++;
+            draw();
+          });
+          if (typeof unsub === "function") p.unsubscribe = unsub;
+        } catch { /* ignore subscriber setup failure */ }
+      }
       raw(`${ESC}?25l`);
       draw();
     });

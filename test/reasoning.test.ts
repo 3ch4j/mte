@@ -960,4 +960,35 @@ describe("L4 real-world edges (reasoning)", () => {
     expect(JSON.stringify(out)).toBe('{"__proto__":{"y":1,"x":1}}');
     expect(mergeExtraContent(JSON.parse('{"__proto__":"s"}'), JSON.parse('{"__proto__":"t"}'))["__proto__"]).toBe("s");
   });
+
+  test("C01-C04/R01/F01: formatThinking reflects known sparse capabilities, unrepresentable native levels, explicit thinking=true with unknown list, disabled thinking, and unadvertised warning", () => {
+    const sparse = { id: "ds", reasoningEfforts: ["low", "high", "max", "none"] as ("low" | "high" | "max" | "none")[], thinking: true };
+    const sparseText = formatThinking("deepseek", "medium", { model: sparse, protocol: "chat-completions" });
+    expect(sparseText).toContain("⚠ reasoning effort medium is not advertised for ds");
+    expect(sparseText).toContain("levels: low|high|max|none|default");
+
+    // R01: Gemini max/xhigh and Anthropic minimal/xhigh marked unavailable (never silently substituted)
+    const gemModel = { id: "gem-x", reasoningEfforts: ["low", "high", "max"] as ("low" | "high" | "max")[], thinking: true };
+    const gemText = formatThinking("openai", "high", { model: gemModel, protocol: "gemini" });
+    expect(gemText).toContain("max (not available with this protocol: sends HIGH)");
+
+    const antModel = { id: "claude-x", reasoningEfforts: ["minimal", "low", "xhigh", "max"] as ("minimal" | "low" | "xhigh" | "max")[], thinking: true };
+    const antText = formatThinking("openai", "low", { model: antModel, protocol: "anthropic" });
+    expect(antText).toContain("minimal (not available with this protocol: sends low)");
+    expect(antText).toContain("xhigh (not available with this protocol: sends max)");
+
+    const disabled = { id: "plain-no-think", thinking: false };
+    const disabledText = formatThinking("openai", "high", { model: disabled, protocol: "chat-completions" });
+    expect(disabledText).toContain("model does not advertise thinking");
+    expect(disabledText).toContain("levels: default (reset only");
+
+    // F01: explicit thinking=true with absent effort list keeps thinking supported visible and effort list unknown
+    const thinkUnknownEfforts = { id: "think-only", thinking: true };
+    const f01Text = formatThinking("openai", "default", { model: thinkUnknownEfforts, protocol: "chat-completions" });
+    expect(f01Text).toContain("thinking supported; effort list unknown");
+
+    const unknown = { id: "unknown-caps" };
+    const unknownText = formatThinking("anthropic", "minimal", { model: unknown, protocol: "anthropic" });
+    expect(unknownText).toContain("support unknown; protocol guidance");
+  });
 });
