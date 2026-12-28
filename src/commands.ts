@@ -13,13 +13,13 @@ import type { McpManager } from "./mcp.ts";
 import type { CatalogRefreshResult, CatalogSnapshot } from "./model-catalog.ts";
 import {
   effortOptionsFor, effortWarningFor, formatModelDetails, formatModelHeading, nativeMappedEffortLabel,
-  originOf, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
+  originOf, stripUrlQuery, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
 } from "./model-info.ts";
 import { loadPluginTools, pluginsSummary, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
 import {
-  EXTRA_BODY_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError, makeDiscoveryError,
-  parseExtraBody, parseExtraHeaders, sanitizeUrlForError, type Message, type ModelInfo, type Provider,
+  EXTRA_BODY_JSON_HINT, EXTRA_HEADERS_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError,
+  makeDiscoveryError, parseExtraBody, parseExtraHeaders, type Message, type ModelInfo, type Provider,
 } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, getActiveProvider, hostOf, isProtocol, isValidProviderName,
@@ -64,6 +64,7 @@ export type CommandCtx = {
   // state getters / setters
   getBusy: () => boolean;
   setBusy: (b: boolean) => void;
+  getCmdAbort?: () => AbortController | undefined;
   setCmdAbort: (ctl: AbortController | undefined) => void;
   getSession: () => SessionStore | undefined;
   setSession: (s: SessionStore | undefined) => void;
@@ -269,7 +270,7 @@ export function createProviderCommands(ctx: CommandCtx) {
       for (;;) {
         const raw = await term.prompt({
           title: "Custom provider base URL (HTTPS or loopback HTTP)",
-          initial: draft.baseUrl,
+          initial: draft.baseUrl ? stripUrlQuery(draft.baseUrl) : "",
           placeholder: "https://api.example.com/v1",
         });
         if (raw === undefined) return false;
@@ -369,7 +370,7 @@ export function createProviderCommands(ctx: CommandCtx) {
           if (!ht) break;
           if (ht === "{}") { delete draft.headers; break; }
           try {
-            const parsed = parseExtraHeaders(ht);
+            const parsed = parseExtraHeaders(ht, "headers", EXTRA_HEADERS_JSON_HINT);
             if (Object.keys(parsed).length) draft.headers = parsed; else delete draft.headers;
             break;
           } catch (e) {
@@ -451,7 +452,13 @@ export function createProviderCommands(ctx: CommandCtx) {
       let models: ModelInfo[] | undefined;
       let discoveryErr: string | undefined;
       try {
-        models = await discoverModels(draft, { protocol: protocolOf(draft), signal: ctl.signal });
+        models = await discoverModels({
+          baseUrl: draft.baseUrl,
+          apiKey: draft.apiKey,
+          ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
+          ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
+          ...(draft.headers ? { extraHeaders: draft.headers } : {}),
+        }, { protocol: protocolOf(draft), signal: ctl.signal });
         if (!models.length) discoveryErr = makeDiscoveryError("no_compatible_models").message;
       } catch (e) {
         if (ctl.signal.aborted || (isDiscoveryError(e) && e.discovery.code === "aborted")) {
@@ -545,7 +552,7 @@ export function createProviderCommands(ctx: CommandCtx) {
     else delete draft.autoDiscover;
     const err = validateProfile(draft);
     if (err) { ctx.print(`${clean(err)}\n`); return; }
-    ctx.print(`${formatProviderDetail(draft, ctx.color)}\n`);
+    ctx.print(`${formatProviderDetail({ ...draft, baseUrl: stripUrlQuery(draft.baseUrl) }, ctx.color)}\n`);
     let first: boolean;
     try {
       const onDisk = await reloadStore();
@@ -905,6 +912,14 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushText();
       ctx.flushTools();
       if (args) {
+        if (ctx.isCatalogOptedIn?.()) {
+          const checked = validateManualModelId(args);
+          if (!checked.id) {
+            print(`${checked.error ?? "model ID is required"}\n`);
+            return;
+          }
+          args = checked.id;
+        }
         cfg.model = args;
         term?.setModel(cfg.model);
         ctx.bumpContextGen();
@@ -967,7 +982,29 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
             return;
           }
           if (ctx.isCatalogOptedIn?.() && ctx.refreshCatalog) {
-            const res = await ctx.refreshCatalog({ manual: true });
+            const ctl = new AbortController();
+            ctx.setCmdAbort(ctl);
+            const spinner = Boolean(term);
+            if (spinner) {
+              ctx.setBusy(true);
+              term!.setBusy(true);
+              term!.setActivity("Loading models");
+            }
+            let res: CatalogRefreshResult;
+            try {
+              res = await ctx.refreshCatalog({ manual: true, signal: ctl.signal });
+            } finally {
+              // R04: only clear abort/busy state owned by this waiter.
+              if (!ctx.getCmdAbort || ctx.getCmdAbort() === ctl) {
+                ctx.setCmdAbort(undefined);
+                if (spinner) {
+                  ctx.setBusy(false);
+                  term!.setActivity(undefined);
+                  term!.setBusy(false);
+                }
+              }
+            }
+            if (ctl.signal.aborted) return;
             // R04: recheck all captured guards after awaiting before applying context.
             if (ctx.getContextGen && ctx.getContextGen() !== ctxGen) return;
             if (rGen !== undefined && ctx.getRouterGen && ctx.getRouterGen() !== rGen) return;

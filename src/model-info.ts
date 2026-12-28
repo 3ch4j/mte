@@ -75,6 +75,13 @@ export function originOf(urlStr: string): string | undefined {
   return u ? u.origin : undefined;
 }
 
+export function stripUrlQuery(urlStr: string): string {
+  const u = URL.parse(urlStr);
+  if (!u) return stripTerminalControls(urlStr);
+  const path = u.pathname === "/" && !urlStr.replace(/^[a-z]+:\/\/[^/?#]+/i, "").startsWith("/") ? "" : u.pathname;
+  return `${u.origin}${path}`;
+}
+
 const RECOGNIZED_ENDPOINTS = ["/chat/completions", "/responses", "/messages", "/models"] as const;
 
 export type DiscoveryUrlResult =

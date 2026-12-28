@@ -991,4 +991,62 @@ describe("L4 real-world edges (reasoning)", () => {
     const unknownText = formatThinking("anthropic", "minimal", { model: unknown, protocol: "anthropic" });
     expect(unknownText).toContain("support unknown; protocol guidance");
   });
+
+  test("C03: DeepSeek none vs default tool replay and native protocol POST payloads stay unchanged", async () => {
+    const bodies: any[] = [];
+    server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        bodies.push(await req.json());
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("/messages")) {
+          return new Response(
+            'event: message_start\ndata: {"type":"message_start","message":{}}\n\nevent: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (url.pathname.endsWith("/responses")) {
+          return new Response(
+            'event: response.completed\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        if (url.pathname.includes(":streamGenerateContent")) {
+          return new Response(
+            'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}]}\n\n',
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+    const base = `http://127.0.0.1:${server.port}/v1`;
+    const toolHistory: Message[] = [
+      { role: "user", content: "run" },
+      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "t", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c1", content: "done" },
+    ];
+    const tools = [{ type: "function" as const, function: { name: "t", description: "d", parameters: { type: "object" } } }];
+    const drain = async (p: ReturnType<typeof createProvider>, msgs: Message[], t: typeof tools) => {
+      for await (const _e of p(msgs, t, new AbortController().signal)) { /* drain */ }
+    };
+    await drain(createProvider({ baseUrl: base, apiKey: "", model: "ds", reasoningFormat: "deepseek", reasoningEffort: "default" }), toolHistory, tools);
+    await drain(createProvider({ baseUrl: base, apiKey: "", model: "ds", reasoningFormat: "deepseek", reasoningEffort: "none" }), toolHistory, tools);
+    await drain(createProvider({ baseUrl: base, apiKey: "", model: "cl", protocol: "anthropic", reasoningEffort: "xhigh" }), [{ role: "user", content: "hi" }], []);
+    await drain(createProvider({ baseUrl: base, apiKey: "", model: "gm", protocol: "gemini", reasoningEffort: "max" }), [{ role: "user", content: "hi" }], []);
+    await drain(createProvider({ baseUrl: base, apiKey: "", model: "rp", protocol: "responses", reasoningEffort: "high" }), [{ role: "user", content: "hi" }], []);
+
+    // DeepSeek default with tools omits level field and keeps placeholder; none disables thinking and omits placeholder
+    expect(bodies[0].reasoning_effort).toBeUndefined();
+    expect(bodies[0].thinking).toBeUndefined();
+    expect(bodies[0].messages[1].reasoning_content).toBe(" ");
+    expect(bodies[1].thinking).toEqual({ type: "disabled" });
+    expect(bodies[1].reasoning_effort).toBeUndefined();
+    expect(bodies[1].messages[1].reasoning_content).toBeUndefined();
+    // Native manual overrides retain existing wire mappings
+    expect(bodies[2].output_config).toEqual({ effort: "max" });
+    expect(bodies[3].generationConfig.thinkingConfig).toEqual({ thinkingLevel: "HIGH", includeThoughts: true });
+    expect(bodies[4].reasoning).toEqual({ effort: "high" });
+    expect(bodies[4].include).toEqual(["reasoning.encrypted_content"]);
+  });
 });

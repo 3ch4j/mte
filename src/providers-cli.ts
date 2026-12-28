@@ -3,12 +3,12 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { errText } from "./agent.ts";
 import {
-  formatModelDetails, originOf, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
+  formatModelDetails, originOf, stripUrlQuery, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
   type ModelInfo,
 } from "./model-info.ts";
 import {
-  EXTRA_BODY_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError, makeDiscoveryError,
-  parseExtraBody, parseExtraHeaders, sanitizeUrlForError,
+  EXTRA_BODY_JSON_HINT, EXTRA_HEADERS_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError,
+  makeDiscoveryError, parseExtraBody, parseExtraHeaders,
 } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, hostOf, isProtocol, isValidProviderName, loadProviders, maskApiKey,
@@ -316,7 +316,7 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
   const editConnection = async (): Promise<boolean> => {
     let validated: ReturnType<typeof validateDiscoveryUrl> & { ok: true };
     for (;;) {
-      const prompt = draft.baseUrl ? `base URL [${clean(sanitizeUrlForError(draft.baseUrl))}]: ` : "base URL: ";
+      const prompt = draft.baseUrl ? `base URL [${clean(stripUrlQuery(draft.baseUrl))}]: ` : "base URL: ";
       const raw = await readLine(prompt);
       if (raw === undefined) return false;
       const input = raw.trim() || draft.baseUrl;
@@ -402,7 +402,7 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
         if (!rawHeaders.trim()) break;
         if (rawHeaders.trim() === "{}") { delete draft.headers; break; }
         try {
-          const parsed = parseExtraHeaders(rawHeaders.trim());
+          const parsed = parseExtraHeaders(rawHeaders.trim(), "headers", EXTRA_HEADERS_JSON_HINT);
           if (Object.keys(parsed).length) draft.headers = parsed; else delete draft.headers;
           break;
         } catch (e) {
@@ -489,7 +489,13 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
     let discoveryErr: string | undefined;
     try {
       out(`discovering models from ${clean(previewHost)}${clean(previewPath)} ...\n`);
-      models = await discoverModels(draft, { protocol: protocolOf(draft), signal: ctl.signal });
+      models = await discoverModels({
+        baseUrl: draft.baseUrl,
+        apiKey: draft.apiKey,
+        ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
+        ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
+        ...(draft.headers ? { extraHeaders: draft.headers } : {}),
+      }, { protocol: protocolOf(draft), signal: ctl.signal });
       if (!models.length) discoveryErr = makeDiscoveryError("no_compatible_models").message;
     } catch (e) {
       if (ctl.signal.aborted || (isDiscoveryError(e) && e.discovery.code === "aborted")) {
@@ -587,7 +593,7 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
   const err = validateProfile(draft);
   if (err) throw new Error(err);
 
-  out(`${formatProviderDetail(draft, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
+  out(`${formatProviderDetail({ ...draft, baseUrl: stripUrlQuery(draft.baseUrl) }, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
   const confirm = await readLine(`save provider "${clean(draft.name)}"? [Y/n]: `);
   if (confirm === undefined) return 0;
   const ca = confirm.trim().toLowerCase();
@@ -735,7 +741,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     profile = next;
   } else {
     out(`Editing provider "${clean(base.name)}" (Enter keeps the value shown)\n`);
-    const url = await readLine(`base URL [${clean(sanitizeUrlForError(base.baseUrl))}]: `);
+    const url = await readLine(`base URL [${clean(stripUrlQuery(base.baseUrl))}]: `);
     if (url === undefined) return 0;
     const trimmedUrl = url.trim();
     const originChanged = Boolean(trimmedUrl && originOf(trimmedUrl) !== originOf(base.baseUrl));

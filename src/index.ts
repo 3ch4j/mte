@@ -18,7 +18,7 @@ import {
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { createMarkdownStream } from "./md.ts";
 import { createModelCatalog, type CatalogConnection, type CatalogSnapshot } from "./model-catalog.ts";
-import { formatModelDetails, formatModelHeading, nextEffortFor } from "./model-info.ts";
+import { formatModelDetails, formatModelHeading, nextEffortFor, validateManualModelId } from "./model-info.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { USAGE, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
 import { buildSystem } from "./prompt.ts";
@@ -700,11 +700,13 @@ async function main() {
       try {
         res = await modelCatalog.refresh({ manual: true, signal: ctl.signal });
       } finally {
-        cmdAbort = undefined;
-        if (spinner) {
-          busy = false;
-          term!.setActivity(undefined);
-          term!.setBusy(false);
+        if (cmdAbort === ctl) {
+          cmdAbort = undefined;
+          if (spinner) {
+            busy = false;
+            term!.setActivity(undefined);
+            term!.setBusy(false);
+          }
         }
       }
       if (ctl.signal.aborted) { print("model list cancelled\n"); return; }
@@ -737,12 +739,15 @@ async function main() {
       const pickerGen = snap.generation;
       const pickerProfile = activeProvider;
       const saved = await savedModel();
-      const buildItems = (models: readonly ModelInfo[]) =>
-        models.map((m) => ({
+      const MANUAL_SENTINEL = "\0__mte_manual__";
+      const buildItems = (models: readonly ModelInfo[]) => [
+        ...models.map((m) => ({
           value: m.id,
           label: formatModelHeading(m),
           detail: formatModelDetails(m),
-        }));
+        })),
+        { value: MANUAL_SENTINEL, label: "Enter model ID manually..." },
+      ];
       const picked = await term.pick({
         title: "Select model",
         items: buildItems(snap.models),
@@ -760,8 +765,12 @@ async function main() {
             ...(nextSnap.error && !nextSnap.loading ? { status: nextSnap.error.message } : {}),
           });
         }),
-        canConfirm: (v) => modelCatalog.getGeneration() === pickerGen && modelCatalog.getSnapshot().byId.has(v),
+        canConfirm: (v) => {
+          if (v === MANUAL_SENTINEL) return true;
+          return modelCatalog.getGeneration() === pickerGen && modelCatalog.getSnapshot().byId.has(v);
+        },
         onSave: async (v: string) => {
+          if (v === MANUAL_SENTINEL) throw new Error("select a model to save as default");
           const warning = await saveModel(v, {
             expectedProfile: pickerProfile,
             expectedCatalogGen: pickerGen,
@@ -773,6 +782,36 @@ async function main() {
       });
       if (!picked) {
         if (startup && !cfg.model) print(`${NO_MODEL}\n`);
+        return;
+      }
+      if (picked === MANUAL_SENTINEL) {
+        let manualId: string | undefined;
+        for (;;) {
+          const raw = await term.prompt({ title: "Model ID", placeholder: "e.g. demo-a" });
+          if (raw === undefined) {
+            if (startup && !cfg.model) print(`${NO_MODEL}\n`);
+            return;
+          }
+          const checked = validateManualModelId(raw);
+          if (checked.id) { manualId = checked.id; break; }
+          print(`${checked.error ?? "model ID is required"}\n`);
+        }
+        let applied = false;
+        const warning = await saveModel(manualId, {
+          expectedProfile: pickerProfile,
+          requireCatalogMember: false,
+          beforeWrite: () => {
+            applied = true;
+            cfg.model = manualId;
+            term?.setModel(manualId);
+            contextGen++;
+            resolveModelContext();
+          },
+        });
+        if (applied) {
+          print(`model: ${clean(manualId)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
+        }
+        if (warning) print(`⚠ ${clean(warning)}\n`);
         return;
       }
       let applied = false;
@@ -1257,6 +1296,7 @@ async function main() {
     noModelMessage: NO_MODEL,
     getBusy: () => busy,
     setBusy: (b) => { busy = b; },
+    getCmdAbort: () => cmdAbort,
     setCmdAbort: (ctl) => { cmdAbort = ctl; },
     getSession: () => session,
     setSession: (s) => { session = s; },

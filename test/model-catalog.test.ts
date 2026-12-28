@@ -3,7 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import { createModelCatalog, type CatalogConnection } from "../src/model-catalog.ts";
 import type { ModelInfo } from "../src/model-info.ts";
-import { makeDiscoveryError } from "../src/provider.ts";
+import { discoverModels, makeDiscoveryError } from "../src/provider.ts";
 
 function fakeClock(start = 1_000_000) {
   let time = start;
@@ -429,5 +429,85 @@ describe("L3 backoff, Retry-After, and 401/403 revocation (D04-D06)", () => {
     expect(catalog.getSnapshot().stale).toBe(true);
     expect(catalog.getSnapshot().models).toEqual([]);
     catalog.dispose();
+  });
+
+  test("D02/D03: row replacement drops obsolete metadata fields and keeps exactly one poll timer", async () => {
+    const clock = fakeClock();
+    let tick = 0;
+    const catalog = createModelCatalog({
+      now: clock.now,
+      setTimer: clock.setTimer,
+      clearTimer: clock.clearTimer,
+      fetchCatalog: async () => {
+        tick++;
+        if (tick === 1) {
+          return [{
+            id: "demo-a",
+            displayName: "Demo",
+            maxOutputTokens: 8192,
+            thinking: true,
+            reasoningEfforts: ["low", "high"],
+            maxReasoningEffort: "high",
+          }];
+        }
+        return [{ id: "demo-a" }];
+      },
+    });
+    catalog.setConnection(conn());
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(catalog.getModel("demo-a")?.displayName).toBe("Demo");
+    expect(catalog.getModel("demo-a")?.reasoningEfforts).toEqual(["low", "high"]);
+    expect(clock.pendingCount()).toBe(1);
+
+    await clock.advance(60_000);
+    expect(catalog.getModel("demo-a")).toEqual({ id: "demo-a" });
+    expect(catalog.getModel("demo-a")?.displayName).toBeUndefined();
+    expect(catalog.getModel("demo-a")?.reasoningEfforts).toBeUndefined();
+    expect(catalog.getModel("demo-a")?.maxOutputTokens).toBeUndefined();
+    expect(clock.pendingCount()).toBe(1);
+    catalog.dispose();
+  });
+
+  test("R02 end-to-end: discoverModels page-two 429 HTTP-date Retry-After keeps prior snapshot and blocks early refresh", async () => {
+    const baseMs = Date.UTC(2026, 11, 29, 0, 0, 0);
+    const retryDate = new Date(baseMs + 300_000).toUTCString();
+    const clock = fakeClock(baseMs);
+    let call = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const cursor = new URL(req.url).searchParams.get("next_cursor");
+        if (!cursor) call++;
+        if (call === 1) return Response.json({ data: [{ id: "orig-a" }] });
+        if (!cursor) return Response.json({ data: [{ id: "partial-should-not-leak" }], has_more: true, next_cursor: "p2" });
+        return new Response("rate limited", { status: 429, headers: { "retry-after": retryDate } });
+      },
+    });
+    try {
+      const catalog = createModelCatalog({
+        now: clock.now,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        fetchCatalog: (c, signal) => discoverModels(c, { signal, protocol: c.protocol, now: clock.now }),
+      });
+      catalog.setConnection(conn({ baseUrl: `http://127.0.0.1:${srv.port}/v1`, apiKey: "" }));
+      await Bun.sleep(40);
+      expect(catalog.getSnapshot().models.map((m) => m.id)).toEqual(["orig-a"]);
+
+      await clock.advance(60_000);
+      await Bun.sleep(40);
+      expect(catalog.getSnapshot().stale).toBe(true);
+      expect(catalog.getSnapshot().models.map((m) => m.id)).toEqual(["orig-a"]);
+      expect(catalog.getSnapshot().error?.status).toBe(429);
+      expect(catalog.getSnapshot().retryAfterAt).toBe(baseMs + 60_000 + 240_000);
+
+      const early = await catalog.refresh({ manual: true });
+      expect(early.ok).toBe(false);
+      if (!early.ok) expect(early.error.message).toBe("model discovery: retry later");
+      catalog.dispose();
+    } finally {
+      srv.stop(true);
+    }
   });
 });

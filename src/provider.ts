@@ -4,7 +4,7 @@ import { streamAnthropic } from "./adapters/anthropic.ts";
 import { streamGemini } from "./adapters/gemini.ts";
 import { streamResponses } from "./adapters/responses.ts";
 import {
-  isSafeModelId, parseModelMetadata, validateDiscoveryUrl,
+  isSafeModelId, parseModelMetadata, stripTerminalControls, validateDiscoveryUrl,
   type DiscoveryErrorCode, type DiscoveryErrorInfo, type ModelInfo,
 } from "./model-info.ts";
 export type { ModelInfo };
@@ -320,6 +320,7 @@ export const MAX_TOKENS = 64_000; // hard output ceiling (covers reasoning + ans
 // makes the parse fail. Both forms keep the parser's own message out of the error (it may quote the input).
 const ENV_JSON_HINT = "(quote the value with single quotes, see .env.example)";
 export const EXTRA_BODY_JSON_HINT = '(expected a JSON object like {"top_p":0.9})';
+export const EXTRA_HEADERS_JSON_HINT = '(expected a JSON object like {"X-Org":"acme"})';
 
 // The .env / --config form of the body override: one line of JSON, never echoed back. `label` and `hint` are overridden by
 // the profile forms (the TUI prompt and the `--extra-body` flag), which are not .env values.
@@ -339,29 +340,33 @@ export function parseExtraBody(raw: string | undefined, label = "EXTRA_BODY", hi
 
 // The .env / --config header form. Same rules as a profile's `headers`: an RFC 9110 token, a value Bun can transmit, no header
 // the HTTP client owns, and no two names that differ only by case.
-export function parseExtraHeaders(raw: string | undefined): Record<string, string> {
+export function parseExtraHeaders(
+  raw: string | undefined,
+  label = "EXTRA_HEADERS",
+  hint = ENV_JSON_HINT,
+): Record<string, string> {
   const text = raw?.trim() ?? "";
   if (!text) return {};
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch {
-    throw new Error("EXTRA_HEADERS is not valid JSON (quote the value with single quotes, see .env.example)");
+    throw new Error(`${label} is not valid JSON ${hint}`);
   }
-  if (!isObj(value)) throw new Error("EXTRA_HEADERS must be a JSON object of header names and string values");
+  if (!isObj(value)) throw new Error(`${label} must be a JSON object of header names and string values`);
   const out: Record<string, string> = {};
   const seen = new Set<string>();
   for (const [k, v] of Object.entries(value)) {
     // `__proto__` is a valid token but an own-property assignment would silently set the prototype instead of the header.
     // The name goes through JSON.stringify so a control character can never turn the one-line error into two.
     const shown = JSON.stringify(k);
-    if (k === "__proto__" || !HEADER_NAME.test(k)) throw new Error(`EXTRA_HEADERS name ${shown} is not a valid HTTP header name`);
-    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(`EXTRA_HEADERS cannot set ${shown}: the HTTP client sets it`);
+    if (k === "__proto__" || !HEADER_NAME.test(k)) throw new Error(`${label} name ${shown} is not a valid HTTP header name`);
+    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(`${label} cannot set ${shown}: the HTTP client sets it`);
     const lower = k.toLowerCase();
-    if (seen.has(lower)) throw new Error(`EXTRA_HEADERS sets ${shown} more than once`);
+    if (seen.has(lower)) throw new Error(`${label} sets ${shown} more than once`);
     seen.add(lower);
-    if (typeof v !== "string") throw new Error(`EXTRA_HEADERS value for ${shown} must be a string`);
-    if (!TRANSMITTABLE.test(v)) throw new Error(`EXTRA_HEADERS value for ${shown} must be plain ASCII text`);
+    if (typeof v !== "string") throw new Error(`${label} value for ${shown} must be a string`);
+    if (!TRANSMITTABLE.test(v)) throw new Error(`${label} value for ${shown} must be plain ASCII text`);
     out[k] = v;
   }
   return out;
@@ -966,6 +971,7 @@ export async function discoverModels(
   };
   const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
   const startUrl = validated.catalogUrl;
+  const secrets = headerSecretsOf(headers, cfg.apiKey, startUrl);
   const startUrlObj = new URL(startUrl);
   const baseOrigin = startUrlObj.origin;
   const basePrefix = startUrlObj.pathname.slice(0, startUrlObj.pathname.lastIndexOf("/") + 1);
@@ -1053,10 +1059,18 @@ export async function discoverModels(
         if (!id) continue;
         sawValidRow = true;
         if (!isSafeModelId(id) || seenIds.has(id)) continue;
+        // A05: never display or persist a model ID that echoes a configured credential.
+        if (secrets.some((s) => s.length >= 8 && (id.includes(s) || id.includes(encodeURIComponent(s))))) continue;
         if (!supportsProtocolEndpoint(item, protocol)) continue;
         if (!isGeminiCompatible(item, protocol)) continue;
         seenIds.add(id);
-        models.push({ id, ...parseModelMetadata(item, protocol, extractContextWindow) });
+        const meta = parseModelMetadata(item, protocol, extractContextWindow);
+        if (meta.displayName) {
+          const cleanName = stripTerminalControls(redactSecret(meta.displayName, secrets));
+          if (cleanName) meta.displayName = cleanName;
+          else delete meta.displayName;
+        }
+        models.push({ id, ...meta });
       }
       if (data.length > 0 && !sawValidRow) throw makeDiscoveryError("invalid_catalog");
 

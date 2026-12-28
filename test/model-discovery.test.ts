@@ -22,6 +22,7 @@ import {
   discoverModels,
   extractContextWindow,
   isDiscoveryError,
+  listModels,
 } from "../src/provider.ts";
 
 const servers: { stop(force?: boolean): void }[] = [];
@@ -537,5 +538,36 @@ describe("L3 errors, redirects, secret redaction, and control stripping (A03-A06
     });
     await expect(discoverModels({ baseUrl: slowEndless.url, connectTimeoutMs: 5_000 }, { totalTimeoutMs: 120 }))
       .rejects.toThrow("model discovery: timed out");
+  });
+
+  test("R03: legacy listModels still follows same-origin 303 redirect while discoverModels refuses it", async () => {
+    let hits = 0;
+    const srv = serve((req) => {
+      hits++;
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        return new Response(null, { status: 303, headers: { location: "/v1/real-models" } });
+      }
+      return Response.json({ data: [{ id: "legacy-ok" }] });
+    });
+    const legacy = await listModels({ baseUrl: srv.url });
+    expect(legacy).toEqual([{ id: "legacy-ok" }]);
+    expect(hits).toBe(2);
+
+    hits = 0;
+    await expect(discoverModels({ baseUrl: srv.url })).rejects.toThrow("model discovery: unsafe destination");
+    expect(hits).toBe(1);
+  });
+
+  test("A05: redacts sentinel secrets echoed in display_name and skips model IDs echoing a credential", async () => {
+    const SENTINEL = "sk-CATALOG-ECHO-SECRET-88888";
+    const srv = serve(() => Response.json({
+      data: [
+        { id: `bad-${SENTINEL}`, display_name: "Should Skip" },
+        { id: "safe-id", display_name: `Model ${SENTINEL} Name` },
+      ],
+    }));
+    const models = await discoverModels({ baseUrl: srv.url, apiKey: SENTINEL });
+    expect(models).toEqual([{ id: "safe-id", displayName: "Model [redacted] Name" }]);
+    expect(JSON.stringify(models)).not.toContain(SENTINEL);
   });
 });

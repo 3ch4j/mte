@@ -1826,4 +1826,141 @@ describe("L4 real-world edges", () => {
     const savedOff = (await loadProviders(storeFile())).store.providers.find((p) => p.name === "demo-off")!;
     expect(savedOff.autoDiscover).toBe(false);
   }, 30_000);
+
+  test("A04: interactive edit changing origin clears saved API key and custom headers", async () => {
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({
+        name: "alpha",
+        baseUrl: "https://one.example.com/v1",
+        apiKey: SECRET,
+        headers: { "X-Org": "acme" },
+      })],
+    });
+    // Change origin with empty key Enter -> key and headers cleared
+    const r = await cliRun(["edit", "alpha"], "https://two.example.com/v1\n\n\n\n\n\n\n");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("origin changed");
+    const saved = (await loadProviders(storeFile())).store.providers[0]!;
+    expect(saved.baseUrl).toBe("https://two.example.com/v1");
+    expect(saved.apiKey).toBe("");
+    expect(saved.headers).toBeUndefined();
+  }, 30_000);
+
+  test("F02/E02: opted-in profile polls even when CONTEXT_WINDOW is pinned; autoDiscover: false and --config send zero background GETs", async () => {
+    let optedInHits = 0;
+    const srvOn = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        optedInHits++;
+        return Response.json({ data: [{ id: "demo-a", context_length: 64000 }] });
+      }
+      return sse({ text: "ok" });
+    });
+    const pinnedEntry = privateInstall({ CONTEXT_WINDOW: "32000" });
+    writeStore({
+      version: 1,
+      active: "on",
+      providers: [profile({ name: "on", baseUrl: srvOn, apiKey: "", model: "demo-a", autoDiscover: true })],
+    });
+    const sOn = line(undefined, {}, pinnedEntry);
+    await sOn.waitFor(/provider: on/);
+    for (const t0 = Date.now(); optedInHits === 0; await Bun.sleep(25)) {
+      if (Date.now() - t0 > 10_000) throw new Error(`opted-in profile never polled /models; out:\n${sOn.out}`);
+    }
+    expect(optedInHits).toBeGreaterThanOrEqual(1);
+    await sOn.sendFor("/context", /limit: 32000 \(env\)/);
+    expect(await sOn.exit()).toBe(0);
+
+    // autoDiscover: false with CONTEXT_WINDOW pinned sends zero background GETs
+    let offHits = 0;
+    const srvOff = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        offHits++;
+        return Response.json({ data: [{ id: "demo-a" }] });
+      }
+      return sse({ text: "ok" });
+    });
+    writeStore({
+      version: 1,
+      active: "off",
+      providers: [profile({ name: "off", baseUrl: srvOff, apiKey: "", model: "demo-a", autoDiscover: false })],
+    });
+    const sOff = line(undefined, {}, pinnedEntry);
+    await sOff.waitFor(/provider: off/);
+    await Bun.sleep(200);
+    expect(offHits).toBe(0);
+    expect(await sOff.exit()).toBe(0);
+
+    // --config with CONTEXT_WINDOW pinned sends zero background GETs
+    let cfgHits = 0;
+    const srvCfg = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        cfgHits++;
+        return Response.json({ data: [{ id: "demo-a" }] });
+      }
+      return sse({ text: "ok" });
+    });
+    const envOnly = writeCfg({ OPENAI_BASE_URL: srvCfg, OPENAI_API_KEY: "", MODEL: "demo-a", CONTEXT_WINDOW: "32000" });
+    const sCfg = line(envOnly);
+    await sCfg.waitFor(/mte · /);
+    await Bun.sleep(200);
+    expect(cfgHits).toBe(0);
+    expect(await sCfg.exit()).toBe(0);
+  }, 45_000);
+
+  test("R04: /context auto waiter superseded by model/context change never applies stale context or clears another command's busy state", async () => {
+    const { runSlashCommand } = await import("../src/commands.ts");
+    const { createContextTracker } = await import("../src/context.ts");
+    let releaseRefresh!: (v: any) => void;
+    let busy = false;
+    let cmdAbort: AbortController | undefined;
+    let ctxGen = 0;
+    let applied: { limit: number; source: string }[] = [];
+    const cfg: any = {
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "",
+      model: "demo-a",
+      protocol: "chat-completions",
+      reasoningFormat: "openai",
+      reasoningEffort: "default",
+      contextWindow: 128_000,
+    };
+    const modelCache = new Map();
+    const otherCtl = new AbortController();
+    const fakeCtx: any = {
+      cwd: dir, configHome: isoHome, envFile: "", storePath: storeFile(), configOnly: false, color: false,
+      cfg, provider: (async function* () {})(), agent: { messages: [] }, term: undefined,
+      tracker: createContextTracker({ contextWindow: 128_000, system: "" }),
+      modelCache, mcpManager: undefined, mcpConfigEnv: {}, taskBridge: {}, protectedPaths: [], noModelMessage: "",
+      getBusy: () => busy,
+      setBusy: (b: boolean) => { busy = b; },
+      getCmdAbort: () => cmdAbort,
+      setCmdAbort: (c: AbortController | undefined) => { cmdAbort = c; },
+      getContextSource: () => "default",
+      getContextGen: () => ctxGen,
+      bumpContextGen: () => ++ctxGen,
+      getRouterGen: () => 1,
+      getCatalogSnapshot: () => ({ generation: 1, models: [], byId: new Map(), hasComplete: false, stale: false, loading: false, pausedAuth: false, pausedClient: false }),
+      isCatalogOptedIn: () => true,
+      refreshCatalog: () => new Promise((res) => { releaseRefresh = res; }),
+      applyContext: (limit: number, source: string) => { applied.push({ limit, source }); cfg.contextWindow = limit; },
+      autoContextFor: () => ({ limit: 64_000, source: "router" }),
+      print: () => {}, flushText: () => {}, flushTools: () => {},
+    };
+
+    const run = runSlashCommand("context", "auto", fakeCtx);
+    await Bun.sleep(10);
+    // Simulate another command taking ownership of cmdAbort/busy and user changing model/context
+    cmdAbort = otherCtl;
+    busy = true;
+    ctxGen++;
+    cfg.model = "demo-b";
+    releaseRefresh({ ok: true, generation: 1, models: [{ id: "demo-a", contextWindow: 64_000 }], snapshot: fakeCtx.getCatalogSnapshot() });
+    await run;
+
+    expect(applied).toEqual([]);
+    expect(cmdAbort).toBe(otherCtl);
+    expect(busy).toBe(true);
+  });
 });
