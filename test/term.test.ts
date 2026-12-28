@@ -2986,4 +2986,162 @@ describe("L4 real-world edges (PR 9 round 4: Enter timing)", () => {
       });
     }
   }, 30_000);
+
+  test("picker live refresh keeps selection by ID, clears disappeared selection, and renders details/notice", async () => {
+    let pushUpdate!: (patch: import("../src/term.ts").PickUpdate) => void;
+    let unsubscribed = false;
+    await inProcessTerm(async (t, feed) => {
+      const p = t.pick({
+        title: "Select model",
+        items: [
+          { value: "alpha", label: "Alpha (alpha)", detail: "Alpha (alpha) | context 128000 | output unknown" },
+          { value: "beta", label: "Beta (beta)", detail: "Beta (beta) | context 64000 | output 4096" },
+        ],
+        selected: 1, // beta
+        searchable: true,
+        notice: "current model is no longer listed for this key",
+        subscribe: (update) => {
+          pushUpdate = update;
+          return () => { unsubscribed = true; };
+        },
+      });
+      await Bun.sleep(20);
+      // Reorder items: beta moves to index 0, must remain selected by ID.
+      pushUpdate({
+        items: [
+          { value: "beta", label: "Beta (beta)", detail: "Beta (beta) | context 64000 | output 4096" },
+          { value: "gamma", label: "Gamma (gamma)", detail: "Gamma (gamma) | context 32000 | output 2048" },
+        ],
+      });
+      await Bun.sleep(20);
+      // Remove beta while highlighted: selection clears, Enter must NOT close the picker!
+      pushUpdate({
+        items: [
+          { value: "gamma", label: "Gamma (gamma)", detail: "Gamma (gamma) | context 32000 | output 2048" },
+        ],
+      });
+      await Bun.sleep(20);
+      feed("\r");
+      await Bun.sleep(20);
+      let settled = false;
+      void p.then(() => { settled = true; });
+      await Bun.sleep(20);
+      expect(settled).toBe(false);
+      // Move down to reselect gamma, then Enter closes cleanly with gamma and runs unsubscribe.
+      feed("\x1b[B\r");
+      expect(await p).toBe("gamma");
+      expect(unsubscribed).toBe(true);
+    });
+  }, 20_000);
+
+  test("F03/R05: removed ID reappearing stays unselected; Ctrl+S honors canConfirm and refuses stale save", async () => {
+    let pushUpdate!: (patch: import("../src/term.ts").PickUpdate) => void;
+    let validIds = new Set(["demo-a", "demo-b"]);
+    const savedCalls: string[] = [];
+    await inProcessTerm(async (t, feed) => {
+      const p = t.pick({
+        title: "Select model",
+        items: [
+          { value: "demo-a", label: "demo-a" },
+          { value: "demo-b", label: "demo-b" },
+        ],
+        selected: 0,
+        searchable: true,
+        canConfirm: (v) => validIds.has(v),
+        onSave: async (v) => {
+          savedCalls.push(v);
+          return "saved as default";
+        },
+        subscribe: (update) => { pushUpdate = update; },
+      });
+      await Bun.sleep(20);
+      // Type filter keeping demo-a visible
+      feed("demo");
+      await Bun.sleep(20);
+      // Remove all items
+      validIds = new Set();
+      pushUpdate({ items: [] });
+      await Bun.sleep(20);
+      // Same ID reappears: MUST stay cleared (not auto-selected!)
+      validIds = new Set(["demo-a"]);
+      pushUpdate({ items: [{ value: "demo-a", label: "demo-a" }] });
+      await Bun.sleep(20);
+      // Both Ctrl+S and Enter must refuse until user explicitly moves to select again
+      feed("\x13");
+      await Bun.sleep(20);
+      feed("\r");
+      await Bun.sleep(20);
+      expect(savedCalls).toEqual([]);
+      let settled = false;
+      void p.then(() => { settled = true; });
+      await Bun.sleep(20);
+      expect(settled).toBe(false);
+
+      // Move down to explicitly select demo-a, Ctrl+S succeeds, Enter confirms
+      feed("\x1b[B");
+      await Bun.sleep(20);
+      feed("\x13");
+      await Bun.sleep(40);
+      expect(savedCalls).toEqual(["demo-a"]);
+      feed("\r");
+      expect(await p).toBe("demo-a");
+    });
+  }, 20_000);
+
+  test("R05/E04: slow Ctrl+S after picker replacement never mutates new picker; narrow terminal clips CJK/emoji details within rows - 2", async () => {
+    let finishSlowSave!: (msg: string) => void;
+    await inProcessTerm(async (t, feed) => {
+      const p1 = t.pick({
+        title: "Select model",
+        items: [{ value: "old-m", label: "old-m" }],
+        selected: 0,
+        onSave: () => new Promise<string>((res) => { finishSlowSave = res; }),
+      });
+      await Bun.sleep(20);
+      feed("\x13"); // start slow Ctrl+S on p1
+      await Bun.sleep(20);
+      feed("\x1b"); // close p1 before save finishes
+      expect(await p1).toBeUndefined();
+
+      let p2Saved = "";
+      const p2 = t.pick({
+        title: "Select model",
+        items: [{ value: "new-m", label: "new-m" }],
+        selected: 0,
+        saved: "initial-default",
+        onSave: () => { p2Saved = "new-m"; return "ok"; },
+      });
+      await Bun.sleep(20);
+      // Resolve p1's stale save while p2 is open
+      finishSlowSave("saved old-m");
+      await Bun.sleep(30);
+      feed("\r");
+      expect(await p2).toBe("new-m");
+      expect(p2Saved).toBe("");
+    });
+
+    const bar = renderBar(initEditor(), {
+      cols: 30,
+      rows: 10,
+      busy: false,
+      frame: 0,
+      model: "demo-a",
+      cwd: "/p",
+      picker: {
+        title: "Select model",
+        searchable: true,
+        selected: 0,
+        notice: "current model is no longer listed for this key",
+        items: [{
+          value: "very-long-model-id-1234567890",
+          label: "Mô hình rất dài 日本語 🚀🚀🚀 (very-long-model-id-1234567890)",
+          detail: "Mô hình rất dài 日本語 🚀 | context 128000 | output 8192 | thinking yes | effort low, high",
+        }],
+      },
+    });
+    expect(bar.lines.length).toBeLessThanOrEqual(8);
+    for (const line of bar.lines) {
+      expect(Bun.stringWidth(Bun.stripANSI(line))).toBeLessThanOrEqual(30);
+    }
+  }, 20_000);
 });

@@ -1,7 +1,7 @@
 // Interactive REPL slash-command handlers and `/providers` TUI flows. Extracted from src/index.ts.
 import { errText, type Agent } from "./agent.ts";
 import type { Config, ContextSource } from "./config.ts";
-import { findCachedModel } from "./config.ts";
+import { findCachedModel, findExactCachedModel } from "./config.ts";
 import {
   DEFAULT_CONTEXT_WINDOW, compactMessages, fmtTokens, parseContextWindow, type CompactResult, type ContextTracker, type UsageFingerprint,
 } from "./context.ts";
@@ -10,16 +10,24 @@ import {
   searchMemory, type MemoryScope,
 } from "./memory.ts";
 import type { McpManager } from "./mcp.ts";
+import type { CatalogRefreshResult, CatalogSnapshot } from "./model-catalog.ts";
+import {
+  effortOptionsFor, effortWarningFor, formatModelDetails, formatModelHeading, nativeMappedEffortLabel,
+  originOf, stripUrlQuery, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
+} from "./model-info.ts";
 import { loadPluginTools, pluginsSummary, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
-import { EXTRA_BODY_JSON_HINT, parseExtraBody, type Message, type ModelInfo, type Provider } from "./provider.ts";
+import {
+  EXTRA_BODY_JSON_HINT, EXTRA_HEADERS_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError,
+  makeDiscoveryError, parseExtraBody, parseExtraHeaders, type Message, type ModelInfo, type Provider,
+} from "./provider.ts";
 import {
   DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, getActiveProvider, hostOf, isProtocol, isValidProviderName,
-  loadProviders, maskApiKey, presetByName, protocolOf, removeProvider, saveProviders, setActiveProvider,
+  loadProviders, maskApiKey, mergeEditedProfile, presetByName, protocolOf, removeProvider, saveProviders, setActiveProvider,
   setProviderModel, upsertProvider, validateProfile, type ProviderProfile, type ProvidersStore,
 } from "./providers.ts";
 import { profileSaved } from "./providers-cli.ts";
-import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Effort } from "./reasoning.ts";
 import {
   buildSessionContext, buildSessionTree, captureGitSnapshot, listSessions, loadSession, restoreGitSnapshot,
   type SessionStore, type SessionSummary, type TreeNode,
@@ -56,6 +64,7 @@ export type CommandCtx = {
   // state getters / setters
   getBusy: () => boolean;
   setBusy: (b: boolean) => void;
+  getCmdAbort?: () => AbortController | undefined;
   setCmdAbort: (ctl: AbortController | undefined) => void;
   getSession: () => SessionStore | undefined;
   setSession: (s: SessionStore | undefined) => void;
@@ -66,7 +75,9 @@ export type CommandCtx = {
   getActiveProvider: () => ProviderProfile | undefined;
   setActiveProvider: (p: ProviderProfile | undefined) => void;
   getContextSource: () => ContextSource;
+  getContextGen?: () => number;
   bumpContextGen: () => number;
+  getRouterGen?: () => number;
   bumpRouterGen: () => number;
   getSoftCap: () => number | null | undefined;
   setSoftCap: (cap: number | null | undefined) => void;
@@ -111,7 +122,21 @@ export type CommandCtx = {
   loadContextForSwitch: (startModel: string) => Promise<void>;
   loadModels: () => Promise<ModelInfo[] | undefined>;
   chooseModel: (startup?: boolean) => Promise<void>;
-  saveModel: (model: string) => Promise<string | undefined>;
+  saveModel: (
+    model: string,
+    opts?: {
+      expectedProfile?: ProviderProfile;
+      expectedCatalogGen?: number;
+      requireCatalogMember?: boolean;
+      beforeWrite?: () => void;
+    },
+  ) => Promise<string | undefined>;
+  syncCatalogConnection?: (profile: ProviderProfile | undefined, opts?: { fetch?: boolean }) => void;
+  getCatalogSnapshot?: () => CatalogSnapshot;
+  getCapabilityModel?: () => ModelInfo | undefined;
+  refreshCatalog?: (opts?: { manual?: boolean; signal?: AbortSignal }) => Promise<CatalogRefreshResult>;
+  subscribeCatalog?: (fn: (snap: CatalogSnapshot) => void) => () => void;
+  isCatalogOptedIn?: () => boolean;
   seat: (ctx: { latestSummary?: string }) => void;
   startSession: () => Promise<SessionStore | undefined>;
   liveRoot: () => string | undefined;
@@ -139,6 +164,7 @@ const isHttp = (s: string) => {
 };
 
 const BUILTIN_SLASH_NAMES = new Set<string>(SLASH_COMMANDS.map((c) => c.slice(1)));
+const lvIsUnavailable = (lv: Effort, unavailable: readonly Effort[]) => unavailable.includes(lv);
 
 // Helper to handle /providers subcommands and TUI menus.
 export function createProviderCommands(ctx: CommandCtx) {
@@ -176,6 +202,7 @@ export function createProviderCommands(ctx: CommandCtx) {
     if (profile.authScheme !== undefined) cfg.authScheme = profile.authScheme; else delete cfg.authScheme;
     if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers }; else delete cfg.extraHeaders;
     if (profile.extraBody && Object.keys(profile.extraBody).length) cfg.extraBody = { ...profile.extraBody }; else delete cfg.extraBody;
+    if (profile.autoDiscover !== undefined) cfg.autoDiscover = profile.autoDiscover; else delete cfg.autoDiscover;
     cfg.reasoningFormat = profile.reasoningFormat;
     ctx.setActiveProvider(profile);
     ctx.setMode("profile");
@@ -184,6 +211,8 @@ export function createProviderCommands(ctx: CommandCtx) {
     ctx.modelCache.clear();
     ctx.bumpRouterGen();
     ctx.bumpContextGen();
+    // Synchronously invalidate previous generation's catalog before any async work or fetch.
+    ctx.syncCatalogConnection?.(profile, { fetch: false });
     ctx.scrubEnv([profile.apiKey, ...Object.values(profile.headers ?? {})]);
     try {
       await saveStore(setActiveProvider(await reloadStore(), profile.name));
@@ -195,11 +224,347 @@ export function createProviderCommands(ctx: CommandCtx) {
     if (!cfg.model) {
       ctx.print(`${head}\n`);
       if (ctx.term) await ctx.chooseModel();
-      else ctx.print(`${ctx.noModelMessage}\n`);
+      else {
+        if (ctx.isCatalogOptedIn?.()) void ctx.refreshCatalog?.({ manual: false });
+        ctx.print(`${ctx.noModelMessage}\n`);
+      }
       return;
     }
     if (ctx.autoMode()) await ctx.loadContextForSwitch(cfg.model);
+    else if (ctx.isCatalogOptedIn?.()) void ctx.refreshCatalog?.({ manual: false });
     ctx.print(`${head} · model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${ctx.getContextSource()})\n`);
+  };
+
+  const promptManualModelTui = async (term: Term): Promise<string | undefined> => {
+    for (;;) {
+      const raw = await term.prompt({ title: "Model ID", placeholder: "e.g. demo-a" });
+      if (raw === undefined) return undefined;
+      const res = validateManualModelId(raw);
+      if (res.id) return res.id;
+      ctx.print(`${res.error ?? "model ID is required"}\n`);
+    }
+  };
+
+  const customWizardTui = async (prefilledName?: string): Promise<void> => {
+    const term = ctx.term;
+    if (!term) return;
+    let existingNames: string[] = [];
+    try {
+      existingNames = (await reloadStore()).providers.map((p) => p.name);
+    } catch {
+      existingNames = ctx.getStore().providers.map((p) => p.name);
+    }
+    const draft: ProviderProfile = {
+      name: prefilledName ?? "",
+      baseUrl: "",
+      apiKey: "",
+      protocol: DEFAULT_PROTOCOL,
+      reasoningFormat: DEFAULT_FORMAT,
+    };
+    let lastOrigin: string | undefined;
+    let previewHost = "";
+    let previewPath = "";
+
+    const editConnection = async (): Promise<boolean> => {
+      let validated: ReturnType<typeof validateDiscoveryUrl> & { ok: true };
+      for (;;) {
+        const raw = await term.prompt({
+          title: "Custom provider base URL (HTTPS or loopback HTTP)",
+          initial: draft.baseUrl ? stripUrlQuery(draft.baseUrl) : "",
+          placeholder: "https://api.example.com/v1",
+        });
+        if (raw === undefined) return false;
+        const res = validateDiscoveryUrl(raw);
+        if (!res.ok) {
+          ctx.print(`${res.error}\n`);
+          continue;
+        }
+        validated = res;
+        break;
+      }
+      const originChanged = lastOrigin !== undefined && validated.origin !== lastOrigin;
+      if (originChanged) {
+        draft.apiKey = "";
+        delete draft.headers;
+        ctx.print("origin changed: re-enter API key and custom headers\n");
+      }
+      lastOrigin = validated.origin;
+      draft.baseUrl = validated.baseUrl;
+      previewHost = validated.host;
+      previewPath = validated.catalogPath;
+
+      const suggested = draft.name || suggestProfileName(validated.baseUrl, existingNames);
+      for (;;) {
+        const rawName = await term.prompt({ title: "Profile name", initial: suggested, placeholder: suggested });
+        if (rawName === undefined) return false;
+        const candidate = rawName.trim() || suggested;
+        if (!isValidProviderName(candidate)) {
+          ctx.print(`invalid provider name "${clean(candidate)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`);
+          continue;
+        }
+        if (existingNames.includes(candidate)) {
+          ctx.print(`provider "${clean(candidate)}" already exists\n`);
+          continue;
+        }
+        draft.name = candidate;
+        break;
+      }
+
+      const key = await term.prompt({
+        title: !originChanged && draft.apiKey ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)` : "API key (Enter for none)",
+        mask: true,
+        placeholder: "paste the key",
+      });
+      if (key === undefined) return false;
+      const trimmedKey = key.trim();
+      if (trimmedKey || originChanged) draft.apiKey = trimmedKey;
+
+      if (validated.strippedEndpoint === "/responses" || validated.strippedEndpoint === "/messages") {
+        const inferred: "responses" | "anthropic" = validated.strippedEndpoint === "/responses" ? "responses" : "anthropic";
+        const confirmed = await term.pick({
+          title: `Confirm protocol for ${validated.strippedEndpoint}`,
+          items: [
+            { value: inferred, label: inferred },
+            { value: "chat-completions", label: "chat-completions" },
+          ],
+          selected: 0,
+        });
+        if (!confirmed || !isProtocol(confirmed)) return false;
+        draft.protocol = confirmed;
+      }
+
+      const adv = await term.pick({
+        title: "Connection options",
+        items: [
+          { value: "defaults", label: `Use defaults (${protocolOf(draft)}, ${draft.authHeader ?? "Authorization"}/${draft.authScheme === "" ? "none" : draft.authScheme ?? (draft.authHeader ? "none" : "Bearer")})` },
+          { value: "advanced", label: "Advanced options (protocol, auth, headers, format, extra body)" },
+        ],
+        selected: 0,
+      });
+      if (!adv) return false;
+      if (adv === "advanced") {
+        const headerBefore = draft.authHeader;
+        const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
+        if (header === undefined) return false;
+        if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
+        if ((draft.authHeader ?? undefined) !== headerBefore) delete draft.authScheme;
+        const scheme = await term.prompt({
+          title: `Auth scheme ("none" = raw key, "default" = unset)`,
+          initial: draft.authScheme === undefined ? "" : draft.authScheme === "" ? "none" : draft.authScheme,
+          placeholder: draft.authHeader ? "(none)" : "Bearer",
+        });
+        if (scheme === undefined) return false;
+        const sw = scheme.trim();
+        if (!sw) { /* keep */ }
+        else if (sw.toLowerCase() === "default") delete draft.authScheme;
+        else if (sw.toLowerCase() === "none") draft.authScheme = "";
+        else draft.authScheme = sw;
+        for (;;) {
+          const rawHeaders = await term.prompt({
+            title: "Extra headers JSON (optional; Enter keeps/skips; {} clears)",
+            initial: "",
+            placeholder: '{"X-Org":"acme"}',
+          });
+          if (rawHeaders === undefined) return false;
+          const ht = rawHeaders.trim();
+          if (!ht) break;
+          if (ht === "{}") { delete draft.headers; break; }
+          try {
+            const parsed = parseExtraHeaders(ht, "headers", EXTRA_HEADERS_JSON_HINT);
+            if (Object.keys(parsed).length) draft.headers = parsed; else delete draft.headers;
+            break;
+          } catch (e) {
+            ctx.print(`${clean(errText(e))}\n`);
+          }
+        }
+        const proto = await term.pick({
+          title: "Protocol",
+          items: PROTOCOLS.map((p) => ({ value: p, label: p })),
+          selected: Math.max(0, PROTOCOLS.indexOf(protocolOf(draft))),
+        });
+        if (!proto || !isProtocol(proto)) return false;
+        draft.protocol = proto;
+        if (draft.protocol === DEFAULT_PROTOCOL) {
+          const fmt = await term.pick({
+            title: "Reasoning format",
+            items: FORMATS.map((f) => ({ value: f, label: f })),
+            selected: Math.max(0, FORMATS.indexOf(draft.reasoningFormat)),
+          });
+          if (!fmt || !isFormat(fmt)) return false;
+          draft.reasoningFormat = fmt;
+        }
+        for (;;) {
+          const rawBody = await term.prompt({
+            title: "Extra body JSON (optional; Enter keeps/skips; {} clears)",
+            initial: "",
+            placeholder: '{"top_p":0.9}',
+          });
+          if (rawBody === undefined) return false;
+          const bt = rawBody.trim();
+          if (!bt) break;
+          if (bt === "{}") { delete draft.extraBody; break; }
+          try {
+            const parsed = parseExtraBody(bt, "extraBody", EXTRA_BODY_JSON_HINT, draft.protocol);
+            if (Object.keys(parsed).length) draft.extraBody = parsed; else delete draft.extraBody;
+            break;
+          } catch (e) {
+            ctx.print(`${clean(errText(e))}\n`);
+          }
+        }
+      }
+      const err = validateProfile(draft);
+      if (err) { ctx.print(`${clean(err)}\n`); return false; }
+      ctx.print(`destination: ${clean(previewHost)}${clean(previewPath)}\n`);
+      return true;
+    };
+
+    if (!(await editConnection())) return;
+
+    let chosenModel: string | undefined;
+    let usedDiscovery = false;
+    let action: "discover" | "manual" | undefined;
+    for (;;) {
+      if (!action) {
+        const picked = await term.pick({
+          title: `Destination: ${clean(previewHost)}${clean(previewPath)}`,
+          items: [
+            { value: "discover", label: "Discover models" },
+            { value: "manual", label: "Enter model ID" },
+            { value: "cancel", label: "Cancel" },
+          ],
+          selected: 0,
+        });
+        if (!picked || picked === "cancel") return;
+        action = picked === "manual" ? "manual" : "discover";
+      }
+      if (action === "manual") {
+        const id = await promptManualModelTui(term);
+        if (!id) return;
+        chosenModel = id;
+        usedDiscovery = false;
+        break;
+      }
+      const ctl = new AbortController();
+      ctx.setCmdAbort(ctl);
+      ctx.setBusy(true);
+      term.setBusy(true);
+      term.setActivity(`Discovering models (${previewHost})`);
+      let models: ModelInfo[] | undefined;
+      let discoveryErr: string | undefined;
+      try {
+        models = await discoverModels({
+          baseUrl: draft.baseUrl,
+          apiKey: draft.apiKey,
+          ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
+          ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
+          ...(draft.headers ? { extraHeaders: draft.headers } : {}),
+        }, { protocol: protocolOf(draft), signal: ctl.signal });
+        if (!models.length) discoveryErr = makeDiscoveryError("no_compatible_models").message;
+      } catch (e) {
+        if (ctl.signal.aborted || (isDiscoveryError(e) && e.discovery.code === "aborted")) {
+          ctx.print("cancelled\n");
+          return;
+        }
+        discoveryErr = classifyDiscoveryError(e).message;
+      } finally {
+        ctx.setCmdAbort(undefined);
+        ctx.setBusy(false);
+        term.setActivity(undefined);
+        term.setBusy(false);
+      }
+      if (discoveryErr || !models?.length) {
+        const msg = discoveryErr ?? makeDiscoveryError("no_compatible_models").message;
+        ctx.print(`${clean(msg)}\n`);
+        const next = await term.pick({
+          title: clean(msg),
+          items: [
+            { value: "retry", label: "Retry" },
+            { value: "edit", label: "Edit connection" },
+            { value: "manual", label: "Enter model ID" },
+            { value: "cancel", label: "Cancel" },
+          ],
+          selected: 0,
+        });
+        if (!next || next === "cancel") return;
+        if (next === "manual") { action = "manual"; continue; }
+        if (next === "edit") {
+          if (!(await editConnection())) return;
+          action = undefined;
+          continue;
+        }
+        action = "discover";
+        continue;
+      }
+      const MANUAL_SENTINEL = "\0__mte_manual__";
+      const picked = await term.pick({
+        title: `Select model (${clean(previewHost)}${clean(previewPath)})`,
+        items: [
+          ...models.map((m) => ({
+            value: m.id,
+            label: formatModelHeading(m),
+            detail: formatModelDetails(m),
+          })),
+          { value: MANUAL_SENTINEL, label: "Enter model ID manually..." },
+        ],
+        selected: 0,
+        searchable: true,
+        hint: "↑/↓ move · type to filter · Enter select · Esc cancel",
+      });
+      if (!picked) return;
+      if (picked === MANUAL_SENTINEL) {
+        const id = await promptManualModelTui(term);
+        if (!id) return;
+        chosenModel = id;
+        usedDiscovery = true;
+        break;
+      }
+      chosenModel = picked;
+      usedDiscovery = true;
+      break;
+    }
+
+    draft.model = chosenModel;
+    // F02: let the user toggle auto-refresh before saving (default On for discovery, Off for manual).
+    let autoRefresh = usedDiscovery;
+    let confirmedSave = false;
+    for (;;) {
+      const saveChoice = await term.pick({
+        title: `Save provider "${clean(draft.name)}"?`,
+        notice: `Auto-refresh model list about once a minute while active: ${autoRefresh ? "On" : "Off"}`,
+        items: [
+          { value: "save", label: `Save ${clean(draft.name)} (${clean(draft.model ?? "")})` },
+          { value: "toggle", label: `Auto-refresh model list about once a minute while active: ${autoRefresh ? "On" : "Off"} (Enter to toggle)` },
+          { value: "cancel", label: "Cancel" },
+        ],
+        selected: 0,
+      });
+      if (!saveChoice || saveChoice === "cancel") return;
+      if (saveChoice === "toggle") {
+        autoRefresh = !autoRefresh;
+        continue;
+      }
+      confirmedSave = true;
+      break;
+    }
+    if (!confirmedSave) return;
+    if (autoRefresh) draft.autoDiscover = true;
+    else if (usedDiscovery) draft.autoDiscover = false;
+    else delete draft.autoDiscover;
+    const err = validateProfile(draft);
+    if (err) { ctx.print(`${clean(err)}\n`); return; }
+    ctx.print(`${formatProviderDetail({ ...draft, baseUrl: stripUrlQuery(draft.baseUrl) }, ctx.color)}\n`);
+    let first: boolean;
+    try {
+      const onDisk = await reloadStore();
+      first = onDisk.providers.length === 0;
+      await saveStore(upsertProvider(onDisk, draft, first));
+    } catch (e) {
+      ctx.print(`${warnSave(e)}\n`);
+      return;
+    }
+    ctx.print(`${profileSaved(draft)}\n`);
+    if (first && ctx.configOnly) ctx.print(`saved provider "${clean(draft.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`);
+    else if (first) await applyProviderSwitch(draft);
   };
 
   const promptProfile = async (base: ProviderProfile, mode: "add" | "edit"): Promise<ProviderProfile | undefined> => {
@@ -219,13 +584,19 @@ export function createProviderCommands(ctx: CommandCtx) {
     );
     if (url === undefined) return undefined;
     draft.baseUrl = url.trim();
+    const originChanged = mode === "edit" && originOf(draft.baseUrl) !== originOf(base.baseUrl);
+    if (originChanged) {
+      draft.apiKey = "";
+      delete draft.headers;
+      ctx.print("origin changed: re-enter API key and custom headers\n");
+    }
     const key = await term.prompt({
-      title: mode === "edit" && draft.apiKey ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)` : "API key (Enter for none)",
+      title: mode === "edit" && draft.apiKey && !originChanged ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)` : "API key (Enter for none)",
       mask: true,
       placeholder: "paste the key",
     });
     if (key === undefined) return undefined;
-    if (key.trim() || mode === "add") draft.apiKey = key.trim();
+    if (key.trim() || mode === "add" || originChanged) draft.apiKey = key.trim();
     const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
     if (header === undefined) return undefined;
     if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
@@ -292,16 +663,18 @@ export function createProviderCommands(ctx: CommandCtx) {
         title: "Add provider",
         items: [
           ...PROVIDER_PRESETS.map((p) => ({ value: p.name, label: `${p.name}${p.requiresKey ? "" : " (no key)"} · ${p.baseUrl}` })),
-          { value: "custom", label: "custom ..." },
+          { value: "custom", label: "Custom (URL & model discovery)" },
         ],
         selected: 0,
         searchable: true,
       });
       if (!picked) return;
       if (picked !== "custom") { await addProvider(picked); return; }
-      const custom = await ctx.term.prompt({ title: "Provider name", placeholder: "my-router" });
-      if (custom === undefined) return;
-      await addProvider(custom.trim());
+      await customWizardTui();
+      return;
+    }
+    if (!preset && ctx.term) {
+      await customWizardTui(name);
       return;
     }
     const base: ProviderProfile = {
@@ -360,14 +733,19 @@ export function createProviderCommands(ctx: CommandCtx) {
     if (!ctx.term) { ctx.print(`edit ${clean(name)}: use the TUI form or the CLI (mte providers edit ${clean(name)} --url <url> …)\n`); return; }
     const profile = await promptProfile(base, "edit");
     if (!profile) return;
+    let mergedProfile: ProviderProfile;
     try {
-      await saveStore(upsertProvider(await reloadStore(), profile));
+      const latest = await reloadStore();
+      const merged = mergeEditedProfile(base, latest.providers.find((x) => x.name === base.name), profile);
+      if (typeof merged === "string") { ctx.print(`${clean(merged)}\n`); return; }
+      mergedProfile = merged;
+      await saveStore(upsertProvider(latest, mergedProfile));
     } catch (e) {
       ctx.print(`${warnSave(e)}\n`);
       return;
     }
-    ctx.print(`${profileSaved(profile)}\n`);
-    if (ctx.getMode() === "profile" && ctx.getActiveProvider()?.name === profile.name) await applyProviderSwitch(profile);
+    ctx.print(`${profileSaved(mergedProfile)}\n`);
+    if (ctx.getMode() === "profile" && ctx.getActiveProvider()?.name === mergedProfile.name) await applyProviderSwitch(mergedProfile);
   };
 
   const removeProviderCmd = async (arg: string) => {
@@ -412,6 +790,8 @@ export function createProviderCommands(ctx: CommandCtx) {
       return;
     }
     if (ctx.getActiveProvider()?.name === victim.name) {
+      // Stop polling the removed profile while keeping the active config untouched until the user switches.
+      ctx.syncCatalogConnection?.(undefined, { fetch: false });
       ctx.print(`removed ${clean(victim.name)} (the running session keeps using it until you switch)\n`);
       return;
     }
@@ -532,6 +912,14 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushText();
       ctx.flushTools();
       if (args) {
+        if (ctx.isCatalogOptedIn?.()) {
+          const checked = validateManualModelId(args);
+          if (!checked.id) {
+            print(`${checked.error ?? "model ID is required"}\n`);
+            return;
+          }
+          args = checked.id;
+        }
         cfg.model = args;
         term?.setModel(cfg.model);
         ctx.bumpContextGen();
@@ -578,24 +966,65 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         return;
       }
       if (arg.toLowerCase() === "auto") {
-        ctx.bumpContextGen();
-        if (!cfg.model.trim()) {
+        const startModel = cfg.model;
+        const ctxGen = ctx.bumpContextGen();
+        const rGen = ctx.getRouterGen?.();
+        const catGen = ctx.getCatalogSnapshot?.().generation;
+        if (!startModel.trim()) {
           ctx.applyContext(DEFAULT_CONTEXT_WINDOW, "default");
           print(`context: ${fmtTokens(cfg.contextWindow)} (${ctx.getContextSource()})\n`);
           return;
         }
-        if (!findCachedModel(ctx.modelCache, cfg.model)) {
+        if (!findCachedModel(ctx.modelCache, startModel)) {
           if (ctx.getBusy()) {
             ctx.applyContext(DEFAULT_CONTEXT_WINDOW, "default");
             print(`context: ${fmtTokens(cfg.contextWindow)} (${ctx.getContextSource()}; model metadata unavailable while busy)\n`);
             return;
           }
-          const models = await ctx.loadModels();
-          if (models) {
-            ctx.modelCache.clear();
-            for (const m of models) ctx.modelCache.set(m.id, m);
+          if (ctx.isCatalogOptedIn?.() && ctx.refreshCatalog) {
+            const ctl = new AbortController();
+            ctx.setCmdAbort(ctl);
+            const spinner = Boolean(term);
+            if (spinner) {
+              ctx.setBusy(true);
+              term!.setBusy(true);
+              term!.setActivity("Loading models");
+            }
+            let res: CatalogRefreshResult;
+            try {
+              res = await ctx.refreshCatalog({ manual: true, signal: ctl.signal });
+            } finally {
+              // R04: only clear abort/busy state owned by this waiter.
+              if (!ctx.getCmdAbort || ctx.getCmdAbort() === ctl) {
+                ctx.setCmdAbort(undefined);
+                if (spinner) {
+                  ctx.setBusy(false);
+                  term!.setActivity(undefined);
+                  term!.setBusy(false);
+                }
+              }
+            }
+            if (ctl.signal.aborted) return;
+            // R04: recheck all captured guards after awaiting before applying context.
+            if (ctx.getContextGen && ctx.getContextGen() !== ctxGen) return;
+            if (rGen !== undefined && ctx.getRouterGen && ctx.getRouterGen() !== rGen) return;
+            if (catGen !== undefined && ctx.getCatalogSnapshot && ctx.getCatalogSnapshot().generation !== catGen) return;
+            if (cfg.model !== startModel) return;
+            if (!res.ok) print(`${clean(res.error.message)}\n`);
+          } else {
+            const models = await ctx.loadModels();
+            if (ctx.getContextGen && ctx.getContextGen() !== ctxGen) return;
+            if (rGen !== undefined && ctx.getRouterGen && ctx.getRouterGen() !== rGen) return;
+            if (cfg.model !== startModel) return;
+            if (models) {
+              ctx.modelCache.clear();
+              for (const m of models) ctx.modelCache.set(m.id, m);
+            }
           }
         }
+        if (ctx.getContextGen && ctx.getContextGen() !== ctxGen) return;
+        if (rGen !== undefined && ctx.getRouterGen && ctx.getRouterGen() !== rGen) return;
+        if (cfg.model !== startModel) return;
         const next = ctx.autoContextFor(cfg.model);
         ctx.applyContext(next.limit, next.source);
         print(`context: ${fmtTokens(cfg.contextWindow)} (${ctx.getContextSource()})\n`);
@@ -621,6 +1050,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushText();
       ctx.flushTools();
       const tn = thinkingName();
+      const proto = cfg.protocol ?? DEFAULT_PROTOCOL;
+      const capModel = ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model);
       const level = args.toLowerCase();
       if (level) {
         if (isEffort(level)) cfg.reasoningEffort = level;
@@ -628,24 +1059,71 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           print(`thinking: unknown level "${clean(args)}" (use ${EFFORTS.join("|")})\n`);
           return;
         }
-        if (term) term.setEffort(cfg.reasoningEffort);
-        else print(formatThinking(tn, cfg.reasoningEffort) + "\n");
+        const warn = effortWarningFor(level, capModel);
+        if (term) {
+          term.setEffort(cfg.reasoningEffort);
+          if (warn) print(`⚠ ${clean(warn)}\n`);
+        } else {
+          print(formatThinking(tn, cfg.reasoningEffort, { model: capModel, protocol: proto }) + "\n");
+        }
         return;
       }
       if (term) {
+        const buildItems = (m?: ModelInfo) => {
+          const opts = effortOptionsFor(m, proto);
+          // R01: display advertised levels in provider order, marking unrepresentable ones unavailable without substituting.
+          const list: Effort[] = opts.restricted && !opts.thinkingDisabled
+            ? [...opts.advertised, "default"]
+            : [...opts.options];
+          // Keep current setting visible in the picker if it disappeared from the newly advertised list.
+          if (!list.includes(cfg.reasoningEffort)) list.unshift(cfg.reasoningEffort);
+          return list.map((lv) => {
+            const unavail = lvIsUnavailable(lv, opts.unavailable);
+            const mapped = unavail ? nativeMappedEffortLabel(proto, lv) : undefined;
+            const currentNote = !opts.options.includes(lv) && !unavail ? " (not advertised)" : "";
+            const unavailNote = unavail ? ` (not available with this protocol${mapped ? `: ${mapped}` : ""})` : "";
+            return {
+              value: lv,
+              label: `${lv}${lv === "default" ? " (reset)" : ""}${unavailNote}${currentNote}`,
+            };
+          });
+        };
+        const snap = ctx.getCatalogSnapshot?.();
+        const items = buildItems(capModel);
+        const optedIn = Boolean(ctx.isCatalogOptedIn?.());
         const picked = await term.pick({
           title: `Thinking effort (${tn})`,
-          items: EFFORTS.map((e) => ({ value: e, label: e })),
-          selected: Math.max(0, EFFORTS.indexOf(cfg.reasoningEffort)),
+          items,
+          selected: Math.max(0, items.findIndex((i) => i.value === cfg.reasoningEffort)),
+          notice: snap?.stale ? `stale catalog${snap.error ? `: ${snap.error.message}` : ""}` : undefined,
           hint: "↑/↓ move · Enter select · Esc cancel · Ctrl+T cycle",
+          subscribe: optedIn && ctx.subscribeCatalog
+            ? (update) => ctx.subscribeCatalog!((nextSnap) => {
+              const nextModel = ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model);
+              update({
+                items: buildItems(nextModel),
+                notice: nextSnap.stale ? `stale catalog${nextSnap.error ? `: ${nextSnap.error.message}` : ""}` : undefined,
+              });
+            })
+            : undefined,
+          canConfirm: (val) => {
+            if (!isEffort(val)) return false;
+            const latestModel = ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model);
+            const latestOpts = effortOptionsFor(latestModel, proto);
+            if (lvIsUnavailable(val, latestOpts.unavailable)) return "not available with this protocol";
+            if (optedIn && val !== cfg.reasoningEffort && !latestOpts.options.includes(val)) return false;
+            return true;
+          },
         });
         if (picked && isEffort(picked)) {
           cfg.reasoningEffort = picked;
           term.setEffort(picked);
+          const warn = effortWarningFor(picked, ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model));
+          if (warn) print(`⚠ ${clean(warn)}\n`);
         }
         return;
       }
-      print(formatThinking(tn, cfg.reasoningEffort) + "\n");
+      print(formatThinking(tn, cfg.reasoningEffort, { model: capModel, protocol: proto }) + "\n");
       return;
     }
     case "reasoning": {
@@ -1263,7 +1741,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         provider: ctx.getActiveProvider()?.name,
         protocol: cfg.protocol ?? DEFAULT_PROTOCOL,
         model: cfg.model,
-        thinking: formatThinking(thinkingName(), cfg.reasoningEffort).split("\n")[0]!.replace(/^thinking: /, ""),
+        thinking: formatThinking(thinkingName(), cfg.reasoningEffort, {
+          model: ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model),
+          protocol: cfg.protocol ?? DEFAULT_PROTOCOL,
+        }).split("\n")[0]!.replace(/^thinking: /, ""),
         showReasoning: ctx.getShowReasoning(),
         contextUsed: fmtTokens(st.used),
         contextLimit: fmtTokens(st.limit),

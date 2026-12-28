@@ -7,9 +7,10 @@
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
+import { effortOptionsFor, effortWarningFor, nativeMappedEffortLabel, type ModelInfo } from "./model-info.ts";
 import { sanitizeUrlForError, type Message, type ToolCall } from "./provider.ts";
-import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
-import { EFFORTS } from "./reasoning.ts";
+import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type Protocol, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
+import { EFFORTS, isEffort } from "./reasoning.ts";
 import type { TreeNode } from "./session.ts";
 import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
@@ -117,12 +118,41 @@ export function routeBlock(lines: string[], running: boolean): Input | null {
 // caller's one print call and its tests see the same text (the level allowlist is ui's only dependency on reasoning.ts).
 // Under `deepseek`, `default` drops only the level field: outboundMessages still inserts the reasoning_content placeholder
 // on tool-call turns (every level but `none`), so the label must not claim nothing is sent (same wording as the 400 hint).
-export function formatThinking(format: string, effort: string): string {
+export function formatThinking(
+  format: string,
+  effort: string,
+  opts?: { model?: ModelInfo; protocol?: Protocol },
+): string {
   const unset = format === "deepseek"
     ? "default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)"
     : "default (no field sent)";
   const level = effort === "default" ? unset : effort;
-  return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
+  if (!opts?.model) {
+    return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
+  }
+  const proto = opts.protocol ?? DEFAULT_PROTOCOL;
+  const caps = effortOptionsFor(opts.model, proto);
+  const warn = isEffort(effort) ? effortWarningFor(effort, opts.model) : undefined;
+  const first = `thinking: ${format} · ${level}${caps.thinkingDisabled ? " (model does not advertise thinking)" : ""}`;
+  let second: string;
+  if (caps.thinkingDisabled) {
+    second = "levels: default (reset only; model does not advertise thinking)";
+  } else if (caps.restricted) {
+    const parts = caps.advertised.map((lv) => {
+      if (caps.unavailable.includes(lv)) {
+        const mapped = nativeMappedEffortLabel(proto, lv);
+        return `${lv} (not available with this protocol${mapped ? `: ${mapped}` : ""})`;
+      }
+      return lv;
+    });
+    parts.push("default");
+    second = `levels: ${parts.join("|")}`;
+  } else if (opts.model.thinking === true) {
+    second = `levels: ${EFFORTS.join("|")} (thinking supported; effort list unknown — protocol guidance)`;
+  } else {
+    second = `levels: ${EFFORTS.join("|")} (support unknown; protocol guidance — the route may accept fewer)`;
+  }
+  return warn ? `${first}\n⚠ ${warn}\n${second}` : `${first}\n${second}`;
 }
 
 export function formatTreeLine(node: TreeNode): string {
@@ -916,6 +946,7 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
     // A native protocol never sends reasoningFormat: show the fields it really uses instead of a dead setting.
     ...(protocol === DEFAULT_PROTOCOL ? [`reasoningFormat: ${clean(p.reasoningFormat)}`] : []),
     `model: ${p.model ? clean(p.model) : "(none)"}`,
+    ...(p.autoDiscover !== undefined ? [`autoDiscover: ${String(p.autoDiscover)}`] : []),
   ];
   const headers = Object.entries(p.headers ?? {});
   if (headers.length) rows.push(`headers: ${headers.map(([k, v]) => `${clean(k)}: ${maskApiKey(v)}`).join(", ")}`);

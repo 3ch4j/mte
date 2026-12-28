@@ -57,6 +57,28 @@ A named profile stores the same override with `mte providers edit <name> --extra
 `--key` is required unless the preset is local). `mte providers show` lists only the key names. Profile mode ignores the `.env`
 extras: `profile.headers`/`profile.extraBody` are the only router-specific settings it reads.
 
+### Custom providers and live model discovery
+
+From `/providers` or interactive `mte providers add`, choose **Custom** to paste an API base URL and masked key:
+
+- **URL policy**: accepts absolute `https://` URLs (including subpaths/query strings) or loopback `http://` (`localhost`, `127.0.0.1`, `[::1]`). Rejects userinfo, fragments, and remote HTTP (`invalid provider URL: use HTTPS or loopback HTTP`). Strips trailing slashes and at most one recognized endpoint suffix (`/chat/completions`, `/responses`, `/messages`, `/models`), preserving base paths and query strings without speculating `/v1`.
+- **Preview & redirects**: shows the destination host and derived catalog path (without query) before sending credentials. Discovery refuses every redirect (including same-origin `303`) and cross-origin pagination URLs without forwarding credentials; legacy list and POST policies stay unchanged.
+- **Model metadata**: shows searchable `Name (id)` (or `id`) plus details for context window, output ceiling, thinking support, advertised reasoning efforts, maximum effort, and reasoning token ceiling (`unknown` when omitted). Levels the active adapter cannot send exactly are shown as `not available with this protocol`. Manual ID entry is always available even if discovery fails or returns an incomplete list.
+- **Live catalog (`autoDiscover: true`)**: before saving, the wizard shows `Auto-refresh model list about once a minute while active: On / Off` (defaulting `On` for discovery and `Off` for manual setup) so you can toggle it before confirmation. For the active opted-in interactive profile, `mte` schedules the next normal refresh 60 seconds after completion (roughly 60 scheduled GETs/hour per open process), plus on session entry, activation, connection edits, and `/model` opens.
+
+Example redacted profile fragment (`~/.mte/providers.json`):
+
+```json
+{
+  "model": "demo-a",
+  "autoDiscover": true
+}
+```
+
+- **Opt-out & legacy mode**: omit `autoDiscover` or set `"autoDiscover": false` (or pass `--no-auto-discover` to `mte providers add`/`edit`) to stop background polling and return to legacy behavior. Noninteractive `mte providers add`/`edit` commands remain offline.
+- **Stale, retry, and auth states**: transient failures (network, timeout, 408/429/5xx, invalid catalog) keep the last complete snapshot marked `stale` and retry after 120s, 240s, then 300s (honoring longer `Retry-After` on 429, including for manual refreshes with `model discovery: retry later`, and stepping in bounded intervals for very large deadlines). HTTP 401/403 clears the cached catalog and pauses automatic retries until you refresh or change the connection.
+- **Downgrade note**: older `mte` versions may drop optional fields on save; re-enable discovery after upgrading if needed, or set `autoDiscover: false` and restart.
+
 ## In-session commands
 
 | Command | Purpose |

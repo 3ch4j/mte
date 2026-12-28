@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
 import {
   PROVIDER_PRESETS, buildAuthHeaders, effectiveScheme, emptyStore, getActiveProvider, hostOf, isValidProviderName, loadProviders,
-  maskApiKey, presetByName, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
+  maskApiKey, mergeEditedProfile, presetByName, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
   validateProfile, type ProviderProfile, type ProvidersStore,
 } from "../src/providers.ts";
 import { completionsUrl, createProvider, modelsUrl, type Message } from "../src/provider.ts";
@@ -420,9 +420,11 @@ describe("L1 contract basics", () => {
   }, 40_000);
 
   test("the wizard asks every field and saves the answers (piped stdin)", async () => {
-    // preset/name <<enter>> name <<enter>> URL <<enter>> key <<enter>> header <<enter>> scheme <<enter>> protocol <<enter>>
-    // format <<enter>> model
-    const r = await cliRun(["add"], "custom\ncustom-router\nhttps://api.example.com/v1\ntop-secret-key-123\nx-api-key\nToken\n\ndeepseek\nm-9\n");
+    // Custom wizard: preset -> URL -> name -> key -> advanced(y) -> header -> scheme -> headers -> protocol -> format -> extraBody -> manual(2) -> model ID -> confirm(y)
+    const r = await cliRun(
+      ["add"],
+      "custom\nhttps://api.example.com/v1\ncustom-router\ntop-secret-key-123\ny\nx-api-key\nToken\n\n\ndeepseek\n\n2\nm-9\n\ny\n",
+    );
     expect(r.code).toBe(0);
     const stored = (await loadProviders(storeFile())).store;
     expect(stored.active).toBe("custom-router");
@@ -431,6 +433,7 @@ describe("L1 contract basics", () => {
       authHeader: "x-api-key", authScheme: "Token", reasoningFormat: "deepseek", model: "m-9",
     });
     expect(r.out).not.toContain("top-secret-key-123");
+    expect(r.out).toContain("destination: api.example.com/v1/models");
   }, 30_000);
 
   test("the add wizard resets a native preset's raw-key authScheme only when the auth header changes", async () => {
@@ -457,10 +460,10 @@ describe("L1 contract basics", () => {
     const c = ttyCli(["add"]);
     await c.wait(/preset or name/);
     await c.type("custom\r");
-    await c.wait(/name:/);
-    await c.type("tty-router\r");
-    await c.wait(/base URL/);
+    await c.wait(/base URL:/);
     await c.type("https://api.example.com/v1\r");
+    await c.wait(/name \[/);
+    await c.type("tty-router\r");
     await c.wait(/API key \(hidden/);
     await c.type(SECRET);
     await c.wait(/•/);
@@ -469,16 +472,28 @@ describe("L1 contract basics", () => {
     expect(plain(c.raw())).toContain("•".repeat(SECRET.length));
     await c.type("\r");
     // The prompts after the masked one still read their lines: readline was detached and re-created cleanly.
+    await c.wait(/advanced options/);
+    await c.type("y\r");
     await c.wait(/auth header \[Authorization\]/);
     await c.type("x-api-key\r");
     await c.wait(/auth scheme/);
     await c.type("Token\r");
+    await c.wait(/extra headers JSON/);
+    await c.type("\r");
     await c.wait(/protocol \[chat-completions\]/);
     await c.type("\r");
     await c.wait(/format \[openai\]/);
     await c.type("deepseek\r");
-    await c.wait(/default model/);
+    await c.wait(/extra body JSON/);
+    await c.type("\r");
+    await c.wait(/choice \[1\]/);
+    await c.type("2\r");
+    await c.wait(/model ID:/);
     await c.type("m-tty\r");
+    await c.wait(/Auto-refresh model list/);
+    await c.type("\r");
+    await c.wait(/save provider "tty-router"/);
+    await c.type("y\r");
     expect(await c.done()).toBe(0);
     const saved = (await loadProviders(storeFile())).store.providers[0]!;
     expect(saved).toMatchObject({ name: "tty-router", baseUrl: "https://api.example.com/v1", apiKey: SECRET, authHeader: "x-api-key", authScheme: "Token", reasoningFormat: "deepseek", model: "m-tty" });
@@ -1736,4 +1751,216 @@ describe("L4 real-world edges", () => {
     expect(alphaModels).toBe(1);
     expect(await s.exit()).toBe(0);
   }, 30_000);
+
+  test("E01/E03: autoDiscover validation, round-trip, flag preservation, and mergeEditedProfile conflict guard", async () => {
+    const p = profile({ name: "disc", baseUrl: "https://api.example.com/v1", apiKey: "k-1", autoDiscover: true, model: "demo-a" });
+    expect(validateProfile(p)).toBeUndefined();
+    expect(validateProfile({ ...p, autoDiscover: "yes" as any })).toBe("autoDiscover must be a boolean");
+
+    // Non-boolean autoDiscover in store fails cleanly without rewriting the file
+    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    const badJson = '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"https://h.example/v1","apiKey":"","reasoningFormat":"openai","autoDiscover":"true"}]}\n';
+    writeFileSync(storeFile(), badJson, { mode: 0o600 });
+    await expect(loadProviders(storeFile())).rejects.toThrow("autoDiscover must be a boolean");
+    expect(readFileSync(storeFile(), "utf8")).toBe(badJson);
+
+    // CLI add with --auto-discover, edit unrelated field keeps flag, --no-auto-discover clears it
+    writeStore(emptyStore());
+    expect((await cliRun(["add", "disc", "--url", "https://api.example.com/v1", "--key", "k-1", "--auto-discover"])).code).toBe(0);
+    expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(true);
+    expect((await cliRun(["edit", "disc", "--model", "demo-b"])).code).toBe(0);
+    expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(true);
+    expect((await cliRun(["edit", "disc", "--no-auto-discover"])).code).toBe(0);
+    expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(false);
+
+    // mergeEditedProfile preserves unrelated disk updates, rejects external identity changes
+    const original = profile({ name: "disc", baseUrl: "https://a.example/v1", apiKey: "k-1", model: "m-1", autoDiscover: true });
+    const latestOk = { ...original, model: "m-from-other-process" };
+    const edited = { ...original, reasoningFormat: "deepseek" as const };
+    const merged = mergeEditedProfile(original, latestOk, edited);
+    expect(merged).toEqual({ ...original, model: "m-from-other-process", reasoningFormat: "deepseek" });
+
+    const latestChangedId = { ...original, apiKey: "k-rotated" };
+    expect(mergeEditedProfile(original, latestChangedId, edited)).toBe("provider changed; reopen provider settings");
+    expect(mergeEditedProfile(original, undefined, edited)).toBe("provider changed; reopen provider settings");
+  });
+
+  test("Custom CLI wizard: rejects remote HTTP, discovers models with details, persists autoDiscover: true (and F02 toggle Off saves false)", async () => {
+    const srv = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        return Response.json({
+          data: [{
+            id: "demo-a",
+            display_name: "Demo",
+            context_length: 128000,
+            max_output_tokens: 8192,
+            supports_reasoning: true,
+            supported_reasoning_efforts: ["low", "high"],
+          }],
+        });
+      }
+      return sse({ text: "ok" });
+    });
+    const r = await cliRun(
+      ["add"],
+      `custom\nhttp://remote.example.com/v1\n${srv}/chat/completions\ndemo-gw\n\n\n1\n1\n\ny\n`,
+    );
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("invalid provider URL: use HTTPS or loopback HTTP");
+    expect(r.out).toContain("Demo (demo-a) | context 128000 | output 8192 | thinking yes | effort low, high | max high | reasoning tokens unknown");
+    expect(r.out).toContain("Auto-refresh model list about once a minute while active: On");
+    const saved = (await loadProviders(storeFile())).store.providers[0]!;
+    expect(saved).toMatchObject({
+      name: "demo-gw",
+      baseUrl: srv,
+      model: "demo-a",
+      autoDiscover: true,
+    });
+
+    // F02: user discovers models, toggles refresh Off before saving -> autoDiscover: false
+    const rOff = await cliRun(
+      ["add"],
+      `custom\n${srv}/v1\ndemo-off\n\n\n1\n1\noff\ny\n`,
+    );
+    expect(rOff.code).toBe(0);
+    const savedOff = (await loadProviders(storeFile())).store.providers.find((p) => p.name === "demo-off")!;
+    expect(savedOff.autoDiscover).toBe(false);
+  }, 30_000);
+
+  test("A04: interactive edit changing origin clears saved API key and custom headers", async () => {
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({
+        name: "alpha",
+        baseUrl: "https://one.example.com/v1",
+        apiKey: SECRET,
+        headers: { "X-Org": "acme" },
+      })],
+    });
+    // Change origin with empty key Enter -> key and headers cleared
+    const r = await cliRun(["edit", "alpha"], "https://two.example.com/v1\n\n\n\n\n\n\n");
+    expect(r.code).toBe(0);
+    expect(r.out).toContain("origin changed");
+    const saved = (await loadProviders(storeFile())).store.providers[0]!;
+    expect(saved.baseUrl).toBe("https://two.example.com/v1");
+    expect(saved.apiKey).toBe("");
+    expect(saved.headers).toBeUndefined();
+  }, 30_000);
+
+  test("F02/E02: opted-in profile polls even when CONTEXT_WINDOW is pinned; autoDiscover: false and --config send zero background GETs", async () => {
+    let optedInHits = 0;
+    const srvOn = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        optedInHits++;
+        return Response.json({ data: [{ id: "demo-a", context_length: 64000 }] });
+      }
+      return sse({ text: "ok" });
+    });
+    const pinnedEntry = privateInstall({ CONTEXT_WINDOW: "32000" });
+    writeStore({
+      version: 1,
+      active: "on",
+      providers: [profile({ name: "on", baseUrl: srvOn, apiKey: "", model: "demo-a", autoDiscover: true })],
+    });
+    const sOn = line(undefined, {}, pinnedEntry);
+    await sOn.waitFor(/provider: on/);
+    for (const t0 = Date.now(); optedInHits === 0; await Bun.sleep(25)) {
+      if (Date.now() - t0 > 10_000) throw new Error(`opted-in profile never polled /models; out:\n${sOn.out}`);
+    }
+    expect(optedInHits).toBeGreaterThanOrEqual(1);
+    await sOn.sendFor("/context", /limit: 32000 \(env\)/);
+    expect(await sOn.exit()).toBe(0);
+
+    // autoDiscover: false with CONTEXT_WINDOW pinned sends zero background GETs
+    let offHits = 0;
+    const srvOff = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        offHits++;
+        return Response.json({ data: [{ id: "demo-a" }] });
+      }
+      return sse({ text: "ok" });
+    });
+    writeStore({
+      version: 1,
+      active: "off",
+      providers: [profile({ name: "off", baseUrl: srvOff, apiKey: "", model: "demo-a", autoDiscover: false })],
+    });
+    const sOff = line(undefined, {}, pinnedEntry);
+    await sOff.waitFor(/provider: off/);
+    await Bun.sleep(200);
+    expect(offHits).toBe(0);
+    expect(await sOff.exit()).toBe(0);
+
+    // --config with CONTEXT_WINDOW pinned sends zero background GETs
+    let cfgHits = 0;
+    const srvCfg = serve((req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        cfgHits++;
+        return Response.json({ data: [{ id: "demo-a" }] });
+      }
+      return sse({ text: "ok" });
+    });
+    const envOnly = writeCfg({ OPENAI_BASE_URL: srvCfg, OPENAI_API_KEY: "", MODEL: "demo-a", CONTEXT_WINDOW: "32000" });
+    const sCfg = line(envOnly);
+    await sCfg.waitFor(/mte · /);
+    await Bun.sleep(200);
+    expect(cfgHits).toBe(0);
+    expect(await sCfg.exit()).toBe(0);
+  }, 45_000);
+
+  test("R04: /context auto waiter superseded by model/context change never applies stale context or clears another command's busy state", async () => {
+    const { runSlashCommand } = await import("../src/commands.ts");
+    const { createContextTracker } = await import("../src/context.ts");
+    let releaseRefresh!: (v: any) => void;
+    let busy = false;
+    let cmdAbort: AbortController | undefined;
+    let ctxGen = 0;
+    let applied: { limit: number; source: string }[] = [];
+    const cfg: any = {
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "",
+      model: "demo-a",
+      protocol: "chat-completions",
+      reasoningFormat: "openai",
+      reasoningEffort: "default",
+      contextWindow: 128_000,
+    };
+    const modelCache = new Map();
+    const otherCtl = new AbortController();
+    const fakeCtx: any = {
+      cwd: dir, configHome: isoHome, envFile: "", storePath: storeFile(), configOnly: false, color: false,
+      cfg, provider: (async function* () {})(), agent: { messages: [] }, term: undefined,
+      tracker: createContextTracker({ contextWindow: 128_000, system: "" }),
+      modelCache, mcpManager: undefined, mcpConfigEnv: {}, taskBridge: {}, protectedPaths: [], noModelMessage: "",
+      getBusy: () => busy,
+      setBusy: (b: boolean) => { busy = b; },
+      getCmdAbort: () => cmdAbort,
+      setCmdAbort: (c: AbortController | undefined) => { cmdAbort = c; },
+      getContextSource: () => "default",
+      getContextGen: () => ctxGen,
+      bumpContextGen: () => ++ctxGen,
+      getRouterGen: () => 1,
+      getCatalogSnapshot: () => ({ generation: 1, models: [], byId: new Map(), hasComplete: false, stale: false, loading: false, pausedAuth: false, pausedClient: false }),
+      isCatalogOptedIn: () => true,
+      refreshCatalog: () => new Promise((res) => { releaseRefresh = res; }),
+      applyContext: (limit: number, source: string) => { applied.push({ limit, source }); cfg.contextWindow = limit; },
+      autoContextFor: () => ({ limit: 64_000, source: "router" }),
+      print: () => {}, flushText: () => {}, flushTools: () => {},
+    };
+
+    const run = runSlashCommand("context", "auto", fakeCtx);
+    await Bun.sleep(10);
+    // Simulate another command taking ownership of cmdAbort/busy and user changing model/context
+    cmdAbort = otherCtl;
+    busy = true;
+    ctxGen++;
+    cfg.model = "demo-b";
+    releaseRefresh({ ok: true, generation: 1, models: [{ id: "demo-a", contextWindow: 64_000 }], snapshot: fakeCtx.getCatalogSnapshot() });
+    await run;
+
+    expect(applied).toEqual([]);
+    expect(cmdAbort).toBe(otherCtl);
+    expect(busy).toBe(true);
+  });
 });

@@ -116,6 +116,7 @@ export type Config = ReturnType<typeof loadConfig> & {
   authScheme?: string;
   extraHeaders?: Record<string, string>;
   extraBody?: Record<string, unknown>;
+  autoDiscover?: boolean;
   onRetry?: (info: RetryInfo) => void;
 };
 
@@ -143,6 +144,13 @@ export function findCachedModel(cache: ReadonlyMap<string, ModelInfo>, model: st
   return suffixMatches === 1 ? suffix : undefined;
 }
 
+// Exact-ID capability lookup: case-insensitive or suffix matches must never attach another deployment's thinking levels.
+export function findExactCachedModel(cache: ReadonlyMap<string, ModelInfo>, model: string): ModelInfo | undefined {
+  const q = model.trim();
+  if (!q) return undefined;
+  return cache.get(q);
+}
+
 // A session driven by an active provider profile: the profile supplies everything router-specific, and .env (when it exists)
 // only adds the optional settings above. The profile was validated when the store was loaded.
 export function loadProfileConfig(env: Env, profile: ProviderProfile, opts?: ConfigErrorOptions): Config {
@@ -158,6 +166,7 @@ export function loadProfileConfig(env: Env, profile: ProviderProfile, opts?: Con
     ...(profile.authScheme !== undefined && { authScheme: profile.authScheme }),
     ...(profile.headers && Object.keys(profile.headers).length && { extraHeaders: { ...profile.headers } }),
     ...(profile.extraBody && Object.keys(profile.extraBody).length && { extraBody: { ...profile.extraBody } }),
+    ...(profile.autoDiscover !== undefined && { autoDiscover: profile.autoDiscover }),
     ...settingsOf(env, opts),
   };
 }

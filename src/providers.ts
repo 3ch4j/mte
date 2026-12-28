@@ -24,6 +24,7 @@ export type ProviderProfile = {
   extraBody?: Record<string, unknown>; // extra top-level request-body keys; null deletes a default key
   reasoningFormat: Format; // still persisted for schema v1; unused on the wire by native protocols
   model?: string; // optional per-provider default model
+  autoDiscover?: boolean; // opt-in per-key live catalog refresh for interactive sessions
 };
 
 export type ProvidersStore = { version: 1; active: string | null; providers: ProviderProfile[] };
@@ -188,6 +189,7 @@ export function validateProfile(p: ProviderProfile, opts?: { safeErrors?: boolea
       : `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;
   }
   if (p.model !== undefined && (typeof p.model !== "string" || /[\r\n]/.test(p.model))) return "invalid model (must be one line)";
+  if (p.autoDiscover !== undefined && typeof p.autoDiscover !== "boolean") return "autoDiscover must be a boolean";
   return undefined;
 }
 
@@ -311,6 +313,7 @@ function cleanProfile(p: ProviderProfile): ProviderProfile {
     ...(p.extraBody && Object.keys(p.extraBody).length ? { extraBody: { ...p.extraBody } } : {}),
     reasoningFormat: p.reasoningFormat,
     ...(p.model ? { model: p.model } : {}),
+    ...(p.autoDiscover !== undefined ? { autoDiscover: p.autoDiscover } : {}),
   };
 }
 
@@ -391,4 +394,58 @@ export function setProviderModel(store: ProvidersStore, name: string, model: str
 export function getActiveProvider(store: ProvidersStore): ProviderProfile | undefined {
   if (!store.active) return undefined;
   return store.providers.find((p) => p.name === store.active);
+}
+
+export const PROVIDER_CHANGED_MESSAGE = "provider changed; reopen provider settings";
+
+export function sameProviderIdentity(a: ProviderProfile, b: ProviderProfile): boolean {
+  return a.baseUrl === b.baseUrl
+    && protocolOf(a) === protocolOf(b)
+    && a.apiKey === b.apiKey
+    && (a.authHeader ?? undefined) === (b.authHeader ?? undefined)
+    && a.authScheme === b.authScheme;
+}
+
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+// Reconcile an edited profile against the latest on-disk version (E03):
+// - If the profile vanished or its identity (baseUrl/protocol/apiKey/authHeader/authScheme) changed externally, refuse.
+// - Otherwise preserve unrelated fields that changed on disk while applying every field this edit changed.
+export function mergeEditedProfile(
+  original: ProviderProfile,
+  latestOnDisk: ProviderProfile | undefined,
+  edited: ProviderProfile,
+): ProviderProfile | string {
+  if (!latestOnDisk || !sameProviderIdentity(original, latestOnDisk)) return PROVIDER_CHANGED_MESSAGE;
+  const merged: ProviderProfile = { ...latestOnDisk };
+  if (edited.baseUrl !== original.baseUrl) merged.baseUrl = edited.baseUrl;
+  if (edited.apiKey !== original.apiKey) merged.apiKey = edited.apiKey;
+  if (protocolOf(edited) !== protocolOf(original)) merged.protocol = protocolOf(edited);
+  if ((edited.authHeader ?? undefined) !== (original.authHeader ?? undefined)) {
+    if (edited.authHeader) merged.authHeader = edited.authHeader;
+    else delete merged.authHeader;
+  }
+  if (edited.authScheme !== original.authScheme) {
+    if (edited.authScheme !== undefined) merged.authScheme = edited.authScheme;
+    else delete merged.authScheme;
+  }
+  if (!sameJson(edited.headers, original.headers)) {
+    if (edited.headers && Object.keys(edited.headers).length) merged.headers = { ...edited.headers };
+    else delete merged.headers;
+  }
+  if (!sameJson(edited.extraBody, original.extraBody)) {
+    if (edited.extraBody && Object.keys(edited.extraBody).length) merged.extraBody = { ...edited.extraBody };
+    else delete merged.extraBody;
+  }
+  if (edited.reasoningFormat !== original.reasoningFormat) merged.reasoningFormat = edited.reasoningFormat;
+  if ((edited.model ?? undefined) !== (original.model ?? undefined)) {
+    if (edited.model) merged.model = edited.model;
+    else delete merged.model;
+  }
+  if (edited.autoDiscover !== original.autoDiscover) {
+    if (edited.autoDiscover !== undefined) merged.autoDiscover = edited.autoDiscover;
+    else delete merged.autoDiscover;
+  }
+  const err = validateProfile(merged);
+  return err ?? merged;
 }
