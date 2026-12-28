@@ -20,7 +20,7 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
-      # One step per test level (CLAUDE.md "Test and evidence standard"), so each level reports its own status and time.
+      # One step per test level (docs/review-workflow.md), so each level reports its own status and time.
       # `!cancelled()`: a failing level must not hide the result of the next one.
       - name: "L1 contract basics"
         run: bun test -t "^L1 "
