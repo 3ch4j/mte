@@ -205,19 +205,28 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
 }
 
 // Match print credentials against the original literal runs of an already-sanitized message, never across a span the
-// provider generated itself. Generated markers are carried through untouched.
+// provider generated itself. Generated markers are carried through untouched, and their raw token boundaries carry into
+// the adjacent literal runs so a short print-only token next to a provider match keeps the raw neighbor classification.
 function redactSegmentsForPrint(segments: readonly SanitizedSegment[], secrets: readonly string[]): string {
   let out = "";
   let run = "";
-  const flush = () => {
+  let leftIsTokenChar = false;
+  const patterns = collectSecretPatterns(secrets);
+  const flush = (rightIsTokenChar?: boolean) => {
     if (!run) return;
-    out += redactSecrets(run, secrets);
+    const res = scanRedactPieces(run, patterns, REDACTED_MARKER, {
+      leftIsTokenChar,
+      ...(rightIsTokenChar !== undefined ? { rightIsTokenChar } : {}),
+      final: true,
+    });
+    out += res.pieces.map((p) => p.text).join("");
     run = "";
   };
   for (const seg of segments) {
     if (seg.generated) {
-      flush();
+      flush(seg.firstIsTokenChar);
       out += seg.text;
+      leftIsTokenChar = seg.lastIsTokenChar ?? false;
     } else {
       run += seg.text;
     }

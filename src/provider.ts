@@ -444,7 +444,7 @@ export const redactSecret = (text: string, secret?: string | readonly (string | 
 // One piece of a sanitized string plus whether mte/provider redaction generated it. Generated replacement spans are
 // carried alongside an error message so a later redaction pass can match the original literal text without matching
 // across a generated span (and without exposing the unsanitized input).
-export type SanitizedSegment = { text: string; generated: boolean };
+export type SanitizedSegment = { text: string; generated: boolean; firstIsTokenChar?: boolean; lastIsTokenChar?: boolean };
 const SEGMENTS_KEY = Symbol.for("mte.sanitizedSegments");
 
 export const segmentsText = (segments: readonly SanitizedSegment[]): string =>
@@ -458,7 +458,12 @@ export function redactSegments(
   if (!text) return [];
   const patterns = collectSecretPatterns(secret);
   if (!patterns.length) return [{ text, generated: false }];
-  return scanRedactPieces(text, patterns, marker).pieces.map((p) => ({ text: p.text, generated: p.replacement }));
+  return scanRedactPieces(text, patterns, marker).pieces.map((p) => ({
+    text: p.text,
+    generated: p.replacement,
+    ...(p.firstIsTokenChar !== undefined ? { firstIsTokenChar: p.firstIsTokenChar } : {}),
+    ...(p.lastIsTokenChar !== undefined ? { lastIsTokenChar: p.lastIsTokenChar } : {}),
+  }));
 }
 
 export function clipSegments(segments: readonly SanitizedSegment[], n = 500): SanitizedSegment[] {
@@ -473,7 +478,7 @@ export function clipSegments(segments: readonly SanitizedSegment[], n = 500): Sa
       out.push({ ...s });
       left -= s.text.length;
     } else {
-      out.push({ text: s.text.slice(0, left), generated: s.generated });
+      out.push({ ...s, text: s.text.slice(0, left) });
       left = 0;
     }
   }
