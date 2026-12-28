@@ -2,7 +2,7 @@
 
 ## 1. Goal
 
-Replace the monochrome `fx-dark` terminal UI with a minimal, self-designed, visually categorized terminal UI so users can immediately distinguish:
+Replace the monochrome `fx-dark` palette (while keeping the inline-scrollback terminal UI layout based on Vercel's [`fx`](https://fx.sh) coding agent harness) with a minimal, visually categorized terminal UI so users can immediately distinguish:
 - **User prompts** (`YOU` badge, cyan `│ ` rail, cyan `> ` input prompt)
 - **Bash/Shell commands & output** (`SHELL` badge, amber `$` prefix, amber `│ ` output rail — never hidden inside `TOOLS (N)`)
 - **Other tool calls** (`TOOL` / `TOOLS (N)` badge, steel blue)

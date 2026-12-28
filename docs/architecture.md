@@ -550,7 +550,9 @@ export function renderBar(s: Editor, o: { cols: number; rows: number; busy: bool
 
 ## 7c. Compact `fx`-style interface (`feat/ui-fx`)
 
-Plan: `docs/plan-ui-fx.md`. This section **wins** over anything in §7, §7b, §8 that says otherwise about layout, displayed strings, approval and tool results. Logic not stated here (reading keys, line editing, paste, routing, fail-closed approval, `clean()`, exit code) stays as it is.
+`mte`'s terminal UI layout and inline-scrollback interaction model are based on Vercel's [`fx`](https://fx.sh) coding agent harness.
+
+Plan: `docs/plan-ui-fx.md` (with subsequent categorized palette/badge updates in `docs/plan-simple-ui.md`). This section **wins** over anything in §7, §7b, §8 that says otherwise about layout, displayed strings, approval and tool results. Logic not stated here (reading keys, line editing, paste, routing, fail-closed approval, `clean()`, exit code) stays as it is.
 
 ### Target screen
 
