@@ -1748,6 +1748,63 @@ describe("L3 provider clipping boundaries", () => {
       else expect(res.stdout).toBe("");
     }
   });
+
+  test("clipping keeps generated-segment token boundaries for adjacent print-only tokens", async () => {
+    const key = "sk-provider-secret-123";
+    const tavily = "bad";
+    const leftBody = `${"x".repeat(469)} bad${key}${"y".repeat(40)}`;
+    const rightBody = `${"x".repeat(470)}${key}bad!${"y".repeat(40)}`;
+    const cases = [
+      { name: "left-adjacent", body: leftBody, expected: `${"x".repeat(469)} bad[redacted]${"y".repeat(17)}…` },
+      { name: "right-adjacent", body: rightBody, expected: `${"x".repeat(470)}[redacted]bad!${"y".repeat(16)}…` },
+    ];
+    for (const c of cases) {
+      for (const json of [false, true]) {
+        const res = await runInProcess({ key, tavily, json, turns: [{ status: 401, errorBody: c.body }] });
+        const message = `HTTP 401: ${c.expected}`;
+        expect({ name: c.name, json, code: res.code }).toEqual({ name: c.name, json, code: 1 });
+        if (json) {
+          expect(res.stderr).toBe("");
+          expect(res.events).toEqual([
+            { type: "error", message },
+            { type: "result", text: "", ok: false, exitCode: 1 },
+          ]);
+        } else {
+          expect(res.stdout).toBe("");
+          expect(res.stderr).toBe(`Error: ${message}\n`);
+        }
+      }
+    }
+  });
+});
+
+describe("L3 generated error segment token boundaries", () => {
+  test("print-only standalone tokens keep their raw neighbors across provider markers", async () => {
+    const key = "sk-provider-secret-123";
+    const tavily = "bad";
+    const cases = [
+      { name: "left-adjacent", body: "badsk-provider-secret-123", expected: "bad[redacted]" },
+      { name: "right-adjacent", body: "sk-provider-secret-123bad", expected: "[redacted]bad" },
+      { name: "space-separated", body: "bad sk-provider-secret-123 bad", expected: `[REDACTED] [redacted] [REDACTED]` },
+    ];
+    for (const c of cases) {
+      for (const json of [false, true]) {
+        const res = await runInProcess({ key, tavily, json, turns: [{ status: 401, errorBody: c.body }] });
+        const message = `HTTP 401: ${c.expected}`;
+        expect({ name: c.name, json, code: res.code }).toEqual({ name: c.name, json, code: 1 });
+        if (json) {
+          expect(res.stderr).toBe("");
+          expect(res.events).toEqual([
+            { type: "error", message },
+            { type: "result", text: "", ok: false, exitCode: 1 },
+          ]);
+        } else {
+          expect(res.stdout).toBe("");
+          expect(res.stderr).toBe(`Error: ${message}\n`);
+        }
+      }
+    }
+  });
 });
 
 describe("L3 profile validation primary error H", () => {
