@@ -570,4 +570,39 @@ describe("L3 errors, redirects, secret redaction, and control stripping (A03-A06
     expect(models).toEqual([{ id: "safe-id", displayName: "Model [redacted] Name" }]);
     expect(JSON.stringify(models)).not.toContain(SENTINEL);
   });
+
+  test("A05/B02: distinguishes invalid ID-filtered catalog from real empty and protocol-incompatible catalogs", async () => {
+    const SENTINEL = "sk-ONLY-SECRET-FILTERED-77777";
+    const onlySecret = serve(() => Response.json({
+      data: [
+        { id: `echo-${SENTINEL}` },
+        { id: `encoded-${encodeURIComponent(SENTINEL)}` },
+      ],
+    }));
+    await expect(discoverModels({ baseUrl: onlySecret.url, apiKey: SENTINEL }))
+      .rejects.toThrow("model discovery: invalid catalog");
+
+    const onlyUnsafe = serve(() => Response.json({
+      data: [{ id: "__proto__" }, { id: "bad\x1b[31m" }, { id: "bidi\u202e" }],
+    }));
+    await expect(discoverModels({ baseUrl: onlyUnsafe.url }))
+      .rejects.toThrow("model discovery: invalid catalog");
+
+    // Real empty catalog is valid empty success
+    const realEmpty = serve(() => Response.json({ data: [] }));
+    expect(await discoverModels({ baseUrl: realEmpty.url })).toEqual([]);
+    const geminiEmpty = serve(() => Response.json({ models: [] }));
+    expect(await discoverModels({ baseUrl: geminiEmpty.url }, { protocol: "gemini" })).toEqual([]);
+
+    // Valid safe IDs filtered out only by protocol compatibility is valid empty success
+    const incompatibleChat = serve(() => Response.json({
+      data: [{ id: "anthropic-only", supported_endpoints: ["/messages"] }],
+    }));
+    expect(await discoverModels({ baseUrl: incompatibleChat.url }, { protocol: "chat-completions" })).toEqual([]);
+
+    const incompatibleGemini = serve(() => Response.json({
+      models: [{ name: "models/embedding-001", supportedGenerationMethods: ["embedContent"] }],
+    }));
+    expect(await discoverModels({ baseUrl: incompatibleGemini.url }, { protocol: "gemini" })).toEqual([]);
+  });
 });

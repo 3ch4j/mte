@@ -200,8 +200,26 @@ function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; ent
   procs.push(proc);
   const t = (proc as any).terminal as { write(s: string): void };
   const type = async (s: string) => { t.write(s); await Bun.sleep(60); };
+  const mark = () => raw.length;
+  // Match only terminal output emitted after `from` so earlier pickers or prompts cannot satisfy a later wait.
+  const waitAfter = async (from: number, re: RegExp, ms = 20_000, after?: string) => {
+    for (const t0 = Date.now(); !re.test(plain(raw.slice(from))); await Bun.sleep(25)) {
+      if (Date.now() - t0 > ms) {
+        const ctx = after ? ` after ${JSON.stringify(after)}` : "";
+        throw new Error(
+          `timed out waiting for ${re}${ctx} (from offset ${from}, +${raw.length - from} bytes);\n` +
+          `delta:\n${plain(raw.slice(from))}\nraw:\n${plain(raw)}`,
+        );
+      }
+    }
+  };
+  const sendFor = async (s: string, re: RegExp, ms = 20_000) => {
+    const from = mark();
+    await type(s);
+    await waitAfter(from, re, ms, s.slice(0, 40));
+  };
   return {
-    proc, type,
+    proc, type, mark, waitAfter, sendFor,
     raw: () => raw,
     wait: async (re: RegExp, ms = 20_000) => {
       for (const t0 = Date.now(); !re.test(raw); await Bun.sleep(25)) {
@@ -1963,4 +1981,262 @@ describe("L4 real-world edges", () => {
     expect(cmdAbort).toBe(otherCtl);
     expect(busy).toBe(true);
   });
+
+  test("TUI custom wizard: Edit connection keeps query on empty Enter and drops query when replacement URL is entered", async () => {
+    const { createProviderCommands } = await import("../src/commands.ts");
+    const { createContextTracker } = await import("../src/context.ts");
+
+    // Case 1: gateway requires ?api-version=2026-12-01; Enter on empty input keeps it while hiding query in UI.
+    const keptQueries: string[] = [];
+    const srvKeep = serve((req) => {
+      const u = new URL(req.url);
+      if (u.pathname.endsWith("/models")) {
+        keptQueries.push(u.search);
+        if (u.searchParams.get("api-version") !== "2026-12-01") {
+          return new Response("missing api-version", { status: 400 });
+        }
+        if (req.headers.get("authorization") !== "Bearer good-key") {
+          return new Response("unauthorized", { status: 401 });
+        }
+        return Response.json({ data: [{ id: "gw-model", context_length: 64_000 }] });
+      }
+      return sse({ text: "ok" });
+    });
+    const fullKeepUrl = `${srvKeep}?api-version=2026-12-01`;
+    writeStore(emptyStore());
+
+    const runWizard = async (opts: {
+      initialUrl: string;
+      profileName: string;
+      initialKey: string;
+      editedUrl: string;
+      editedKey: string;
+    }) => {
+      const promptReqs: { title: string; initial?: string; placeholder?: string }[] = [];
+      let promptStep = 0;
+      let pickStep = 0;
+      const printed: string[] = [];
+      const cfg: any = {
+        baseUrl: "",
+        apiKey: "",
+        model: "",
+        protocol: "chat-completions",
+        reasoningFormat: "openai",
+        reasoningEffort: "default",
+        contextWindow: 128_000,
+      };
+      let storeState = (await loadProviders(storeFile())).store;
+      const fakeTerm: any = {
+        setBusy: () => {},
+        setActivity: () => {},
+        setModel: () => {},
+        prompt: async (req: { title: string; initial?: string; placeholder?: string }) => {
+          promptReqs.push(req);
+          promptStep++;
+          switch (promptStep) {
+            case 1: return opts.initialUrl;
+            case 2: return opts.profileName;
+            case 3: return opts.initialKey;
+            case 4: return opts.editedUrl;
+            case 5: return req.initial ?? "";
+            case 6: return opts.editedKey;
+            default: return undefined;
+          }
+        },
+        pick: async () => {
+          pickStep++;
+          switch (pickStep) {
+            case 1: return "custom";
+            case 2: return "defaults";
+            case 3: return "discover";
+            case 4: return "edit";
+            case 5: return "defaults";
+            case 6: return "discover";
+            case 7: return "gw-model";
+            case 8: return "save";
+            default: return undefined;
+          }
+        },
+      };
+      const fakeCtx: any = {
+        cwd: dir, configHome: isoHome, envFile: "", storePath: storeFile(), configOnly: true, color: false,
+        cfg, provider: (async function* () {})(), agent: { messages: [] }, term: fakeTerm,
+        tracker: createContextTracker({ contextWindow: 128_000, system: "" }),
+        modelCache: new Map(), mcpManager: undefined, mcpConfigEnv: {}, taskBridge: {}, protectedPaths: [], noModelMessage: "",
+        getBusy: () => false, setBusy: () => {}, setCmdAbort: () => {},
+        getStore: () => storeState, setStore: (s: ProvidersStore) => { storeState = s; },
+        getActiveProvider: () => undefined, setActiveProvider: () => {},
+        getContextSource: () => "default", bumpContextGen: () => 1, bumpRouterGen: () => 1,
+        autoMode: () => true, resolveModelContext: () => {}, loadContextForSwitch: async () => {},
+        scrubEnv: () => {}, print: (s: string) => printed.push(s), flushText: () => {}, flushTools: () => {},
+      };
+      await createProviderCommands(fakeCtx).providerCommand("add");
+      return { promptReqs, printed };
+    };
+
+    const keepRes = await runWizard({
+      initialUrl: fullKeepUrl,
+      profileName: "az-gw",
+      initialKey: "bad-key",
+      editedUrl: "", // Enter on empty box -> keep current URL including query
+      editedKey: "good-key",
+    });
+
+    // On Edit connection (promptStep 4), stripped URL is in title/placeholder, input starts empty, query never shown.
+    const editPrompt1 = keepRes.promptReqs[3]!;
+    expect(editPrompt1.title).toContain(srvKeep);
+    expect(editPrompt1.title).not.toContain("api-version");
+    expect(editPrompt1.initial).toBe("");
+    expect(editPrompt1.placeholder).toBe(srvKeep);
+    expect(keptQueries).toEqual(["?api-version=2026-12-01", "?api-version=2026-12-01"]);
+    const savedKeep = (await loadProviders(storeFile())).store.providers.find((p) => p.name === "az-gw");
+    expect(savedKeep?.baseUrl).toBe(fullKeepUrl);
+    expect(savedKeep?.model).toBe("gw-model");
+    expect(keepRes.printed.join("")).not.toContain("api-version=2026-12-01");
+
+    // Case 2: gateway rejects ?api-version=old; user pastes same host+path WITHOUT query -> query is removed.
+    const dropQueries: string[] = [];
+    const srvDrop = serve((req) => {
+      const u = new URL(req.url);
+      if (u.pathname.endsWith("/models")) {
+        dropQueries.push(u.search);
+        if (u.search) {
+          return new Response("unexpected query", { status: 400 });
+        }
+        return Response.json({ data: [{ id: "gw-model", context_length: 64_000 }] });
+      }
+      return sse({ text: "ok" });
+    });
+
+    const dropRes = await runWizard({
+      initialUrl: `${srvDrop}?api-version=old`,
+      profileName: "no-query-gw",
+      initialKey: "",
+      editedUrl: srvDrop, // explicitly paste replacement URL with same host+path and no query
+      editedKey: "",
+    });
+
+    const editPrompt2 = dropRes.promptReqs[3]!;
+    expect(editPrompt2.title).toContain(srvDrop);
+    expect(editPrompt2.title).not.toContain("api-version");
+    expect(editPrompt2.initial).toBe("");
+    expect(dropQueries).toEqual(["?api-version=old", ""]);
+    const savedDrop = (await loadProviders(storeFile())).store.providers.find((p) => p.name === "no-query-gw");
+    expect(savedDrop?.baseUrl).toBe(srvDrop);
+    expect(savedDrop?.model).toBe("gw-model");
+    expect(dropRes.printed.join("")).not.toContain("api-version=old");
+  });
+
+  const MODEL_PICKER_RE = /Select model \(\d+\) · type to filter[\s\S]*Enter model ID manually\.\.\.[\s\S]*↑\/↓ move · Enter select/;
+  const MANUAL_ID_PROMPT_RE = /Model ID\r*\n› e\.g\. demo-a\r*\nEnter confirm · Esc cancel/;
+
+  const runManualModelContextFlow = async (opts: { responseDelayMs: number; verifyStaleOutputBlocked?: boolean }) => {
+    let modelHits = 0;
+    let chatHits = 0;
+    let publishManualB = false;
+    let publishManualC = false;
+    let holdNextModels = false;
+    let onHeldModelsRequested: (() => void) | undefined;
+    const heldModelsRequested = new Promise<void>((res) => { onHeldModelsRequested = res; });
+    let releaseHeldModels: (() => void) | undefined;
+    const heldModelsGate = new Promise<void>((res) => { releaseHeldModels = res; });
+
+    const srv = serve(async (req) => {
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        modelHits++;
+        if (holdNextModels) {
+          holdNextModels = false;
+          onHeldModelsRequested?.();
+          await heldModelsGate;
+        }
+        if (opts.responseDelayMs > 0) await Bun.sleep(opts.responseDelayMs);
+        const list = [{ id: "demo-a", context_length: 32_000 }];
+        if (publishManualB) list.push({ id: "manual-b", context_length: 64_000 });
+        if (publishManualC) list.push({ id: "manual-c", context_length: 96_000 });
+        return Response.json({ data: list });
+      }
+      chatHits++;
+      return sse({ text: "ok" });
+    });
+    writeStore({
+      version: 1,
+      active: "disc",
+      providers: [profile({ name: "disc", baseUrl: srv, apiKey: "", model: "demo-a", autoDiscover: true })],
+    });
+    const s = tty(undefined);
+    await s.wait(/provider: disc/);
+    await s.wait(/\/32k \(/);
+
+    // Open /model while only demo-a is in the catalog, then publish manual-b before confirming manual entry.
+    await s.sendFor("/model\r", MODEL_PICKER_RE);
+    publishManualB = true;
+    // Move from demo-a to "Enter model ID manually..." and confirm
+    await s.sendFor("\x1b[B\r", MANUAL_ID_PROMPT_RE);
+    const beforeManualB = s.mark();
+    await s.type("manual-b\r");
+    await s.waitAfter(beforeManualB, /model: manual-b \(context: 128k default\)/, 20_000, "manual-b\\r");
+    // Background metadata fetch applies manual-b's 64k context automatically in auto mode
+    await s.waitAfter(beforeManualB, /model: manual-b \(context: 128k default\)[\s\S]*manual-b · [^\r\n]*\/64k \(/, 20_000, "manual-b\\r");
+    await s.sendFor("/context\r", /limit: 64000 \(router\)/);
+
+    // /model <id> with an uncached ID behaves identically
+    publishManualC = true;
+    const beforeManualC = s.mark();
+    await s.type("/model manual-c\r");
+    await s.waitAfter(beforeManualC, /model: manual-c \(context: 128k default\)/, 20_000, "/model manual-c\\r");
+    await s.waitAfter(beforeManualC, /model: manual-c \(context: 128k default\)[\s\S]*manual-c · [^\r\n]*\/96k \(/, 20_000, "/model manual-c\\r");
+    await s.sendFor("/context\r", /limit: 96000 \(router\)/);
+
+    // Pin context manually: both manual entry paths must preserve 500k (manual) without background fetch
+    await s.sendFor("/context 500k\r", /context: 500k \(manual\)/);
+    const hitsBeforeSecondPicker = modelHits;
+    const beforeSecondPicker = s.mark();
+    if (opts.verifyStaleOutputBlocked) holdNextModels = true;
+    try {
+      await s.type("/model\r");
+      if (opts.verifyStaleOutputBlocked) {
+        await Promise.race([
+          heldModelsRequested,
+          Bun.sleep(10_000).then(() => { throw new Error("second /model did not request /models"); }),
+        ]);
+        await s.waitAfter(beforeSecondPicker, /Loading models/, 10_000, "/model\\r");
+        // Full terminal history already contains the earlier picker and manual prompt, but offset-scoped waits must not match them.
+        expect(plain(s.raw())).toMatch(MODEL_PICKER_RE);
+        expect(plain(s.raw())).toMatch(MANUAL_ID_PROMPT_RE);
+        let staleMatched = true;
+        try {
+          await s.waitAfter(beforeSecondPicker, MODEL_PICKER_RE, 150, "/model\\r");
+        } catch (e) {
+          staleMatched = false;
+          expect(String(e)).toContain("timed out waiting for");
+        }
+        expect(staleMatched).toBe(false);
+        releaseHeldModels?.();
+      }
+      await s.waitAfter(beforeSecondPicker, MODEL_PICKER_RE, 20_000, "/model\\r");
+    } finally {
+      releaseHeldModels?.();
+    }
+    // Deliberate GET /models from opening /model is expected; no extra metadata fetch may follow once context is pinned.
+    expect(modelHits).toBe(hitsBeforeSecondPicker + 1);
+    const hitsBeforeManual = modelHits;
+    await s.sendFor("Enter model ID\r", MANUAL_ID_PROMPT_RE);
+    await s.sendFor("pinned-x\r", /model: pinned-x \(context: 500k manual\)/);
+    await s.sendFor("/model pinned-y\r", /model: pinned-y \(context: 500k manual\)/);
+    await s.sendFor("/context\r", /limit: 500000 \(manual\)/);
+    expect(modelHits).toBe(hitsBeforeManual);
+    expect(chatHits).toBe(0);
+    const secondPickerOutput = plain(s.raw().slice(beforeSecondPicker));
+    expect(secondPickerOutput).not.toContain("> Enter model ID");
+    expect(secondPickerOutput).not.toContain("> pinned-x");
+    expect(await s.exit()).toBe(0);
+  };
+
+  test("Enter model ID manually and /model <id> share context loading in auto mode and respect pinned context", async () => {
+    await runManualModelContextFlow({ responseDelayMs: 0 });
+  }, 45_000);
+
+  test("Enter model ID manually and /model <id> share context loading with delayed 250ms /models responses", async () => {
+    await runManualModelContextFlow({ responseDelayMs: 250, verifyStaleOutputBlocked: true });
+  }, 45_000);
 });
