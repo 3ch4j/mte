@@ -8,7 +8,7 @@ import { createContextTracker } from "./context.ts";
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
-import { collectSecretPatterns, createProvider, headerSecretsOf, redactSecret, scanRedactPieces, TOKEN_CHAR, type Message, type ToolCall, type Usage } from "./provider.ts";
+import { collectSecretPatterns, createProvider, headerSecretsOf, redactSecret, sanitizedSegmentsOf, scanRedactPieces, TOKEN_CHAR, type Message, type RedactPiece, type SanitizedSegment, type ToolCall, type Usage } from "./provider.ts";
 import {
   buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner,
   mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
@@ -204,16 +204,42 @@ export function redactSecrets(text: string, secrets: readonly string[]): string 
   return redactSecret(text, secrets, REDACTED_MARKER);
 }
 
+// Match print credentials against the original literal runs of an already-sanitized message, never across a span the
+// provider generated itself. Generated markers are carried through untouched.
+function redactSegmentsForPrint(segments: readonly SanitizedSegment[], secrets: readonly string[]): string {
+  let out = "";
+  let run = "";
+  const flush = () => {
+    if (!run) return;
+    out += redactSecrets(run, secrets);
+    run = "";
+  };
+  for (const seg of segments) {
+    if (seg.generated) {
+      flush();
+      out += seg.text;
+    } else {
+      run += seg.text;
+    }
+  }
+  flush();
+  return out;
+}
+
 function createPieceStream(
   getSecrets: () => readonly string[],
-  onPiece: (piece: { text: string; replacement: boolean }) => void,
+  onPiece: (piece: RedactPiece) => void,
 ) {
   let buf = "";
   let leftIsTokenChar = false;
-  const emit = (final: boolean) => {
+  const emit = (final: boolean, rightIsTokenChar?: boolean) => {
     if (!buf) return;
     const patterns = collectSecretPatterns(getSecrets());
-    const res = scanRedactPieces(buf, patterns, REDACTED_MARKER, { leftIsTokenChar, final });
+    const res = scanRedactPieces(buf, patterns, REDACTED_MARKER, {
+      leftIsTokenChar,
+      final,
+      ...(rightIsTokenChar !== undefined ? { rightIsTokenChar } : {}),
+    });
     buf = final ? "" : res.remainder;
     leftIsTokenChar = res.leftIsTokenChar;
     for (const piece of res.pieces) onPiece(piece);
@@ -228,12 +254,18 @@ function createPieceStream(
       emit(true);
     },
     // Insert an already-safe replacement marker without feeding it back through the matcher. Pending input before the
-    // marker is settled first so ordering is preserved and a credential cannot match across the marker.
-    inject(text: string) {
-      if (buf) emit(true);
+    // marker is settled first using the raw match's first-character boundary so a short token next to the match keeps
+    // the same classification as a single-pass scan; the marker is then a continuation of the raw match's last char.
+    inject(text: string, boundary?: { firstIsTokenChar?: boolean; lastIsTokenChar?: boolean }) {
+      if (buf) emit(true, boundary?.firstIsTokenChar);
       if (!text) return;
-      leftIsTokenChar = TOKEN_CHAR.test(text[text.length - 1]!);
-      onPiece({ text, replacement: true });
+      leftIsTokenChar = boundary?.lastIsTokenChar ?? TOKEN_CHAR.test(text[text.length - 1]!);
+      onPiece({
+        text,
+        replacement: true,
+        ...(boundary?.firstIsTokenChar !== undefined ? { firstIsTokenChar: boundary.firstIsTokenChar } : {}),
+        ...(boundary?.lastIsTokenChar !== undefined ? { lastIsTokenChar: boundary.lastIsTokenChar } : {}),
+      });
     },
   };
 }
@@ -247,73 +279,120 @@ function createSecretStream(getSecrets: () => readonly string[], onChunk: (chunk
     flush() {
       stream.flush();
     },
-    inject(text: string) {
-      stream.inject(text);
+    inject(text: string, boundary?: { firstIsTokenChar?: boolean; lastIsTokenChar?: boolean }) {
+      stream.inject(text, boundary);
     },
   };
 }
 
 // A bounded, incremental ANSI decoder. Each character is handled once with constant state (no payload buffer):
-// CSI sequences end on a final byte, OSC/DCS/APC/PM/SOS strings on BEL or ST (ESC \), and malformed sequences recover by
-// reprocessing the offending character as visible text. Incomplete sequences at EOF are dropped.
+// CSI sequences end on a final byte, OSC/DCS/APC/PM/SOS strings on BEL or ST (ESC \ or C1 ST), 8-bit C1 introducers are
+// handled alongside their ESC forms, CAN/SUB cancel an in-progress sequence, and a fresh ESC sequence interrupts a
+// control string. Malformed sequences recover by reprocessing the offending character as visible text. Incomplete
+// sequences at EOF are dropped.
 export function createAnsiDecoder(onVisible: (text: string) => void) {
   type State = "ground" | "esc" | "escIntermediate" | "csi" | "string" | "stringEsc";
+  type MaskedSpan = { visible: boolean; firstChar?: string; lastChar?: string };
   let state: State = "ground";
+  const isC1String = (code: number) => code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f;
+  const isCancel = (code: number) => code === 0x18 || code === 0x1a;
+  const process = (chunk: string, emit: boolean, span?: MaskedSpan): string => {
+    let out = "";
+    const put = (ch: string) => {
+      if (emit) out += ch;
+      if (span) {
+        span.visible = true;
+        if (span.firstChar === undefined) span.firstChar = ch;
+        span.lastChar = ch;
+      }
+    };
+    for (let k = 0; k < chunk.length; k++) {
+      const ch = chunk[k]!;
+      const code = ch.charCodeAt(0);
+      switch (state) {
+        case "ground":
+          if (ch === "\x1b") state = "esc";
+          else if (code === 0x9b) state = "csi";
+          else if (isC1String(code)) state = "string";
+          else put(ch);
+          break;
+        case "esc":
+          if (isCancel(code)) state = "ground";
+          else if (ch === "[") state = "csi";
+          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
+          else if (ch === "\\") state = "ground";
+          else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
+          else if (code >= 0x30 && code <= 0x7e) state = "ground";
+          else if (ch === "\x1b") state = "esc";
+          else if (code === 0x9b) state = "csi";
+          else if (isC1String(code)) state = "string";
+          else {
+            state = "ground";
+            put(ch);
+          }
+          break;
+        case "escIntermediate":
+          if (isCancel(code)) state = "ground";
+          else if (code >= 0x20 && code <= 0x2f) {
+            // more intermediates
+          } else if (code >= 0x30 && code <= 0x7e) state = "ground";
+          else if (ch === "\x1b") state = "esc";
+          else if (code === 0x9b) state = "csi";
+          else if (isC1String(code)) state = "string";
+          else {
+            state = "ground";
+            put(ch);
+          }
+          break;
+        case "csi":
+          if (isCancel(code)) state = "ground";
+          else if (code >= 0x20 && code <= 0x3f) {
+            // parameter/intermediate bytes
+          } else if (code >= 0x40 && code <= 0x7e) state = "ground";
+          else if (ch === "\x1b") state = "esc";
+          else if (code === 0x9b) state = "csi";
+          else if (isC1String(code)) state = "string";
+          else {
+            state = "ground";
+            put(ch);
+          }
+          break;
+        case "string":
+          if (isCancel(code) || code === 0x07 || code === 0x9c) state = "ground";
+          else if (ch === "\x1b") state = "stringEsc";
+          break;
+        case "stringEsc":
+          // ESC may terminate the string (ST: ESC \), interrupt it with a fresh sequence (ESC \[ -> CSI), or start
+          // another control string. BEL/C1 ST/CAN/SUB end it without printing the control byte.
+          if (ch === "\\" || code === 0x07 || code === 0x9c || isCancel(code)) state = "ground";
+          else if (ch === "[") state = "csi";
+          else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
+          else if (ch === "\x1b") state = "stringEsc";
+          else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
+          else if (code >= 0x30 && code <= 0x7e) state = "ground";
+          else if (code === 0x9b) state = "csi";
+          else if (isC1String(code)) state = "string";
+          else {
+            state = "ground";
+            put(ch);
+          }
+          break;
+      }
+    }
+    return out;
+  };
   return {
     feed(chunk: string) {
-      let out = "";
-      for (let k = 0; k < chunk.length; k++) {
-        const ch = chunk[k]!;
-        const code = ch.charCodeAt(0);
-        switch (state) {
-          case "ground":
-            if (ch === "\x1b") state = "esc";
-            else out += ch;
-            break;
-          case "esc":
-            if (ch === "[") state = "csi";
-            else if (ch === "]" || ch === "P" || ch === "X" || ch === "^" || ch === "_") state = "string";
-            else if (ch === "\\") state = "ground";
-            else if (code >= 0x20 && code <= 0x2f) state = "escIntermediate";
-            else if (code >= 0x30 && code <= 0x7e) state = "ground";
-            else if (ch === "\x1b") state = "esc";
-            else {
-              state = "ground";
-              out += ch;
-            }
-            break;
-          case "escIntermediate":
-            if (code >= 0x20 && code <= 0x2f) {
-              // more intermediates
-            } else if (code >= 0x30 && code <= 0x7e) state = "ground";
-            else if (ch === "\x1b") state = "esc";
-            else {
-              state = "ground";
-              out += ch;
-            }
-            break;
-          case "csi":
-            if (code >= 0x20 && code <= 0x3f) {
-              // parameter/intermediate bytes
-            } else if (code >= 0x40 && code <= 0x7e) state = "ground";
-            else if (ch === "\x1b") state = "esc";
-            else {
-              state = "ground";
-              out += ch;
-            }
-            break;
-          case "string":
-            if (code === 0x07) state = "ground";
-            else if (ch === "\x1b") state = "stringEsc";
-            break;
-          case "stringEsc":
-            if (ch === "\\" || code === 0x07) state = "ground";
-            else if (ch === "\x1b") state = "stringEsc";
-            else state = "string";
-            break;
-        }
-      }
+      const out = process(chunk, true);
       if (out) onVisible(out);
+    },
+    // Consume a matched raw span without emitting its characters. Reports whether the span contains any visible
+    // character and the token classes of its first/last visible original characters, so replacement markers only
+    // appear for spans that really covered visible text and visible token boundaries ignore ANSI syntax bytes.
+    feedMasked(chunk: string): MaskedSpan {
+      const span: MaskedSpan = { visible: false };
+      process(chunk, false, span);
+      return span;
     },
     end() {
       state = "ground";
@@ -390,11 +469,25 @@ export async function runPrintMode(o: {
           },
         );
         const ansi = createAnsiDecoder((text) => visible.push(text));
+        // The pre-ANSI pass matches every credential against the original source with the shared earliest-start,
+        // longest-valid-at-that-start policy. Each matched span advances the decoder through its original source
+        // exactly once and emits a marker only when that span contained visible text; a span wholly inside stripped
+        // ANSI payloads advances state without touching the visible stream. The post-ANSI visible scan catches
+        // credentials assembled across stripped sequences.
         const raw = createPieceStream(
           () => secrets,
           (piece) => {
-            if (piece.replacement) visible.inject(piece.text);
-            else ansi.feed(piece.text);
+            if (piece.replacement) {
+              const span = ansi.feedMasked(piece.sourceText ?? piece.text);
+              if (span.visible) {
+                visible.inject(piece.text, {
+                  firstIsTokenChar: TOKEN_CHAR.test(span.firstChar ?? ""),
+                  lastIsTokenChar: TOKEN_CHAR.test(span.lastChar ?? ""),
+                });
+              }
+            } else {
+              ansi.feed(piece.text);
+            }
           },
         );
         return {
@@ -427,12 +520,15 @@ export async function runPrintMode(o: {
     writeStderr(`⚠ ${clean(redactSecrets(msg, secrets))}\n`);
   };
 
-  const emitError = (msg: string) => {
+  const emitError = (input: unknown) => {
     if (finalized) return;
     hadError = true;
     flushStreams();
     emittedError = true;
-    const normalized = clean(redactSecrets(msg, secrets).replace(/\s+/g, " ").trim());
+    const segments = sanitizedSegmentsOf(input);
+    const msg = typeof input === "string" ? input : errText(input);
+    const redacted = segments ? redactSegmentsForPrint(segments, secrets) : redactSecrets(msg, secrets);
+    const normalized = clean(redacted.replace(/\s+/g, " ").trim());
     if (flags.json) {
       writeStdout(formatNdjsonEvent({ type: "error", message: normalized }, []));
     } else {
@@ -471,7 +567,7 @@ export async function runPrintMode(o: {
     envFile = resolved.envFile;
   } catch (e) {
     // No credential list exists before resolution; queued warnings could echo a rejected config value.
-    emitError(errText(e));
+    emitError(e);
     finalize(1);
     return 1;
   }
@@ -578,7 +674,7 @@ export async function runPrintMode(o: {
   try {
     system = await buildSystem(cwd, { home, skills: skillList });
   } catch (e) {
-    emitError(errText(e));
+    emitError(e);
     finalize(1);
     return 1;
   }
@@ -788,7 +884,7 @@ export async function runPrintMode(o: {
           if (flags.json) writeStdout(formatNdjsonEvent({ type: "usage", usage: e.usage }, secrets));
           break;
         case "error":
-          emitError(errText(e.error));
+          emitError(e.error);
           break;
         case "end":
           break;
@@ -864,7 +960,7 @@ export async function runPrintMode(o: {
       return 1;
     }
     await cleanupMcp();
-    emitError(errText(e));
+    emitError(e);
     finalize(1);
     return 1;
   } finally {

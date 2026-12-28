@@ -347,6 +347,14 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
   return fail("the model name cannot be quoted safely");
 }
 
+const STORE_DIAGNOSTIC = Symbol("mte.storeDiagnostic");
+const attachStoreDiagnostic = (err: Error): Error => {
+  (err as Error & { [STORE_DIAGNOSTIC]?: boolean })[STORE_DIAGNOSTIC] = true;
+  return err;
+};
+const isStoreDiagnostic = (e: unknown): boolean =>
+  e instanceof Error && Boolean((e as Error & { [STORE_DIAGNOSTIC]?: boolean })[STORE_DIAGNOSTIC]);
+
 // Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
 export async function resolveConfig(
@@ -385,9 +393,11 @@ export async function resolveConfig(
     }
     const pp = providersPath();
     let store: { store: ProvidersStore; exists: boolean; warning?: string };
+    let storeError: Error | undefined;
     try {
       store = await loadProviders(pp, configOpts);
     } catch (e) {
+      storeError = e instanceof Error ? e : new Error(errText(e));
       warn(clean(errText(e)));
       store = { store: emptyStore(), exists: true };
     }
@@ -398,12 +408,20 @@ export async function resolveConfig(
       return { cfg: loadProfileConfig(env, active, configOpts), envFile, providers: { path: pp, store: store.store }, mode: "profile" as const };
     }
     if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
-    if (opts?.nonInteractive) throw new Error("config file not found; use --setup to create it or configure a provider profile");
+    if (opts?.nonInteractive) {
+      // The invalid store is why no usable config exists: surface its value-free diagnostic as the primary error
+      // instead of missing-.env guidance, and do not append the unrelated .env path to it.
+      if (storeError) throw attachStoreDiagnostic(storeError);
+      throw new Error("config file not found; use --setup to create it or configure a provider profile");
+    }
     ensureWritable(envFile);
     await setup(envFile, ask, write);
     return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
   } catch (e) {
-    if (opts?.nonInteractive) throw new Error(`${errText(e)} (${envFile})`);
+    if (opts?.nonInteractive) {
+      if (isStoreDiagnostic(e)) throw e;
+      throw new Error(`${errText(e)} (${envFile})`);
+    }
     return defaultDie(e, ` (${envFile})`);
   }
 }

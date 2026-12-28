@@ -235,16 +235,23 @@ export function collectSecretPatterns(secret?: string | readonly (string | undef
     .sort((a, b) => b.text.length - a.text.length || Number(a.standalone) - Number(b.standalone));
 }
 
-export type RedactPiece = { text: string; replacement: boolean };
+export type RedactPiece = {
+  text: string;
+  replacement: boolean;
+  firstIsTokenChar?: boolean;
+  lastIsTokenChar?: boolean;
+  sourceText?: string;
+};
 
 export function scanRedactPieces(
   text: string,
   patterns: readonly SecretPattern[],
   marker = "[redacted]",
-  opts?: { leftIsTokenChar?: boolean; final?: boolean },
+  opts?: { leftIsTokenChar?: boolean; final?: boolean; rightIsTokenChar?: boolean },
 ): { pieces: RedactPiece[]; remainder: string; leftIsTokenChar: boolean } {
   let leftIsTokenChar = opts?.leftIsTokenChar ?? false;
   const isFinal = opts?.final ?? true;
+  const rightIsTokenChar = opts?.rightIsTokenChar;
   if (!text || !patterns.length) {
     const last = text ? text[text.length - 1] : undefined;
     return {
@@ -256,12 +263,25 @@ export function scanRedactPieces(
   const len = text.length;
   // Generated markers are atomic for idempotence, but a configured credential starting at or overlapping one always wins.
   const markers = [...new Set([marker, "[redacted]", "[REDACTED]"])].filter(Boolean);
+  let maxPatternLen = 0;
+  for (const p of patterns) if (p.text.length > maxPatternLen) maxPatternLen = p.text.length;
+  let markerMaxLen = 0;
+  for (const m of markers) if (m.length > markerMaxLen) markerMaxLen = m.length;
   const pieces: RedactPiece[] = [];
-  const append = (s: string, replacement = false) => {
+  const append = (
+    s: string,
+    replacement = false,
+    extra?: { firstIsTokenChar?: boolean; lastIsTokenChar?: boolean; sourceText?: string },
+  ) => {
     if (!s) return;
     const last = pieces[pieces.length - 1];
-    if (last && last.replacement === replacement) last.text += s;
-    else pieces.push({ text: s, replacement });
+    // Ordinary text may coalesce, but each matched replacement span stays distinct so ANSI visibility is decided
+    // per original span (a hidden match followed by a visible one must not be merged into one hidden span).
+    if (!replacement && last && !last.replacement) {
+      last.text += s;
+    } else {
+      pieces.push(extra ? { text: s, replacement, ...extra } : { text: s, replacement });
+    }
   };
   const leftTokenAt = (i: number) => (i === 0 ? leftIsTokenChar : TOKEN_CHAR.test(text[i - 1]!));
   const matchAt = (i: number): number => {
@@ -275,6 +295,8 @@ export function scanRedactPieces(
         const end = i + plen;
         if (end < len) {
           if (TOKEN_CHAR.test(text[end]!)) continue;
+        } else if (rightIsTokenChar !== undefined) {
+          if (rightIsTokenChar) continue;
         } else if (!isFinal) {
           continue;
         }
@@ -286,6 +308,7 @@ export function scanRedactPieces(
   const pendingAt = (i: number): boolean => {
     if (isFinal) return false;
     const rem = len - i;
+    if (rem > maxPatternLen) return false;
     const suffix = text.slice(i);
     for (const p of patterns) {
       const plen = p.text.length;
@@ -295,7 +318,7 @@ export function scanRedactPieces(
         continue;
       }
       if (!text.startsWith(p.text, i)) continue;
-      if (p.standalone && i + plen === len) return true; // right boundary not known yet
+      if (p.standalone && i + plen === len && rightIsTokenChar === undefined) return true; // right boundary not known yet
     }
     return false;
   };
@@ -304,6 +327,7 @@ export function scanRedactPieces(
   const markerPendingAt = (i: number): boolean => {
     if (isFinal) return false;
     const rem = len - i;
+    if (rem >= markerMaxLen) return false;
     const suffix = text.slice(i);
     for (const m of markers) {
       if (m.length <= rem || !m.startsWith(suffix)) continue;
@@ -335,9 +359,11 @@ export function scanRedactPieces(
     return best;
   };
   // A marker must not skip over a credential that starts inside it and extends beyond its end. Credentials wholly inside
-  // a marker stay ignored so a second pass over generated/provider markers remains idempotent.
-  const markerPreempted = (i: number, mlen: number): boolean => {
+  // a marker stay ignored so a second pass over generated/provider markers remains idempotent. A pattern that could
+  // extend past the marker once more bytes arrive is "pending" (not yet preempted) unless this is the final chunk.
+  const markerPreemption = (i: number, mlen: number): "none" | "pending" | "definite" => {
     const markerEnd = i + mlen;
+    let pending = false;
     for (let j = i + 1; j < markerEnd; j++) {
       const rem = len - j;
       for (const p of patterns) {
@@ -345,35 +371,49 @@ export function scanRedactPieces(
         if (j + plen <= markerEnd) continue;
         if (p.standalone && TOKEN_CHAR.test(text[j - 1]!)) continue;
         if (plen > rem) {
-          if (p.text.startsWith(text.slice(j))) return true;
+          if (!isFinal && p.text.startsWith(text.slice(j))) pending = true;
           continue;
         }
         if (!text.startsWith(p.text, j)) continue;
         if (p.standalone) {
           const end = j + plen;
-          if (end < len && TOKEN_CHAR.test(text[end]!)) continue;
+          if (end < len) {
+            if (TOKEN_CHAR.test(text[end]!)) continue;
+          } else if (rightIsTokenChar !== undefined) {
+            if (rightIsTokenChar) continue;
+          } else if (!isFinal) {
+            pending = true;
+            continue;
+          }
         }
-        return true;
+        return "definite";
       }
     }
-    return false;
+    return pending ? "pending" : "none";
   };
   let i = 0;
   while (i < len) {
     if (!isFinal && (pendingAt(i) || markerPendingAt(i))) break;
     const markerMatch = markerAt(i);
     const credLen = matchAt(i);
-    if (markerMatch && !markerPreempted(i, markerMatch.length) && (credLen === 0 || markerMatch.length > credLen)) {
-      append(markerMatch, false);
-      i += markerMatch.length;
-      leftIsTokenChar = TOKEN_CHAR.test(markerMatch[markerMatch.length - 1]!);
-      continue;
+    if (markerMatch) {
+      const preemption = markerPreemption(i, markerMatch.length);
+      if (!isFinal && preemption === "pending") break;
+      if (preemption === "none" && (credLen === 0 || markerMatch.length > credLen)) {
+        append(markerMatch, false);
+        i += markerMatch.length;
+        leftIsTokenChar = TOKEN_CHAR.test(markerMatch[markerMatch.length - 1]!);
+        continue;
+      }
     }
     if (credLen > 0) {
-      append(marker, true);
-      i += credLen;
+      const end = i + credLen;
+      const firstIsTokenChar = TOKEN_CHAR.test(text[i]!);
+      const lastIsTokenChar = TOKEN_CHAR.test(text[end - 1]!);
+      append(marker, true, { firstIsTokenChar, lastIsTokenChar, sourceText: text.slice(i, end) });
+      i = end;
       // The boundary context of the next input character is the last raw input character, not the replacement marker.
-      leftIsTokenChar = TOKEN_CHAR.test(text[i - 1]!);
+      leftIsTokenChar = lastIsTokenChar;
       continue;
     }
     const ch = text[i]!;
@@ -388,7 +428,7 @@ export function scanRedact(
   text: string,
   patterns: readonly SecretPattern[],
   marker = "[redacted]",
-  opts?: { leftIsTokenChar?: boolean; final?: boolean },
+  opts?: { leftIsTokenChar?: boolean; final?: boolean; rightIsTokenChar?: boolean },
 ): { output: string; remainder: string; leftIsTokenChar: boolean } {
   const res = scanRedactPieces(text, patterns, marker, opts);
   return { output: res.pieces.map((p) => p.text).join(""), remainder: res.remainder, leftIsTokenChar: res.leftIsTokenChar };
@@ -400,6 +440,61 @@ export const redactSecret = (text: string, secret?: string | readonly (string | 
   if (!patterns.length) return text;
   return scanRedact(text, patterns, marker).output;
 };
+
+// One piece of a sanitized string plus whether mte/provider redaction generated it. Generated replacement spans are
+// carried alongside an error message so a later redaction pass can match the original literal text without matching
+// across a generated span (and without exposing the unsanitized input).
+export type SanitizedSegment = { text: string; generated: boolean };
+const SEGMENTS_KEY = Symbol.for("mte.sanitizedSegments");
+
+export const segmentsText = (segments: readonly SanitizedSegment[]): string =>
+  segments.map((s) => s.text).join("");
+
+export function redactSegments(
+  text: string,
+  secret?: string | readonly (string | undefined)[],
+  marker = "[redacted]",
+): SanitizedSegment[] {
+  if (!text) return [];
+  const patterns = collectSecretPatterns(secret);
+  if (!patterns.length) return [{ text, generated: false }];
+  return scanRedactPieces(text, patterns, marker).pieces.map((p) => ({ text: p.text, generated: p.replacement }));
+}
+
+export function clipSegments(segments: readonly SanitizedSegment[], n = 500): SanitizedSegment[] {
+  let total = 0;
+  for (const s of segments) total += s.text.length;
+  if (total <= n) return segments.map((s) => ({ ...s }));
+  const out: SanitizedSegment[] = [];
+  let left = n;
+  for (const s of segments) {
+    if (left <= 0) break;
+    if (s.text.length <= left) {
+      out.push({ ...s });
+      left -= s.text.length;
+    } else {
+      out.push({ text: s.text.slice(0, left), generated: s.generated });
+      left = 0;
+    }
+  }
+  out.push({ text: "…", generated: true });
+  return out;
+}
+
+export function attachSegments<T extends Error>(err: T, segments: readonly SanitizedSegment[]): T {
+  (err as T & { [SEGMENTS_KEY]?: readonly SanitizedSegment[] })[SEGMENTS_KEY] = segments;
+  return err;
+}
+
+export function sanitizedSegmentsOf(e: unknown): readonly SanitizedSegment[] | undefined {
+  if (!(e instanceof Error)) return undefined;
+  const segs = (e as Error & { [SEGMENTS_KEY]?: readonly SanitizedSegment[] })[SEGMENTS_KEY];
+  return Array.isArray(segs) ? segs : undefined;
+}
+
+export function segmentedError(segments: readonly SanitizedSegment[]): Error {
+  return attachSegments(new Error(segmentsText(segments)), segments);
+}
 
 const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
@@ -446,11 +541,23 @@ function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
 // what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
 // hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
-export const httpError = (status: number, body: string, hint: string, sentReasoningParams?: readonly string[]): Error => {
+export const httpError = (
+  status: number,
+  body: string,
+  hint: string,
+  sentReasoningParams?: readonly string[],
+  bodySegments?: readonly SanitizedSegment[],
+): Error => {
   const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string; sentReasoningParams?: readonly string[] };
   err.status = status;
   err.body = clip(body, 4_000);
   if (sentReasoningParams?.length) err.sentReasoningParams = sentReasoningParams;
+  const clippedBody = bodySegments ? clipSegments(bodySegments, 500) : [{ text: clip(body), generated: false }];
+  attachSegments(err, [
+    { text: `HTTP ${status}: `, generated: false },
+    ...clippedBody,
+    ...(hint ? [{ text: hint, generated: false }] : []),
+  ]);
   return err;
 };
 
@@ -599,6 +706,7 @@ export type SseConnection = {
   idleError: (ms: number) => Error;
   watch: (ms: number) => Timer | undefined;
   redact: (text: string) => string; // the configured key, removed from every error text built from router prose
+  redactSegments: (text: string) => SanitizedSegment[]; // same, keeping generated markers distinct from literal text
   idleMs: number;
   drainMs: number;
 };
@@ -650,7 +758,8 @@ export async function openSse(opts: {
       clearTimeout(connect);
       if (idle.signal.aborted) throw idleError(connectMs);
       if (opts.signal.aborted) throw e; // a user abort is not a router/proxy error to rebuild
-      const msg = redactSecret(e instanceof Error ? e.message : String(e), secrets);
+      const msgSegments = redactSegments(e instanceof Error ? e.message : String(e), secrets);
+      const msg = segmentsText(msgSegments);
       if (attempt < maxRetries && isRetryableNetworkError(e)) {
         const delayMs = computeRetryDelay(attempt + 1, { baseDelayMs, maxDelayMs, random });
         notify({
@@ -662,7 +771,7 @@ export async function openSse(opts: {
         await sleep(delayMs, opts.signal);
         continue;
       }
-      throw new Error(msg);
+      throw attachSegments(new Error(msg), msgSegments);
     }
     clearTimeout(connect);
     if (!res.ok) {
@@ -672,9 +781,10 @@ export async function openSse(opts: {
         throw e;
       }).finally(() => clearTimeout(t));
       if (opts.signal.aborted) throw opts.signal.reason ?? abortError(); // user abort: never retried
-      const text = redactSecret(raw, secrets); // before the hint and `httpError`: neither may carry the key
+      const textSegments = redactSegments(raw, secrets); // before the hint and `httpError`: neither may carry the key
+      const text = segmentsText(textSegments);
       const sentReasoningParams = isObj(opts.body) ? sentReasoningParamsOf(opts.body) : undefined;
-      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "", sentReasoningParams);
+      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "", sentReasoningParams, textSegments);
       if (attempt < maxRetries && isRetryableStatus(res.status)) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), now);
         const delayMs = computeRetryDelay(attempt + 1, { retryAfterMs, baseDelayMs, maxDelayMs, random });
@@ -685,7 +795,12 @@ export async function openSse(opts: {
       throw err;
     }
     if (!res.body) throw new Error("Stream closed with no data");
-    return { body: res.body, idle, idleError, watch, redact: (text) => redactSecret(text, secrets), idleMs, drainMs };
+    return {
+      body: res.body, idle, idleError, watch,
+      redact: (text) => redactSecret(text, secrets),
+      redactSegments: (text) => redactSegments(text, secrets),
+      idleMs, drainMs,
+    };
   }
 }
 
@@ -696,8 +811,11 @@ export function endStreamCheck(conn: SseConnection, ended: boolean, sawData: boo
   if (ended) return;
   if (conn.idle.signal.aborted) throw conn.idleError(conn.idleMs);
   if (sawData) throw new Error(`Stream ended before ${what} (cut off)`);
-  const text = conn.redact(raw.trim()); // a non-SSE page may echo the key back
-  throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
+  const segs = conn.redactSegments(raw.trim()); // a non-SSE page may echo the key back
+  const text = segmentsText(segs);
+  throw text
+    ? segmentedError([{ text: "Response is not an SSE stream: ", generated: false }, ...clipSegments(segs, 200)])
+    : new Error("Stream closed with no data");
 }
 
 // The model list lives beside the chat endpoint: `/models` on the same base path, with the query string kept
@@ -1114,9 +1232,9 @@ async function* streamChatCompletions(
       chunk = JSON.parse(data);
     } catch {
       if (idle.signal.aborted) break; // the stall cut this last line short: not a router bug
-      throw new Error(`Bad JSON in stream: ${clip(conn.redact(data), 200)}`);
+      throw segmentedError([{ text: "Bad JSON in stream: ", generated: false }, ...clipSegments(conn.redactSegments(data), 200)]);
     }
-    if (chunk?.error) throw new Error(`Provider error: ${clip(conn.redact(JSON.stringify(chunk.error)))}`);
+    if (chunk?.error) throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(chunk.error)))]);
 
     // Usage arrives on its own chunk (choices: [], or no choices at all) AFTER finish_reason, so it is read before
     // the delta is looked at. Only finite non-negative numbers count; a bad field invalidates the whole chunk.
@@ -1209,8 +1327,11 @@ async function* streamChatCompletions(
   if (!ended) {
     if (idle.signal.aborted) throw idleError(idleMs);
     if (sawData) throw new Error("Stream ended before [DONE] or a finish_reason (cut off)");
-    const text = conn.redact(raw.trim()); // a non-SSE page may echo the key back
-    throw new Error(text ? `Response is not an SSE stream: ${clip(text, 200)}` : "Stream closed with no data");
+    const segs = conn.redactSegments(raw.trim()); // a non-SSE page may echo the key back
+    const text = segmentsText(segs);
+    throw text
+      ? segmentedError([{ text: "Response is not an SSE stream: ", generated: false }, ...clipSegments(segs, 200)])
+      : new Error("Stream closed with no data");
   }
 
   const calls = [...slots].sort(([a], [b]) => a - b).flatMap(([, slot]) => [...slot.calls.values()]);

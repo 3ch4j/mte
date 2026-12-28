@@ -426,6 +426,11 @@ describe("L1 redaction policy edges", () => {
     const once = redactSecrets("x REDACTED", ["REDACTED"]);
     expect(redactSecrets(once, ["REDACTED"])).toBe("x [REDACTED]");
   });
+
+  test("incomplete longer credentials never preempt a marker at EOF", () => {
+    expect(redactSecret("[REDACTED]", ["REDACTED]-synthetic", "REDACTED"], marker)).toBe(marker);
+    expect(redactSecret("[REDACTED] hello", ["REDACTED]-synthetic", "REDACTED"], marker)).toBe(`${marker} hello`);
+  });
 });
 
 describe("L2 split-invariant streaming", () => {
@@ -666,6 +671,156 @@ describe("L2 split-invariant streaming", () => {
       const done = await ctx.finish();
       expect(done.stdout).toBe("beforeafter\n");
     });
+  });
+
+  test("marker overlap stays split-invariant and EOF ignores incomplete longer credentials", async () => {
+    const key = "REDACTED]-synthetic";
+    const tavily = "REDACTED";
+    const raw = "[REDACTED] hello";
+    const expected = `${marker} hello`;
+    const splits: string[][] = [[raw]];
+    for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
+    splits.push([...raw]);
+    for (const parts of splits) {
+      const deltas = parts.map((content) => ({ content }));
+      const plain = await runInProcess({ key, tavily, turns: [{ deltas }], json: false });
+      expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
+        code: 0, stdout: `${expected}\n`, stderr: "",
+      });
+      const json = await runInProcess({ key, tavily, turns: [{ deltas }], json: true });
+      expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+      expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
+    }
+  });
+
+  test("plain and NDJSON agree on raw token boundaries adjacent to replacements", async () => {
+    const key = "secret123";
+    const tavily = "abc";
+    const cases = [
+      { raw: "abcsecret123", expected: `abc${marker}` },
+      { raw: "secret123abc", expected: `${marker}abc` },
+      { raw: "abc secret123 abc", expected: `${marker} ${marker} ${marker}` },
+    ];
+    for (const { raw, expected } of cases) {
+      const splits: string[][] = [[raw]];
+      for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
+      splits.push([...raw]);
+      for (const parts of splits) {
+        const deltas = parts.map((content) => ({ content }));
+        const plain = await runInProcess({ key, tavily, turns: [{ deltas }], json: false });
+        expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
+          code: 0, stdout: `${expected}\n`, stderr: "",
+        });
+        const json = await runInProcess({ key, tavily, turns: [{ deltas }], json: true });
+        expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
+        expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+        expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
+      }
+    }
+  });
+
+  test("plain mode keeps ANSI framing intact when secrets overlap control sequences", async () => {
+    const cases = [
+      { tavily: "12345678m", raw: "\x1b[12345678mhello", expected: "hello" },
+      { tavily: "secret12\x07", raw: "\x1b]0;secret12\x07hello world", expected: "hello world" },
+      { tavily: "secret123", raw: "\x1b]0;secret123\x07hello", expected: "hello" },
+      { tavily: "abcdefgh", raw: "before\x1b]0;abcdefgh\x07after", expected: "beforeafter" },
+      { tavily: "abcdefgh", raw: "\x1b]8;;https://abcdefgh.example\x07label\x1b]8;;\x07", expected: "label" },
+    ];
+    for (const { tavily, raw, expected } of cases) {
+      const splits: string[][] = [[raw]];
+      for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
+      splits.push([...raw]);
+      for (const parts of splits) {
+        const res = await runInProcess({
+          key: "stub",
+          tavily,
+          turns: [{ deltas: parts.map((content) => ({ content })) }],
+          json: false,
+        });
+        expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
+          code: 0, stdout: `${expected}\n`, stderr: "",
+        });
+      }
+    }
+  });
+
+  test("raw control-character credentials stay masked across plain and NDJSON splits", async () => {
+    const secret = "ctrl\x1b[31m-tail";
+    const raw = `a ${secret} b`;
+    const expected = `a ${marker} b`;
+    const splits: string[][] = [[raw]];
+    for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
+    splits.push([...raw]);
+    for (const parts of splits) {
+      const deltas = parts.map((content) => ({ content }));
+      const plain = await runInProcess({ key: "stub", tavily: secret, turns: [{ deltas }], json: false });
+      expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
+        code: 0, stdout: `${expected}\n`, stderr: "",
+      });
+      const json = await runInProcess({ key: "stub", tavily: secret, turns: [{ deltas }], json: true });
+      expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+      expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
+    }
+  });
+
+  test("ANSI decoder handles 8-bit C1 introducers and terminators across split input", () => {
+    const fixtures: Array<[string, string]> = [
+      ["\x9b31mhello\x9b0m", "hello"],
+      ["a\x9dtitle\x9cb", "ab"],
+      ["a\x90dcs\x9cb", "ab"],
+      ["a\x98sos\x9cb", "ab"],
+      ["a\x9epm\x9cb", "ab"],
+      ["a\x9fapc\x9cb", "ab"],
+      ["a\x9dtitle\x07b", "ab"],
+      ["a\x1b]0;t\x9cb", "ab"],
+      ["a\x1b[31\x9b32mok", "aok"],
+      ["a\x9b31\x9dtitle\x9cok", "aok"],
+    ];
+    for (const [input, expected] of fixtures) {
+      const whole: string[] = [];
+      const wholeDec = createAnsiDecoder((s) => whole.push(s));
+      wholeDec.feed(input);
+      wholeDec.end();
+      expect(whole.join("")).toBe(expected);
+      const chars: string[] = [];
+      const charDec = createAnsiDecoder((s) => chars.push(s));
+      for (const ch of input) charDec.feed(ch);
+      charDec.end();
+      expect(chars.join("")).toBe(expected);
+      for (let i = 1; i < input.length; i++) {
+        const split: string[] = [];
+        const d = createAnsiDecoder((s) => split.push(s));
+        d.feed(input.slice(0, i));
+        d.feed(input.slice(i));
+        d.end();
+        expect(split.join("")).toBe(expected);
+      }
+    }
+  });
+
+  test("plain mode strips 8-bit C1 sequences split across deltas and masks secrets they split", async () => {
+    const cases = [
+      { key: "abcdefgh", raw: "abcd\x9b31mefgh", expected: marker },
+      { key: "abcdefgh", raw: "a\x9d0;abcdefgh\x9cb", expected: "ab" },
+    ];
+    for (const { key, raw, expected } of cases) {
+      const splits: string[][] = [[raw]];
+      for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
+      splits.push([...raw]);
+      for (const parts of splits) {
+        const res = await runInProcess({
+          key,
+          turns: [{ deltas: parts.map((content) => ({ content })) }],
+          json: false,
+        });
+        expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
+          code: 0, stdout: `${expected}\n`, stderr: "",
+        });
+      }
+    }
   });
 });
 
@@ -1304,6 +1459,296 @@ describe("L4 print config diagnostics edges", () => {
       } else {
         expect(res.stdout).toBe("a [REDACTED] b\n");
       }
+    }
+  });
+});
+
+async function expectPlainStreamInvariant(c: {
+  key?: string; tavily?: string; raw: string; expected: string;
+}) {
+  const splits: string[][] = [[c.raw]];
+  for (let i = 1; i < c.raw.length; i++) splits.push([c.raw.slice(0, i), c.raw.slice(i)]);
+  splits.push([...c.raw]);
+  for (const parts of splits) {
+    const res = await runInProcess({
+      ...(c.key !== undefined ? { key: c.key } : {}),
+      ...(c.tavily !== undefined ? { tavily: c.tavily } : {}),
+      turns: [{ deltas: parts.map((content) => ({ content })) }],
+      json: false,
+    });
+    expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
+      code: 0, stdout: `${c.expected}\n`, stderr: "",
+    });
+  }
+}
+
+async function runPrintCliIsolated(opts: { home: string; cwd: string; args: string[] }) {
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let exited = false;
+  try {
+    child = Bun.spawn([process.execPath, "--no-env-file", entry, ...opts.args], {
+      cwd: opts.cwd,
+      env: { ...process.env, HOME: opts.home, USERPROFILE: opts.home, NO_COLOR: "1" },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    child.exited.then(() => { exited = true; }, () => { exited = true; });
+    const [stdout, stderr, code] = await Promise.all([
+      withDeadline(new Response(child.stdout as ReadableStream<Uint8Array>).text(), 4_000, "isolated stdout timed out"),
+      withDeadline(new Response(child.stderr as ReadableStream<Uint8Array>).text(), 4_000, "isolated stderr timed out"),
+      withDeadline(child.exited, 4_000, "isolated exit timed out"),
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    await reapChild(child, () => exited, 2_000);
+  }
+}
+
+describe("L2 ANSI and redaction boundary regressions A-F", () => {
+  test("A visible boundary after a masked color reset uses visible neighbor characters", async () => {
+    const tavily = "dummy123!\x1b[0m";
+    await expectPlainStreamInvariant({
+      key: "pin", tavily, raw: "dummy123!\x1b[0m\x1b]x\x07pin", expected: `${marker}${marker}`,
+    });
+    await expectPlainStreamInvariant({
+      key: "pin", tavily, raw: `!dummy123!\x1b[0m\x1b]x\x07pin.`, expected: `!${marker}${marker}.`,
+    });
+    await expectPlainStreamInvariant({
+      key: "pin", tavily, raw: `xdummy123!\x1b[0m\x1b]x\x07pin`, expected: `x${marker}${marker}`,
+    });
+    await expectPlainStreamInvariant({
+      key: "pin", tavily, raw: `dummy123!\x1b[0m\x1b]x\x07pin2`, expected: `${marker}pin2`,
+    });
+    // Raw syntax after the span ('m') differs from the last visible original character ('!'); the visible pass
+    // must use the visible neighbor so pin is still standalone and redacted.
+    await expectPlainStreamInvariant({
+      key: "pin", tavily, raw: `dummy123!\x1b[0mpin`, expected: `${marker}${marker}`,
+    });
+    // The span starts with a control sequence whose raw first byte is punctuation, but its first visible character
+    // is alphanumeric: pending visible text next to it must not be split into a standalone short match.
+    await expectPlainStreamInvariant({
+      key: "pin", tavily: "\x1b[0maaaaaaaa", raw: `p\x1b]0;title\x07in\x1b[0maaaaaaaa`, expected: `pin${marker}`,
+    });
+  });
+
+  test("B earliest-start match beats a later overlapping control-bearing match", async () => {
+    await expectPlainStreamInvariant({
+      key: "abcdefghij", tavily: "efghij\tZ", raw: "abcdefghij\tZ", expected: `${marker}\tZ`,
+    });
+  });
+
+  test("C hidden-then-visible adjacent matches keep distinct spans, including split right after the first BEL", async () => {
+    const tavily = "secret12\x07";
+    const raw = "a\x1b]0;secret12\x07secret12\x07end";
+    await expectPlainStreamInvariant({ key: "stub", tavily, raw, expected: `a${marker}end` });
+    const cut = raw.indexOf("\x07") + 1;
+    const named = await runInProcess({
+      key: "stub",
+      tavily,
+      turns: [{ deltas: [raw.slice(0, cut), raw.slice(cut)].map((content) => ({ content })) }],
+      json: false,
+    });
+    expect({ code: named.code, stdout: named.stdout, stderr: named.stderr }).toEqual({
+      code: 0, stdout: `a${marker}end\n`, stderr: "",
+    });
+  });
+
+  test("D canceled or interrupted control strings recover without losing following text", async () => {
+    const fixtures: Array<[string, string]> = [
+      ["a\x1b]0;abc\x18OK", "aOK"],
+      ["a\x1b]0;abc\x1aOK", "aOK"],
+      ["a\x1b]0;abc\x1b[0mOK", "aOK"],
+      ["a\x1b]0;abc\x1b\\OK", "aOK"],
+      ["a\x1b[31\x18OK", "aOK"],
+      ["a\x1b[31\x1aOK", "aOK"],
+      ["a\x1b\x18OK", "aOK"],
+      ["a\x1b\x1aOK", "aOK"],
+      ["a\x9d0;abc\x9cOK", "aOK"],
+      ["a\x1b]0;abc\x07OK", "aOK"],
+    ];
+    for (const [input, expected] of fixtures) {
+      const whole: string[] = [];
+      const wholeDec = createAnsiDecoder((s) => whole.push(s));
+      wholeDec.feed(input);
+      wholeDec.end();
+      expect(whole.join("")).toBe(expected);
+      const chars: string[] = [];
+      const charDec = createAnsiDecoder((s) => chars.push(s));
+      for (const ch of input) charDec.feed(ch);
+      charDec.end();
+      expect(chars.join("")).toBe(expected);
+      for (let i = 1; i < input.length; i++) {
+        const split: string[] = [];
+        const d = createAnsiDecoder((s) => split.push(s));
+        d.feed(input.slice(0, i));
+        d.feed(input.slice(i));
+        d.end();
+        expect(split.join("")).toBe(expected);
+      }
+    }
+    await expectPlainStreamInvariant({ key: "stub", raw: "a\x1b]0;abc\x18OK", expected: "aOK" });
+    await expectPlainStreamInvariant({ key: "stub", raw: "a\x1b]0;abc\x1b[0mOK", expected: "aOK" });
+  });
+
+  test("E raw standalone short token stays masked when ANSI removal joins neighbors", async () => {
+    const key = "abc";
+    await expectPlainStreamInvariant({ key, raw: "x\x1b]0;title\x07abc", expected: `x${marker}` });
+    await expectPlainStreamInvariant({ key, raw: "!\x1b]0;title\x07abc.", expected: `!${marker}.` });
+    await expectPlainStreamInvariant({ key, raw: "1\x1b]0;title\x07abc!", expected: `1${marker}!` });
+    await expectPlainStreamInvariant({ key, raw: "px\x1b]0;title\x07abc", expected: `px${marker}` });
+    await expectPlainStreamInvariant({ key, raw: "x\x1b]0;title\x07abcdef", expected: "xabcdef" });
+    // A control-only span starting from ground emits no marker and does not split a pending visible match.
+    await expectPlainStreamInvariant({
+      key: "pin", tavily: "\x1b[0m\x1b[0m", raw: "pi\x1b[0m\x1b[0mn", expected: marker,
+    });
+  });
+
+  test("F a match crossing hidden-to-visible boundary emits one marker with visible neighbors", async () => {
+    const tavily = "\x07TAILtext";
+    await expectPlainStreamInvariant({
+      key: "stub", tavily, raw: "before\x1b]0;x\x07TAILtext after", expected: `before${marker} after`,
+    });
+    await expectPlainStreamInvariant({
+      key: "stub", tavily, raw: "before,\x1b]0;x\x07TAILtext/after", expected: `before,${marker}/after`,
+    });
+    await expectPlainStreamInvariant({
+      key: "stub", tavily, raw: "b\x1b]0;x\x07TAILtext2", expected: `b${marker}2`,
+    });
+    await expectPlainStreamInvariant({
+      key: "stub", tavily, raw: "b\x1b]0;x\x07TAILtext!", expected: `b${marker}!`,
+    });
+  });
+});
+
+describe("L3 provider marker provenance G", () => {
+  test("provider-generated marker survives print redaction while raw markers and print secrets keep their rules", async () => {
+    const key = "redacted]tail";
+    for (const json of [false, true]) {
+      const res = await runInProcess({
+        key,
+        turns: [{ status: 401, errorBody: "redacted]tailtail" }],
+        json,
+      });
+      expect(res.code).toBe(1);
+      if (json) {
+        expect(res.stderr).toBe("");
+        expect(parseNdjsonLines(res.stdout)).toEqual([
+          { type: "error", message: "HTTP 401: [redacted]tail" },
+          { type: "result", ok: false, text: "", exitCode: 1 },
+        ]);
+      } else {
+        expect(res.stdout).toBe("");
+        expect(res.stderr).toBe("Error: HTTP 401: [redacted]tail\n");
+      }
+    }
+
+    for (const json of [false, true]) {
+      const res = await runInProcess({
+        key,
+        turns: [{ deltas: [{ content: "[redacted]tail" }] }],
+        json,
+      });
+      expect(res.code).toBe(0);
+      if (json) {
+        const evs = parseNdjsonLines(res.stdout);
+        expect(evs.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("[[REDACTED]");
+        expect(evs.at(-1)).toEqual({ type: "result", ok: true, text: "[[REDACTED]", exitCode: 0 });
+      } else {
+        expect(res.stdout).toBe("[[REDACTED]\n");
+      }
+    }
+
+    const providerKey = "sk-provider-secret-123";
+    const printOnly = "tavily-print-only-999";
+    for (const json of [false, true]) {
+      const res = await runInProcess({
+        key: providerKey,
+        tavily: printOnly,
+        turns: [{ status: 401, errorBody: `bad ${printOnly} and ${providerKey}` }],
+        json,
+      });
+      expect(res.code).toBe(1);
+      if (json) {
+        expect(res.stderr).toBe("");
+        expect(parseNdjsonLines(res.stdout)).toEqual([
+          { type: "error", message: "HTTP 401: bad [REDACTED] and [redacted]" },
+          { type: "result", ok: false, text: "", exitCode: 1 },
+        ]);
+      } else {
+        expect(res.stdout).toBe("");
+        expect(res.stderr).toBe("Error: HTTP 401: bad [REDACTED] and [redacted]\n");
+      }
+    }
+
+    const printOnlyMarkerLike = "redacted]tail";
+    for (const json of [false, true]) {
+      const res = await runInProcess({
+        key: providerKey,
+        tavily: printOnlyMarkerLike,
+        turns: [{ status: 401, errorBody: `redacted]tailtail ${providerKey}` }],
+        json,
+      });
+      expect(res.code).toBe(1);
+      if (json) {
+        expect(res.stderr).toBe("");
+        expect(parseNdjsonLines(res.stdout)).toEqual([
+          { type: "error", message: "HTTP 401: [REDACTED]tail [redacted]" },
+          { type: "result", ok: false, text: "", exitCode: 1 },
+        ]);
+      } else {
+        expect(res.stdout).toBe("");
+        expect(res.stderr).toBe("Error: HTTP 401: [REDACTED]tail [redacted]\n");
+      }
+    }
+  });
+});
+
+describe("L3 profile validation primary error H", () => {
+  test("invalid providers profile surfaces the safe diagnostic when no .env fallback exists", async () => {
+    let requests = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        requests++;
+        return new Response("unexpected", { status: 500 });
+      },
+    });
+    const root = mkdtempSync(join(tmpdir(), "mte-print-h-"));
+    const home = join(root, "home");
+    const cwd = join(root, "work");
+    mkdirSync(join(home, ".mte"), { recursive: true });
+    mkdirSync(cwd, { recursive: true });
+    const providersFile = join(home, ".mte", "providers.json");
+    writeFileSync(providersFile, JSON.stringify({
+      version: 1,
+      active: "p",
+      providers: [{
+        name: "p",
+        baseUrl: `http://127.0.0.1:${server.port}/v1`,
+        apiKey: "sk-provider-secret-123",
+        protocol: "bogus",
+        reasoningFormat: "openai",
+      }],
+    }), { mode: 0o600 });
+    const diagnostic = `${providersFile}: invalid schema: invalid protocol (use chat-completions, responses, anthropic or gemini)`;
+    try {
+      const plain = await runPrintCliIsolated({ home, cwd, args: ["-p", "hello"] });
+      expect(plain).toEqual({ code: 1, stdout: "", stderr: `Error: ${diagnostic}\n` });
+      expect(plain.stderr).not.toContain("bogus");
+      expect(plain.stderr).not.toContain("config file not found");
+      const json = await runPrintCliIsolated({ home, cwd, args: ["-p", "--json", "hello"] });
+      expect(json).toEqual({
+        code: 1,
+        stderr: "",
+        stdout: `${JSON.stringify({ type: "error", message: diagnostic })}\n${JSON.stringify({ type: "result", ok: false, text: "", exitCode: 1 })}\n`,
+      });
+      expect(json.stdout).not.toContain("bogus");
+      expect(requests).toBe(0);
+    } finally {
+      server.stop(true);
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
