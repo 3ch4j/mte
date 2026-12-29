@@ -13,35 +13,128 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest] # tools kill processes and resolve links differently per OS
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10 # a hung shell test must not hold a runner for GitHub's 6h default
+    env:
+      REPORT_OS: ${{ matrix.os == 'ubuntu-latest' && 'linux' || matrix.os == 'macos-latest' && 'darwin' || 'win32' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
+      - name: Resolve checked-out commit (pull-request merge ref included)
+        shell: bash
+        # actions/checkout checks out GitHub's refs/pull/<n>/merge commit for pull_request events;
+        # record the exact checked-out HEAD so every report and the final verifier use the same SHA.
+        run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       # One step per test level (docs/review-workflow.md), so each level reports its own status and time.
       # `!cancelled()`: a failing level must not hide the result of the next one.
       - name: "L1 contract basics"
-        run: bun test -t "^L1 "
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          printf '{\n  "os": "%s",\n  "level": "L1",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L1.json"
+          set +e
+          bun test -t "^L1 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L1.xml" > "reports/${REPORT_OS}-L1.log" 2>&1
+          code=$?
+          set -e
+          cat "reports/${REPORT_OS}-L1.log"
+          exit "$code"
       - name: "L2 format"
         if: ${{ !cancelled() }}
-        run: bun test -t "^L2 "
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          printf '{\n  "os": "%s",\n  "level": "L2",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L2.json"
+          set +e
+          bun test -t "^L2 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L2.xml" > "reports/${REPORT_OS}-L2.log" 2>&1
+          code=$?
+          set -e
+          cat "reports/${REPORT_OS}-L2.log"
+          exit "$code"
       - name: "L3 errors"
         if: ${{ !cancelled() }}
-        run: bun test -t "^L3 "
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          printf '{\n  "os": "%s",\n  "level": "L3",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L3.json"
+          set +e
+          bun test -t "^L3 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L3.xml" > "reports/${REPORT_OS}-L3.log" 2>&1
+          code=$?
+          set -e
+          cat "reports/${REPORT_OS}-L3.log"
+          exit "$code"
       - name: "L4 real-world edges"
         if: ${{ !cancelled() }}
-        run: bun test -t "^L4 "
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          printf '{\n  "os": "%s",\n  "level": "L4",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L4.json"
+          set +e
+          bun test -t "^L4 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L4.xml" > "reports/${REPORT_OS}-L4.log" 2>&1
+          code=$?
+          set -e
+          cat "reports/${REPORT_OS}-L4.log"
+          exit "$code"
       - name: "Every test belongs to a level"
         if: ${{ !cancelled() }}
         shell: bash
         # Pass ONLY on bun's "matched 0 tests" message. Inverting the exit code was wrong: a failing
         # unleveled test also exits non-zero, which the inversion turned into a green step.
         run: |
+          mkdir -p reports
           out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
-          echo "$out"
+          printf '%s\n' "$out" | tee "reports/${REPORT_OS}-unlevelled.log"
           # bun's exact message for this filter, and no "Ran N tests" summary (a test that printed the phrase still ran);
           # here-strings, so no SIGPIPE under pipefail
           grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
           if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi  # explicit: set -e ignores a negated '!' command
+      - name: Upload coverage reports and logs
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: coverage-${{ matrix.os }}
+          path: reports/
+          if-no-files-found: error
+          retention-days: 7
+
+  coverage:
+    needs: test
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - name: Resolve checked-out commit (pull-request merge ref included)
+        shell: bash
+        run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Download coverage artifacts
+        uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: coverage-*
+          path: downloaded
+          merge-multiple: true
+      - name: Verify complete platform coverage
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          bun --no-env-file scripts/check-platform-coverage.ts \
+            --manifest test/platform-manifest.json \
+            --sha "$HEAD_SHA" \
+            --reports downloaded
+          code=$?
+          set -e
+          if [ "$code" -ne 0 ]; then exit "$code"; fi
+          if [ "${{ needs.test.result }}" != "success" ]; then
+            echo "coverage: test matrix result is ${{ needs.test.result }} [all/all] test"
+            exit 1
+          fi
