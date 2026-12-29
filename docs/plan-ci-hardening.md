@@ -39,10 +39,9 @@ Upgrade `mte`'s GitHub Actions CI pipeline to a production-grade, defense-in-dep
      - Jobs:
        1. `quality` (Ubuntu, fail-fast gate): `bun install --frozen-lockfile`, `bun run lint` (Biome format + lint), `bun run typecheck`, `bun run check:policy`, and fast unlevelled test check.
        2. `security` (Ubuntu, parallel with `quality`): `gitleaks` secret scan + `bun audit` dependency audit.
-       3. `test` (3-OS matrix, `needs: quality`): preserves exact Bun `1.4.4`, `L1`–`L4` JUnit + log capture, per-OS unlevelled check, and artifact uploads; adds `src/` coverage summary on Ubuntu.
+       3. `test` (3-OS matrix: `ubuntu-latest`, `windows-latest`, `macos-15-intel`, `needs: quality`): preserves exact Bun `1.4.4`, `L1`–`L4` JUnit + log capture, per-OS unlevelled check, out-of-repo `bun run smoke` step on all 3 OSes (reusing the provisioned VM rather than requesting duplicate macOS/Windows runners), and artifact uploads.
        4. `coverage` (`needs: [test]`, `if: always()`): unchanged exact-SHA `scripts/check-platform-coverage.ts` contract + Job Summary report.
-       5. `smoke` (3-OS matrix, `needs: quality`): runs `bun run smoke` on Linux, macOS, and Windows.
-       6. `ci-gate` (`needs: [quality, security, test, coverage, smoke]`, `if: always()`): single required merge-gate status check for GitHub Branch Rulesets + consolidated `$GITHUB_STEP_SUMMARY`.
+       5. `ci-gate` (`needs: [quality, security, test, coverage]`, `if: always()`): single required merge-gate status check for GitHub Branch Rulesets + consolidated `$GITHUB_STEP_SUMMARY`.
    - `.github/workflows/codeql.yml`: TypeScript/JavaScript CodeQL SAST on PRs, `main`, and weekly schedule.
    - `.github/dependabot.yml`: weekly updates for `github-actions` and `bun` (`devDependencies`).
    - `.gitleaks.toml`: default secret-scanning rules with narrow allowlist for synthetic test fixtures.

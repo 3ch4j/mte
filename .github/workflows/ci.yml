@@ -169,6 +169,9 @@ jobs:
           # here-strings, so no SIGPIPE under pipefail
           grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
           if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi  # explicit: set -e ignores a negated '!' command
+      - name: Out-of-repo CLI smoke test
+        if: ${{ !cancelled() }}
+        run: bun run smoke
       - name: Upload coverage reports and logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -224,29 +227,9 @@ jobs:
             exit 1
           fi
 
-  smoke:
-    name: CLI smoke (${{ matrix.os }})
-    needs: [quality]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - name: Out-of-repo CLI smoke test
-        run: bun run smoke
-
   ci-gate:
     name: ci-gate
-    needs: [quality, security, test, coverage, smoke]
+    needs: [quality, security, test, coverage]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -259,7 +242,6 @@ jobs:
           RES_SECURITY: ${{ needs.security.result }}
           RES_TEST: ${{ needs.test.result }}
           RES_COVERAGE: ${{ needs.coverage.result }}
-          RES_SMOKE: ${{ needs.smoke.result }}
         run: |
           set -euo pipefail
           {
@@ -269,9 +251,8 @@ jobs:
             echo "|---|---|"
             echo "| \`quality\` (lint, format, typecheck, policy) | \`${RES_QUALITY}\` |"
             echo "| \`security\` (gitleaks, bun audit) | \`${RES_SECURITY}\` |"
-            echo "| \`test\` (Linux / macOS / Windows × L1–L4) | \`${RES_TEST}\` |"
+            echo "| \`test\` (Linux / macOS 15 Intel / Windows × L1–L4 + CLI smoke) | \`${RES_TEST}\` |"
             echo "| \`coverage\` (12-report exact-SHA manifest) | \`${RES_COVERAGE}\` |"
-            echo "| \`smoke\` (out-of-repo CLI on 3 OSes) | \`${RES_SMOKE}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
@@ -279,8 +260,7 @@ jobs:
             "quality:${RES_QUALITY}" \
             "security:${RES_SECURITY}" \
             "test:${RES_TEST}" \
-            "coverage:${RES_COVERAGE}" \
-            "smoke:${RES_SMOKE}"; do
+            "coverage:${RES_COVERAGE}"; do
             name="${pair%%:*}"
             status="${pair#*:}"
             if [ "$status" != "success" ]; then
