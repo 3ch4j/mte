@@ -4,20 +4,96 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 3 * * 1" # Weekly Monday 03:17 UTC drift & advisory check on main
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  quality:
+    name: Quality (lint, format, typecheck, policy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Static lint (Biome)
+        run: ./node_modules/.bin/biome lint --diagnostic-level=error --reporter=github src scripts test
+      - name: Format check (CI configs, policy & smoke suites)
+        run: >-
+          ./node_modules/.bin/biome format --reporter=github
+          biome.json package.json
+          scripts/check-repo-policy.ts scripts/ci-smoke.ts
+          scripts/hooks/git-hooks.ts scripts/hooks/agent-hooks.ts
+          test/repo-policy.test.ts test/ci-smoke.test.ts test/hooks.test.ts
+      - name: Format check (PR changed files)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: >-
+          ./node_modules/.bin/biome format --changed --no-errors-on-unmatched
+          --since="${{ github.event.pull_request.base.sha }}"
+          --reporter=github
+      - name: Typecheck
+        run: bun run typecheck
+      - name: Repository policy checks
+        run: bun run check:policy
+      - name: Fast unlevelled test check
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
+          printf '%s\n' "$out"
+          grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
+          if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi
+
+  security:
+    name: Security (secret scan, audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Secret scan (Gitleaks)
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Dependency vulnerability audit
+        run: bun audit --audit-level=moderate
+
   test:
+    name: Test (${{ matrix.os }})
+    needs: [quality]
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-15-intel] # tools kill processes and resolve links differently per OS; use x64 pool off congested arm64 runners
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10 # a hung shell test must not hold a runner for GitHub's 6h default
+    permissions:
+      contents: read
     env:
       REPORT_OS: ${{ startsWith(matrix.os, 'ubuntu') && 'linux' || startsWith(matrix.os, 'macos') && 'darwin' || 'win32' }}
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
       - name: Resolve checked-out commit (pull-request merge ref included)
@@ -95,7 +171,7 @@ jobs:
           if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi  # explicit: set -e ignores a negated '!' command
       - name: Upload coverage reports and logs
         if: always()
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-${{ matrix.os }}
           path: reports/
@@ -103,20 +179,23 @@ jobs:
           retention-days: 7
 
   coverage:
-    needs: test
-    if: ${{ always() }}
+    name: Platform test coverage
+    needs: [test]
+    if: ${{ always() && (needs.test.result == 'success' || needs.test.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
       - name: Resolve checked-out commit (pull-request merge ref included)
         shell: bash
         run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Download coverage artifacts
-        uses: actions/download-artifact@v8.0.2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-*
           path: downloaded
@@ -130,11 +209,83 @@ jobs:
           bun --no-env-file scripts/check-platform-coverage.ts \
             --manifest test/platform-manifest.json \
             --sha "$HEAD_SHA" \
-            --reports downloaded
-          code=$?
+            --reports downloaded | tee coverage-summary.txt
+          code=${PIPESTATUS[0]}
           set -e
+          {
+            echo "### Cross-Platform Test Coverage"
+            echo '```text'
+            cat coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
           if [ "$code" -ne 0 ]; then exit "$code"; fi
           if [ "${{ needs.test.result }}" != "success" ]; then
             echo "coverage: test matrix result is ${{ needs.test.result }} [all/all] test"
             exit 1
           fi
+
+  smoke:
+    name: CLI smoke (${{ matrix.os }})
+    needs: [quality]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Out-of-repo CLI smoke test
+        run: bun run smoke
+
+  ci-gate:
+    name: ci-gate
+    needs: [quality, security, test, coverage, smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Evaluate all merge gates
+        shell: bash
+        env:
+          RES_QUALITY: ${{ needs.quality.result }}
+          RES_SECURITY: ${{ needs.security.result }}
+          RES_TEST: ${{ needs.test.result }}
+          RES_COVERAGE: ${{ needs.coverage.result }}
+          RES_SMOKE: ${{ needs.smoke.result }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Production CI Gate Summary"
+            echo ""
+            echo "| Gate | Status |"
+            echo "|---|---|"
+            echo "| \`quality\` (lint, format, typecheck, policy) | \`${RES_QUALITY}\` |"
+            echo "| \`security\` (gitleaks, bun audit) | \`${RES_SECURITY}\` |"
+            echo "| \`test\` (Linux / macOS / Windows × L1–L4) | \`${RES_TEST}\` |"
+            echo "| \`coverage\` (12-report exact-SHA manifest) | \`${RES_COVERAGE}\` |"
+            echo "| \`smoke\` (out-of-repo CLI on 3 OSes) | \`${RES_SMOKE}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          failed=0
+          for pair in \
+            "quality:${RES_QUALITY}" \
+            "security:${RES_SECURITY}" \
+            "test:${RES_TEST}" \
+            "coverage:${RES_COVERAGE}" \
+            "smoke:${RES_SMOKE}"; do
+            name="${pair%%:*}"
+            status="${pair#*:}"
+            if [ "$status" != "success" ]; then
+              echo "::error::CI gate blocked because '${name}' finished with status '${status}'"
+              failed=1
+            fi
+          done
+          exit "$failed"
