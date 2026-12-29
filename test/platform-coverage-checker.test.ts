@@ -248,6 +248,16 @@ describe("L3 coverage checker errors", () => {
     });
   });
 
+  test("extra report and metadata files with uppercase extensions are not ignored", () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.reports, "linux-L1.XML"), "<testsuites />");
+    writeFileSync(join(fixture.reports, "extra.JSON"), '{"os":"linux","level":"L1","sha":"' + SHA + '"}');
+    const result = check(fixture);
+    expect(result.code).toBe(1);
+    expect(result.output).toContain("linux-L1.XML");
+    expect(result.output).toContain("extra.JSON");
+  });
+
   test("test assigned to zero platforms fails verification", () => {
     const manifest = [
       ...STANDARD_MANIFEST,
@@ -302,6 +312,24 @@ describe("L3 coverage checker errors", () => {
     });
   });
 
+  test("failure or error children override skipped/disabled/pending statuses on-level and off-level", () => {
+    const onLevel = standardCases();
+    onLevel["linux-L2"] = [{ file: "test/a.test.ts", title: TITLE_L2, result: "failed", statusAttr: "skipped", failureText: "boom" }];
+    const onLevelResult = check(makeFixture({ cases: onLevel }));
+    expect(onLevelResult.code).toBe(1);
+    expect(onLevelResult.output).toContain("coverage: failed test [linux/L2]");
+    expect(onLevelResult.output).not.toContain("coverage: skipped test [linux/L2]");
+
+    const offLevel = standardCases();
+    offLevel["linux-L1"] = [
+      ...offLevel["linux-L1"]!,
+      { file: "test/a.test.ts", title: TITLE_L2, result: "failed", statusAttr: "disabled", failureText: "boom" },
+    ];
+    const offLevelResult = check(makeFixture({ cases: offLevel }));
+    expect(offLevelResult.code).toBe(1);
+    expect(offLevelResult.output).toContain("coverage: failed test [linux/L1]");
+  });
+
   test("metadata with the wrong OS fails verification", () => {
     const fixture = makeFixture({ meta: { "linux-L1": { os: "darwin" } } });
     expectFailure(fixture, "incorrect os", "linux/L1", (result) => {
@@ -323,6 +351,24 @@ describe("L3 coverage checker errors", () => {
     expectFailure(fixture, "malformed report", "linux/L3", (result) => {
       expect(result.output).toContain("linux-L3.xml");
     });
+  });
+
+  test("malformed numeric character references are rejected", () => {
+    for (const entity of ["&#111garbage;", "&#x6fzzz;", "&#0;", "&#1;"]) {
+      const xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<testsuites name="bun test">',
+        '  <testsuite name="test/a.test.ts" file="test/a.test.ts">',
+        `    <testcase name="L1 contract basics &gt; ${entity}" classname="L1" time="0.1" />`,
+        "  </testsuite>",
+        "</testsuites>",
+        "",
+      ].join("\n");
+      const fixture = makeFixture({ rawXml: { "linux-L1": xml } });
+      expectFailure(fixture, "malformed report", "linux/L1", (result) => {
+        expect(result.output).toContain("linux-L1.xml");
+      });
+    }
   });
 
   test("missing metadata sidecar fails verification", () => {
@@ -389,6 +435,41 @@ describe("L3 coverage checker errors", () => {
     const fixture = makeFixture({ rawXml: { "linux-L1": xml } });
     expectFailure(fixture, "malformed report", "linux/L1", (result) => {
       expect(result.output).toContain("linux-L1.xml");
+    });
+
+    const nbspXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<testsuites name="bun test">',
+      `  <testsuite name="test/a.test.ts"\u00A0file="test/a.test.ts">`,
+      `    <testcase name="${escAttr(TITLE_A)}" classname="L1" time="0.1" />`,
+      "  </testsuite>",
+      "</testsuites>",
+      "",
+    ].join("\n");
+    const nbsp = makeFixture({ rawXml: { "linux-L1": nbspXml } });
+    expectFailure(nbsp, "malformed report", "linux/L1", (result) => {
+      expect(result.output).toContain("linux-L1.xml");
+    });
+  });
+
+  test("nested suite names are kept when the testcase name starts with a level prefix", () => {
+    const manifest: ManifestEntry[] = [{ file: "test/a.test.ts", title: "L1 suite > one", os: [...OSES] }];
+    const nested = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<testsuites name="bun test">',
+      '  <testsuite name="test/a.test.ts" file="test/a.test.ts">',
+      '    <testsuite name="L1 fake outer" file="test/a.test.ts">',
+      '      <testcase name="L1 suite &gt; one" classname="L1 suite &gt; one" time="0.1" file="test/a.test.ts" />',
+      "    </testsuite>",
+      "  </testsuite>",
+      "</testsuites>",
+      "",
+    ].join("\n");
+    const rawXml: Record<string, string> = {};
+    for (const os of OSES) rawXml[`${os}-L1`] = nested;
+    const fixture = makeFixture({ manifest, cases: {}, rawXml });
+    expectFailure(fixture, "unexpected test", "linux/L1", (result) => {
+      expect(result.output).toContain("L1 fake outer > L1 suite > one");
     });
   });
 

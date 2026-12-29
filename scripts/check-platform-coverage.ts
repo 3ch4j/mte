@@ -87,8 +87,16 @@ function decodeEntities(input: string): string {
     const ent = input.slice(i + 1, semi);
     if (ent === "") throw new XmlError("empty entity");
     if (ent[0] === "#") {
-      const code = ent[1] === "x" || ent[1] === "X" ? Number.parseInt(ent.slice(2), 16) : Number.parseInt(ent.slice(1), 10);
-      if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new XmlError("invalid numeric entity");
+      const hex = ent[1] === "x" || ent[1] === "X";
+      const digits = hex ? ent.slice(2) : ent.slice(1);
+      if (!(hex ? /^[0-9a-fA-F]+$/ : /^[0-9]+$/).test(digits)) throw new XmlError("invalid numeric entity");
+      const code = Number.parseInt(digits, hex ? 16 : 10);
+      const isXmlChar =
+        code === 0x9 || code === 0xa || code === 0xd ||
+        (code >= 0x20 && code <= 0xd7ff) ||
+        (code >= 0xe000 && code <= 0xfffd) ||
+        (code >= 0x10000 && code <= 0x10ffff);
+      if (!Number.isInteger(code) || !isXmlChar) throw new XmlError("invalid numeric entity");
       out += String.fromCodePoint(code);
     } else if (Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent)) {
       out += NAMED_ENTITIES[ent]!;
@@ -107,7 +115,7 @@ function parseXml(input: string): XmlNode {
   const fail = (): never => {
     throw new XmlError("malformed XML");
   };
-  const isWs = (c: string | undefined) => c !== undefined && /\s/.test(c);
+  const isWs = (c: string | undefined) => c === " " || c === "\t" || c === "\r" || c === "\n";
   const isNameStart = (c: string | undefined) => c !== undefined && /[A-Za-z_:]/.test(c);
   const isNameChar = (c: string | undefined) => c !== undefined && /[A-Za-z0-9_.:-]/.test(c);
   const ws = () => { while (i < len && isWs(s[i])) i++; };
@@ -374,24 +382,21 @@ function collectCases(root: XmlNode): ParsedCase[] {
       if (tcName === undefined) throw new XmlError("testcase without name");
       const fileRaw = child.attrs.file !== undefined ? normalizePath(child.attrs.file) : effectiveFile;
       if (fileRaw === undefined || fileRaw === "") throw new XmlError("testcase without file");
-      let title: string;
-      if (LEVEL_RE.test(tcName)) title = tcName;
-      else if (suiteNames.length > 0) title = [...suiteNames, tcName].join(" > ");
-      else title = tcName;
+      const title = suiteNames.length > 0 ? [...suiteNames, tcName].join(" > ") : tcName;
       let result: ParsedCase["result"];
       let invalidStatus: string | undefined;
       const rawStatus = child.attrs.status;
       const hasStatusAttr = rawStatus !== undefined;
       const status = rawStatus === undefined ? "" : rawStatus.trim().toLowerCase();
-      if (status === "failed" || status === "failure" || status === "error") result = "failed";
+      const hasFailure = child.children.some((c) => c.name === "failure" || c.name === "error");
+      const hasSkipped = child.children.some((c) => c.name === "skipped");
+      // A failure/error child always wins, even if a status attribute says skipped/disabled/pending.
+      if (hasFailure) result = "failed";
+      else if (status === "failed" || status === "failure" || status === "error") result = "failed";
       else if (status === "skipped" || status === "disabled" || status === "pending") result = "skipped";
       else if (!hasStatusAttr || status === "passed" || status === "pass" || status === "success") {
         // Bun emits no status attribute; infer from child elements when it is absent.
-        const hasFailure = child.children.some((c) => c.name === "failure" || c.name === "error");
-        const hasSkipped = child.children.some((c) => c.name === "skipped");
-        if (hasFailure) result = "failed";
-        else if (hasSkipped) result = "skipped";
-        else result = "passed";
+        result = hasSkipped ? "skipped" : "passed";
       } else {
         // Non-executed or unknown statuses must never be treated as passed.
         result = "invalid";
@@ -447,7 +452,8 @@ function main(): number {
   const exactMetaRe = /^(linux|darwin|win32)-(L[1-4])\.json$/i;
   const orderedNames = [...dirEntries].sort((a, b) => Number(Boolean(exactReportRe.exec(b) || exactMetaRe.exec(b))) - Number(Boolean(exactReportRe.exec(a) || exactMetaRe.exec(a))));
   for (const name of orderedNames) {
-    if (name.endsWith(".xml")) {
+    const lowerName = name.toLowerCase();
+    if (lowerName.endsWith(".xml")) {
       const m = exactReportRe.exec(name) ?? /^(linux|darwin|win32)-(L[1-4])(?:[-_.].*)?\.xml$/i.exec(name);
       if (!m) {
         coverageError("unexpected report", "all", "all", name);
@@ -466,7 +472,7 @@ function main(): number {
       const key = reportKey(reportOs, reportLevel);
       if (xmlByReport.has(key)) coverageError("duplicate report", reportOs, reportLevel, name);
       else xmlByReport.set(key, name);
-    } else if (name.endsWith(".json")) {
+    } else if (lowerName.endsWith(".json")) {
       const m = exactMetaRe.exec(name) ?? /^(linux|darwin|win32)-(L[1-4])(?:[-_.].*)?\.json$/i.exec(name);
       if (!m) {
         coverageError("unexpected metadata", "all", "all", name);
@@ -583,9 +589,13 @@ function main(): number {
           } else if (tc.result !== "skipped") {
             st.cases++;
             st.duration += tc.time;
-            coverageError("incorrect level", os, level, id);
-            if (tc.result === "passed") st.passed++;
-            else st.failed++;
+            if (tc.result === "failed") {
+              st.failed++;
+              coverageError("failed test", os, level, id);
+            } else {
+              st.passed++;
+              coverageError("incorrect level", os, level, id);
+            }
           }
           continue;
         }

@@ -4815,7 +4815,25 @@
   },
   {
     "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > extra report and metadata files with uppercase extensions are not ignored",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > failed testcase fails verification without leaking failure payloads",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > failure or error children override skipped/disabled/pending statuses on-level and off-level",
     "os": [
       "linux",
       "darwin",
@@ -4834,6 +4852,15 @@
   {
     "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > malformed XML report fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > malformed numeric character references are rejected",
     "os": [
       "linux",
       "darwin",
@@ -4879,6 +4906,15 @@
   {
     "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > native-only testcase reported on another OS fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > nested suite names are kept when the testcase name starts with a level prefix",
     "os": [
       "linux",
       "darwin",
