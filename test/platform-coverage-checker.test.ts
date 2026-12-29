@@ -250,12 +250,18 @@ describe("L3 coverage checker errors", () => {
 
   test("extra report and metadata files with uppercase extensions are not ignored", () => {
     const fixture = makeFixture();
-    writeFileSync(join(fixture.reports, "linux-L1.XML"), "<testsuites />");
+    writeFileSync(join(fixture.reports, "extra.XML"), "<testsuites />");
     writeFileSync(join(fixture.reports, "extra.JSON"), '{"os":"linux","level":"L1","sha":"' + SHA + '"}');
     const result = check(fixture);
     expect(result.code).toBe(1);
-    expect(result.output).toContain("linux-L1.XML");
-    expect(result.output).toContain("extra.JSON");
+    expect(result.output).toContain("unexpected report [all/all] extra.XML");
+    expect(result.output).toContain("unexpected metadata [all/all] extra.JSON");
+
+    const missingCanonical = makeFixture({ omitXml: ["linux-L1"] });
+    writeFileSync(join(missingCanonical.reports, "linux-L1.XML"), "<testsuites />");
+    const upper = check(missingCanonical);
+    expect(upper.code).toBe(1);
+    expect(upper.output).toContain("unexpected report [linux/L1] linux-L1.XML");
   });
 
   test("test assigned to zero platforms fails verification", () => {
