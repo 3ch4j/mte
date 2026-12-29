@@ -17,7 +17,7 @@ const TITLE_L2 = "L2 format > fixture parse";
 const TITLE_L3 = "L3 errors > native linux fixture";
 
 type ManifestEntry = { file: string; title: string; os: string[]; reason?: string };
-type ReportCase = { file: string; title: string; result?: "passed" | "failed" | "skipped"; time?: number; failureText?: string };
+type ReportCase = { file: string; title: string; result?: "passed" | "failed" | "skipped"; time?: number; failureText?: string; statusAttr?: string };
 type MetaOverride = { os?: string; level?: string; sha?: string };
 type FixtureOptions = {
   manifest?: ManifestEntry[];
@@ -95,12 +95,13 @@ function simpleReportXml(cases: ReportCase[], opts: FixtureOptions): string {
       for (const item of items) {
         const name = escAttr(item.title, Boolean(opts.numericEntities));
         const result = item.result ?? "passed";
+        const status = item.statusAttr === undefined ? "" : ` status="${escAttr(item.statusAttr)}"`;
         if (result === "skipped") {
-          lines.push(`    <testcase name="${name}" classname="L1" time="0"><skipped /></testcase>`);
+          lines.push(`    <testcase name="${name}" classname="L1"${status} time="0"><skipped /></testcase>`);
         } else if (result === "failed") {
-          lines.push(`    <testcase name="${name}" classname="L1" time="0"><failure message="boom">${escAttr(item.failureText ?? "boom")}</failure></testcase>`);
+          lines.push(`    <testcase name="${name}" classname="L1"${status} time="0"><failure message="boom">${escAttr(item.failureText ?? "boom")}</failure></testcase>`);
         } else {
-          lines.push(`    <testcase name="${name}" classname="L1" time="${item.time ?? 0.01}" />`);
+          lines.push(`    <testcase name="${name}" classname="L1"${status} time="${item.time ?? 0.01}" />`);
         }
       }
       lines.push("  </testsuite>");
@@ -346,6 +347,48 @@ describe("L3 coverage checker errors", () => {
     const fixture = makeFixture({ cases });
     expectFailure(fixture, "incorrect level", "linux/L1", (result) => {
       expect(result.output).toContain(TITLE_L2);
+    });
+  });
+
+  test("non-executed and unknown testcase statuses fail verification", () => {
+    const notrunCases = standardCases();
+    notrunCases["linux-L1"] = [{ file: "test/a.test.ts", title: TITLE_A, statusAttr: "notrun" }];
+    const notrun = check(makeFixture({ cases: notrunCases }));
+    expect(notrun.code).toBe(1);
+    expect(notrun.output).toContain('coverage: invalid test status "notrun" [linux/L1]');
+    expect(notrun.output).toContain("test/a.test.ts");
+
+    const unknownCases = standardCases();
+    unknownCases["linux-L2"] = [{ file: "test/a.test.ts", title: TITLE_L2, statusAttr: "mystery" }];
+    const unknown = check(makeFixture({ cases: unknownCases }));
+    expect(unknown.code).toBe(1);
+    expect(unknown.output).toContain('coverage: invalid test status "mystery" [linux/L2]');
+
+    const emptyCases = standardCases();
+    emptyCases["linux-L2"] = [{ file: "test/a.test.ts", title: TITLE_L2, statusAttr: "" }];
+    const empty = check(makeFixture({ cases: emptyCases }));
+    expect(empty.code).toBe(1);
+    expect(empty.output).toContain("coverage: invalid test status");
+
+    const passedCases = standardCases();
+    passedCases["linux-L2"] = [{ file: "test/a.test.ts", title: TITLE_L2, statusAttr: "passed" }];
+    const passed = check(makeFixture({ cases: passedCases }));
+    expect(passed.code).toBe(0);
+  });
+
+  test("XML attributes without separating whitespace are rejected as malformed", () => {
+    const xml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<testsuites name="bun test">',
+      '  <testsuite name="test/a.test.ts" file="test/a.test.ts">',
+      `    <testcase name="${escAttr(TITLE_A)}"classname="L1" time="0.1" />`,
+      "  </testsuite>",
+      "</testsuites>",
+      "",
+    ].join("\n");
+    const fixture = makeFixture({ rawXml: { "linux-L1": xml } });
+    expectFailure(fixture, "malformed report", "linux/L1", (result) => {
+      expect(result.output).toContain("linux-L1.xml");
     });
   });
 

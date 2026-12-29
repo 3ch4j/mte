@@ -4788,6 +4788,15 @@
   },
   {
     "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > XML attributes without separating whitespace are rejected as malformed",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > duplicate manifest identity fails verification",
     "os": [
       "linux",
@@ -4870,6 +4879,15 @@
   {
     "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > native-only testcase reported on another OS fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > non-executed and unknown testcase statuses fail verification",
     "os": [
       "linux",
       "darwin",

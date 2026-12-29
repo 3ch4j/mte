@@ -147,6 +147,7 @@ function parseXml(input: string): XmlNode {
     const tag = name();
     const attrs: Record<string, string> = {};
     for (;;) {
+      const wsStart = i;
       ws();
       if (i >= len) fail();
       if (s[i] === "/") {
@@ -158,6 +159,8 @@ function parseXml(input: string): XmlNode {
         i++;
         break;
       }
+      // XML requires whitespace between the tag name and each attribute, and between adjacent attributes.
+      if (i === wsStart) fail();
       const attrName = name();
       if (Object.prototype.hasOwnProperty.call(attrs, attrName)) fail();
       ws();
@@ -346,7 +349,7 @@ function loadManifest(path: string): { entries: ManifestEntry[]; byKey: Map<stri
   return { entries, byKey, expected };
 }
 
-type ParsedCase = { file: string; title: string; result: "passed" | "failed" | "skipped"; time: number };
+type ParsedCase = { file: string; title: string; result: "passed" | "failed" | "skipped" | "invalid"; time: number; status?: string };
 
 function collectCases(root: XmlNode): ParsedCase[] {
   const out: ParsedCase[] = [];
@@ -375,18 +378,33 @@ function collectCases(root: XmlNode): ParsedCase[] {
       if (LEVEL_RE.test(tcName)) title = tcName;
       else if (suiteNames.length > 0) title = [...suiteNames, tcName].join(" > ");
       else title = tcName;
-      let result: ParsedCase["result"] = "passed";
-      const status = (child.attrs.status ?? "").toLowerCase();
+      let result: ParsedCase["result"];
+      let invalidStatus: string | undefined;
+      const rawStatus = child.attrs.status;
+      const hasStatusAttr = rawStatus !== undefined;
+      const status = rawStatus === undefined ? "" : rawStatus.trim().toLowerCase();
       if (status === "failed" || status === "failure" || status === "error") result = "failed";
       else if (status === "skipped" || status === "disabled" || status === "pending") result = "skipped";
-      else {
+      else if (!hasStatusAttr || status === "passed" || status === "pass" || status === "success") {
+        // Bun emits no status attribute; infer from child elements when it is absent.
         const hasFailure = child.children.some((c) => c.name === "failure" || c.name === "error");
         const hasSkipped = child.children.some((c) => c.name === "skipped");
         if (hasFailure) result = "failed";
         else if (hasSkipped) result = "skipped";
+        else result = "passed";
+      } else {
+        // Non-executed or unknown statuses must never be treated as passed.
+        result = "invalid";
+        invalidStatus = rawStatus ?? status;
       }
       const t = Number(child.attrs.time);
-      out.push({ file: fileRaw, title, result, time: Number.isFinite(t) && t >= 0 ? t : 0 });
+      out.push({
+        file: fileRaw,
+        title,
+        result,
+        time: Number.isFinite(t) && t >= 0 ? t : 0,
+        ...(invalidStatus !== undefined ? { status: invalidStatus } : {}),
+      });
     }
   };
   if (root.name === "testsuites") {
@@ -544,6 +562,14 @@ function main(): number {
           continue;
         }
         seenAny.add(key);
+        if (tc.result === "invalid") {
+          st.cases++;
+          st.duration += tc.time;
+          const raw = tc.status ?? "";
+          const shown = /^[A-Za-z0-9_.-]+$/.test(raw) ? raw.slice(0, 32) : "(invalid)";
+          coverageError(`invalid test status "${shown}"`, os, level, id);
+          continue;
+        }
         if (testLevel !== level) {
           // Bun's JUnit reporter lists tests filtered out by -t as <skipped/> in every
           // level report. Tolerate that noise only for a known test allocated to this
