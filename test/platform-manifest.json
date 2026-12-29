@@ -4760,6 +4760,177 @@
     ]
   },
   {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L1 coverage checker contract > valid 12-report fixture exits 0 and prints counts, durations and native allocations",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L2 coverage checker fixture formats > nested Bun JUnit suites resolve full test titles",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L2 coverage checker fixture formats > simple JUnit fixture handles Windows separators, CRLF, Unicode/XML entities, duplicate titles across files and empty expected suites",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > duplicate manifest identity fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > duplicate testcase in a report fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > failed testcase fails verification without leaking failure payloads",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > invalid CLI invocation exits 2 with the required message",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > malformed XML report fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > metadata with the wrong OS fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > missing metadata sidecar fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > missing report fails with its OS/level file",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > missing test fails with its identity",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > native-only testcase reported on another OS fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > skipped required testcase fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > test assigned to zero platforms fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > testcase passing in the wrong level report fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > unlevelled testcase title fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > wrong commit SHA in metadata fails verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L4 coverage checker real-world edges > filtered-out skipped cases from other levels are tolerated while wrong-level passes fail",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/pr10-e2e.test.ts",
     "title": "L1 contract basics > a completed tool is one compact TOOL row, with no background fill",
     "os": [
