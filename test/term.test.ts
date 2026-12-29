@@ -14,6 +14,7 @@ import { EventEmitter } from "node:events";
 import { clean } from "../src/ui.ts";
 import { createTerm, edit, initEditor, isTui, parseKeys, renderBar, type Term } from "../src/term.ts";
 import { lastSent, withoutMeter } from "./meter.ts";
+import { testOn } from "./platform.ts";
 
 type Key = ReturnType<typeof parseKeys>["events"][number];
 type Editor = ReturnType<typeof initEditor>;
@@ -496,7 +497,7 @@ describe("L3 errors", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test.skipIf(process.platform === "win32")("SIGTERM while idle exits 0 and gives the terminal back", async () => { // no SIGTERM delivery to a ConPTY child on Windows
+  testOn(["linux", "darwin"], "SIGTERM while idle exits 0 and gives the terminal back", async () => { // no SIGTERM delivery to a ConPTY child on Windows
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
@@ -505,7 +506,7 @@ describe("L3 errors", () => {
       expect(await s.exit()).toBe(0);
       expect(s.raw()).toContain("\x1b[?2004l");
     } finally { r.stop(); }
-  }, 20_000);
+  }, { timeout: 20_000, reason: "POSIX SIGTERM delivery to the terminal child; ConPTY has no SIGTERM delivery" });
 
   test("Ctrl+D exits 0 only on an EMPTY idle bar; with text in the bar it does nothing", async () => {
     const r = fakeRouter([]);
@@ -830,7 +831,7 @@ describe("L3 errors (review fixes)", () => {
   });
 
   // ConPTY parses bracketed paste in its own input layer and holds an unterminated one itself: mte never sees it
-  test.skipIf(process.platform === "win32")("[#13] in a real terminal, a paste whose end marker never comes stops holding the bar past 1 MiB: Ctrl+C works again", async () => {
+  testOn(["linux", "darwin"], "[#13] in a real terminal, a paste whose end marker never comes stops holding the bar past 1 MiB: Ctrl+C works again", async () => {
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
@@ -842,7 +843,7 @@ describe("L3 errors (review fixes)", () => {
       await s.type("\x03"); // idle Ctrl+C exits 0, unless it was swallowed into a paste that never ends
       expect(await Promise.race([s.proc.exited, Bun.sleep(15_000).then(() => "hung" as const)])).toBe(0);
     } finally { r.stop(); }
-  }, 60_000);
+  }, { timeout: 60_000, reason: "ConPTY holds an unterminated bracketed paste itself, so mte never sees the over-cap input; parseKeys unit tests cover the cap on all OSes" });
 
   test("[#3] a command right after an answer that ended mid-line starts on its own line", async () => {
     const r = fakeRouter([{ texts: ["Hello from the model"] }]);
@@ -1009,7 +1010,7 @@ describe("L4 real-world edges (review fixes)", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test.skipIf(process.platform === "win32")("[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules, mte's breaks are not visible
+  testOn(["linux", "darwin"], "[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules, mte's breaks are not visible
     const cols = 40;
     // 34 x + a 2-person ZWJ family (2 columns) + "y" = 37 columns: one row. Counted per delta it would be
     // 2 + 34 + 2 + 2 = 40, and mte would break the line before "y".
@@ -1026,7 +1027,7 @@ describe("L4 real-world edges (review fixes)", () => {
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
-  }, 30_000);
+  }, { timeout: 30_000, reason: "byte-level grapheme wrap assertion on POSIX raw PTY output; ConPTY re-renders cells by its own width rules" });
 
   test("[#5] a plain exit (Ctrl+C) also wipes the bar's rows", async () => {
     const r = fakeRouter([]);
@@ -1041,7 +1042,7 @@ describe("L4 real-world edges (review fixes)", () => {
     } finally { r.stop(); }
   }, 20_000);
 
-  test.skipIf(process.platform === "win32")("[#12] while busy, a spinner frame redraws only the status row, not a big draft's input rows (POSIX: ConPTY re-diffs)", async () => { // ConPTY sends only changed cells, so the bytes cannot show a full redraw
+  testOn(["linux", "darwin"], "[#12] while busy, a spinner frame redraws only the status row, not a big draft's input rows (POSIX: ConPTY re-diffs)", async () => { // ConPTY sends only changed cells, so the bytes cannot show a full redraw
     const r = fakeRouter([{ texts: ["start\n"], delay: 2500 }]);
     try {
       const s = tty(r.url);
@@ -1057,7 +1058,7 @@ describe("L4 real-world edges (review fixes)", () => {
       expect(grew).toBeLessThan(2500); // redrawing 5 rows x 80 cols every frame would be > 4000
       s.proc.kill();
     } finally { r.stop(); }
-  }, 30_000);
+  }, { timeout: 30_000, reason: "raw redraw byte budget on POSIX PTY output; ConPTY sends only changed cells, so bytes cannot show a full redraw" });
 });
 
 // =====================================================================================================================
@@ -1263,7 +1264,7 @@ describe("L3 errors (review round 2)", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test.skipIf(process.platform === "win32")("[R4] past the 1 MiB cap a broken paste never turns into keys: no submission, no /exit, then Ctrl+C works (POSIX)", async () => { // ConPTY holds an unterminated bracketed paste itself
+  testOn(["linux", "darwin"], "[R4] past the 1 MiB cap a broken paste never turns into keys: no submission, no /exit, then Ctrl+C works (POSIX)", async () => { // ConPTY holds an unterminated bracketed paste itself
     const r = fakeRouter([{ texts: ["must not be asked"] }]);
     try {
       const s = tty(r.url);
@@ -1279,7 +1280,7 @@ describe("L3 errors (review round 2)", () => {
       await s.type("\x03");
       expect(await Promise.race([s.proc.exited, Bun.sleep(15_000).then(() => "hung" as const)])).toBe(0);
     } finally { r.stop(); }
-  }, 60_000);
+  }, { timeout: 60_000, reason: "ConPTY holds an unterminated bracketed paste itself, so mte never sees the over-cap input; parseKeys unit tests cover the cap on all OSes" });
 
   test("[R15] a crash MID-TURN prints nothing below the stack (no stray line-mode '›' when the turn ends)", async () => {
     const r = fakeRouter([{ texts: Array.from({ length: 200 }, (_, i) => `tick ${i}\n`), delay: 50 }]);
@@ -1350,7 +1351,7 @@ describe("L4 real-world edges (review round 2)", () => {
     } finally { r.stop(); }
   }, 40_000);
 
-  test.skipIf(process.platform === "win32")("[R3] a cut just BEFORE a ZWJ is still one grapheme for the line width (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules
+  testOn(["linux", "darwin"], "[R3] a cut just BEFORE a ZWJ is still one grapheme for the line width (POSIX raw bytes)", async () => { // ConPTY re-renders cells by its own width rules
     const cols = 40;
     const r = fakeRouter([{ texts: ["x".repeat(34) + "👨", "‍👩", "y"] }]); // 34 + 2 + 1 = 37 columns
     try {
@@ -1364,7 +1365,7 @@ describe("L4 real-world edges (review round 2)", () => {
       await s.type("/exit" + ENTER);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
-  }, 30_000);
+  }, { timeout: 30_000, reason: "byte-level grapheme wrap assertion on POSIX raw PTY output; ConPTY re-renders cells by its own width rules" });
 
   // A PTY cannot be made to report 0x0 (ConPTY and Bun's POSIX PTY both give the child 80x24), so this checks isTui() itself
   // against a stubbed TTY, as §7b names it.

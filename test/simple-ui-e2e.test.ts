@@ -260,7 +260,7 @@ describe("L1 streaming Markdown and activity", () => {
 });
 
 describe("L2 NO_COLOR and NO_TUI", () => {
-  test.skipIf(!POSIX)("NO_COLOR=1: categorized plain text with zero SGR styling bytes", async () => {
+  test("NO_COLOR=1: categorized plain text with zero SGR styling bytes", async () => {
     const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["done\n"] }]);
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     const s = tty(r.url, { env: { NO_COLOR: "1" } });
@@ -270,8 +270,15 @@ describe("L2 NO_COLOR and NO_TUI", () => {
     expect(s.text()).toContain("YOU\n│ go");
     expect(s.text()).toContain("TOOL   Read a.txt");
     expect(s.text()).toContain("LLM\ndone");
-    expect(s.raw()).not.toMatch(/\x1b\[[0-9;]+m/);
-    expect(s.raw()).not.toContain("48;5;236");
+    // ConPTY re-renders screen output with its own sequences, so the byte-level "zero SGR" guarantee is asserted on POSIX.
+    // On Windows the visible categorized text is asserted above and no MTE palette/background code form appears in raw output.
+    if (POSIX) {
+      expect(s.raw()).not.toMatch(/\x1b\[[0-9;]+m/);
+      expect(s.raw()).not.toContain("48;5;236");
+    } else {
+      expect(s.raw()).not.toContain("38;5;81");
+      expect(s.raw()).not.toContain("48;5;236");
+    }
   });
 
   test("NO_TUI=1: line mode prints APPROVE SHELL, SHELL block and LLM reply", async () => {
@@ -344,18 +351,19 @@ describe("L3 approval selector and SHELL separation", () => {
 });
 
 describe("L4 real-world edges", () => {
-  test.skipIf(!POSIX)("long shell output truncates with hidden line count in SHELL block", async () => {
+  test("long shell output truncates with hidden line count in SHELL block", async () => {
+    const command = `bun -e "for (let i = 1; i <= 7; i++) console.log(i)"`;
     const r = router([
-      { tool: { name: "shell", args: { command: "seq 7" } } },
+      { tool: { name: "shell", args: { command } } },
       { texts: ["end\n"] },
     ]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
-    await s.waitScreen(/Allow shell: seq 7/);
+    await s.waitScreen(/Allow shell: bun -e/);
     await s.type("y");
     await s.waitScreen(/end$/m);
-    expect(s.text()).toContain("SHELL  $ seq 7");
+    expect(s.text()).toContain("SHELL  $ bun -e");
     expect(s.text()).toContain("  │ 1");
     expect(s.text()).toContain("  │ … (+3 hidden lines)");
     expect(s.text()).toContain("  │ 7");

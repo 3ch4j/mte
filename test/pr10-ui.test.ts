@@ -270,14 +270,14 @@ describe("L3 errors and recovery", () => {
     expect(a(call("shell", "{not json"), true, process.cwd()).startsWith("Allow shell")).toBe(true);
   });
 
-  test.skipIf(process.platform === "win32")("formatAsk for write shows the real target (a link is followed; POSIX: symlinks need no privilege)", () => {
+  test("formatAsk for write shows the real target (a link is followed; POSIX: symlinks need no privilege)", () => {
     const { mkdtempSync, mkdirSync, symlinkSync, realpathSync } = require("node:fs");
     const { join } = require("node:path");
     const d = realpathSync(mkdtempSync(join(require("node:os").tmpdir(), "ask-")));
     mkdirSync(join(d, ".git", "hooks"), { recursive: true });
-    symlinkSync(join(d, ".git", "hooks"), join(d, "innocent"));
+    symlinkSync(join(d, ".git", "hooks"), join(d, "innocent"), process.platform === "win32" ? "junction" : "dir");
     const q: string = (ui as any).formatAsk(call("write", { path: "innocent/pre-commit", content: "x" }), false, d);
-    expect(q).toContain(".git/hooks/pre-commit");
+    expect(q).toContain(join(".git", "hooks", "pre-commit"));
     expect(q.endsWith("[y]es [n]o")).toBe(true);
   });
 

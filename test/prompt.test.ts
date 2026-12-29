@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildSystem, isGitRepo } from "../src/prompt.ts";
+import { testOn } from "./platform.ts";
 
 let root: string;
 let cwd: string;
@@ -251,10 +252,10 @@ describe("L3 errors and recovery", () => {
     await expect(buildSystem(cwd, { home, now: NOW })).rejects.toThrow(/cannot read .*AGENTS\.md/);
   });
 
-  test.skipIf(process.platform === "win32")("~/.mte as a regular file (ENOTDIR) throws rather than silently skipping", async () => {
+  testOn(["linux", "darwin"], "~/.mte as a regular file (ENOTDIR) throws rather than silently skipping", async () => {
     writeFileSync(join(home, ".mte"), "not a directory");
     await expect(buildSystem(cwd, { home, now: NOW })).rejects.toThrow(/cannot read .*AGENTS\.md/);
-  });
+  }, { reason: "ENOTDIR for a path through a regular file; Windows maps this to ENOENT and src readMemory treats ENOENT as absent" });
 
   test("real index.ts exits 1 with a single Error line when project AGENTS.md is unreadable", async () => {
     mkdirSync(projectMemory(cwd), { recursive: true });

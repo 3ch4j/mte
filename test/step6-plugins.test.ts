@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testOn } from "./platform.ts";
 import {
   BUILTIN_TOOL_NAMES,
   RESERVED_BUILTIN_NAMES,
@@ -423,8 +424,7 @@ describe("L4 real-world edges", () => {
     expect(await isProjectTrusted(cwd, { home })).toBe(false);
   });
 
-  test("symlinks, directories and odd files in tools do not crash hashing or loading", async () => {
-    if (!POSIX) return;
+  testOn(["linux", "darwin"], "symlinks, directories and odd files in tools do not crash hashing or loading", async () => {
     const outside = join(root, "outside.ts");
     writeFileSync(outside, singleTool("escaped", "bad"));
     const toolsDir = join(cwd, ".mte", "tools");
@@ -449,7 +449,7 @@ describe("L4 real-world edges", () => {
     // The symlink target's content is not part of the tool hash (regular project files only).
     writeFileSync(outside, singleTool("escaped", "changed"));
     expect(await projectTrustHash(cwd, home)).toBe(hash);
-  });
+  }, { reason: "file and directory symlinks in tools; Windows file symlinks may need privilege" });
 
   test("trustedStore option and explicit trusted override work without touching disk store", async () => {
     projectPlugin("p.ts", singleTool("p_tool", "p"));

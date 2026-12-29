@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testOn } from "./platform.ts";
 
 const ENTRY = join(import.meta.dir, "..", "src", "index.ts");
 
@@ -469,7 +470,7 @@ describe("L4 real-world edges", () => {
     expect(res.stderr).toMatch(/stdin exceeds maximum size/i);
   });
 
-  test.skipIf(process.platform === "win32")("SIGTERM mid-stream aborts cleanly and exits 1", async () => { // no POSIX SIGTERM delivery on Windows
+  testOn(["linux", "darwin"], "SIGTERM mid-stream aborts cleanly and exits 1", async () => { // no POSIX SIGTERM delivery on Windows
     const r = fakeRouter([{ hangMs: 20_000 }]);
     try {
       const cfg = writeEnv(r.url);
@@ -497,7 +498,7 @@ describe("L4 real-world edges", () => {
       expect(last?.ok).toBe(false);
       expect(last?.exitCode).toBe(1);
     } finally { r.stop(); }
-  });
+  }, { reason: "POSIX SIGTERM graceful cancellation; Windows cannot deliver SIGTERM to another process" });
 
   test("untrusted project plugin is skipped with warning on stderr and never hangs or pollutes stdout", async () => {
     const pluginDir = join(cwd, ".mte", "tools");

@@ -11,6 +11,7 @@ import { buildSessionContext, createSession, formatCompactionMessage } from "../
 import { createTranscriptSync, createTranscriptWriter, validateTranscript } from "../src/transcript.ts";
 import { realTargetIn } from "../src/tools/guard.ts";
 import { tools } from "../src/tools/index.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 let root: string;
@@ -359,7 +360,7 @@ describe("L3 errors and recovery", () => {
     expect((await fail(runTool("write", { path: sync.transcriptPath, content: "x" }))).message).toContain("outside the working directory");
   });
 
-  test.skipIf(process.platform === "win32")("a symlink swapped in at transcript.json is refused, and links inside .live/ cannot escape it", async () => {
+  testOn(["linux", "darwin"], "a symlink swapped in at transcript.json is refused, and links inside .live/ cannot escape it", async () => {
     const sync = createTranscriptSync(live);
     await sync.syncOut(history());
     const outside = join(root, "outside.txt");
@@ -375,7 +376,7 @@ describe("L3 errors and recovery", () => {
     const e = await fail(runTool("write", { path: sync.transcriptPath, content: "overwrite" }, { allowedWritePaths: [sync.transcriptPath] }));
     expect(e.message).toContain("outside the working directory");
     expect(readFileSync(outside, "utf8")).toBe("secret");
-  });
+  }, { reason: "file symlink swapped at transcript.json; Windows file symlinks may need privilege" });
 
   test("a protected path stays refused even when it is on the write allowlist", async () => {
     const sync = createTranscriptSync(live);
