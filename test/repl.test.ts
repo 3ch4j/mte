@@ -10,6 +10,7 @@ import { parseEnv } from "node:util";
 import { checkGit, loadConfig } from "../src/index.ts";
 import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, routeInput } from "../src/ui.ts";
 import { lastSent, withoutMeter } from "./meter.ts";
+import { testOn } from "./platform.ts";
 
 const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
@@ -834,7 +835,7 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 30_000);
 
-  test.skipIf(process.platform === "win32")("SIGTERM while a tool runs exits promptly and kills the running command (POSIX)", async () => {
+  testOn(["linux", "darwin"], "SIGTERM while a tool runs exits promptly and kills the running command (POSIX)", async () => {
     gitInit(dir);
     const late = `bun -e "await Bun.write('started.txt', '1'); await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
     const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
@@ -853,7 +854,7 @@ describe("L4 real-world edges", () => {
       await Bun.sleep(4_000);
       expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
     } finally { r.stop(); }
-  }, 30_000);
+  }, { timeout: 30_000, reason: "POSIX SIGTERM graceful shutdown; Windows cannot deliver SIGTERM to another process" });
 
   // ---------- round 3 additions ----------
   test("the approval prompt is cleaned: ESC, CR and bidi overrides never reach the screen raw", async () => {
@@ -996,7 +997,7 @@ describe("L4 real-world edges", () => {
   }, 15_000);
 
   // ---------- round 4 (owner re-review) – small fixes ----------
-  test.skipIf(process.platform === "win32")("--setup chmods an existing config to 0600 (Bun.write keeps the old mode on overwrite)", async () => {
+  testOn(["linux", "darwin"], "--setup chmods an existing config to 0600 (Bun.write keeps the old mode on overwrite)", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "mode ok" }]);
     try {
@@ -1014,7 +1015,7 @@ describe("L4 real-world edges", () => {
       expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
       await s.exit();
     } finally { r.stop(); }
-  }, 20_000);
+  }, { timeout: 20_000, reason: "POSIX mode bits; Windows has no chmod 0600 equivalence asserted here" });
 
   test("a CRLF split across two streamed deltas prints as one newline, never a stray carriage-return glyph", async () => {
     gitInit(dir);

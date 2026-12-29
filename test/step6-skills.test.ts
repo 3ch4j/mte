@@ -21,6 +21,7 @@ import {
 } from "../src/skills.ts";
 import { MAX_RESULT } from "../src/tools/guard.ts";
 import { skill as skillTool } from "../src/tools/skill.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 
@@ -317,8 +318,7 @@ describe("L3 errors, security and recovery", () => {
     expect(warnings.some((w) => /invalid skill name "BadName"/.test(w.reason))).toBe(true);
   });
 
-  test("symlink-escaping skill files and directories are skipped with warnings", async () => {
-    if (!POSIX) return;
+  testOn(["linux", "darwin"], "symlink-escaping skill files and directories are skipped with warnings", async () => {
     const outside = join(root, "outside");
     write(join(outside, "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
     mkdirSync(skillsRoot("project"), { recursive: true });
@@ -331,7 +331,7 @@ describe("L3 errors, security and recovery", () => {
     expect(skills.map((s) => s.name)).toEqual(["good"]);
     expect(warnings.length).toBeGreaterThanOrEqual(2);
     expect(warnings.every((w) => /escapes the skills directory/.test(w.reason))).toBe(true);
-  });
+  }, { reason: "file and directory symlink escapes; Windows file symlinks may need privilege" });
 
   test("readSkillFile blocks traversal, absolute paths, escapes, symlinks, protected paths and binaries", async () => {
     dirSkill("project", "docs", "---\ndescription: Docs\n---\nBody $ARGUMENTS\n");

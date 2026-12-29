@@ -9,6 +9,7 @@ import {
 } from "../src/memory.ts";
 import { buildSystem } from "../src/prompt.ts";
 import { memory as memoryTool } from "../src/tools/memory.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 let root: string;
@@ -130,7 +131,7 @@ describe("L3 errors and recovery", () => {
     await expect(appendMemoryNote(cwd, "big", "y".repeat(MAX_SHARD_CHARS), { home })).rejects.toThrow(/is full/);
   });
 
-  test.skipIf(!POSIX)("a symlink that escapes the memory directory is refused", async () => {
+  testOn(["linux", "darwin"], "a symlink that escapes the memory directory is refused", async () => {
     const dir = memoryDir(cwd, home);
     mkdirSync(dir, { recursive: true });
     const outside = join(root, "outside.md");
@@ -139,7 +140,7 @@ describe("L3 errors and recovery", () => {
     await expect(readShard(cwd, "decisions", { home })).rejects.toThrow(/escapes the memory directory/);
     await expect(appendMemoryNote(cwd, "decisions", "note", { home })).rejects.toThrow(/escapes the memory directory/);
     expect(await Bun.file(outside).text()).toBe("secret\n");
-  });
+  }, { reason: "file symlink shard; Windows file symlinks may need privilege" });
 });
 
 describe("L4 real-world edges", () => {
@@ -166,11 +167,10 @@ describe("L4 real-world edges", () => {
     expect(res.notesAdded).toBe(1);
   });
 
-  test("the saved shard and the memory directory are private on POSIX", async () => {
+  testOn(["linux", "darwin"], "the saved shard and the memory directory are private on POSIX", async () => {
     await appendMemoryNote(cwd, "decisions", "private note", { home, now: NOW });
-    if (!POSIX) return;
     expect(statSync(join(memoryDir(cwd, home), "decisions.md")).mode & 0o777).toBe(0o600);
     expect(statSync(join(memoryDir(cwd, home), "index.md")).mode & 0o777).toBe(0o600);
     expect(statSync(memoryDir(cwd, home)).mode & 0o777).toBe(0o700);
-  });
+  }, { reason: "POSIX mode bits; Windows ACLs are not asserted here" });
 });

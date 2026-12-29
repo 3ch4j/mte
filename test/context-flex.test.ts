@@ -11,6 +11,7 @@ import { findCachedModel, loadConfig } from "../src/index.ts";
 import { extractContextWindow, listModels, type ModelInfo } from "../src/provider.ts";
 import { initEditor, renderBar } from "../src/term.ts";
 import { routeInput } from "../src/ui.ts";
+import { testOn } from "./platform.ts";
 
 const ENTRY = `${process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`}/src/index.ts`;
 const POSIX = process.platform !== "win32";
@@ -631,7 +632,7 @@ describe("L4 real-world edges", () => {
   // Linux only: Bun's macOS reader never sees EOF after the last FIFO writer closes (oven-sh/bun#30520, #37823), so
   // the blocked-save handshake below hangs there. The race itself is platform-independent; this test proves it where the
   // FIFO timing can be pinned exactly.
-  test.skipIf(process.platform !== "linux")("a startup /models answer that lands during /model's save still applies the router limit", async () => {
+  testOn(["linux"], "a startup /models answer that lands during /model's save still applies the router limit", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let models = 0;
@@ -675,7 +676,7 @@ describe("L4 real-world edges", () => {
     } finally {
       if (fd >= 0) try { closeSync(fd); } catch {}
     }
-  }, 30_000);
+  }, { timeout: 30_000, reason: "Linux FIFO timing fixture; Bun's macOS FIFO reader never sees EOF (oven-sh/bun#30520, #37823) and Windows has no FIFO" });
 
   test("a slow startup /models that lands after /model b leaves the user's model and limit alone", async () => {
     let release!: () => void;

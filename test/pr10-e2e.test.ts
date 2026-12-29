@@ -8,6 +8,7 @@ setDefaultTimeout(30_000);
 import { chmodSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testOn } from "./platform.ts";
 
 const ENTRY = `${process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`}/src/index.ts`;
 // ConPTY re-renders the screen with its own sequences (no DECSTBM, its own SGR and erase), so the tests that read raw bytes,
@@ -262,7 +263,7 @@ describe("L1 contract basics", () => {
     await s.waitFor(() => !s.lines().some((l) => /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] /.test(l)), "activity row gone after the turn");
   });
 
-  test.skipIf(!POSIX)("a completed tool is one compact TOOL row, with no background fill", async () => {
+  test("a completed tool is one compact TOOL row, with no background fill", async () => {
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["done"] }]);
     const s = tty(r.url);
@@ -273,15 +274,19 @@ describe("L1 contract basics", () => {
     const h = L.findIndex((l) => l === "TOOL   Read a.txt");
     expect(h).toBeGreaterThan(0);
     expect(L[h - 1]).toBe("");
-    expect(s.raw()).not.toContain("48;5;236");
-    expect(s.raw()).not.toMatch(/TOOL   Read a\.txt {20,}/);
-    for (let y = 0; y < L.length; y++) expect(s.bgAt(y, 0)).toBe(-1);
     expect(L[h + 1]).toBe("");
+    // ConPTY re-renders bytes and colours, so the raw/background guarantee is asserted on POSIX; the visible
+    // compact TOOL row and blank spacing are asserted on every OS.
+    if (POSIX) {
+      expect(s.raw()).not.toContain("48;5;236");
+      expect(s.raw()).not.toMatch(/TOOL   Read a\.txt {20,}/);
+      for (let y = 0; y < L.length; y++) expect(s.bgAt(y, 0)).toBe(-1);
+    }
   });
 });
 
 describe("L2 format and framing", () => {
-  test.skipIf(!POSIX)("three tools in a row are one TOOLS (3) group with ├/└ rows", async () => {
+  test("three tools in a row are one TOOLS (3) group with ├/└ rows", async () => {
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     writeFileSync(join(dir, "b.txt"), "beta\n");
     const r = router([
@@ -302,11 +307,13 @@ describe("L2 format and framing", () => {
     expect(L[head + 2]).toBe("  ├ Searched beta");
     expect(L[head + 3]).toBe("  └ Read b.txt");
     expect(L[head + 4]).toBe("");
-    for (let y = head; y <= head + 3; y++) expect(s.bgAt(y, 5)).toBe(-1);
-    expect(s.raw()).not.toContain("48;5;236");
+    if (POSIX) {
+      for (let y = head; y <= head + 3; y++) expect(s.bgAt(y, 5)).toBe(-1);
+      expect(s.raw()).not.toContain("48;5;236");
+    }
   });
 
-  test.skipIf(!POSIX)("NO_COLOR: same compact text, zero styling bytes", async () => {
+  test("NO_COLOR: same compact text, zero styling bytes", async () => {
     writeFileSync(join(dir, "a.txt"), "alpha\n");
     const r = router([{ tool: { name: "read", args: { path: "a.txt" } } }, { texts: ["done"] }]);
     const s = tty(r.url, { env: { NO_COLOR: "1" } });
@@ -314,23 +321,29 @@ describe("L2 format and framing", () => {
     await s.type("go\r");
     await s.waitScreen(/done$/m);
     expect(s.lines()).toContain("TOOL   Read a.txt");
-    expect(s.raw()).not.toContain("48;5;236");
-    expect(s.raw()).not.toMatch(/\x1b\[38;5;\d+m/);
+    if (POSIX) {
+      expect(s.raw()).not.toContain("48;5;236");
+      expect(s.raw()).not.toMatch(/\x1b\[38;5;\d+m/);
+    } else {
+      expect(s.raw()).not.toContain("48;5;236");
+      expect(s.raw()).not.toContain("38;5;81");
+    }
   });
 
-  test.skipIf(!POSIX)("a long shell result is a short head/tail preview, never a wall of output", async () => {
-    const r = router([{ tool: { name: "shell", args: { command: "printf 'w%.0s' $(seq 1 150)" } } }, { texts: ["done"] }]);
+  test("a long shell result is a short head/tail preview, never a wall of output", async () => {
+    const command = `bun -e "console.log('w'.repeat(150))"`;
+    const r = router([{ tool: { name: "shell", args: { command } } }, { texts: ["done"] }]);
     const s = tty(r.url, { cols: 60, rows: 30 });
     await ready(s);
     await s.type("go\r");
-    await s.waitScreen(/Allow shell: printf/);
+    await s.waitScreen(/Allow shell: bun -e/);
     await s.type("y"); // shell is dangerous: approve once
     await s.waitScreen(/done$/m);
-    await s.waitFor(() => s.text().includes("SHELL  $ printf"), "the compact shell row");
+    await s.waitFor(() => s.text().includes("SHELL  $ bun -e"), "the compact shell row");
     const rows = s.lines().filter((l) => l.includes("www"));
     expect(rows.length).toBeLessThanOrEqual(4); // the summary line is separate; the preview wraps at the terminal width
     for (const l of rows) expect(Bun.stringWidth(l)).toBeLessThanOrEqual(60);
-    expect(s.raw()).not.toContain("48;5;236");
+    if (POSIX) expect(s.raw()).not.toContain("48;5;236");
   });
 
   test("a completed read row keeps its last character at the screen edge", async () => {
@@ -350,12 +363,13 @@ describe("L2 format and framing", () => {
     expect(s.text()).toContain("txt");
   });
 
-  test.skipIf(!POSIX)("the status row abbreviates HOME to ~", async () => {
+  test("the status row abbreviates HOME to ~", async () => {
     const r = router([]);
-    const s = tty(r.url, { env: { HOME: join(dir, "..") } });
+    const parent = join(dir, "..");
+    const s = tty(r.url, { env: { HOME: parent, USERPROFILE: parent } });
     await ready(s);
-    await s.waitScreen(/^fake-model · ~\//m);
-    expect(s.lines().some((l) => l.startsWith("fake-model · ~/"))).toBe(true);
+    await s.waitScreen(/^fake-model · ~[\\/]/m);
+    expect(s.lines().some((l) => /^fake-model · ~[\\/]/.test(l))).toBe(true);
   });
 });
 
@@ -406,15 +420,15 @@ describe("L3 errors and recovery", () => {
     expect(L.some((l) => /^  │ .*denied/.test(l))).toBe(true);
   });
 
-  test.skipIf(!POSIX)("a write path with control bytes is shown escaped, never run as a terminal sequence", async () => {
+  test("a write path with control bytes is shown escaped, never run as a terminal sequence", async () => {
     const r = router([{ tool: { name: "write", args: { path: "a\x1b[2Jb.txt", content: "x" } } }, { texts: ["done"] }]);
     const s = tty(r.url);
     await ready(s);
     await s.type("go\r");
     await s.waitFor(() => s.text().includes("Allow write: "), "the approval question");
     expect(s.text()).toContain("\\x1b[2Jb.txt"); // visible text, not a control sequence
-    expect(s.raw()).not.toContain("\x1b[2J"); // ED 2 never reached the terminal
     expect(s.text()).toContain("mte · fake-model"); // an executed ED 2 would have wiped the header
+    if (POSIX) expect(s.raw()).not.toContain("\x1b[2J"); // ED 2 never reached the terminal
     await s.type("n");
   });
 
@@ -480,7 +494,7 @@ describe("L3 errors and recovery", () => {
     expect(VN.test(out)).toBe(false);
   });
 
-  test.skipIf(!POSIX)("line mode: an SGR-wrapped error after a tool row keeps exactly one blank row", async () => {
+  test("line mode: an SGR-wrapped error after a tool row keeps exactly one blank row", async () => {
     writeFileSync(join(dir, "f.txt"), "alpha\n");
     const r = router([{ tool: { name: "read", args: { path: "f.txt" } } }, { error: { status: 500, body: "boom" } }]);
     const s = tty(r.url, { rows: 24, env: { NO_TUI: "1" } });
@@ -494,12 +508,24 @@ describe("L3 errors and recovery", () => {
     expect(err).toBe(res + 2); // one blank row between the group and the error, never two (§7c)
   });
 
-  test.skipIf(!POSIX)("stdin a terminal with stdout piped: the printed paragraph keeps its blank row", async () => {
+  test("stdin a terminal with stdout piped: the printed paragraph keeps its blank row", async () => {
     const outFile = join(dir, "out.txt");
     const r = router([{ texts: ["Answer one."] }]);
+    const cfg = writeCfg(r.url);
     // stdout is a file while stdin stays the PTY: the terminal echoes the typed line to the PTY, not into the printed stream.
-    const cmd = `exec ${JSON.stringify(process.execPath)} --no-env-file ${JSON.stringify(ENTRY)} --config ${JSON.stringify(writeCfg(r.url))} > ${JSON.stringify(outFile)}`;
-    const proc = Bun.spawn(["bash", "-c", cmd], { cwd: dir, env: baseEnv(), terminal: { cols: 80, rows: 24, data() {} } } as any);
+    // A tiny wrapper redirects stdout via a file descriptor without assuming bash (absent on some Windows runners).
+    const wrapper = join(cfgDir, "piped-stdout.ts");
+    writeFileSync(wrapper, [
+      `import { spawn } from "node:child_process";`,
+      `import { createWriteStream } from "node:fs";`,
+      `const out = createWriteStream(${JSON.stringify(outFile)});`,
+      `const child = spawn(process.execPath, ["--no-env-file", ${JSON.stringify(ENTRY)}, "--config", ${JSON.stringify(cfg)}], { stdio: ["inherit", "pipe", "inherit"] });`,
+      `child.stdout.pipe(out);`,
+      `child.on("close", (code) => out.end(() => process.exit(code ?? 1)));`,
+      `child.on("error", () => process.exit(1));`,
+      `process.on("SIGTERM", () => { try { child.kill(); } catch {} process.exit(1); });`,
+    ].join("\n") + "\n");
+    const proc = Bun.spawn([process.execPath, "--no-orphans", "--no-env-file", wrapper], { cwd: dir, env: baseEnv(), terminal: { cols: 80, rows: 24, data() {} } } as any);
     procs.push(proc);
     const t = (proc as any).terminal as { write(s: string): void };
     const seen = () => (existsSync(outFile) ? readFileSync(outFile, "utf8") : "");
@@ -521,15 +547,15 @@ describe("L4 real-world edges", () => {
     expect(L[i + 2]).toMatch(/^fake-model/);
   };
 
-  test.skipIf(!POSIX)("reflowing resize sequence while idle: one inline bar, draft intact", async () => {
+  testOn(["linux", "darwin"], "reflowing resize sequence while idle: one inline bar, draft intact", async () => {
     const r = router([]);
     const s = tty(r.url, { cols: 80, rows: 24, reflow: true });
     await ready(s);
     await s.type("draft text");
     for (const [c, rr] of sizes) { s.resize(c, rr); await Bun.sleep(400); oneBar(s, /^> draft text$/); }
-  });
+  }, { reason: "reflowing resize emulation matches POSIX terminals; ConPTY re-renders the screen with its own sequences" });
 
-  test.skipIf(!POSIX)("reflowing resize sequence while busy and while asking", async () => {
+  testOn(["linux", "darwin"], "reflowing resize sequence while busy and while asking", async () => {
     const g = gate();
     const r = router([{ tool: { name: "shell", args: { command: "echo hi" } }, gate: g.p }, { texts: ["ok"] }]);
     const s = tty(r.url, { cols: 80, rows: 24, reflow: true });
@@ -554,9 +580,9 @@ describe("L4 real-world edges", () => {
     }
     await s.type("y");
     await s.waitScreen(/ok$/m);
-  });
+  }, { reason: "reflowing resize emulation matches POSIX terminals; ConPTY re-renders the screen with its own sequences" });
 
-  test.skipIf(!POSIX)("a burst of resize events redraws the bar once", async () => {
+  test("a burst of resize events redraws the bar once", async () => {
     const r = router([]);
     const s = tty(r.url, { cols: 80, rows: 24 });
     await ready(s);
@@ -565,7 +591,8 @@ describe("L4 real-world edges", () => {
     for (let i = 0; i < 15; i++) { s.resize(i % 2 ? 70 : 78, 24); await Bun.sleep(5); }
     s.resize(75, 24);
     await Bun.sleep(500);
-    expect(count(s.raw().slice(from), /fake-model/g)).toBe(1); // one draw = status row painted once
+    if (POSIX) expect(count(s.raw().slice(from), /fake-model/g)).toBe(1); // one draw = status row painted once
+    expect(s.lines().filter((l) => /^fake-model/.test(l)).length).toBe(1);
     oneBar(s, /^>$/);
   });
 
@@ -606,7 +633,7 @@ describe("L4 real-world edges", () => {
     expect(VN.test(out)).toBe(false);
   });
 
-  test.skipIf(!POSIX)("the shimmer tick never repaints the input rows", async () => {
+  test("the shimmer tick never repaints the input rows", async () => {
     const g = gate();
     const r = router([{ texts: ["x"], gate: g.p }]);
     const s = tty(r.url);
@@ -617,14 +644,20 @@ describe("L4 real-world edges", () => {
     await Bun.sleep(150);
     const from = s.raw().length;
     await Bun.sleep(600); // ~6 shimmer frames
-    const ticks = s.raw().slice(from);
-    expect(ticks).toMatch(/[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
-    expect(ticks).not.toContain("abc");
-    expect(ticks).not.toContain("fake-model"); // the status row is not redrawn either
+    if (POSIX) {
+      const ticks = s.raw().slice(from);
+      expect(ticks).toMatch(/[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/);
+      expect(ticks).not.toContain("abc");
+      expect(ticks).not.toContain("fake-model"); // the status row is not redrawn either
+    } else {
+      // ConPTY sends only changed cells, so assert the visible state instead of raw redraw bytes.
+      expect(s.lines().some((l) => /^> abc$/.test(l))).toBe(true);
+      expect(s.lines().some((l) => /^[•⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] Thinking$/.test(l))).toBe(true);
+    }
     g.open();
   });
 
-  test.skipIf(!POSIX)("a model tail held at a bare CR is written before the approval details, not after them", async () => {
+  test("a model tail held at a bare CR is written before the approval details, not after them", async () => {
     const r = router([{ texts: ["Checking\r"], tool: { name: "shell", args: { command: "echo hi" } } }, { texts: ["done"] }]);
     const s = tty(r.url, { rows: 24 });
     await ready(s);
@@ -642,7 +675,7 @@ describe("L4 real-world edges", () => {
     expect(L2[h2 + 1]).toBe("  │ hi");
   });
 
-  test.skipIf(!POSIX)("line mode on a terminal: the echo leaves exactly one blank row before a tool row", async () => {
+  test("line mode on a terminal: the echo leaves exactly one blank row before a tool row", async () => {
     writeFileSync(join(dir, "f.txt"), "hello\n");
     const r = router([{ tool: { name: "read", args: { path: "f.txt" } } }, { texts: ["ok"] }]);
     const s = tty(r.url, { rows: 24, env: { NO_TUI: "1" } });

@@ -9,6 +9,7 @@ import { createAgent } from "../src/agent.ts";
 import type { AssistantMessage, Provider, ToolCall } from "../src/provider.ts";
 import { childEnv } from "../src/tools/guard.ts";
 import { tools, type Tool } from "../src/tools/index.ts";
+import { testOn } from "./platform.ts";
 
 const SECRET = "tvly-live-SECRET-should-never-leak";
 const protectedMessage = (p: string) => `path is protected (mte config): ${p}`;
@@ -177,7 +178,7 @@ describe("L2 format and framing", () => {
     expect(readFileSync(config, "utf8")).toContain(SECRET);
   });
 
-  test.skipIf(process.platform === "win32")("a plain file symlink to the config is refused too", async () => {
+  testOn(["linux", "darwin"], "a plain file symlink to the config is refused too", async () => {
     symlinkSync(config, join(cwd, "link.env"));
     for (const [name, args] of [
       ["read", { path: "link.env" }],
@@ -186,7 +187,7 @@ describe("L2 format and framing", () => {
     ] as const) {
       expect((await fail(run(name, args))).message).toBe(protectedMessage("link.env"));
     }
-  });
+  }, { reason: "file symlink alias; Windows file symlinks may need privilege (directory junctions cover directory aliases)" });
 
   test("dot segments that normalize to the config are refused, not treated as a different path", async () => {
     const p = "sub/../.env";
@@ -194,7 +195,7 @@ describe("L2 format and framing", () => {
     expect((await fail(run("write", { path: p, content: "x" }))).message).toBe(protectedMessage(p));
   });
 
-  test.skipIf(process.platform === "win32")("config mode 0600 starts without a permission warning and never prints the key", async () => {
+  testOn(["linux", "darwin"], "config mode 0600 starts without a permission warning and never prints the key", async () => {
     const envFile = join(outside, ".env");
     const r = fakeRouter([]);
     writeFileSync(envFile, configText(SECRET, r.url), { mode: 0o600 });
@@ -206,9 +207,9 @@ describe("L2 format and framing", () => {
       expect(strip(s.out)).not.toContain(SECRET);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
-  }, 20_000);
+  }, { timeout: 20_000, reason: "POSIX mode bits drive the config permission warning; Windows ACLs are not asserted" });
 
-  test.skipIf(process.platform === "win32")("config mode 0644 prints exactly the chmod warning at startup, once, and never chmods", async () => {
+  testOn(["linux", "darwin"], "config mode 0644 prints exactly the chmod warning at startup, once, and never chmods", async () => {
     const envFile = join(outside, ".env");
     const r = fakeRouter([{ text: "after one turn" }]);
     writeFileSync(envFile, configText(SECRET, r.url), { mode: 0o600 });
@@ -225,7 +226,7 @@ describe("L2 format and framing", () => {
       expect(strip(s.out)).not.toContain(SECRET);
       expect(await s.exit()).toBe(0);
     } finally { r.stop(); }
-  }, 20_000);
+  }, { timeout: 20_000, reason: "POSIX mode bits drive the config permission warning; Windows ACLs are not asserted" });
 
   test("an exported TAVILY_API_KEY is scrubbed before tools run, also by value under another name: the shell child cannot see it", async () => {
     const exported = "tvly-exported-do-not-leak";
@@ -291,7 +292,7 @@ describe("L3 errors and recovery", () => {
 });
 
 describe("L4 real-world edges", () => {
-  test.skipIf(process.platform === "win32")("group- or other-readable modes warn with the exact chmod message and are not chmodded", async () => {
+  testOn(["linux", "darwin"], "group- or other-readable modes warn with the exact chmod message and are not chmodded", async () => {
     for (const mode of [0o640, 0o604]) {
       const envFile = join(outside, `.env-${mode.toString(8)}`);
       const r = fakeRouter([]);
@@ -306,9 +307,9 @@ describe("L4 real-world edges", () => {
         expect(await s.exit()).toBe(0);
       } finally { r.stop(); }
     }
-  }, 30_000);
+  }, { timeout: 30_000, reason: "POSIX mode bits drive the config permission warning; Windows ACLs are not asserted" });
 
-  test.skipIf(process.platform === "win32")("write- or execute-only group/other bits do not warn: only readable modes do (plan §8.2)", async () => {
+  testOn(["linux", "darwin"], "write- or execute-only group/other bits do not warn: only readable modes do (plan §8.2)", async () => {
     for (const mode of [0o620, 0o602, 0o610, 0o601]) {
       const envFile = join(outside, `.env-${mode.toString(8)}`);
       const r = fakeRouter([]);
@@ -322,7 +323,7 @@ describe("L4 real-world edges", () => {
         expect(await s.exit()).toBe(0);
       } finally { r.stop(); }
     }
-  }, 40_000);
+  }, { timeout: 40_000, reason: "POSIX mode bits drive the config permission warning; Windows ACLs are not asserted" });
 
   test("CLI: config inside cwd is refused to the model, and no tool result carries its key", async () => {
     const fileKey = "tvly-file-key-do-not-leak";
@@ -364,7 +365,7 @@ describe("L4 real-world edges", () => {
     expect(hidden).toContain("absent");
   });
 
-  test.skipIf(process.platform === "win32")("a cwd .env that links to a config outside cwd is not loaded into the shell child", async () => {
+  testOn(["linux", "darwin"], "a cwd .env that links to a config outside cwd is not loaded into the shell child", async () => {
     const openai = "sk-openai-SECRET-should-never-leak";
     const outsideCfg = join(outside, ".env");
     writeFileSync(outsideCfg, `OPENAI_BASE_URL=http://localhost:1/v1\nOPENAI_API_KEY=${openai}\nMODEL=fake-model\nTAVILY_API_KEY=${SECRET}\n`);
@@ -375,7 +376,7 @@ describe("L4 real-world edges", () => {
     expect(out).toContain("absent"); // the probe really ran (and the key was stripped, not just missing from a failed command)
     expect(out).not.toContain(SECRET);
     expect(out).not.toContain(openai);
-  });
+  }, { reason: "file symlink .env alias; Windows file symlinks may need privilege" });
 
   // `bun run` walks up to the nearest package.json and loads the .env files there: mte run in <repo>/src must not hand
   // <repo>/.env to a script. A config in some unrelated ancestor-free place still lets the project .env load.
@@ -397,7 +398,7 @@ describe("L4 real-world edges", () => {
   });
 
   // Bun auto-loads .env.local and .env.<NODE_ENV> as well as .env: a link to the config under any of those names counts.
-  test.skipIf(process.platform === "win32")("a cwd .env.local or .env.development that links to the config is not loaded into the shell child", async () => {
+  testOn(["linux", "darwin"], "a cwd .env.local or .env.development that links to the config is not loaded into the shell child", async () => {
     const outsideCfg = join(outside, "mte.env");
     writeFileSync(outsideCfg, `FOO=leaked\nTAVILY_API_KEY=${SECRET}\n`);
     rmSync(join(cwd, ".env"));
@@ -409,9 +410,9 @@ describe("L4 real-world edges", () => {
       expect(out).not.toContain("leaked");
       rmSync(join(cwd, name));
     }
-  });
+  }, { reason: "file symlink .env alias; Windows file symlinks may need privilege" });
 
-  test.skipIf(process.platform === "win32")("an ancestor .env that links to the config is not loaded by bun run either", async () => {
+  testOn(["linux", "darwin"], "an ancestor .env that links to the config is not loaded by bun run either", async () => {
     const outsideCfg = join(outside, "mte.env");
     writeFileSync(outsideCfg, `FOO=leaked\nTAVILY_API_KEY=${SECRET}\n`);
     rmSync(join(cwd, ".env"));
@@ -421,7 +422,7 @@ describe("L4 real-world edges", () => {
     const out = await tool("shell").run({ command: "bun run p" }, { cwd: join(cwd, "sub"), signal: new AbortController().signal, protectedPaths: [realpathSync.native(outsideCfg)] });
     expect(out).toContain("absent");
     expect(out).not.toContain("leaked");
-  });
+  }, { reason: "file symlink .env alias; Windows file symlinks may need privilege" });
 
   test("a pattern only the config matches returns exactly 'No matches': no skipped note, no count", async () => {
     expect(await run("search", { pattern: SECRET })).toBe("No matches");
@@ -450,11 +451,11 @@ describe("L4 real-world edges", () => {
     } finally { r.stop(); }
   }, 25_000);
 
-  test.skipIf(process.platform !== "win32")("Windows: protected paths match case-insensitively", async () => {
+  testOn(["win32"], "Windows: protected paths match case-insensitively", async () => {
     // The same file reached through a differently-cased path must still be refused.
     const e = await fail(run("read", { path: ".env" }, { protectedPaths: [join(cwd, ".ENV")] }));
     expect(e.message).toContain("path is protected (mte config)");
-  });
+  }, { reason: "Windows path matching is case-insensitive; Linux/macOS filesystems are case-sensitive" });
 });
 
 // ---------- the real entry point against a fake router ----------

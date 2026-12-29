@@ -281,7 +281,7 @@ describe("L2 E2E plugins and MCP", () => {
   }, 40_000);
 
 
-  test.skipIf(process.platform === "win32")("stdio MCP server is connected and killed on /exit", async () => {
+  test("stdio MCP server is connected and killed on /exit", async () => {
     const pidFile = join(root, "mcp.pid");
     const serverFile = join(root, "mcp-server.ts");
     writeFileSync(serverFile, `
@@ -318,8 +318,12 @@ for await (const chunk of Bun.stdin.stream()) {
     expect(await s.exit()).toBe(0);
     const pid = Number(readFileSync(pidFile, "utf8").trim());
     expect(pid).toBeGreaterThan(0);
+    // Windows taskkill may finish asynchronously after /exit returns; poll briefly on every platform.
     let alive = true;
-    try { process.kill(pid, 0); } catch { alive = false; }
+    for (let i = 0; i < 100; i++) {
+      try { process.kill(pid, 0); alive = true; } catch { alive = false; break; }
+      await Bun.sleep(20);
+    }
     expect(alive).toBe(false);
   }, 30_000);
 
