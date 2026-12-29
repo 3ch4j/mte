@@ -1295,7 +1295,9 @@ describe("L4 real-world edges", () => {
     let out = "";
     const dec = new TextDecoder();
     (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
-    await Bun.sleep(300);
+    for (const t0 = Date.now(); !out.includes("OPENAI_BASE_URL"); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no wizard prompt; output:\n${out}`);
+    }
     expect(out).toContain("OPENAI_BASE_URL"); // the wizard asked, instead of starting the profile session
     proc.stdin.write("http://localhost:9/v1\nsk-wizard\n\n");
     proc.stdin.end();
@@ -1324,7 +1326,9 @@ describe("L4 real-world edges", () => {
     const dec = new TextDecoder();
     (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
     (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
-    await Bun.sleep(300);
+    for (const t0 = Date.now(); !out.includes("overwrite"); await Bun.sleep(25)) {
+      if (Date.now() - t0 > 15_000) throw new Error(`no overwrite prompt; output:\n${out}\nstderr:\n${err}`);
+    }
     expect(out).toContain("overwrite"); // the default .env exists: the wizard asks before replacing it
     proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`); // then the session runs on the answers just typed
     for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
