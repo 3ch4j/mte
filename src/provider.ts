@@ -1350,11 +1350,11 @@ export async function discoverModels(
             ? item.id
             : "";
         const id = protocol === "gemini" ? rawId.trim().replace(/^models\//, "") : rawId.trim();
-        if (!id) continue;
-        sawValidRow = true;
-        if (!isSafeModelId(id) || seenIds.has(id)) continue;
+        if (!id || !isSafeModelId(id)) continue;
         // A05: never display or persist a model ID that echoes a configured credential.
         if (secrets.some((s) => s.length >= 8 && (id.includes(s) || id.includes(encodeURIComponent(s))))) continue;
+        sawValidRow = true;
+        if (seenIds.has(id)) continue;
         if (!supportsProtocolEndpoint(item, protocol)) continue;
         if (!isGeminiCompatible(item, protocol)) continue;
         seenIds.add(id);

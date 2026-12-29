@@ -3789,6 +3789,15 @@
   },
   {
     "file": "test/model-catalog.test.ts",
+    "title": "L3 backoff, Retry-After, and 401/403 revocation (D04-D06) > A05/B02 end-to-end: credential-filtered-only catalog keeps prior snapshot stale, while empty and incompatible-only replace it",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-catalog.test.ts",
     "title": "L3 backoff, Retry-After, and 401/403 revocation (D04-D06) > D02/D03: row replacement drops obsolete metadata fields and keeps exactly one poll timer",
     "os": [
       "linux",
@@ -3970,6 +3979,15 @@
   {
     "file": "test/model-discovery.test.ts",
     "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A03: refuses cross-origin and protocol-relative pagination URLs with zero follow-up traffic",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-discovery.test.ts",
+    "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A05/B02: distinguishes invalid ID-filtered catalog from real empty and protocol-incompatible catalogs",
     "os": [
       "linux",
       "darwin",
@@ -9252,6 +9270,24 @@
   },
   {
     "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > Enter model ID manually and /model <id> share context loading in auto mode and respect pinned context",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > Enter model ID manually and /model <id> share context loading with delayed 250ms /models responses",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
     "title": "L4 real-world edges > F02/E02: opted-in profile polls even when CONTEXT_WINDOW is pinned; autoDiscover: false and --config send zero background GETs",
     "os": [
       "linux",
@@ -9262,6 +9298,15 @@
   {
     "file": "test/providers.test.ts",
     "title": "L4 real-world edges > R04: /context auto waiter superseded by model/context change never applies stale context or clears another command's busy state",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > TUI custom wizard: Edit connection keeps query on empty Enter and drops query when replacement URL is entered",
     "os": [
       "linux",
       "darwin",

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
-import { runSlashCommand, type CommandCtx } from "./commands.ts";
+import { runSlashCommand, selectManualModel, type CommandCtx } from "./commands.ts";
 import {
   checkGit, findCachedModel, findExactCachedModel, loadConfig, loadProfileConfig, realOrResolve, resolveConfig, saveModelToEnv,
   type Ask, type Config, type ContextSource, type Env,
@@ -796,22 +796,19 @@ async function main() {
           if (checked.id) { manualId = checked.id; break; }
           print(`${checked.error ?? "model ID is required"}\n`);
         }
-        let applied = false;
-        const warning = await saveModel(manualId, {
-          expectedProfile: pickerProfile,
-          requireCatalogMember: false,
-          beforeWrite: () => {
-            applied = true;
-            cfg.model = manualId;
-            term?.setModel(manualId);
-            contextGen++;
-            resolveModelContext();
-          },
-        });
-        if (applied) {
-          print(`model: ${clean(manualId)} (context: ${fmtTokens(cfg.contextWindow)} ${contextSource})\n`);
-        }
-        if (warning) print(`⚠ ${clean(warning)}\n`);
+        await selectManualModel({
+          cfg,
+          term,
+          modelCache,
+          print,
+          autoMode,
+          getContextSource: () => contextSource,
+          bumpContextGen: () => ++contextGen,
+          resolveModelContext,
+          loadContextInBackground,
+          saveModel,
+          isCatalogOptedIn: () => modelCatalog.isOptedIn(),
+        }, manualId, { expectedProfile: pickerProfile, requireValidId: true });
         return;
       }
       let applied = false;

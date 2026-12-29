@@ -1,7 +1,7 @@
 // Per-session live model catalog tests covering D01-D07 and acceptance scenarios with injected clock and deferred fetch.
 // See docs/plan-flex-providers.md.
 import { describe, expect, test } from "bun:test";
-import { createModelCatalog, type CatalogConnection } from "../src/model-catalog.ts";
+import { createModelCatalog, type CatalogConnection, type CatalogSnapshot } from "../src/model-catalog.ts";
 import type { ModelInfo } from "../src/model-info.ts";
 import { discoverModels, makeDiscoveryError } from "../src/provider.ts";
 
@@ -44,6 +44,27 @@ function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+function waitForSnapshot(
+  catalog: ReturnType<typeof createModelCatalog>,
+  predicate: (snap: CatalogSnapshot) => boolean,
+  timeoutMs = 5_000,
+): Promise<CatalogSnapshot> {
+  const current = catalog.getSnapshot();
+  if (predicate(current)) return Promise.resolve(current);
+  return new Promise<CatalogSnapshot>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      unsub();
+      reject(new Error(`timed out after ${timeoutMs}ms waiting for catalog snapshot`));
+    }, timeoutMs);
+    const unsub = catalog.subscribe((snap) => {
+      if (!predicate(snap)) return;
+      clearTimeout(timer);
+      unsub();
+      resolve(snap);
+    });
+  });
 }
 
 const conn = (overrides: Partial<CatalogConnection> = {}): CatalogConnection => ({
@@ -492,19 +513,77 @@ describe("L3 backoff, Retry-After, and 401/403 revocation (D04-D06)", () => {
         fetchCatalog: (c, signal) => discoverModels(c, { signal, protocol: c.protocol, now: clock.now }),
       });
       catalog.setConnection(conn({ baseUrl: `http://127.0.0.1:${srv.port}/v1`, apiKey: "" }));
-      await Bun.sleep(40);
-      expect(catalog.getSnapshot().models.map((m) => m.id)).toEqual(["orig-a"]);
+      const firstSnap = await waitForSnapshot(catalog, (s) => !s.loading && s.hasComplete);
+      expect(firstSnap.models.map((m) => m.id)).toEqual(["orig-a"]);
 
       await clock.advance(60_000);
-      await Bun.sleep(40);
-      expect(catalog.getSnapshot().stale).toBe(true);
-      expect(catalog.getSnapshot().models.map((m) => m.id)).toEqual(["orig-a"]);
-      expect(catalog.getSnapshot().error?.status).toBe(429);
-      expect(catalog.getSnapshot().retryAfterAt).toBe(baseMs + 60_000 + 240_000);
+      const secondSnap = await waitForSnapshot(catalog, (s) => !s.loading && s.error !== undefined);
+      expect(secondSnap.stale).toBe(true);
+      expect(secondSnap.models.map((m) => m.id)).toEqual(["orig-a"]);
+      expect(secondSnap.error?.status).toBe(429);
+      expect(secondSnap.retryAfterAt).toBe(baseMs + 60_000 + 240_000);
 
       const early = await catalog.refresh({ manual: true });
       expect(early.ok).toBe(false);
       if (!early.ok) expect(early.error.message).toBe("model discovery: retry later");
+      catalog.dispose();
+    } finally {
+      srv.stop(true);
+    }
+  });
+
+  test("A05/B02 end-to-end: credential-filtered-only catalog keeps prior snapshot stale, while empty and incompatible-only replace it", async () => {
+    const SENTINEL = "sk-FILTER-ALL-ROWS-SECRET-99999";
+    const clock = fakeClock();
+    let step = 0;
+    const srv = Bun.serve({
+      port: 0,
+      fetch() {
+        step++;
+        if (step === 1) return Response.json({ data: [{ id: "orig-a" }] });
+        if (step === 2) return Response.json({ data: [{ id: `leak-${SENTINEL}` }] });
+        if (step === 3) return Response.json({ data: [{ id: "anth-only", supported_endpoints: ["/messages"] }] });
+        if (step === 4) return Response.json({ data: [{ id: "orig-b" }] });
+        return Response.json({ data: [] });
+      },
+    });
+    try {
+      const catalog = createModelCatalog({
+        now: clock.now,
+        setTimer: clock.setTimer,
+        clearTimer: clock.clearTimer,
+        fetchCatalog: (c, signal) => discoverModels(c, { signal, protocol: c.protocol, now: clock.now }),
+      });
+      catalog.setConnection(conn({ baseUrl: `http://127.0.0.1:${srv.port}/v1`, apiKey: SENTINEL }));
+      const s1 = await waitForSnapshot(catalog, (s) => !s.loading && s.hasComplete);
+      expect(s1.models.map((m) => m.id)).toEqual(["orig-a"]);
+      expect(s1.stale).toBe(false);
+
+      // Step 2: every row fails credential ID check -> invalid_catalog -> prior good snapshot preserved as stale
+      await clock.advance(60_000);
+      const s2 = await waitForSnapshot(catalog, (s) => !s.loading && s.error !== undefined);
+      expect(s2.stale).toBe(true);
+      expect(s2.hasComplete).toBe(true);
+      expect(s2.error?.code).toBe("invalid_catalog");
+      expect(s2.models.map((m) => m.id)).toEqual(["orig-a"]);
+
+      // Step 3: valid IDs filtered out only by protocol -> complete empty snapshot (stale: false)
+      await clock.advance(120_000);
+      const s3 = await waitForSnapshot(catalog, (s) => !s.loading && !s.stale && s.error === undefined);
+      expect(s3.hasComplete).toBe(true);
+      expect(s3.stale).toBe(false);
+      expect(s3.models).toEqual([]);
+
+      // Step 4 -> Step 5: good snapshot then real empty catalog -> complete empty snapshot (stale: false)
+      await clock.advance(60_000);
+      const s4 = await waitForSnapshot(catalog, (s) => !s.loading && s.models.length === 1);
+      expect(s4.models.map((m) => m.id)).toEqual(["orig-b"]);
+
+      await clock.advance(60_000);
+      const s5 = await waitForSnapshot(catalog, (s) => !s.loading && s.models.length === 0);
+      expect(s5.hasComplete).toBe(true);
+      expect(s5.stale).toBe(false);
+      expect(s5.error).toBeUndefined();
       catalog.dispose();
     } finally {
       srv.stop(true);

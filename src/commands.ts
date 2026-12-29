@@ -267,14 +267,18 @@ export function createProviderCommands(ctx: CommandCtx) {
 
     const editConnection = async (): Promise<boolean> => {
       let validated: ReturnType<typeof validateDiscoveryUrl> & { ok: true };
+      const shownUrl = draft.baseUrl ? stripUrlQuery(draft.baseUrl) : "";
       for (;;) {
         const raw = await term.prompt({
-          title: "Custom provider base URL (HTTPS or loopback HTTP)",
-          initial: draft.baseUrl ? stripUrlQuery(draft.baseUrl) : "",
-          placeholder: "https://api.example.com/v1",
+          title: shownUrl
+            ? `Custom provider base URL (${clean(shownUrl)}; Enter keeps current)`
+            : "Custom provider base URL (HTTPS or loopback HTTP)",
+          initial: "",
+          placeholder: shownUrl || "https://api.example.com/v1",
         });
         if (raw === undefined) return false;
-        const res = validateDiscoveryUrl(raw);
+        const input = raw.trim() || draft.baseUrl;
+        const res = validateDiscoveryUrl(input);
         if (!res.ok) {
           ctx.print(`${res.error}\n`);
           continue;
@@ -888,6 +892,67 @@ export function createProviderCommands(ctx: CommandCtx) {
   return { providerCommand };
 }
 
+export type ManualModelCtx = Pick<
+  CommandCtx,
+  | "cfg"
+  | "term"
+  | "modelCache"
+  | "print"
+  | "autoMode"
+  | "getContextSource"
+  | "bumpContextGen"
+  | "resolveModelContext"
+  | "loadContextInBackground"
+  | "saveModel"
+  | "isCatalogOptedIn"
+>;
+
+export async function selectManualModel(
+  ctx: ManualModelCtx,
+  rawModel: string,
+  opts?: { expectedProfile?: ProviderProfile; requireValidId?: boolean },
+): Promise<void> {
+  let model = rawModel;
+  if (opts?.requireValidId || ctx.isCatalogOptedIn?.()) {
+    const checked = validateManualModelId(rawModel);
+    if (!checked.id) {
+      ctx.print(`${checked.error ?? "model ID is required"}\n`);
+      return;
+    }
+    model = checked.id;
+  }
+  const apply = () => {
+    ctx.cfg.model = model;
+    ctx.term?.setModel(ctx.cfg.model);
+    ctx.bumpContextGen();
+    ctx.resolveModelContext();
+  };
+  let applied = false;
+  let warning: string | undefined;
+  if (opts?.expectedProfile) {
+    warning = await ctx.saveModel(model, {
+      expectedProfile: opts.expectedProfile,
+      requireCatalogMember: false,
+      beforeWrite: () => {
+        applied = true;
+        apply();
+      },
+    });
+  } else {
+    applied = true;
+    apply();
+    warning = await ctx.saveModel(model);
+  }
+  if (applied) {
+    if (ctx.autoMode()) {
+      if (findCachedModel(ctx.modelCache, ctx.cfg.model)) ctx.resolveModelContext();
+      else ctx.loadContextInBackground(ctx.cfg.model);
+    }
+    ctx.print(`model: ${clean(ctx.cfg.model)} (context: ${fmtTokens(ctx.cfg.contextWindow)} ${ctx.getContextSource()})\n`);
+  }
+  if (warning) ctx.print(`⚠ ${clean(warning)}\n`);
+}
+
 export async function runSlashCommand(name: RouteCommandName, args: string, ctx: CommandCtx): Promise<void> {
   const { cfg, agent, term, tracker, print, cwd, configHome } = ctx;
   const capLabel = (): string => {
@@ -912,25 +977,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushText();
       ctx.flushTools();
       if (args) {
-        if (ctx.isCatalogOptedIn?.()) {
-          const checked = validateManualModelId(args);
-          if (!checked.id) {
-            print(`${checked.error ?? "model ID is required"}\n`);
-            return;
-          }
-          args = checked.id;
-        }
-        cfg.model = args;
-        term?.setModel(cfg.model);
-        ctx.bumpContextGen();
-        ctx.resolveModelContext();
-        const warning = await ctx.saveModel(cfg.model);
-        if (ctx.autoMode()) {
-          if (findCachedModel(ctx.modelCache, cfg.model)) ctx.resolveModelContext();
-          else ctx.loadContextInBackground(cfg.model);
-        }
-        print(`model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${ctx.getContextSource()})\n`);
-        if (warning) print(`⚠ ${clean(warning)}\n`);
+        await selectManualModel(ctx, args);
       } else {
         await ctx.chooseModel();
       }
