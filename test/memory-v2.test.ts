@@ -24,6 +24,7 @@ import {
 import { buildSystem } from "../src/prompt.ts";
 import { memory as memoryTool } from "../src/tools/memory.ts";
 import { routeInput } from "../src/ui.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 const NOW = new Date(2026, 11, 9); // 2026-12-09
@@ -294,7 +295,7 @@ describe("L3 errors and recovery", () => {
     await expect(memoryTool.run({ action: "list", scope: "other" }, ctx())).rejects.toThrow(/argument "scope" must be/);
   });
 
-  test.skipIf(!POSIX)("symlinks escaping _global memory directory are refused", async () => {
+  testOn(["linux", "darwin"], "symlinks escaping _global memory directory are refused", async () => {
     const outside = join(root, "secret.txt");
     writeFileSync(outside, "TOP_SECRET");
     const gdir = globalMemoryDir(home);
@@ -305,7 +306,7 @@ describe("L3 errors and recovery", () => {
     await expect(appendMemoryNote(cwd, "leak", "note", { home, scope: "global" })).rejects.toThrow(/escapes/);
     expect((await listShards(cwd, { home, scope: "global" })).map((s) => s.topic)).not.toContain("leak");
     expect(await searchMemory(cwd, "TOP_SECRET", { home, scope: "global" })).toEqual([]);
-  });
+  }, { reason: "file symlink shard; Windows file symlinks may need privilege" });
 
   test("SUPERSEDE falls back to ADD on 0 matches/missing shard, skips on ambiguous (>1) matches, and handles ephemeral words in <old>", async () => {
     await appendMemoryNote(cwd, "decisions", "Cache v1 uses Map", { home, now: NOW });
@@ -401,13 +402,13 @@ describe("L4 real-world edges", () => {
     expect(await readMemoryIndex(cwd, { home })).toBeUndefined();
   });
 
-  test.skipIf(!POSIX)("_global directory is 0o700 and shard/index files are 0o600", async () => {
+  testOn(["linux", "darwin"], "_global directory is 0o700 and shard/index files are 0o600", async () => {
     await appendMemoryNote(cwd, "preferences", "Private global note", { home, now: NOW, scope: "global" });
     const gdir = globalMemoryDir(home);
     expect(statSync(gdir).mode & 0o777).toBe(0o700);
     expect(statSync(join(gdir, "preferences.md")).mode & 0o777).toBe(0o600);
     expect(statSync(join(gdir, "index.md")).mode & 0o777).toBe(0o600);
-  });
+  }, { reason: "POSIX mode bits; Windows ACLs are not asserted here" });
 
   test("shard-full error during compaction flush does not abort other updates", async () => {
     await writeShard(cwd, "full", `# full\n\n- [2026-12-09] ${"a".repeat(MAX_SHARD_CHARS - 40)}\n`, { home });

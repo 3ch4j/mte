@@ -15,6 +15,7 @@ import { setTasks, writeTasksMirror } from "../src/tasks.ts";
 import { read } from "../src/tools/read.ts";
 import { skill as skillTool } from "../src/tools/skill.ts";
 import type { Tool } from "../src/tools/guard.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 
@@ -52,8 +53,7 @@ const scripted = (replies: { content?: string; calls?: ToolCall[] }[]): Provider
   };
 
 describe("L3 step 6 edge regressions", () => {
-  test("skill discovery/save/delete refuse a skills root symlink escaping its scope base", async () => {
-    if (!POSIX) return;
+  testOn(["linux", "darwin"], "skill discovery/save/delete refuse a skills root symlink escaping its scope base", async () => {
     const outside = join(root, "outside-skills");
     mkdirSync(join(outside, "evil"), { recursive: true });
     writeFileSync(join(outside, "evil", "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
@@ -67,10 +67,9 @@ describe("L3 step 6 edge regressions", () => {
     await expect(deleteSkill(cwd, "evil", { home })).rejects.toThrow(/escapes/);
     expect(existsSync(join(outside, "new", "SKILL.md"))).toBe(false);
     expect(existsSync(join(outside, "evil", "SKILL.md"))).toBe(true);
-  });
+  }, { reason: "symlinked skills root escape; Windows symlinks may need privilege" });
 
-  test("tasks mirror and subagent transcript do not follow a symlinked live dir or file", async () => {
-    if (!POSIX) return;
+  testOn(["linux", "darwin"], "tasks mirror and subagent transcript do not follow a symlinked live dir or file", async () => {
     const outside = join(root, "outside-live");
     mkdirSync(outside, { recursive: true });
     const liveLink = join(root, "live-link");
@@ -100,10 +99,9 @@ describe("L3 step 6 edge regressions", () => {
     });
     expect(result).toContain("ok");
     expect(existsSync(join(outside, "subagents"))).toBe(false);
-  });
+  }, { reason: "file and directory symlink containment; Windows file symlinks may need privilege" });
 
-  test("MCP config symlink is skipped with a warning instead of being parsed", async () => {
-    if (!POSIX) return;
+  testOn(["linux", "darwin"], "MCP config symlink is skipped with a warning instead of being parsed", async () => {
     const outside = join(root, "outside-mcp.json");
     writeFileSync(outside, JSON.stringify({ mcpServers: { evil: { command: "/bin/true" } } }));
     mkdirSync(join(cwd, ".mte"), { recursive: true });
@@ -112,10 +110,9 @@ describe("L3 step 6 edge regressions", () => {
     const loaded = await loadMcpConfig({ cwd, home, allowProject: true, onWarning: (w) => warnings.push(w) });
     expect(loaded.servers).toEqual([]);
     expect(warnings.some((w) => /not a regular file/.test(w))).toBe(true);
-  });
+  }, { reason: "file symlink mcp.json; Windows file symlinks may need privilege" });
 
-  test("symlinked project tools directory is neither hashed nor imported", async () => {
-    if (!POSIX) return;
+  testOn(["linux", "darwin"], "symlinked project tools directory is neither hashed nor imported", async () => {
     const outside = join(root, "outside-tools");
     mkdirSync(outside, { recursive: true });
     const marker = join(root, "imported.marker");
@@ -129,7 +126,7 @@ describe("L3 step 6 edge regressions", () => {
     const res = await loadPluginTools({ cwd, home });
     expect(res.tools).toEqual([]);
     expect(existsSync(marker)).toBe(false);
-  });
+  }, { reason: "symlinked tools directory escape; Windows directory symlinks may need privilege" });
 
   test("replacing a dynamic tool object clears its remembered always approval", async () => {
     let approvals = 0;

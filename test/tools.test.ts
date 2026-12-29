@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clip, resolveIn, tools } from "../src/tools/index.ts";
+import { testOn } from "./platform.ts";
 
 let cwd: string; // fresh real (symlink-free) temp dir per test, not inside any git repo
 let outside: string; // sibling temp dir the tools must never touch
@@ -349,10 +350,10 @@ describe("L4 real-world edges", () => {
     expect(out).toMatch(process.platform === "win32" ? /link/i : /no match/i);
   });
 
-  test.skipIf(process.platform === "linux")("search path is matched case-insensitively where the filesystem is", async () => {
+  testOn(["darwin", "win32"], "search path is matched case-insensitively where the filesystem is", async () => {
     put("src/a.ts", "needle\n");
     expect(await run("search", { pattern: "needle", path: "SRC" })).toContain("a.ts:1:needle");
-  });
+  }, { reason: "macOS/Windows default filesystems are case-insensitive; Linux is case-sensitive" });
 
   // A detached child that inherits stdout/stderr and ticks forever (like `server &`, `start /b`, `setsid`, daemons).
   const spawnEscaped = (parentTail: string) => {

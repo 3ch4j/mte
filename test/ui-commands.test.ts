@@ -84,12 +84,19 @@ describe("L4 real-world edges", () => {
     expect(Bun.stringWidth(narrow)).toBeLessThanOrEqual(60);
   });
 
-  test.skipIf(Boolean(process.env.NO_COLOR))("the meter warns at 75% and errors at 90%", () => {
-    const warn = rawStatus(80, { used: 96_000, limit: 128_000 }, { color: true });
-    expect(warn).toContain("\x1b[38;5;220m96k/128k (75%)");
-    const error = rawStatus(80, { used: 115_200, limit: 128_000 }, { color: true });
-    expect(error).toContain("\x1b[38;5;203m115.2k/128k (90%)");
-    const dim = rawStatus(80, { used: 64_000, limit: 128_000 }, { color: true });
-    expect(dim).toContain("\x1b[38;5;245m64k/128k (50%)");
+  test("the meter warns at 75% and errors at 90%", () => {
+    // Isolate the color fixture from an ambient NO_COLOR (some developer shells and CI images set it).
+    const saved = process.env.NO_COLOR;
+    delete process.env.NO_COLOR;
+    try {
+      const warn = rawStatus(80, { used: 96_000, limit: 128_000 }, { color: true });
+      expect(warn).toContain("\x1b[38;5;220m96k/128k (75%)");
+      const error = rawStatus(80, { used: 115_200, limit: 128_000 }, { color: true });
+      expect(error).toContain("\x1b[38;5;203m115.2k/128k (90%)");
+      const dim = rawStatus(80, { used: 64_000, limit: 128_000 }, { color: true });
+      expect(dim).toContain("\x1b[38;5;245m64k/128k (50%)");
+    } finally {
+      if (saved !== undefined) process.env.NO_COLOR = saved;
+    }
   });
 });

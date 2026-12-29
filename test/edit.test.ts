@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testOn } from "./platform.ts";
 
 const ROOT = process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`;
 const { tools } = await import(`${ROOT}/src/tools/index.ts`);
@@ -15,6 +16,10 @@ const ui = await import(`${ROOT}/src/ui.ts`);
 
 const POSIX = process.platform !== "win32";
 const ROOTUSER = POSIX && process.getuid?.() === 0; // root ignores file modes
+// Directory-link tests use symlinks on POSIX and directory junctions on Windows (a junction needs no developer privilege).
+// File-symlink tests, FIFO tests and POSIX mode-bit tests are native POSIX-only; Windows file symlinks may need privilege
+// and Windows has no chmod/FIFO equivalent here. The product does not claim a Windows ACL guarantee.
+const dirLink = (target: string, link: string) => symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
 let cwd: string; // fresh real (symlink-free) temp dir per test
 let outside: string; // sibling temp dir the tool must never touch
 beforeEach(() => {
@@ -191,12 +196,12 @@ describe("L3 errors and recovery", () => {
     expect(readFileSync(join(outside, "t.txt"), "utf8")).toBe("secret");
   });
 
-  test.skipIf(!POSIX)("a link pointing outside is refused and its target is untouched", async () => {
+  testOn(["linux", "darwin"], "a link pointing outside is refused and its target is untouched", async () => {
     writeFileSync(join(outside, "t.txt"), "secret");
     symlinkSync(join(outside, "t.txt"), join(cwd, "link.txt"));
     await refuses({ path: "link.txt", old_string: "secret", new_string: "pwned" }, "path is outside the working directory: link.txt");
     expect(readFileSync(join(outside, "t.txt"), "utf8")).toBe("secret");
-  });
+  }, { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" });
 
   test("a missing file is refused and not created (nor its parent dirs)", async () => {
     await refuses({ path: "nope.txt", old_string: "a", new_string: "b" }, "file not found: nope.txt");
@@ -272,11 +277,11 @@ describe("L4 real-world edges", () => {
     expect(text("big.txt").endsWith("MARK")).toBe(true);
   });
 
-  test.skipIf(!POSIX)("a FIFO is not a file and is never opened (no hang)", async () => {
+  testOn(["linux", "darwin"], "a FIFO is not a file and is never opened (no hang)", async () => {
     const p = join(cwd, "pipe");
     expect(Bun.spawnSync(["mkfifo", p]).exitCode).toBe(0);
     await refuses({ path: "pipe", old_string: "a", new_string: "b" }, "not a file: pipe");
-  }, 3000);
+  }, { timeout: 3000, reason: "mkfifo has no Windows equivalent" });
 
   test("consecutive edits on one file, and a retried edit fails cleanly", async () => {
     put("c.txt", "let a = 1;\nlet b = 2;\nlet c = 3;\n");
@@ -318,13 +323,13 @@ describe("L4 real-world edges", () => {
     expect(text("sub/x.txt")).toBe("ABc");
   });
 
-  test.skipIf(!POSIX)("a link inside the working directory edits its target and stays a link", async () => {
+  testOn(["linux", "darwin"], "a link inside the working directory edits its target and stays a link", async () => {
     put("real.txt", "v1\n");
     symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
     await run({ path: "alias.txt", old_string: "v1", new_string: "v2" });
     expect(text("real.txt")).toBe("v2\n");
     expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
-  });
+  }, { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" });
 });
 
 describe("L4 approval and UI", () => {
@@ -356,13 +361,14 @@ describe("L4 approval and UI", () => {
       .toContain("- (not a string: the tool will refuse)");
   });
 
-  test.skipIf(!POSIX)("head, question and block show the real target behind a link", () => {
+  test("head, question and block show the real target behind a link", () => {
     mkdirSync(join(cwd, ".git", "hooks"), { recursive: true });
-    symlinkSync(join(cwd, ".git", "hooks"), join(cwd, "innocent"));
+    dirLink(join(cwd, ".git", "hooks"), join(cwd, "innocent"));
+    const hook = join(".git", "hooks", "pre-commit");
     const c = call("edit", { path: "innocent/pre-commit", old_string: "a", new_string: "b" });
-    expect(ui.formatApprovalBlock(c, cwd).split("\n")[0]).toBe("edit .git/hooks/pre-commit");
-    expect(ui.formatAsk(c, false, cwd)).toBe("Allow edit: .git/hooks/pre-commit?  [y]es [n]o");
-    expect(ui.formatToolHead(c, cwd)).toContain(".git/hooks/pre-commit");
+    expect(ui.formatApprovalBlock(c, cwd).split("\n")[0]).toBe(`edit ${hook}`);
+    expect(ui.formatAsk(c, false, cwd)).toBe(`Allow edit: ${hook}?  [y]es [n]o`);
+    expect(ui.formatToolHead(c, cwd)).toContain(hook);
     expect(ui.formatToolHead(c, cwd)).not.toContain("innocent");
   });
 
@@ -400,13 +406,13 @@ describe("L3 errors and recovery (holdout): check order and file system", () => 
     for (const path of ["d", "bad.bin"]) await refuses({ path, old_string: "q", new_string: "q" }, "old_string and new_string are identical; nothing to change");
   });
 
-  test.skipIf(!POSIX)("a link to a directory inside cwd is not a file", async () => {
+  test("a link to a directory inside cwd is not a file", async () => {
     mkdirSync(join(cwd, "dir"));
-    symlinkSync(join(cwd, "dir"), join(cwd, "dirlink"));
+    dirLink(join(cwd, "dir"), join(cwd, "dirlink"));
     await refuses({ path: "dirlink", old_string: "a", new_string: "b" }, "not a file: dirlink");
   });
 
-  test.skipIf(!POSIX || ROOTUSER)("stat EACCES (unsearchable parent dir) is not reported as file not found", async () => {
+  testOn(["linux", "darwin"], "stat EACCES (unsearchable parent dir) is not reported as file not found", async () => {
     put("locked/f.txt", "x");
     chmodSync(join(cwd, "locked"), 0o000);
     try {
@@ -416,9 +422,9 @@ describe("L3 errors and recovery (holdout): check order and file system", () => 
     } finally {
       chmodSync(join(cwd, "locked"), 0o755);
     }
-  });
+  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
 
-  test.skipIf(!POSIX || ROOTUSER)("an unreadable file is not reported as file not found", async () => {
+  testOn(["linux", "darwin"], "an unreadable file is not reported as file not found", async () => {
     put("unreadable.txt", "secret");
     chmodSync(join(cwd, "unreadable.txt"), 0o000);
     try {
@@ -428,9 +434,9 @@ describe("L3 errors and recovery (holdout): check order and file system", () => 
     } finally {
       chmodSync(join(cwd, "unreadable.txt"), 0o644);
     }
-  });
+  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
 
-  test.skipIf(!POSIX || ROOTUSER)("a read-only file: the write error surfaces and the content is unchanged", async () => {
+  testOn(["linux", "darwin"], "a read-only file: the write error surfaces and the content is unchanged", async () => {
     put("ro.txt", "keep me\n");
     chmodSync(join(cwd, "ro.txt"), 0o444);
     try {
@@ -440,7 +446,7 @@ describe("L3 errors and recovery (holdout): check order and file system", () => 
       chmodSync(join(cwd, "ro.txt"), 0o644);
     }
     expect(text("ro.txt")).toBe("keep me\n");
-  });
+  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
 
   test("BOM + CRLF together stay byte-exact around the edit", async () => {
     put("x.txt", new Uint8Array([0xef, 0xbb, 0xbf, ...enc("a\r\nb\r\nc\r\n")]));
@@ -505,11 +511,12 @@ describe("L4 approval and UI (holdout): display rules", () => {
       .toBe("edit a.txt\n  - a\n  - b\n  + c");
   });
 
-  test.skipIf(!POSIX)("the start line shows the real target too", () => {
+  test("the start line shows the real target too", () => {
     mkdirSync(join(cwd, ".git", "hooks"), { recursive: true });
-    symlinkSync(join(cwd, ".git", "hooks"), join(cwd, "innocent"));
+    dirLink(join(cwd, ".git", "hooks"), join(cwd, "innocent"));
+    const hook = join(".git", "hooks", "pre-commit");
     const s = ui.formatToolStart(call("edit", { path: "innocent/pre-commit", old_string: "a", new_string: "b" }), cwd);
-    expect(s).toContain(".git/hooks/pre-commit");
+    expect(s).toContain(hook);
     expect(s).not.toContain("innocent");
   });
 });
@@ -601,22 +608,22 @@ describe("L3 review fixes: a failed write leaves the file whole", () => {
     });
   }
 
-  test.skipIf(!POSIX)("replaceFile refuses when the checked directory became a link, and writes nothing there", async () => {
+  test("replaceFile refuses when the checked directory became a link, and writes nothing there", async () => {
     put("d/x.txt", "inside\n");
     const real = guard.realTargetIn(cwd, "d/x.txt");
     writeFileSync(join(outside, "x.txt"), "outside\n");
     renameSync(join(cwd, "d"), join(cwd, "d-old")); // the swap a racing process makes after the check
-    symlinkSync(outside, join(cwd, "d"));
+    dirLink(outside, join(cwd, "d"));
     await expect(guard.replaceFile(real, "pwned\n")).rejects.toThrow("the directory changed during the write");
     expect(readFileSync(join(outside, "x.txt"), "utf8")).toBe("outside\n");
     expect(readdirSync(outside)).toEqual(["x.txt"]);
   });
 
-  test.skipIf(!POSIX)("replaceFile refuses before mkdir when an ancestor directory became a link, creating nothing outside", async () => {
+  test("replaceFile refuses before mkdir when an ancestor directory became a link, creating nothing outside", async () => {
     mkdirSync(join(cwd, "a"));
     const real = guard.realTargetIn(cwd, "a/b/c.txt");
     renameSync(join(cwd, "a"), join(cwd, "a-old"));
-    symlinkSync(outside, join(cwd, "a"));
+    dirLink(outside, join(cwd, "a"));
     await expect(guard.replaceFile(real, "pwned\n")).rejects.toThrow("the directory changed during the write");
     expect(readdirSync(outside)).toEqual([]);
   });
@@ -649,7 +656,7 @@ describe("L3 review fixes: a failed write leaves the file whole", () => {
 });
 
 describe("L4 review fixes: real target, mode and links", () => {
-  test.skipIf(!POSIX)("edit and write keep the file mode", async () => {
+  testOn(["linux", "darwin"], "edit and write keep the file mode", async () => {
     put("run.sh", "echo a\n");
     chmodSync(join(cwd, "run.sh"), 0o750);
     await run({ path: "run.sh", old_string: "a", new_string: "b" });
@@ -657,15 +664,15 @@ describe("L4 review fixes: real target, mode and links", () => {
     await run({ path: "run.sh", content: "echo c\n" }, "write");
     expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
     expect(text("run.sh")).toBe("echo c\n");
-  });
+  }, { reason: "POSIX chmod/mode bits have no Windows chmod/ACL equivalent asserted here" });
 
-  test.skipIf(!POSIX)("write through an inside link replaces the target and keeps the link", async () => {
+  testOn(["linux", "darwin"], "write through an inside link replaces the target and keeps the link", async () => {
     put("real.txt", "v1\n");
     symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
     expect(await run({ path: "alias.txt", content: "v2\n" }, "write")).toBe("wrote 3 bytes to alias.txt");
     expect(text("real.txt")).toBe("v2\n");
     expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
-  });
+  }, { reason: "file symlink creation/preservation; Windows file symlinks may need privilege" });
 
   test("write still creates missing parent directories and leaves no temp file", async () => {
     await run({ path: "n/e/w.txt", content: "ok" }, "write");
@@ -680,7 +687,7 @@ describe("L4 review fixes: real target, mode and links", () => {
     expect(readdirSync(cwd)).toEqual(["r.txt"]);
   });
 
-  test.skipIf(!POSIX || ROOTUSER)("write to a read-only file is refused, as before", async () => {
+  testOn(["linux", "darwin"], "write to a read-only file is refused, as before", async () => {
     put("ro.txt", "keep\n");
     chmodSync(join(cwd, "ro.txt"), 0o444);
     try {
@@ -689,9 +696,9 @@ describe("L4 review fixes: real target, mode and links", () => {
       chmodSync(join(cwd, "ro.txt"), 0o644);
     }
     expect(text("ro.txt")).toBe("keep\n");
-  });
+  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
 
-  test.skipIf(!POSIX)("temp file is 0o600 while data is written, and special mode bits are dropped", async () => {
+  testOn(["linux", "darwin"], "temp file is 0o600 while data is written, and special mode bits are dropped", async () => {
     put("priv.txt", "old\n");
     chmodSync(join(cwd, "priv.txt"), 0o1750);
     let tmpModeDuringWrite: number | undefined;
@@ -708,7 +715,7 @@ describe("L4 review fixes: real target, mode and links", () => {
     expect(tmpModeDuringWrite).toBe(0o600);
     expect(statSync(join(cwd, "priv.txt")).mode & 0o7777).toBe(0o750);
     expect(text("priv.txt")).toBe("new\n");
-  });
+  }, { reason: "0o600 temp mode and special mode bits are Unix mode semantics; Windows ACLs are not asserted here" });
 
   test("250-byte filename succeeds through both write and edit without ENAMETOOLONG", async () => {
     const longName = "a".repeat(246) + ".txt";

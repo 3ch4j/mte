@@ -10,6 +10,7 @@ import { buildSessionContext, encodeProjectPath, restoreGitSnapshot, type Sessio
 import { listShards, memoryDir, readMemoryIndex, readShard } from "../src/memory.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "../src/provider.ts";
 import type { Tool } from "../src/tools/index.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 let root: string;
@@ -256,7 +257,7 @@ describe("L3 errors and recovery", () => {
     expect(agent.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
   });
 
-  test.skipIf(!POSIX)("B5: an unborn HEAD captured as \"\" refuses to restore after an outside commit", async () => {
+  test("B5: an unborn HEAD captured as \"\" refuses to restore after an outside commit", async () => {
     Bun.spawnSync(["git", "init", "-q"], { cwd });
     Bun.spawnSync(["git", "config", "core.autocrlf", "false"], { cwd });
     writeFileSync(join(cwd, "a.txt"), "before\n");
@@ -269,7 +270,7 @@ describe("L3 errors and recovery", () => {
     expect(await Bun.file(join(cwd, "a.txt")).text()).toBe("before\n");
   });
 
-  test.skipIf(!POSIX)("B6: a dangling symlink in the memory directory is refused for reads and writes", async () => {
+  testOn(["linux", "darwin"], "B6: a dangling symlink in the memory directory is refused for reads and writes", async () => {
     const dir = memoryDir(cwd, home);
     mkdirSync(dir, { recursive: true });
     symlinkSync(join(root, "missing-target.md"), join(dir, "decisions.md"));
@@ -277,7 +278,7 @@ describe("L3 errors and recovery", () => {
     await expect(readMemoryIndex(cwd, { home })).resolves.toBeUndefined(); // index.md itself is not a link
     // listShards skips a shard that cannot be resolved instead of failing the whole listing
     expect(await listShards(cwd, { home })).toEqual([]);
-  });
+  }, { reason: "dangling file symlink shard; Windows file symlinks may need privilege" });
 });
 
 describe("L4 real-world edges", () => {

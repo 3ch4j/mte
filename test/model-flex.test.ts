@@ -9,6 +9,7 @@ import { parseEnv } from "node:util";
 import { loadConfig, saveModelToEnv } from "../src/index.ts";
 import { createProvider, listModels, modelsUrl, type Message } from "../src/provider.ts";
 import { initEditor, parseKeys, renderBar } from "../src/term.ts";
+import { testOn } from "./platform.ts";
 
 const ENTRY = `${process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`}/src/index.ts`;
 const POSIX = process.platform !== "win32";
@@ -394,7 +395,7 @@ describe("L3 errors and recovery", () => {
     expect((await listModels({ baseUrl: url })).map((m) => m.id)).toEqual(["first", "second"]);
   });
 
-  test.skipIf(!POSIX || isRoot)("a read-only config: /model warns and leaves the file alone, the session keeps running", async () => {
+  testOn(["linux", "darwin"], "a read-only config: /model warns and leaves the file alone, the session keeps running", async () => {
     const r = router([{ id: "fake-model" }]);
     const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "old-model" });
     const before = readFileSync(file, "utf8");
@@ -408,7 +409,7 @@ describe("L3 errors and recovery", () => {
     await s.waitFor(/ok/);
     s.send("/exit");
     expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).toBe(0);
-  }, 25_000);
+  }, { timeout: 25_000, skip: isRoot, reason: "POSIX read-only mode bits; root bypasses them and Windows readonly attributes differ" });
 
   test("a prompt without a model is refused before any chat request", async () => {
     const r = router([{ id: "fake-model" }]);
