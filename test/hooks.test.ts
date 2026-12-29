@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { evaluatePreTool, extractEditedFilePath, isAutoFormattableRepoFile } from "../scripts/hooks/agent-hooks.ts";
+import {
+  evaluatePreTool,
+  extractEditedFilePath,
+  isAutoFormattableRepoFile,
+  resolveBiomeCommand,
+} from "../scripts/hooks/agent-hooks.ts";
 import { checkStagedFilesForErrors, isSensitiveStagedFile } from "../scripts/hooks/git-hooks.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
@@ -84,6 +89,30 @@ describe("L2 format and framing", () => {
     expect(isAutoFormattableRepoFile(REPO_ROOT, join(REPO_ROOT, "package.json"))).toBe(true);
     expect(isAutoFormattableRepoFile(REPO_ROOT, join(REPO_ROOT, "README.md"))).toBe(false);
     expect(isAutoFormattableRepoFile(REPO_ROOT, join(REPO_ROOT, "..", "outside.ts"))).toBe(false);
+
+    // Verify cross-platform Biome command resolution (native win32 exe, JS launcher, and Bun .bin/biome.exe shim).
+    const fakeRoot = mkdtempSync(join(tmpdir(), "mte-biome-resolve-"));
+    try {
+      const opts = { platform: "win32" as const, arch: "x64", extraRoots: [] as string[], env: {} };
+      expect(resolveBiomeCommand(fakeRoot, opts)).toEqual(["biome"]);
+
+      const winShim = join(fakeRoot, "node_modules", ".bin", "biome.exe");
+      mkdirSync(join(fakeRoot, "node_modules", ".bin"), { recursive: true });
+      writeFileSync(winShim, "", "utf8");
+      expect(resolveBiomeCommand(fakeRoot, opts)).toEqual([winShim]);
+
+      const jsEntry = join(fakeRoot, "node_modules", "@biomejs", "biome", "bin", "biome");
+      mkdirSync(join(fakeRoot, "node_modules", "@biomejs", "biome", "bin"), { recursive: true });
+      writeFileSync(jsEntry, "", "utf8");
+      expect(resolveBiomeCommand(fakeRoot, opts)).toEqual([process.execPath, "--no-env-file", jsEntry]);
+
+      const nativeWin = join(fakeRoot, "node_modules", "@biomejs", "cli-win32-x64", "biome.exe");
+      mkdirSync(join(fakeRoot, "node_modules", "@biomejs", "cli-win32-x64"), { recursive: true });
+      writeFileSync(nativeWin, "", "utf8");
+      expect(resolveBiomeCommand(fakeRoot, opts)).toEqual([nativeWin]);
+    } finally {
+      rmSync(fakeRoot, { recursive: true, force: true });
+    }
   });
 
   test("agent-hooks CLI returns valid strict camelCase JSON on stdout for pre-tool and stop", () => {

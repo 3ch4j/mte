@@ -7,6 +7,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { runRepoPolicyChecks } from "../check-repo-policy.ts";
+import { resolveBiomeCommand } from "./agent-hooks.ts";
 
 const ALLOWED_ENV_NAMES = new Set([".env.example", ".env.sample", ".env.template"]);
 const FORBIDDEN_EXACT_NAMES = new Set(["providers.json", "trusted.json", "id_rsa", "id_ed25519"]);
@@ -81,11 +82,6 @@ export function checkStagedFilesForErrors(
   return errors;
 }
 
-function biomeBin(root: string): string {
-  const bin = join(root, "node_modules", ".bin", process.platform === "win32" ? "biome.cmd" : "biome");
-  return existsSync(bin) ? bin : "biome";
-}
-
 function runPreCommit(root: string): number {
   const branchRes = runCmd(["git", "rev-parse", "--abbrev-ref", "HEAD"], root);
   const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : "";
@@ -117,7 +113,7 @@ function runPreCommit(root: string): number {
   );
   if (biomeTargets.length > 0) {
     const biome = runCmd(
-      [biomeBin(root), "check", "--staged", "--diagnostic-level=error", "--no-errors-on-unmatched"],
+      [...resolveBiomeCommand(root), "check", "--staged", "--diagnostic-level=error", "--no-errors-on-unmatched"],
       root,
     );
     if (biome.exitCode !== 0) {

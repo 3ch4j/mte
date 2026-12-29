@@ -103,13 +103,56 @@ export function isAutoFormattableRepoFile(root: string, filePath: string): boole
 
 const SCRIPT_REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-function biomeBin(root: string): string {
-  const binName = process.platform === "win32" ? "biome.cmd" : "biome";
-  const fromCwd = join(root, "node_modules", ".bin", binName);
-  if (existsSync(fromCwd)) return fromCwd;
-  const fromRepo = join(SCRIPT_REPO_ROOT, "node_modules", ".bin", binName);
-  if (existsSync(fromRepo)) return fromRepo;
-  return "biome";
+export function resolveBiomeCommand(
+  root: string,
+  opts?: {
+    platform?: NodeJS.Platform;
+    arch?: string;
+    extraRoots?: string[];
+    env?: Record<string, string | undefined>;
+  },
+): string[] {
+  const platform = opts?.platform ?? process.platform;
+  const arch = opts?.arch ?? process.arch;
+  const extraRoots = opts?.extraRoots ?? [SCRIPT_REPO_ROOT];
+  const env = opts?.env ?? process.env;
+
+  const envBin = env.BIOME_BINARY?.trim();
+  if (envBin) return [envBin];
+
+  const roots: string[] = [];
+  for (const candidate of [root, ...extraRoots]) {
+    const resolved = resolve(candidate);
+    if (!roots.includes(resolved)) roots.push(resolved);
+  }
+
+  for (const base of roots) {
+    if (platform === "win32" || platform === "darwin") {
+      const nativeBin = join(
+        base,
+        "node_modules",
+        "@biomejs",
+        `cli-${platform}-${arch}`,
+        platform === "win32" ? "biome.exe" : "biome",
+      );
+      if (existsSync(nativeBin)) return [nativeBin];
+    }
+
+    const jsEntry = join(base, "node_modules", "@biomejs", "biome", "bin", "biome");
+    if (existsSync(jsEntry)) return [process.execPath, "--no-env-file", jsEntry];
+
+    const binNames = platform === "win32" ? ["biome.exe", "biome.cmd", "biome"] : ["biome"];
+    for (const binName of binNames) {
+      const bin = join(base, "node_modules", ".bin", binName);
+      if (existsSync(bin)) {
+        if (platform === "win32" && binName.endsWith(".cmd")) {
+          return [env.ComSpec ?? "cmd.exe", "/d", "/s", "/c", bin];
+        }
+        return [bin];
+      }
+    }
+  }
+  return ["biome"];
 }
 
 function handlePostTool(payload: PostToolPayload): Record<string, never> {
@@ -122,7 +165,7 @@ function handlePostTool(payload: PostToolPayload): Record<string, never> {
   if (!existsSync(abs)) return {};
 
   // Silent auto-format only: returns `{}` so zero extra tokens are injected into context.
-  Bun.spawnSync([biomeBin(root), "format", "--write", abs], {
+  Bun.spawnSync([...resolveBiomeCommand(root), "format", "--write", abs], {
     cwd: root,
     stdout: "ignore",
     stderr: "ignore",
