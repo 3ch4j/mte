@@ -10,11 +10,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest] # tools kill processes and resolve links differently per OS
+        os: [ubuntu-latest, windows-latest, macos-15-intel] # tools kill processes and resolve links differently per OS; use x64 pool off congested arm64 runners
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10 # a hung shell test must not hold a runner for GitHub's 6h default
     env:
-      REPORT_OS: ${{ matrix.os == 'ubuntu-latest' && 'linux' || matrix.os == 'macos-latest' && 'darwin' || 'win32' }}
+      REPORT_OS: ${{ startsWith(matrix.os, 'ubuntu') && 'linux' || startsWith(matrix.os, 'macos') && 'darwin' || 'win32' }}
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: oven-sh/setup-bun@v2

@@ -7,7 +7,7 @@
 // ConPTY re-renders the screen with its own escape sequences (it never forwards DECSTBM), so the tests never match
 // raw bytes for layout: a small VT emulator below rebuilds the screen the user would see, and the tests assert on that.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -2033,20 +2033,30 @@ describe("L4 real-world edges (PR 8 round 3)", () => {
   }, 30_000);
 
   test("[B] a steer typed just before an approval question comes up reaches the model as a steer, never as the answer", async () => {
-    // the tool call is held until the steer's Enter has been typed, so the question comes up while that Enter may still be
-    // waiting out its window: the steer is then flushed by the question, and must stay a steer
+    // the tool call is held until the steer's Enter has been received by the app, so the question comes up while that Enter
+    // may still be waiting out its window: the steer is then flushed by the question, and must stay a steer
     let release!: () => void;
     const gate = new Promise<void>((res) => { release = res; });
     const r = fakeRouter([{ tool: { name: "write", args: { path: "s.txt", content: "x" } }, gate }, { texts: ["after the tool"] }]);
     try {
-      const s = tty(r.url);
+      const enterHook = join(cfgDir, "enter-seen.ts"), arm = join(cfgDir, "enter-arm"), seen = join(cfgDir, "enter-seen");
+      await Bun.write(enterHook, [
+        `import { existsSync, writeFileSync } from "node:fs";`,
+        `process.stdin.on("data", (d) => {`,
+        `  if (existsSync(${JSON.stringify(arm)}) && String(d).includes("\\r")) queueMicrotask(() => writeFileSync(${JSON.stringify(seen)}, "1"));`,
+        `});`,
+      ].join("\n"));
+      const s = tty(r.url, { bunArgs: ["--preload", enterHook] });
       await ready(s);
       await s.type("write it" + ENTER);
       await s.waitFor(() => r.bodies.length === 1, "the first request");
       await s.type("steer marker");
       await s.waitScreen(/> steer marker/); // the draft is in the bar before the question can exist: it is not typed into it
+      await Bun.write(arm, "1");
       (s as any).proc.terminal.write(ENTER);
-      await Bun.sleep(5); // let the app take the Enter (still pending) before the question can come up
+      for (const t0 = Date.now(); !existsSync(seen); await Bun.sleep(2)) {
+        if (Date.now() - t0 > 5_000) throw new Error("timed out waiting for app to receive steer Enter");
+      }
       release();
       await s.waitScreen(/\[y\]es \[n\]o/);
       await s.type("y" + ENTER);

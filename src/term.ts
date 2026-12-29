@@ -467,7 +467,30 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   let used = width(prefix);
   let cur: { row: number; col: number } | undefined;
   const open = (at: number) => { spans[row] = []; starts[row] = at; };
-  const put = (from: number, n: number) => { spans[row]!.push([from, from + n]); };
+  const put = (from: number, n: number) => {
+    const r = spans[row]!;
+    const last = r[r.length - 1];
+    if (last && last[1] === from) last[1] = from + n;
+    else r.push([from, from + n]);
+  };
+  const codeWidths = new Map<number, number>();
+  const clusterWidths = new Map<string, number>();
+  const codeWidth = (code: number, ch: string): number => {
+    if (code >= 0x20 && code <= 0x7e) return 1;
+    const cached = codeWidths.get(code);
+    if (cached !== undefined) return cached;
+    const w = width(ch);
+    if (codeWidths.size < 4096) codeWidths.set(code, w);
+    return w;
+  };
+  const clusterWidth = (piece: string): number => {
+    if (piece.length === 1) return codeWidth(piece.charCodeAt(0), piece);
+    const cached = clusterWidths.get(piece);
+    if (cached !== undefined) return cached;
+    const w = width(piece);
+    if (clusterWidths.size < 4096) clusterWidths.set(piece, w);
+    return w;
+  };
   const fresh = (at: number) => { row++; used = padW; open(at); };
   // One newline rule for the outer loop and for a cluster that is a newline (#13). A cursor before it stays at the end of the
   // row above; after an exactly full row it gets a wrap row of its own and the next line starts below it (§7c: two cursor
@@ -483,6 +506,21 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
       if (at === cursor) cur = { row, col: used };
       fresh(at + 1);
     }
+  };
+  // A cluster, in one place: on every paragraph except the last the window may have cut it, so it waits for the next round.
+  const emitWidth = (at: number, len: number, w: number) => {
+    if (used + w > cols) {
+      if (used > padW) fresh(at);
+      if (used + w > cols) { if (at === cursor) cur = { row, col: used }; return; } // wider than a row: not shown, but the cursor starts here
+    }
+    if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
+    put(at, len);
+    used += w;
+  };
+  const emit = (s: string, at: number, dirty: boolean) => {
+    if (s === "\n") { nl(at); return; } // a newline is a row, whatever follows it
+    const piece = s === "\t" ? " " : dirty ? clean(s) : s;
+    emitWidth(at, s.length, clusterWidth(piece));
   };
   open(0);
   let i = 0;
@@ -507,31 +545,30 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
       continue;
     }
     // anything else: segment a window of it once, and leave a cluster the window may have cut for the next round
-    const end = winEnd(text, i, 256);
+    const end = winEnd(text, i, 2048);
     const win = text.slice(i, end);
     const dirty = DIRTY.test(win);
-    // A cluster, in one place: on every paragraph except the last the window may have cut it, so it waits for the next round.
-    const emit = (s: string, at: number) => {
-      if (s === "\n") { nl(at); return; } // a newline is a row, whatever follows it
-      const piece = s === "\t" ? " " : dirty ? clean(s) : s;
-      const w = width(piece);
-      if (used + w > cols) {
-        if (used > padW) fresh(at);
-        if (used + w > cols) { if (at === cursor) cur = { row, col: used }; return; } // wider than a row: not shown, but the cursor starts here
-      }
-      if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
-      put(at, s.length);
-      used += w;
-    };
     if (!JOIN.test(win) && !PREPEND.test(win)) { // every code point here is a cluster of its own: no segmenter (a 1 MB CJK draft's cost)
-      let from = 0;
-      let held = "";
-      for (const ch of win) {
-        if (held) { emit(held, i + from); from += held.length; }
-        held = ch;
+      let stop = win.length;
+      if (end < text.length && stop > 0) {
+        const lastCode = win.charCodeAt(stop - 1);
+        stop -= lastCode >= 0xdc00 && lastCode <= 0xdfff && stop >= 2 ? 2 : 1;
       }
-      if (held && end === text.length) { emit(held, i + from); from += held.length; }
-      i += from;
+      if (stop === 0) { const s = cluster(text, i); emit(s, i, dirty); i += s.length; continue; }
+      for (let j = 0; j < stop; ) {
+        const code = win.charCodeAt(j);
+        if (code === 0x0a) { nl(i + j); j++; continue; }
+        if (!dirty && (code < 0xd800 || code > 0xdbff)) {
+          const w = code === 0x09 ? 1 : codeWidth(code, win[j]!);
+          emitWidth(i + j, 1, w);
+          j++;
+        } else {
+          const len = code >= 0xd800 && code <= 0xdbff && j + 1 < stop ? 2 : 1;
+          emit(win.slice(j, j + len), i + j, dirty);
+          j += len;
+        }
+      }
+      i += stop;
       continue;
     }
     // One segmenter pass with a one-cluster lookahead, never an array of every part (#7): the last part may be cut by the
@@ -539,11 +576,11 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     let held: { s: string; at: number } | undefined;
     let wholeEnd = i;
     for (const g of SEG.segment(win)) {
-      if (held) { emit(held.s, held.at); wholeEnd = held.at + held.s.length; }
+      if (held) { emit(held.s, held.at, dirty); wholeEnd = held.at + held.s.length; }
       held = { s: g.segment, at: i + g.index };
     }
-    if (end === text.length && held) { emit(held.s, held.at); wholeEnd = held.at + held.s.length; }
-    else if (wholeEnd === i) { const s = cluster(text, i); emit(s, i); wholeEnd = i + s.length; }
+    if (end === text.length && held) { emit(held.s, held.at, dirty); wholeEnd = held.at + held.s.length; }
+    else if (wholeEnd === i) { const s = cluster(text, i); emit(s, i, dirty); wholeEnd = i + s.length; }
     i = wholeEnd;
   }
   if (!cur) cur = { row, col: used };
