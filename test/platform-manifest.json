@@ -4815,6 +4815,15 @@
   },
   {
     "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > embedded commit property must be a valid matching 40-hex SHA",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > extra report and metadata files with uppercase extensions are not ignored",
     "os": [
       "linux",
@@ -4843,6 +4852,15 @@
   {
     "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > invalid CLI invocation exits 2 with the required message",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > literal illegal XML 1.0 characters are rejected",
     "os": [
       "linux",
       "darwin",
@@ -4924,6 +4942,15 @@
   {
     "file": "test/platform-coverage-checker.test.ts",
     "title": "L3 coverage checker errors > non-executed and unknown testcase statuses fail verification",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > nonzero or malformed suite failure and error totals are rejected",
     "os": [
       "linux",
       "darwin",

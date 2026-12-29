@@ -73,6 +73,11 @@ function levelOfTitle(title: string): Level | undefined {
 // ---------- minimal strict XML parser (JUnit files; no external dependencies) ----------
 
 const NAMED_ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" };
+const isXmlChar = (code: number): boolean =>
+  code === 0x9 || code === 0xa || code === 0xd ||
+  (code >= 0x20 && code <= 0xd7ff) ||
+  (code >= 0xe000 && code <= 0xfffd) ||
+  (code >= 0x10000 && code <= 0x10ffff);
 function decodeEntities(input: string): string {
   if (!input.includes("&")) return input;
   let out = "";
@@ -91,12 +96,7 @@ function decodeEntities(input: string): string {
       const digits = hex ? ent.slice(2) : ent.slice(1);
       if (!(hex ? /^[0-9a-fA-F]+$/ : /^[0-9]+$/).test(digits)) throw new XmlError("invalid numeric entity");
       const code = Number.parseInt(digits, hex ? 16 : 10);
-      const isXmlChar =
-        code === 0x9 || code === 0xa || code === 0xd ||
-        (code >= 0x20 && code <= 0xd7ff) ||
-        (code >= 0xe000 && code <= 0xfffd) ||
-        (code >= 0x10000 && code <= 0x10ffff);
-      if (!Number.isInteger(code) || !isXmlChar) throw new XmlError("invalid numeric entity");
+      if (!Number.isInteger(code) || !isXmlChar(code)) throw new XmlError("invalid numeric entity");
       out += String.fromCodePoint(code);
     } else if (Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent)) {
       out += NAMED_ENTITIES[ent]!;
@@ -110,6 +110,12 @@ function decodeEntities(input: string): string {
 
 function parseXml(input: string): XmlNode {
   const s = input.replace(/^\uFEFF/, "");
+  // XML 1.0 Char production applies to the entire raw document, including literal controls in names/text
+  // (numeric character references are validated separately in decodeEntities).
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp === undefined || !isXmlChar(cp)) throw new XmlError("invalid XML character");
+  }
   const len = s.length;
   let i = 0;
   const fail = (): never => {
@@ -424,6 +430,42 @@ function collectCases(root: XmlNode): ParsedCase[] {
   return out;
 }
 
+type ReportFacts = {
+  cases: ParsedCase[];
+  commitProperties: string[];
+  failures: bigint;
+  errors: bigint;
+};
+
+function parseSuiteCount(node: XmlNode, attr: "failures" | "errors"): bigint {
+  const raw = node.attrs[attr];
+  if (raw === undefined) return 0n;
+  if (!/^[0-9]+$/.test(raw)) throw new XmlError(`invalid ${attr} total`);
+  return BigInt(raw);
+}
+
+function inspectReport(root: XmlNode): ReportFacts {
+  const cases = collectCases(root);
+  const commitProperties: string[] = [];
+  let failures = 0n;
+  let errors = 0n;
+  const visit = (node: XmlNode) => {
+    if (node.name === "property") {
+      const name = node.attrs.name;
+      if (name !== undefined && name.trim().toLowerCase() === "commit") {
+        commitProperties.push(node.attrs.value ?? "");
+      }
+    }
+    if (node.name === "testsuites" || node.name === "testsuite") {
+      failures += parseSuiteCount(node, "failures");
+      errors += parseSuiteCount(node, "errors");
+    }
+    for (const child of node.children) visit(child);
+  };
+  visit(root);
+  return { cases, commitProperties, failures, errors };
+}
+
 function main(): number {
   const cli = parseCli(process.argv.slice(2));
   if (!cli) {
@@ -540,15 +582,23 @@ function main(): number {
         continue;
       }
 
-      let parsed: ParsedCase[];
+      let facts: ReportFacts;
       try {
         const root = parseXml(readFileSync(join(cli.reports, xmlName), "utf8"));
-        parsed = collectCases(root);
+        facts = inspectReport(root);
       } catch {
         coverageError("malformed report", os, level, xmlName);
         continue;
       }
       st.present = true;
+      for (const rawCommit of facts.commitProperties) {
+        const commit = rawCommit.toLowerCase();
+        if (!/^[0-9a-f]{40}$/.test(commit)) coverageError("invalid commit sha", os, level, xmlName);
+        else if (commit !== cli.sha) coverageError("incorrect commit sha", os, level, xmlName);
+      }
+      if (facts.failures > 0n) coverageError("report failures total", os, level, xmlName);
+      if (facts.errors > 0n) coverageError("report errors total", os, level, xmlName);
+      const parsed = facts.cases;
 
       const reportSeen = new Map<string, ManifestEntry>();
       const seenAny = new Set<string>();

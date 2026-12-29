@@ -29,6 +29,10 @@ type FixtureOptions = {
   crlf?: boolean;
   windowsPaths?: boolean;
   numericEntities?: boolean;
+  commitProperty?: string;
+  commitPropertyName?: string;
+  rootAttr?: string;
+  suiteAttr?: string;
 };
 type Fixture = { root: string; manifest: string; reports: string };
 
@@ -79,9 +83,11 @@ function escAttr(value: string, numericEntities = false): string {
 }
 
 function simpleReportXml(cases: ReportCase[], opts: FixtureOptions): string {
-  const lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<testsuites name="bun test">'];
+  const rootAttr = opts.rootAttr ?? "";
+  const suiteAttr = opts.suiteAttr ?? "";
+  const lines = ['<?xml version="1.0" encoding="UTF-8"?>', `<testsuites name="bun test"${rootAttr}>`];
   if (cases.length === 0) {
-    lines.push('  <testsuite name="test/empty.test.ts" file="test/empty.test.ts" tests="0" />');
+    lines.push(`  <testsuite name="test/empty.test.ts" file="test/empty.test.ts" tests="0"${suiteAttr} />`);
   } else {
     const groups = new Map<string, ReportCase[]>();
     for (const item of cases) {
@@ -91,7 +97,11 @@ function simpleReportXml(cases: ReportCase[], opts: FixtureOptions): string {
     }
     for (const [file, items] of groups) {
       const shown = opts.windowsPaths ? file.replaceAll("/", "\\") : file;
-      lines.push(`  <testsuite name="${escAttr(shown)}" file="${escAttr(shown)}" tests="${items.length}">`);
+      lines.push(`  <testsuite name="${escAttr(shown)}" file="${escAttr(shown)}" tests="${items.length}"${suiteAttr}>`);
+      if (opts.commitProperty !== undefined) {
+        const propName = escAttr(opts.commitPropertyName ?? "commit");
+        lines.push(`    <properties><property name="${propName}" value="${escAttr(opts.commitProperty)}" /></properties>`);
+      }
       for (const item of items) {
         const name = escAttr(item.title, Boolean(opts.numericEntities));
         const result = item.result ?? "passed";
@@ -477,6 +487,68 @@ describe("L3 coverage checker errors", () => {
     expectFailure(fixture, "unexpected test", "linux/L1", (result) => {
       expect(result.output).toContain("L1 fake outer > L1 suite > one");
     });
+  });
+
+  test("embedded commit property must be a valid matching 40-hex SHA", () => {
+    const valid = check(makeFixture({ commitProperty: SHA, commitPropertyName: "Commit" }));
+    expect(valid.code).toBe(0);
+    expect(valid.stderr).toBe("");
+
+    const wrong = makeFixture({ commitProperty: OTHER_SHA });
+    expectFailure(wrong, "incorrect commit sha", "linux/L1", (result) => {
+      expect(result.output).toContain("linux-L1.xml");
+    });
+
+    const invalid = makeFixture({ commitProperty: "not-a-sha" });
+    expectFailure(invalid, "invalid commit sha", "linux/L1", (result) => {
+      expect(result.output).toContain("linux-L1.xml");
+    });
+  });
+
+  test("nonzero or malformed suite failure and error totals are rejected", () => {
+    const rootFailures = check(makeFixture({ rootAttr: ' failures="1"' }));
+    expect(rootFailures.code).toBe(1);
+    expect(rootFailures.output).toContain("coverage: report failures total [linux/L1] linux-L1.xml");
+
+    const suiteFailures = check(makeFixture({ rootAttr: ' failures="0"', suiteAttr: ' failures="1"' }));
+    expect(suiteFailures.code).toBe(1);
+    expect(suiteFailures.output).toContain("coverage: report failures total [linux/L1] linux-L1.xml");
+
+    const rootErrors = check(makeFixture({ rootAttr: ' errors="1"' }));
+    expect(rootErrors.code).toBe(1);
+    expect(rootErrors.output).toContain("coverage: report errors total [linux/L1] linux-L1.xml");
+
+    const suiteErrors = check(makeFixture({ suiteAttr: ' errors="1"' }));
+    expect(suiteErrors.code).toBe(1);
+    expect(suiteErrors.output).toContain("coverage: report errors total [linux/L1] linux-L1.xml");
+
+    for (const bad of ["-1", "1.5", "abc", ""]) {
+      for (const opts of [{ suiteAttr: ` failures="${bad}"` }, { rootAttr: ` failures="${bad}"` }]) {
+        const malformed = makeFixture(opts);
+        expectFailure(malformed, "malformed report", "linux/L1", (result) => {
+          expect(result.output).toContain("linux-L1.xml");
+        });
+      }
+    }
+
+    const zero = check(makeFixture({ rootAttr: ' failures="0" errors="0"', suiteAttr: ' failures="0" errors="0"' }));
+    expect(zero.code).toBe(0);
+  });
+
+  test("literal illegal XML 1.0 characters are rejected", () => {
+    for (const ch of ["\u0000", "\u0001", "\u000B", "\uFFFE", "\uFFFF"]) {
+      const xml = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        `<testsuites name="bun${ch}test">`,
+        '  <testsuite name="test/a.test.ts" file="test/a.test.ts" tests="0" />',
+        "</testsuites>",
+        "",
+      ].join("\n");
+      const fixture = makeFixture({ rawXml: { "linux-L1": xml } });
+      expectFailure(fixture, "malformed report", "linux/L1", (result) => {
+        expect(result.output).toContain("linux-L1.xml");
+      });
+    }
   });
 
   test("invalid CLI invocation exits 2 with the required message", () => {
