@@ -118,12 +118,33 @@ const writeEnv = (url: string) => {
   return file;
 };
 
-const homeTree = () =>
-  existsSync(home)
-    ? readdirSync(home, { recursive: true })
-        .map(String)
-        .filter((p) => p !== ".bun" && !p.startsWith(".bun/") && !p.startsWith(".bun\\"))
-    : [];
+const RUNTIME_CACHE_NAMES = [".bun", ".cache", "Library", "AppData"];
+
+const isRuntimeCacheEntry = (p: string) =>
+  RUNTIME_CACHE_NAMES.some((name) => p === name || p.startsWith(`${name}/`) || p.startsWith(`${name}\\`));
+
+const homeEntries = () => (existsSync(home) ? readdirSync(home, { recursive: true }).map(String).sort() : []);
+
+const homeSideEffects = (baseline: Set<string>) =>
+  homeEntries().filter((p) => !baseline.has(p) && !isRuntimeCacheEntry(p));
+
+async function primeRuntimeHome() {
+  const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", ""], {
+    cwd,
+    env: baseEnv(),
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  procs.push(proc);
+  const timer = setTimeout(() => proc.kill("SIGKILL"), 15_000);
+  try {
+    await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  } finally {
+    clearTimeout(timer);
+  }
+  return new Set(homeEntries());
+}
 
 describe("L1 version contract", () => {
   test("package.json is the version source and is bumped to 0.1.0", async () => {
@@ -154,9 +175,12 @@ describe("L1 version contract", () => {
   });
 
   test("a version flag run leaves no config, session, or HOME side effects", async () => {
+    const baseline = await primeRuntimeHome();
     const res = await runMte(["--version"]);
     expect(res.code).toBe(0);
-    expect(homeTree()).toEqual([]);
+    expect(homeSideEffects(baseline)).toEqual([]);
+    expect(existsSync(join(home, ".mte"))).toBe(false);
+    expect(existsSync(join(home, ".env"))).toBe(false);
     expect(existsSync(join(cfgDir, ".env"))).toBe(false);
   });
 });
@@ -216,11 +240,14 @@ describe("L3 version works without configuration", () => {
   });
 
   test("--version never starts onboarding on an empty HOME with no config", async () => {
+    const baseline = await primeRuntimeHome();
     const res = await runMte(["--version"], { stdin: "" });
     expect(res.code).toBe(0);
     expect(res.stdout).toBe(`${VERSION}\n`);
     expect(res.stderr).toBe("");
-    expect(homeTree()).toEqual([]);
+    expect(homeSideEffects(baseline)).toEqual([]);
+    expect(existsSync(join(home, ".mte"))).toBe(false);
+    expect(existsSync(join(home, ".env"))).toBe(false);
   });
 });
 
