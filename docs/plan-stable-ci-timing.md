@@ -7,4 +7,4 @@ Coordinator sign-off: approved for implementation.
 - Audit the specific broad ceilings in `test/web.test.ts` and `test/tools.test.ts`. Preserve performance or process-lifecycle regression coverage; retain a limit if it provides broad headroom and measures a real contract, with rationale. Do not change production MCP, network, or tool code, test levels, runner timeouts globally, or skip policy.
 
 ## Verification
-Run the MCP suite and relevant web/tools tests if modified. Independently validate that the new assertion rejects serialized initialization and that fixture resources are cleaned up. Merge only after the complete `CLAUDE.md` evidence gate for the exact PR head.
+Run the MCP suite and relevant web/tools tests if modified. Independently validate that the new assertion rejects serialized initialization and that fixture resources are cleaned up. Merge only after the complete `docs/review-workflow.md` evidence gate for the exact PR head.

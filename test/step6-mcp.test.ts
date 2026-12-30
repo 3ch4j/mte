@@ -2,18 +2,18 @@
 // Offline only: fake stdio MCP server scripts via Bun.spawn and a local Bun.serve Streamable HTTP MCP server.
 // Levels: L1 contract basics -> L2 format/framing -> L3 errors/security/recovery -> L4 real-world edges.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import type { Server } from "bun";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { Server } from "bun";
 import {
   connectMcpServers,
   createMcpManager,
   interpolateEnv,
   loadMcpConfig,
+  type McpManager,
   mcpToolName,
   resolveConfigEnv,
-  type McpManager,
 } from "../src/mcp.ts";
 import type { Tool, ToolCtx } from "../src/tools/guard.ts";
 
@@ -180,7 +180,11 @@ if (bootState.ignoreSigterm) {
 }
 `;
 
-const toolDesc = (name: string) => ({ name, description: `${name} tool`, inputSchema: { type: "object", properties: { text: { type: "string" } } } });
+const toolDesc = (name: string) => ({
+  name,
+  description: `${name} tool`,
+  inputSchema: { type: "object", properties: { text: { type: "string" } } },
+});
 
 let suiteRoot = "";
 let fakeScriptPath = "";
@@ -198,8 +202,10 @@ const writeJson = (path: string, value: unknown) => {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(value));
 };
-const writeGlobal = (servers: Record<string, unknown>) => writeJson(join(home, ".mte", "mcp.json"), { mcpServers: servers });
-const writeProject = (servers: Record<string, unknown>) => writeJson(join(cwd, ".mte", "mcp.json"), { mcpServers: servers });
+const writeGlobal = (servers: Record<string, unknown>) =>
+  writeJson(join(home, ".mte", "mcp.json"), { mcpServers: servers });
+const writeProject = (servers: Record<string, unknown>) =>
+  writeJson(join(cwd, ".mte", "mcp.json"), { mcpServers: servers });
 
 const fakeServer = (name: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
   const statePath = join(caseRoot, `state-${++stateSeq}-${name.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
@@ -247,7 +253,13 @@ const waitDead = async (pid: number, ms = 1500) => {
 };
 const tool = (m: McpManager, name: string): Tool => {
   const t = m.tools().find((x) => x.name === name);
-  if (!t) throw new Error(`missing tool ${name}; have ${m.tools().map((x) => x.name).join(", ")}`);
+  if (!t)
+    throw new Error(
+      `missing tool ${name}; have ${m
+        .tools()
+        .map((x) => x.name)
+        .join(", ")}`,
+    );
   return t;
 };
 
@@ -316,23 +328,36 @@ function sseResponse(id: unknown, result: unknown, headers: Record<string, strin
       controller.close();
     },
   });
-  return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8", ...headers } });
+  return new Response(stream, {
+    status: 200,
+    headers: { "Content-Type": "text/event-stream; charset=utf-8", ...headers },
+  });
 }
 
-type SeenHttp = { method: string; id?: unknown; session: string | null; auth: string | null; accept: string | null; contentType: string | null; body: any };
+type SeenHttp = {
+  method: string;
+  id?: unknown;
+  session: string | null;
+  auth: string | null;
+  accept: string | null;
+  contentType: string | null;
+  body: any;
+};
 
-function createHttpMcp(opts: {
-  session?: string;
-  requiredAuth?: string;
-  sse?: boolean;
-  sseInit?: boolean;
-  pages?: { tools: any[]; nextCursor?: string }[];
-  tools?: any[];
-  callResult?: (msg: any) => unknown;
-  hangMethods?: string[];
-  errorStatus?: number;
-  errorBody?: (req: Request, body: string) => string;
-} = {}) {
+function createHttpMcp(
+  opts: {
+    session?: string;
+    requiredAuth?: string;
+    sse?: boolean;
+    sseInit?: boolean;
+    pages?: { tools: any[]; nextCursor?: string }[];
+    tools?: any[];
+    callResult?: (msg: any) => unknown;
+    hangMethods?: string[];
+    errorStatus?: number;
+    errorBody?: (req: Request, body: string) => string;
+  } = {},
+) {
   const seen: SeenHttp[] = [];
   const handler = async (req: Request): Promise<Response> => {
     const raw = await req.text();
@@ -358,10 +383,13 @@ function createHttpMcp(opts: {
       return new Response("aborted", { status: 499 });
     }
     if (opts.requiredAuth !== undefined && req.headers.get("authorization") !== opts.requiredAuth) {
-      return new Response(opts.errorBody ? opts.errorBody(req, raw) : `unauthorized ${req.headers.get("authorization") ?? ""}`, {
-        status: opts.errorStatus ?? 401,
-        headers: { "Content-Type": "text/plain" },
-      });
+      return new Response(
+        opts.errorBody ? opts.errorBody(req, raw) : `unauthorized ${req.headers.get("authorization") ?? ""}`,
+        {
+          status: opts.errorStatus ?? 401,
+          headers: { "Content-Type": "text/plain" },
+        },
+      );
     }
     const extraHeaders: Record<string, string> = {};
     if (opts.session) extraHeaders["Mcp-Session-Id"] = opts.session;
@@ -386,7 +414,11 @@ function createHttpMcp(opts: {
     if (msg.method === "tools/call") {
       const result = opts.callResult
         ? opts.callResult(msg)
-        : { content: [{ type: "text", text: `http-call:${msg.params?.name}:${JSON.stringify(msg.params?.arguments ?? {})}` }] };
+        : {
+            content: [
+              { type: "text", text: `http-call:${msg.params?.name}:${JSON.stringify(msg.params?.arguments ?? {})}` },
+            ],
+          };
       if (opts.sse) return sseResponse(msg.id, result, extraHeaders);
       return jsonRpcResponse(msg.id, result, extraHeaders);
     }
@@ -429,7 +461,15 @@ describe("L1 contract basics", () => {
         autoApprove: ["echo"],
       },
     });
-    const m = track(await connectMcpServers({ cwd, home, configEnv: { API_KEY: "top-secret-env-value" }, allowProject: false, timeoutMs: 3000 }));
+    const m = track(
+      await connectMcpServers({
+        cwd,
+        home,
+        configEnv: { API_KEY: "top-secret-env-value" },
+        allowProject: false,
+        timeoutMs: 3000,
+      }),
+    );
     const statuses = m.servers();
     expect(statuses).toHaveLength(1);
     expect(statuses[0]).toMatchObject({ name: "local", transport: "stdio", status: "connected", toolCount: 9 });
@@ -479,7 +519,12 @@ describe("L1 contract basics", () => {
 
   test("HTTP JSON transport sends auth/session headers, handshake notifications and calls tools", async () => {
     const token = "http-secret-token-123456";
-    const mcp = createHttpMcp({ session: "sess-123", requiredAuth: `Bearer ${token}`, tools: [toolDesc("echo")], sseInit: true });
+    const mcp = createHttpMcp({
+      session: "sess-123",
+      requiredAuth: `Bearer ${token}`,
+      tools: [toolDesc("echo")],
+      sseInit: true,
+    });
     httpHandler = mcp.handler;
     writeGlobal({
       remote: {
@@ -488,13 +533,20 @@ describe("L1 contract basics", () => {
         autoApprove: ["echo"],
       },
     });
-    const m = track(await createMcpManager({ cwd, home, configEnv: { HTTP_TOKEN: token }, allowProject: false, timeoutMs: 3000 }));
+    const m = track(
+      await createMcpManager({ cwd, home, configEnv: { HTTP_TOKEN: token }, allowProject: false, timeoutMs: 3000 }),
+    );
     expect(m.servers()[0]).toMatchObject({ name: "remote", transport: "http", status: "connected", toolCount: 1 });
     expect(tool(m, "mcp__remote__echo").requiresApproval).toBe(false);
     expect(tool(m, "mcp__remote__echo").readOnlyAllowed).toBe(false);
-    expect(await tool(m, "mcp__remote__echo").run({ x: 1 }, ctx())).toBe("http-call:echo:{\"x\":1}");
+    expect(await tool(m, "mcp__remote__echo").run({ x: 1 }, ctx())).toBe('http-call:echo:{"x":1}');
 
-    expect(mcp.seen.map((s) => s.method)).toEqual(["initialize", "notifications/initialized", "tools/list", "tools/call"]);
+    expect(mcp.seen.map((s) => s.method)).toEqual([
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+      "tools/call",
+    ]);
     const [init, notif, list, call] = mcp.seen;
     expect(init!.session).toBeNull();
     expect(init!.auth).toBe(`Bearer ${token}`);
@@ -542,10 +594,7 @@ describe("L1 contract basics", () => {
 
 describe("L2 format and framing", () => {
   test("stdio handles chunked JSON-RPC, multi-byte UTF-8 splits, extra lines and pagination", async () => {
-    const pages = [
-      { tools: [toolDesc("echo")], nextCursor: "p1" },
-      { tools: [toolDesc("env")] },
-    ];
+    const pages = [{ tools: [toolDesc("echo")], nextCursor: "p1" }, { tools: [toolDesc("env")] }];
     const fake = fakeServer("chunked", {
       pages,
       chunked: true,
@@ -556,7 +605,9 @@ describe("L2 format and framing", () => {
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 4000 }));
     expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 2 });
     expect(m.tools().map((t) => t.name)).toEqual(["mcp__chunked__echo", "mcp__chunked__env"]);
-    expect(await tool(m, "mcp__chunked__echo").run({ msg: "héllo 😀 世界" }, ctx())).toBe(JSON.stringify({ msg: "héllo 😀 世界" }));
+    expect(await tool(m, "mcp__chunked__echo").run({ msg: "héllo 😀 世界" }, ctx())).toBe(
+      JSON.stringify({ msg: "héllo 😀 世界" }),
+    );
   });
 
   test("stdio handles concurrent out-of-order responses on one connection", async () => {
@@ -601,14 +652,23 @@ describe("L2 format and framing", () => {
         },
       });
       const warnings: string[] = [];
-      const m1 = track(await connectMcpServers({ cwd, home, configEnv: {}, allowProject: false, onWarning: (w) => warnings.push(w) }));
+      const m1 = track(
+        await connectMcpServers({ cwd, home, configEnv: {}, allowProject: false, onWarning: (w) => warnings.push(w) }),
+      );
       expect(m1.servers()).toEqual([]);
       expect(m1.tools()).toEqual([]);
       expect(warnings.join("\n")).toContain("missing config env MCP_TEST_LEAK_VAR");
       expect(warnings.join("\n")).not.toContain("from-process-env");
       expect(warnings.join("\n")).not.toContain("from-dotenv");
 
-      const m2 = track(await connectMcpServers({ cwd, home, configEnv: { MCP_TEST_LEAK_VAR: "from-config-env" }, allowProject: false }));
+      const m2 = track(
+        await connectMcpServers({
+          cwd,
+          home,
+          configEnv: { MCP_TEST_LEAK_VAR: "from-config-env" },
+          allowProject: false,
+        }),
+      );
       const out = JSON.parse(await tool(m2, "mcp__envtest__env").run({ keys: ["LEAK"] }, ctx()));
       expect(out.LEAK).toBe("from-config-env");
     } finally {
@@ -622,7 +682,12 @@ describe("L2 format and framing", () => {
     writeGlobal({ fallback: fake.config });
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 3000 }));
     expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 1 });
-    expect(readFileSync(logPath, "utf8").trim().split("\n")).toEqual(["initialize", "initialize", "notifications/initialized", "tools/list"]);
+    expect(readFileSync(logPath, "utf8").trim().split("\n")).toEqual([
+      "initialize",
+      "initialize",
+      "notifications/initialized",
+      "tools/list",
+    ]);
   });
 });
 
@@ -661,7 +726,9 @@ describe("L3 errors, security and recovery", () => {
     writeGlobal({ good: good.config, dead: dead.config, silent: silent.config });
     const warnings: string[] = [];
     const startedAt = Date.now();
-    const m = track(await connectMcpServers({ cwd, home, allowProject: false, onWarning: (w) => warnings.push(w), timeoutMs: 2500 }));
+    const m = track(
+      await connectMcpServers({ cwd, home, allowProject: false, onWarning: (w) => warnings.push(w), timeoutMs: 2500 }),
+    );
     expect(Date.now() - startedAt).toBeLessThan(2000);
     const byName = Object.fromEntries(m.servers().map((s) => [s.name, s]));
     expect(byName.good).toMatchObject({ status: "connected", toolCount: 1 });
@@ -716,9 +783,15 @@ describe("L3 errors, security and recovery", () => {
         else {
           for (const path of [arrivedA, arrivedB]) {
             const pid = pidAt(path);
-            if (pid > 0) try { process.kill(pid, "SIGKILL"); } catch {}
+            if (pid > 0)
+              try {
+                process.kill(pid, "SIGKILL");
+              } catch {}
           }
-          const settled = await Promise.race([connecting.catch(() => undefined), Bun.sleep(1000).then(() => undefined)]);
+          const settled = await Promise.race([
+            connecting.catch(() => undefined),
+            Bun.sleep(1000).then(() => undefined),
+          ]);
           if (settled) {
             track(settled);
             m = settled;
@@ -732,14 +805,21 @@ describe("L3 errors, security and recovery", () => {
   test("secrets from env/headers and stderr never appear in status, errors or warnings", async () => {
     // stdio: child writes the secret to stderr and exits during initialize.
     const secret = "stdio-leak-secret-987654321";
-    const fake = fakeServer("leaky", { exitOnInit: true, stderr: "startup failed", stderrEnv: "API_KEY" }, { env: { API_KEY: "${API_KEY}" } });
+    const fake = fakeServer(
+      "leaky",
+      { exitOnInit: true, stderr: "startup failed", stderrEnv: "API_KEY" },
+      { env: { API_KEY: "${API_KEY}" } },
+    );
     // HTTP: server echoes Authorization and X-Api-Key in a 401 body.
     const httpSecret = "http-leak-secret-123456789";
     httpHandler = async (req) =>
-      new Response(`denied auth=${req.headers.get("authorization")} key=${req.headers.get("x-api-key")} body=${await req.text()}`, {
-        status: 401,
-        headers: { "Content-Type": "text/plain" },
-      });
+      new Response(
+        `denied auth=${req.headers.get("authorization")} key=${req.headers.get("x-api-key")} body=${await req.text()}`,
+        {
+          status: 401,
+          headers: { "Content-Type": "text/plain" },
+        },
+      );
     writeGlobal({
       leaky: fake.config,
       httpbad: {
@@ -849,7 +929,9 @@ describe("L4 real-world edges", () => {
     expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 1 });
 
     // unknown server does not throw
-    const m2 = track(await createMcpManager({ cwd, home, allowProject: false, timeoutMs: 3000, onWarning: (w) => warnings.push(w) }));
+    const m2 = track(
+      await createMcpManager({ cwd, home, allowProject: false, timeoutMs: 3000, onWarning: (w) => warnings.push(w) }),
+    );
     await m2.reconnect("nope");
     expect(warnings.join("\n")).toContain('unknown MCP server "nope"');
   });
@@ -996,7 +1078,11 @@ describe("L4 real-world edges", () => {
     expect(names).toContain("mcp__my_server___a_b_2");
     expect(names).toContain("mcp__my_server___shell");
     expect(names).toContain("mcp__my_server___shell_2");
-    expect(names.some((n) => ["read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent"].includes(n))).toBe(false);
+    expect(
+      names.some((n) =>
+        ["read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent"].includes(n),
+      ),
+    ).toBe(false);
     expect(names).toContain("mcp__my_server___x");
   });
 
@@ -1015,7 +1101,13 @@ describe("L4 real-world edges", () => {
     });
     const warnings: string[] = [];
     const m = track(
-      await connectMcpServers({ cwd, home, allowProject: false, configEnv: { TOKEN: token }, onWarning: (w) => warnings.push(w) }),
+      await connectMcpServers({
+        cwd,
+        home,
+        allowProject: false,
+        configEnv: { TOKEN: token },
+        onWarning: (w) => warnings.push(w),
+      }),
     );
     expect(m.servers()[0]!.status).toBe("error");
     expect(m.servers()[0]!.error).toContain("401");
@@ -1027,10 +1119,7 @@ describe("L4 real-world edges", () => {
   test("HTTP pagination, notifications response 202 and multiple pages", async () => {
     const mcp = createHttpMcp({
       session: "sess-pages",
-      pages: [
-        { tools: [toolDesc("one")], nextCursor: "p1" },
-        { tools: [toolDesc("two")] },
-      ],
+      pages: [{ tools: [toolDesc("one")], nextCursor: "p1" }, { tools: [toolDesc("two")] }],
     });
     httpHandler = mcp.handler;
     writeGlobal({ paged: { url: `${httpBase}/paged` } });
@@ -1043,7 +1132,9 @@ describe("L4 real-world edges", () => {
   test("missing command binary degrades to error status with a warning", async () => {
     writeGlobal({ nosuch: { command: "/definitely/not/a/real/mcp-binary-xyz", args: [] } });
     const warnings: string[] = [];
-    const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 1000, onWarning: (w) => warnings.push(w) }));
+    const m = track(
+      await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 1000, onWarning: (w) => warnings.push(w) }),
+    );
     expect(m.servers()[0]!.status).toBe("error");
     expect(m.servers()[0]!.toolCount).toBe(0);
     expect(m.tools()).toEqual([]);
