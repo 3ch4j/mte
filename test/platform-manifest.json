@@ -18860,5 +18860,185 @@
       "darwin",
       "win32"
     ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L1 contract basics > runCliSmoke passes all three checks against the real mte entrypoint",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L2 format and framing > CLI prints pass lines for each check and exits 0",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L3 errors and recovery > parseSmokeArgs rejects invalid arguments and CLI exits 2",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L3 errors and recovery > fails cleanly when entrypoint is missing or exits non-zero",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L4 real-world edges > isolated run succeeds even when parent environment defines conflicting provider variables",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > valid minimal repository passes all policy checks",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > rejects runtime dependencies and disallowed provider SDKs",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > detects focused .only() calls, conflict markers, and tracked secret files",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > validates test/platform-manifest.json schema, OS list, duplicates, and file existence",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L2 format and framing > handles CRLF files, ignores .env.example, and never prints secret contents",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L3 errors and recovery > parsePolicyArgs rejects unknown flags and missing --root values with exit 2 in CLI",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L3 errors and recovery > reports missing .gitignore and corrupt JSON files cleanly without throwing",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L4 real-world edges > real mte repository passes scripts/check-repo-policy.ts via CLI",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > agent PreToolUse blocks direct src/index.ts without --no-env-file, secret .env reads, and force-push to main",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > agent PreToolUse asks before running eval:context without --list and allows --list",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > git pre-commit guards block main commits, sensitive files, and focused .only() tests",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L2 format and framing > extractEditedFilePath and isAutoFormattableRepoFile scope formatting to repo TS and config files only",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L2 format and framing > agent-hooks CLI returns valid strict camelCase JSON on stdout for pre-tool and stop",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L3 errors and recovery > git-hooks CLI exits 2 on unknown mode and agent-hooks tolerates malformed stdin",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L4 real-world edges > .agents/hooks.json is valid JSON referencing existing scripts and post-tool silently formats edited TS",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   }
 ]

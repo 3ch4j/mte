@@ -5,15 +5,25 @@
   "author": "Bach Vi",
   "license": "MIT",
   "module": "src/index.ts",
-  "bin": { "mte": "src/index.ts" },
+  "bin": {
+    "mte": "src/index.ts"
+  },
   "type": "module",
   "private": true,
   "scripts": {
     "start": "bun --no-env-file src/index.ts",
     "typecheck": "bun check",
+    "lint": "biome lint --diagnostic-level=error src scripts test",
+    "format": "biome format --write src scripts test package.json tsconfig.json biome.json",
+    "format:check": "biome format --changed --no-errors-on-unmatched",
+    "check:policy": "bun --no-env-file scripts/check-repo-policy.ts",
+    "smoke": "bun --no-env-file scripts/ci-smoke.ts",
+    "hooks:install": "git config core.hooksPath .githooks",
+    "verify:fast": "bun run lint && bun run typecheck && bun run check:policy",
     "eval:context": "bun --no-env-file scripts/eval-context.ts"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.12",
     "@types/bun": "latest"
   },
   "peerDependencies": {

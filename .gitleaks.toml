@@ -1,0 +1,19 @@
+title = "mte secret scanning configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allow synthetic redaction and provider fixtures in test files and templates"
+paths = [
+  '''^test/.*\.test\.ts$''',
+  '''^\.env\.example$''',
+  '''^docs/.*\.md$''',
+]
+regexTarget = "match"
+regexes = [
+  '''(?i)sk-(?:test|secret|live-secret|provider|body|profile|header|network|topsecret|pasted|flag|openai|leak|trimmed|primary|never|proj-a{20,})[A-Za-z0-9_-]*''',
+  '''(?i)tvly-test-[A-Za-z0-9_-]*''',
+  '''decoy-target-project-secret-must-not-leak''',
+  '''smoke-test-key-local-only''',
+]

@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+ROOT=$(git rev-parse --show-toplevel)
+exec bun --no-env-file "$ROOT/scripts/hooks/git-hooks.ts" pre-push "$ROOT"
