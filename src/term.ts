@@ -475,6 +475,7 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   };
   const codeWidths = new Map<number, number>();
   const clusterWidths = new Map<string, number>();
+  const chunkCache = new Map<string, { totalW: number; parts: number[] }>(); // clean, non-PREPEND non-plain chunk -> width + [len0, w0, ...]
   const codeWidth = (code: number, ch: string): number => {
     if (code >= 0x20 && code <= 0x7e) return 1;
     const cached = codeWidths.get(code);
@@ -526,23 +527,68 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   let i = 0;
   while (i < text.length) {
     if (text[i] === "\n") { nl(i); i++; continue; }
-    PLAIN.lastIndex = i;
-    const run = PLAIN.exec(text);
-    if (run) { // single-column characters: a row holds (cols - used) of them, so each row is one slice
-      let from = i;
-      let n = run[0].length;
-      while (n > 0) {
-        if (used >= cols) { fresh(from); continue; }
-        const take = Math.min(n, cols - used);
-        if (cursor >= from && cursor < from + take) cur = { row, col: used + (cursor - from) };
-        put(from, take);
-        used += take;
-        from += take;
-        n -= take;
-        if (n > 0) fresh(from);
+    if (text[i] === "\t") { emitWidth(i, 1, 1); i++; continue; } // UAX #29 GB4: Control always breaks before next char
+    const c0 = text.charCodeAt(i);
+    if ((c0 >= 0x20 && c0 <= 0x7e) || (c0 >= 0xa0 && c0 <= 0x024f && c0 !== 0xad) || (c0 >= 0x1e00 && c0 <= 0x1eff)) {
+      PLAIN.lastIndex = i;
+      const run = PLAIN.exec(text);
+      if (run) { // single-column characters: a row holds (cols - used) of them, so each row is one slice
+        let from = i;
+        let n = run[0].length;
+        while (n > 0) {
+          if (used >= cols) { fresh(from); continue; }
+          const take = Math.min(n, cols - used);
+          if (cursor >= from && cursor < from + take) cur = { row, col: used + (cursor - from) };
+          put(from, take);
+          used += take;
+          from += take;
+          n -= take;
+          if (n > 0) fresh(from);
+        }
+        i = from;
+        continue;
       }
-      i = from;
-      continue;
+    }
+    // Fast path for short non-plain runs (e.g. ZWJ emoji between ASCII spaces): under UAX #29 printable ASCII (0x20-0x7e)
+    // always starts a new grapheme cluster unless preceded by PREPEND, so the bounded chunk can be segmented and cached once.
+    let bound = i + 1;
+    const boundLim = Math.min(text.length, i + 64);
+    let hitAscii = false;
+    while (bound < boundLim) {
+      const c = text.charCodeAt(bound);
+      if (c >= 0x20 && c <= 0x7e) { hitAscii = true; break; }
+      if (c === 0x0a || c === 0x0d || c === 0x09) break;
+      bound++;
+    }
+    if (hitAscii || bound === text.length) {
+      const chunk = text.slice(i, bound);
+      let entry = chunkCache.get(chunk);
+      if (!entry && !PREPEND.test(chunk) && !DIRTY.test(chunk) && !/[\n\r\t]/.test(chunk)) {
+        const parts: number[] = [];
+        let totalW = 0;
+        for (const g of SEG.segment(chunk)) {
+          const w = clusterWidth(g.segment);
+          parts.push(g.segment.length, w);
+          totalW += w;
+        }
+        entry = { totalW, parts };
+        if (chunkCache.size < 4096) chunkCache.set(chunk, entry);
+      }
+      if (entry) {
+        if (used + entry.totalW <= cols && (cursor < i || cursor >= bound)) {
+          put(i, bound - i);
+          used += entry.totalW;
+        } else {
+          let pos = i;
+          for (let k = 0; k < entry.parts.length; k += 2) {
+            const len = entry.parts[k]!;
+            emitWidth(pos, len, entry.parts[k + 1]!);
+            pos += len;
+          }
+        }
+        i = bound;
+        continue;
+      }
     }
     // anything else: segment a window of it once, and leave a cluster the window may have cut for the next round
     const end = winEnd(text, i, 2048);
@@ -573,13 +619,15 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     }
     // One segmenter pass with a one-cluster lookahead, never an array of every part (#7): the last part may be cut by the
     // window, so it waits for the next round; a window that is a single cut cluster grows it instead.
-    let held: { s: string; at: number } | undefined;
+    let heldS = "";
+    let heldAt = -1;
     let wholeEnd = i;
     for (const g of SEG.segment(win)) {
-      if (held) { emit(held.s, held.at, dirty); wholeEnd = held.at + held.s.length; }
-      held = { s: g.segment, at: i + g.index };
+      if (heldAt >= 0) { emit(heldS, heldAt, dirty); wholeEnd = heldAt + heldS.length; }
+      heldS = g.segment;
+      heldAt = i + g.index;
     }
-    if (end === text.length && held) { emit(held.s, held.at, dirty); wholeEnd = held.at + held.s.length; }
+    if (end === text.length && heldAt >= 0) { emit(heldS, heldAt, dirty); wholeEnd = heldAt + heldS.length; }
     else if (wholeEnd === i) { const s = cluster(text, i); emit(s, i, dirty); wholeEnd = i + s.length; }
     i = wholeEnd;
   }
