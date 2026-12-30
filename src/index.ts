@@ -29,7 +29,7 @@ import {
   fmtTokens,
   type UsageFingerprint,
 } from "./context.ts";
-import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
+import { createMcpManager, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { createMarkdownStream } from "./md.ts";
 import { type CatalogConnection, type CatalogSnapshot, createModelCatalog } from "./model-catalog.ts";
 import { formatModelDetails, formatModelHeading, nextEffortFor, validateManualModelId } from "./model-info.ts";
@@ -276,6 +276,7 @@ async function main() {
   let skillWarnings: SkillWarning[] = [];
   let pluginState: PluginLoadResult = { tools: [], files: [], warnings: [], skippedProject: false };
   let mcpManager: McpManager | undefined;
+  let runtimeReady = false;
   let mcpConfigEnv: Env = {};
   let startupWarnings: string[] = [];
   let pendingCheckpoint: PendingCheckpoint | undefined;
@@ -334,7 +335,10 @@ async function main() {
     skillList = r.skills;
     skillWarnings = r.warnings;
   };
-  const activeTools = (): Tool[] => mergeActiveTools(tools, pluginState.tools, mcpManager?.tools() ?? []);
+  const activeTools = (): Tool[] => {
+    const mcpMeta = mcpManager?.metaTool();
+    return mergeActiveTools([...tools, ...(mcpMeta ? [mcpMeta] : [])], pluginState.tools, mcpManager?.tools() ?? []);
+  };
 
   const approve = (call: ToolCall, tool: Tool, signal: AbortSignal) =>
     new Promise<Approval>((resolve) => {
@@ -1162,8 +1166,6 @@ async function main() {
     }
   }
   await refreshLiveSkills();
-  let system = await buildSystem(cwd, { home: configHome, skills: skillList }).catch((e) => die(e, " (system prompt)"));
-  systemHash = sha256Hex(system);
   const startupProtectedPaths = buildProtectedPaths(envFile, cwd, configHome);
   pluginState = await loadPluginTools({
     cwd,
@@ -1176,13 +1178,18 @@ async function main() {
     if (!projectTrusted && /project plugin tools skipped/.test(w)) continue;
     startupWarnings.push(w);
   }
-  mcpManager = await connectMcpServers({
+  mcpManager = await createMcpManager({
     cwd,
     home: configHome,
     configEnv: mcpConfigEnv,
     allowProject: projectTrusted,
     isProjectAllowed: () => isProjectTrusted(cwd, { home: configHome }),
     protectedPaths: startupProtectedPaths,
+    defaultStartup: "on-demand",
+    onChange: () => {
+      toolsHash = computeToolsHash(activeTools());
+      if (runtimeReady && term) setMeter();
+    },
     onWarning: (w) => startupWarnings.push(w),
   }).catch((e) => {
     startupWarnings.push(`MCP startup failed: ${errText(e)}`);
@@ -1190,8 +1197,26 @@ async function main() {
   });
   for (const w of skillWarnings) startupWarnings.push(`skill ${w.path}: ${w.reason}`);
   startupWarnings = [...new Set(startupWarnings)];
+  let system = "";
+  try {
+    system = await buildSystem(cwd, { home: configHome, skills: skillList, mcpCatalog: mcpManager?.catalog() });
+  } catch (e) {
+    if (mcpManager) await mcpManager.close().catch(() => {});
+    die(e, " (system prompt)");
+  }
+  systemHash = sha256Hex(system);
   toolsHash = computeToolsHash(activeTools());
   tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
+  const refreshSystemPrompt = async (): Promise<void> => {
+    try {
+      const next = await buildSystem(cwd, { home: configHome, skills: skillList, mcpCatalog: mcpManager?.catalog() });
+      system = next;
+      systemHash = sha256Hex(next);
+      tracker.setSystem(next);
+    } catch (e) {
+      print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+    }
+  };
 
   let startupResumed: { id: string; messageCount: number; headerGit?: { head: string; branch?: string } } | undefined;
   let startupResumedMessages: Message[] | undefined;
@@ -1265,6 +1290,7 @@ async function main() {
   };
   agentOpts.protectedPaths.push(...extraProtectedPaths(cwd, configHome));
   agent = createAgent(agentOpts);
+  runtimeReady = true;
   cfg.onRetry = (info) => agent.emit({ type: "retry", ...info });
   await refreshTranscriptSync();
 
@@ -1532,6 +1558,7 @@ async function main() {
       system = sys;
       systemHash = hash;
     },
+    refreshSystemPrompt,
     recomputeToolsHash: () => {
       toolsHash = computeToolsHash(activeTools());
     },

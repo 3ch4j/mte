@@ -1,21 +1,21 @@
 // Regression & scaling tests covering the codebase audit hardening pass.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors/security → L4 concurrency/scale.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgent } from "../src/agent.ts";
-import { runSlashCommand, type CommandCtx } from "../src/commands.ts";
+import { type CommandCtx, runSlashCommand } from "../src/commands.ts";
 import { loadConfig } from "../src/config.ts";
 import { createContextTracker, estimateTextTokens } from "../src/context.ts";
-import { appendMemoryNote, readShard } from "../src/memory.ts";
 import { connectMcpServer } from "../src/mcp.ts";
+import { appendMemoryNote, readShard } from "../src/memory.ts";
 import { runPrintMode } from "../src/print.ts";
 import { createProvider, listModels, type Message } from "../src/provider.ts";
 import { emptyStore } from "../src/providers.ts";
 import { createSession, listSessions } from "../src/session.ts";
 import { createTerm } from "../src/term.ts";
-import { gitEnv, realTargetIn } from "../src/tools/guard.ts";
+import { formatToolOutputForModel, gitEnv, realTargetIn } from "../src/tools/guard.ts";
 import { tools } from "../src/tools/index.ts";
 import { MAX_READ_FILE_BYTES } from "../src/tools/read.ts";
 import { findDeleteCommand } from "../src/tools/shell.ts";
@@ -57,7 +57,11 @@ const serveSse = (handler: (req: Request, body: any) => Response | Promise<Respo
     async fetch(req) {
       let body: any;
       if (req.method === "POST") {
-        try { body = await req.json(); } catch { body = undefined; }
+        try {
+          body = await req.json();
+        } catch {
+          body = undefined;
+        }
       }
       return handler(req, body);
     },
@@ -252,7 +256,13 @@ describe("L1 hardening & scale: contract basics", () => {
     });
     expect(captured.messages).toEqual([
       { role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
-      { role: "assistant", content: [{ type: "text", text: "part 1" }, { type: "text", text: "part 2" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "part 1" },
+          { type: "text", text: "part 2" },
+        ],
+      },
     ]);
     expect(captured.output_config).toEqual({ format: "json", effort: "high" });
   });
@@ -260,17 +270,20 @@ describe("L1 hardening & scale: contract basics", () => {
   test("read rejects directories, detects binary via 8 KiB prefix, and enforces MAX_READ_FILE_BYTES", async () => {
     const readTool = toolByName("read");
     mkdirSync(join(cwd, "subdir"), { recursive: true });
-    await expect(readTool.run({ path: "subdir" }, { cwd, signal: new AbortController().signal }))
-      .rejects.toThrow("not a file: subdir");
+    await expect(readTool.run({ path: "subdir" }, { cwd, signal: new AbortController().signal })).rejects.toThrow(
+      "not a file: subdir",
+    );
 
     writeFileSync(join(cwd, "bin.dat"), new Uint8Array([1, 2, 0, 3]));
-    await expect(readTool.run({ path: "bin.dat" }, { cwd, signal: new AbortController().signal }))
-      .rejects.toThrow("binary file cannot be read as text: bin.dat (4 bytes)");
+    await expect(readTool.run({ path: "bin.dat" }, { cwd, signal: new AbortController().signal })).rejects.toThrow(
+      "binary file cannot be read as text: bin.dat (4 bytes)",
+    );
 
     const hugePath = join(cwd, "huge.txt");
     writeFileSync(hugePath, new Uint8Array(MAX_READ_FILE_BYTES + 1).fill(65));
-    await expect(readTool.run({ path: "huge.txt" }, { cwd, signal: new AbortController().signal }))
-      .rejects.toThrow(/file is too large to read as text/);
+    await expect(readTool.run({ path: "huge.txt" }, { cwd, signal: new AbortController().signal })).rejects.toThrow(
+      /file is too large to read as text/,
+    );
   });
 
   test("realTargetIn checks allowedPaths even when allowedDirs is also provided and does not match", () => {
@@ -278,8 +291,9 @@ describe("L1 hardening & scale: contract basics", () => {
     const fileB = join(outside, "fileB.json");
     mkdirSync(dirA, { recursive: true });
     writeFileSync(fileB, "[]");
-    expect(realTargetIn(cwd, fileB, undefined, { allowedDirs: [dirA], allowedPaths: [fileB] }))
-      .toBe(realpathSync.native(fileB));
+    expect(realTargetIn(cwd, fileB, undefined, { allowedDirs: [dirA], allowedPaths: [fileB] })).toBe(
+      realpathSync.native(fileB),
+    );
   });
 
   test("gitEnv strips inherited GIT_* overrides and sets LC_ALL=C", () => {
@@ -296,20 +310,42 @@ describe("L1 hardening & scale: contract basics", () => {
     let step = 0;
     const base = serveSse(() => {
       step++;
-      const chunks = step === 1
-        ? [
-            { choices: [{ delta: { tool_calls: [{ index: 0, id: "tc1", type: "function", function: { name: "memory", arguments: JSON.stringify({ action: "save", topic: "decisions", note: "custom-home-check" }) } }] } }] },
-            { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
-          ]
-        : [
-            { choices: [{ delta: { content: "saved ok" } }] },
-            { choices: [{ delta: {}, finish_reason: "stop" }] },
-          ];
+      const chunks =
+        step === 1
+          ? [
+              {
+                choices: [
+                  {
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: 0,
+                          id: "tc1",
+                          type: "function",
+                          function: {
+                            name: "memory",
+                            arguments: JSON.stringify({
+                              action: "save",
+                              topic: "decisions",
+                              note: "custom-home-check",
+                            }),
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              },
+              { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+            ]
+          : [{ choices: [{ delta: { content: "saved ok" } }] }, { choices: [{ delta: {}, finish_reason: "stop" }] }];
       const body = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
     });
     const envFile = join(home, "mte.env");
-    writeFileSync(envFile, `OPENAI_BASE_URL=${base}/v1\nOPENAI_API_KEY=sk-test-secret-999\nMODEL=m-1\n`, { mode: 0o600 });
+    writeFileSync(envFile, `OPENAI_BASE_URL=${base}/v1\nOPENAI_API_KEY=sk-test-secret-999\nMODEL=m-1\n`, {
+      mode: 0o600,
+    });
     let stdout = "";
     let stderr = "";
     const code = await runPrintMode({
@@ -321,8 +357,12 @@ describe("L1 hardening & scale: contract basics", () => {
         cfg: loadConfig({ OPENAI_BASE_URL: `${base}/v1`, OPENAI_API_KEY: "sk-test-secret-999", MODEL: "m-1" }),
         envFile,
       }),
-      stdout: (s) => { stdout += s; },
-      stderr: (s) => { stderr += s; },
+      stdout: (s) => {
+        stdout += s;
+      },
+      stderr: (s) => {
+        stderr += s;
+      },
     });
     expect(code).toBe(0);
     expect(stderr).toBe("");
@@ -339,7 +379,7 @@ describe("L1 hardening & scale: contract basics", () => {
 describe("L2 hardening & scale: format and framing", () => {
   test("findDeleteCommand handles comments, backslash escapes, .exe, find -exec, and nested shells", () => {
     expect(findDeleteCommand("echo hi # ; rm foo")).toBeUndefined();
-    expect(findDeleteCommand("bash -c \"echo rm\"")).toBeUndefined();
+    expect(findDeleteCommand('bash -c "echo rm"')).toBeUndefined();
     expect(findDeleteCommand("find . -exec echo rm {} +")).toBeUndefined();
 
     expect(findDeleteCommand("r\\m a")).toBe("rm");
@@ -347,8 +387,8 @@ describe("L2 hardening & scale: format and framing", () => {
     expect(findDeleteCommand("C:\\bin\\rm.exe a")).toBe("rm");
     expect(findDeleteCommand("find . -name '*.tmp' -exec rm {} +")).toBe("find -exec rm");
     expect(findDeleteCommand("find . -execdir unlink {} \\;")).toBe("find -exec unlink");
-    expect(findDeleteCommand("bash -c \"rm a\"")).toBe("rm");
-    expect(findDeleteCommand("sh -c \"git clean -fd\"")).toBe("git clean");
+    expect(findDeleteCommand('bash -c "rm a"')).toBe("rm");
+    expect(findDeleteCommand('sh -c "git clean -fd"')).toBe("git clean");
     expect(findDeleteCommand("cmd /c del a")).toBe("del");
   });
 
@@ -359,15 +399,23 @@ describe("L2 hardening & scale: format and framing", () => {
       if (body?.method === "initialize") {
         seenContentType = req.headers.get("content-type");
         seenAccept = req.headers.get("accept");
-        return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "s", version: "1" } } });
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "s", version: "1" } },
+        });
       }
       if (body?.method === "notifications/initialized") return new Response(null, { status: 202 });
       return Response.json({ jsonrpc: "2.0", id: body?.id, result: { tools: [] } });
     });
-    const conn = await connectMcpServer("ci-hdr", {
-      url: `${base}/mcp`,
-      headers: { "content-type": "application/json; charset=utf-8", accept: "application/json" },
-    }, { cwd });
+    const conn = await connectMcpServer(
+      "ci-hdr",
+      {
+        url: `${base}/mcp`,
+        headers: { "content-type": "application/json; charset=utf-8", accept: "application/json" },
+      },
+      { cwd },
+    );
     await conn.close();
     expect(seenContentType as string | null).toBe("application/json; charset=utf-8");
     expect(seenAccept as string | null).toBe("application/json");
@@ -375,7 +423,9 @@ describe("L2 hardening & scale: format and framing", () => {
 
   test("MCP stdio transport responds to server-initiated ping requests", async () => {
     const script = join(cwd, "ping-server.ts");
-    writeFileSync(script, `
+    writeFileSync(
+      script,
+      `
 import { createInterface } from "node:readline";
 const rl = createInterface({ input: process.stdin });
 rl.on("line", (line) => {
@@ -391,10 +441,11 @@ rl.on("line", (line) => {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: JSON.stringify(globalThis.__pong ?? null) }] } }) + "\\n");
   }
 });
-`);
+`,
+    );
     const conn = await connectMcpServer("pinger", { command: process.execPath, args: [script] }, { cwd });
     try {
-      const out = await conn.tools[0]!.run({}, { cwd, signal: new AbortController().signal });
+      const out = formatToolOutputForModel(await conn.tools[0]!.run({}, { cwd, signal: new AbortController().signal }));
       expect(JSON.parse(out)).toEqual({ jsonrpc: "2.0", id: 999, result: {} });
     } finally {
       await conn.close();
@@ -404,10 +455,15 @@ rl.on("line", (line) => {
   test("estimateTextTokens matches reference loop and ContextTracker preserves usage/fingerprint rules", () => {
     const refEstimate = (text: string) => {
       if (!text) return 0;
-      let ascii = 0, other = 0, symbols = 0;
+      let ascii = 0,
+        other = 0,
+        symbols = 0;
       for (const ch of text) {
         const cp = ch.codePointAt(0)!;
-        if (cp >= 128) { other++; continue; }
+        if (cp >= 128) {
+          other++;
+          continue;
+        }
         ascii++;
         if (cp > 32 && !(cp >= 48 && cp <= 57) && !(cp >= 65 && cp <= 90) && !(cp >= 97 && cp <= 122)) symbols++;
       }
@@ -423,11 +479,21 @@ rl.on("line", (line) => {
 
     const tracker = createContextTracker({ contextWindow: 100_000, system: "sys" });
     const msgs: Message[] = [{ role: "user", content: "hi" }];
-    tracker.recordUsage({ prompt_tokens: 500, completion_tokens: 50, cached_tokens: 250 }, msgs, { model: "m1", systemHash: "s1", toolsHash: "t1" });
-    expect(tracker.status(msgs, { model: "m1", systemHash: "s1", toolsHash: "t1" }))
-      .toMatchObject({ used: 550, source: "usage", cachedTokens: 250, cacheHitRate: 0.5 });
+    tracker.recordUsage({ prompt_tokens: 500, completion_tokens: 50, cached_tokens: 250 }, msgs, {
+      model: "m1",
+      systemHash: "s1",
+      toolsHash: "t1",
+    });
+    expect(tracker.status(msgs, { model: "m1", systemHash: "s1", toolsHash: "t1" })).toMatchObject({
+      used: 550,
+      source: "usage",
+      cachedTokens: 250,
+      cacheHitRate: 0.5,
+    });
     expect(tracker.status(msgs, { model: "m2", systemHash: "s1", toolsHash: "t1" }).source).toBe("estimate");
-    expect(tracker.status([{ role: "user", content: "changed" }], { model: "m1", systemHash: "s1", toolsHash: "t1" }).source).toBe("estimate");
+    expect(
+      tracker.status([{ role: "user", content: "changed" }], { model: "m1", systemHash: "s1", toolsHash: "t1" }).source,
+    ).toBe("estimate");
   });
 });
 
@@ -437,7 +503,13 @@ describe("L3 hardening & scale: errors and security", () => {
     mkdirSync(join(cwd, ".mte"), { recursive: true });
     writeFileSync(mcpPath, JSON.stringify({ mcpServers: {} }));
     const { ctx, output } = makeCmdCtx({
-      protectedPaths: [join(home, ".env"), join(home, ".mte", "providers.json"), join(home, ".mte", "mcp.json"), join(home, ".mte", "trusted.json"), realpathSync.native(mcpPath)],
+      protectedPaths: [
+        join(home, ".env"),
+        join(home, ".mte", "providers.json"),
+        join(home, ".mte", "mcp.json"),
+        join(home, ".mte", "trusted.json"),
+        realpathSync.native(mcpPath),
+      ],
     });
     ctx.agent.replaceMessages([{ role: "user", content: "hi" }]);
     await runSlashCommand("export", ".mte/mcp.json", ctx);
@@ -447,8 +519,24 @@ describe("L3 hardening & scale: errors and security", () => {
   test("/skills list marks newly added built-in command names like status and diff", async () => {
     const { ctx, output } = makeCmdCtx({
       getSkillList: () => [
-        { name: "status", description: "custom status", scope: "project", kind: "file", entryPath: "/x", dirPath: "/y", files: [] },
-        { name: "diff", description: "custom diff", scope: "project", kind: "file", entryPath: "/x2", dirPath: "/y", files: [] },
+        {
+          name: "status",
+          description: "custom status",
+          scope: "project",
+          kind: "file",
+          entryPath: "/x",
+          dirPath: "/y",
+          files: [],
+        },
+        {
+          name: "diff",
+          description: "custom diff",
+          scope: "project",
+          kind: "file",
+          entryPath: "/x2",
+          dirPath: "/y",
+          files: [],
+        },
       ],
     });
     await runSlashCommand("skills", "list", ctx);
@@ -471,7 +559,8 @@ describe("L3 hardening & scale: errors and security", () => {
   test("/compact archives pre-compaction messages before replacing history", async () => {
     let archived: Message[] | undefined;
     const base = serveSse(() => {
-      const text = "## Goal & Invariants\n- short\n## Decisions & Rationale\n- none\n## Files & Symbols\n- none\n## Verified Facts & Dead Ends\n- none\n## Active Work & Next Step\n- none\n## Durable Memory Updates\n- none";
+      const text =
+        "## Goal & Invariants\n- short\n## Decisions & Rationale\n- none\n## Files & Symbols\n- none\n## Verified Facts & Dead Ends\n- none\n## Active Work & Next Step\n- none\n## Durable Memory Updates\n- none";
       const sse = [
         `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`,
         `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`,
@@ -479,11 +568,18 @@ describe("L3 hardening & scale: errors and security", () => {
       ].join("");
       return new Response(sse, { headers: { "content-type": "text/event-stream" } });
     });
-    const cfg = loadConfig({ OPENAI_BASE_URL: `${base}/v1`, OPENAI_API_KEY: "test-key-12345678", MODEL: "m-1", CONTEXT_WINDOW: "4000" });
+    const cfg = loadConfig({
+      OPENAI_BASE_URL: `${base}/v1`,
+      OPENAI_API_KEY: "sk-test-00000000",
+      MODEL: "m-1",
+      CONTEXT_WINDOW: "4000",
+    });
     const { ctx, output } = makeCmdCtx({
       cfg,
       provider: createProvider(cfg),
-      archiveMessages: async (msgs) => { archived = [...msgs]; },
+      archiveMessages: async (msgs) => {
+        archived = [...msgs];
+      },
     });
     const longHistory: Message[] = [];
     for (let i = 0; i < 12; i++) {
@@ -498,8 +594,7 @@ describe("L3 hardening & scale: errors and security", () => {
 
   test("listModels with a 1-char API key does not corrupt 'invalid JSON' error messages", async () => {
     const base = serveSse(() => new Response("not-json", { status: 200 }));
-    await expect(listModels({ baseUrl: `${base}/v1`, apiKey: "a" }))
-      .rejects.toThrow("invalid JSON");
+    await expect(listModels({ baseUrl: `${base}/v1`, apiKey: "a" })).rejects.toThrow("invalid JSON");
   });
 
   test("glob and search ignore hostile inherited GIT_DIR", async () => {
@@ -510,7 +605,10 @@ describe("L3 hardening & scale: errors and security", () => {
     process.env.GIT_DIR = join(outside, ".git");
     try {
       const globOut = await toolByName("glob").run({ pattern: "**/*" }, { cwd, signal: new AbortController().signal });
-      const searchOut = await toolByName("search").run({ pattern: "needle" }, { cwd, signal: new AbortController().signal });
+      const searchOut = await toolByName("search").run(
+        { pattern: "needle" },
+        { cwd, signal: new AbortController().signal },
+      );
       expect(globOut).toContain("secret.txt");
       expect(searchOut).toContain("secret.txt:1:needle");
     } finally {
@@ -589,15 +687,20 @@ describe("L4 hardening & scale: concurrency and large-scale edges", () => {
   test("MCP stdio fast-exit captures stderr and oversized stdout line fails cleanly", async () => {
     const crashScript = join(cwd, "crash-mcp.ts");
     writeFileSync(crashScript, `console.error("fatal boom reason"); process.exit(2);\n`);
-    await expect(connectMcpServer("crash", { command: process.execPath, args: [crashScript] }, { cwd, timeoutMs: 2_000 }))
-      .rejects.toThrow("fatal boom reason");
+    await expect(
+      connectMcpServer("crash", { command: process.execPath, args: [crashScript] }, { cwd, timeoutMs: 2_000 }),
+    ).rejects.toThrow("fatal boom reason");
 
     const floodScript = join(cwd, "flood-mcp.ts");
-    writeFileSync(floodScript, `
+    writeFileSync(
+      floodScript,
+      `
 const chunk = Buffer.alloc(1024 * 1024, 120);
 for (let i = 0; i < 18; i++) process.stdout.write(chunk);
-`);
-    await expect(connectMcpServer("flood", { command: process.execPath, args: [floodScript] }, { cwd, timeoutMs: 5_000 }))
-      .rejects.toThrow(/exceeded max line length/);
+`,
+    );
+    await expect(
+      connectMcpServer("flood", { command: process.execPath, args: [floodScript] }, { cwd, timeoutMs: 5_000 }),
+    ).rejects.toThrow(/exceeded max line length/);
   });
 });

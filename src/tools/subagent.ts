@@ -18,7 +18,7 @@ function parseMaxTurns(raw: unknown): number {
   return Math.min(MAX_MAX_TURNS, Math.max(1, Math.floor(raw)));
 }
 
-export const subagent: Tool = {
+export const subagent: Tool<string> = {
   name: "subagent",
   description:
     "Run a synchronous subagent (research: read-only tools; worker: full tools excluding subagent) and return its final report.",

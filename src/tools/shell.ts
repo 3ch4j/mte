@@ -10,26 +10,84 @@ const POSIX_BASH = process.platform !== "win32" ? Bun.which("bash") : null;
 // Only direct command words are judged; hiding deletion behind an interpreter (`python -c`, `make clean`) is
 // deliberately out of scope for V1 (approval plus the system prompt still cover it).
 const DELETERS: Readonly<Record<string, true>> = {
-  rm: true, rmdir: true, unlink: true, shred: true, del: true, erase: true, rd: true, "remove-item": true,
+  rm: true,
+  rmdir: true,
+  unlink: true,
+  shred: true,
+  del: true,
+  erase: true,
+  rd: true,
+  "remove-item": true,
 };
 const POWERSHELL_DELETERS: Readonly<Record<string, true>> = { ...DELETERS, ri: true };
 const WRAPPERS: Readonly<Record<string, true>> = {
-  sudo: true, env: true, command: true, nohup: true, time: true, nice: true, exec: true, builtin: true,
-  timeout: true, setsid: true, stdbuf: true, ionice: true, busybox: true, doas: true,
+  sudo: true,
+  env: true,
+  command: true,
+  nohup: true,
+  time: true,
+  nice: true,
+  exec: true,
+  builtin: true,
+  timeout: true,
+  setsid: true,
+  stdbuf: true,
+  ionice: true,
+  busybox: true,
+  doas: true,
 };
 const RESERVED_KEYWORDS: Readonly<Record<string, true>> = {
-  "!": true, if: true, then: true, elif: true, else: true, do: true, while: true, until: true, coproc: true,
+  "!": true,
+  if: true,
+  then: true,
+  elif: true,
+  else: true,
+  do: true,
+  while: true,
+  until: true,
+  coproc: true,
 };
-const POSIX_SHELLS: Readonly<Record<string, true>> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, ash: true };
+const POSIX_SHELLS: Readonly<Record<string, true>> = {
+  sh: true,
+  bash: true,
+  zsh: true,
+  dash: true,
+  ksh: true,
+  ash: true,
+};
 const POWERSHELLS: Readonly<Record<string, true>> = { powershell: true, pwsh: true };
-const FIND_EXEC_FLAGS: Readonly<Record<string, true>> = { "-exec": true, "-execdir": true, "-ok": true, "-okdir": true };
+const FIND_EXEC_FLAGS: Readonly<Record<string, true>> = {
+  "-exec": true,
+  "-execdir": true,
+  "-ok": true,
+  "-okdir": true,
+};
 const NO_VALUE_FLAGS: Readonly<Record<string, true>> = {};
 // A wrapper flag that takes the next token as its value, so `sudo -u root rm` judges `rm`, not `root`.
 const WRAPPER_VALUE_FLAGS: Readonly<Record<string, Readonly<Record<string, true>>>> = {
   sudo: {
-    "-u": true, "--user": true, "-g": true, "--group": true, "-h": true, "--host": true, "-p": true, "--prompt": true,
-    "-C": true, "--close-from": true, "-T": true, "--command-timeout": true, "-D": true, "--chdir": true,
-    "-R": true, "--chroot": true, "-U": true, "--other-user": true, "-r": true, "--role": true, "-t": true, "--type": true,
+    "-u": true,
+    "--user": true,
+    "-g": true,
+    "--group": true,
+    "-h": true,
+    "--host": true,
+    "-p": true,
+    "--prompt": true,
+    "-C": true,
+    "--close-from": true,
+    "-T": true,
+    "--command-timeout": true,
+    "-D": true,
+    "--chdir": true,
+    "-R": true,
+    "--chroot": true,
+    "-U": true,
+    "--other-user": true,
+    "-r": true,
+    "--role": true,
+    "-t": true,
+    "--type": true,
   },
   env: { "-u": true, "--unset": true, "-C": true, "--chdir": true, "-a": true, "--argv0": true },
   time: { "-o": true, "--output": true, "-f": true, "--format": true },
@@ -37,25 +95,66 @@ const WRAPPER_VALUE_FLAGS: Readonly<Record<string, Readonly<Record<string, true>
   exec: { "-a": true },
   timeout: { "-k": true, "--kill-after": true, "-s": true, "--signal": true },
   stdbuf: { "-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true },
-  ionice: { "-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true, "-P": true, "--pgid": true, "-u": true, "--uid": true },
+  ionice: {
+    "-c": true,
+    "--class": true,
+    "-n": true,
+    "--classdata": true,
+    "-p": true,
+    "--pid": true,
+    "-P": true,
+    "--pgid": true,
+    "-u": true,
+    "--uid": true,
+  },
   doas: { "-u": true, "-C": true },
 };
 const POSIX_SHELL_VALUE_FLAGS: Readonly<Record<string, true>> = {
-  "-o": true, "+o": true, "-O": true, "+O": true, "--rcfile": true, "--init-file": true,
+  "-o": true,
+  "+o": true,
+  "-O": true,
+  "+O": true,
+  "--rcfile": true,
+  "--init-file": true,
 };
 const XARGS_VALUE_FLAGS: Readonly<Record<string, true>> = {
-  "-I": true, "-n": true, "-L": true, "-P": true, "-s": true, "-d": true, "-E": true, "-a": true,
-  "--arg-file": true, "--delimiter": true, "--max-args": true, "--max-chars": true, "--max-lines": true, "--max-procs": true, "--replace": true, "--eof": true,
+  "-I": true,
+  "-n": true,
+  "-L": true,
+  "-P": true,
+  "-s": true,
+  "-d": true,
+  "-E": true,
+  "-a": true,
+  "--arg-file": true,
+  "--delimiter": true,
+  "--max-args": true,
+  "--max-chars": true,
+  "--max-lines": true,
+  "--max-procs": true,
+  "--replace": true,
+  "--eof": true,
 };
 const GIT_VALUE_FLAGS: Readonly<Record<string, true>> = {
-  "-C": true, "--git-dir": true, "--work-tree": true, "-c": true, "--namespace": true, "--super-prefix": true, "--exec-path": true, "--config-env": true,
+  "-C": true,
+  "--git-dir": true,
+  "--work-tree": true,
+  "-c": true,
+  "--namespace": true,
+  "--super-prefix": true,
+  "--exec-path": true,
+  "--config-env": true,
 };
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const REDIR_SELF = /^\d*(?:>&|<&)(?:\d+-?|-)$/;
 type SegTok = { text: string; redir?: boolean };
 
 const stripBackslash = (token: string) => token.replaceAll("\\", "");
-const baseNameOf = (token: string) => token.slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1).toLowerCase().replace(/\.(?:exe|cmd|bat)$/, "");
+const baseNameOf = (token: string) =>
+  token
+    .slice(Math.max(token.lastIndexOf("/"), token.lastIndexOf("\\")) + 1)
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/, "");
 
 // Candidate executable names: both backslash-unescaped (`/bin/r\m`, `r\m`) and Windows-path basename (`.\rm.exe`, `bin\rm.exe`,
 // `System32\cmd.exe`) are inspected so neither POSIX escapes nor Windows relative paths bypass the guard.
@@ -65,7 +164,8 @@ const executableCandidates = (token: string): string[] => {
   return winBase === unescaped ? [unescaped] : [unescaped, winBase];
 };
 
-const executable = (token: string) => baseNameOf(token.includes("/") && !/^[A-Za-z]:\\|^\\\\/.test(token) ? stripBackslash(token) : token);
+const executable = (token: string) =>
+  baseNameOf(token.includes("/") && !/^[A-Za-z]:\\|^\\\\/.test(token) ? stripBackslash(token) : token);
 
 // Skip a run of leading options; `values` names those whose value is the next token. `--` ends the options.
 // Follows POSIX getopt for short-flag clusters: the FIRST flag in a cluster that takes a value stops scanning the
@@ -76,7 +176,10 @@ function skipFlags(tokens: string[], start: number, values: Readonly<Record<stri
     const t = stripBackslash(tokens[i]!);
     if (t === "--") return i + 1;
     if (!t.startsWith("-") || t === "-") return i;
-    if (values[t] === true) { i += 2; continue; }
+    if (values[t] === true) {
+      i += 2;
+      continue;
+    }
     if (!t.startsWith("--") && t.length > 1) {
       let consumed = false;
       for (let k = 1; k < t.length; k++) {
@@ -104,7 +207,10 @@ function splitEnvString(s: string): string[] {
     if (c === "'") {
       has = true;
       i++;
-      while (i < s.length && s[i] !== "'") { cur += s[i]!; i++; }
+      while (i < s.length && s[i] !== "'") {
+        cur += s[i]!;
+        i++;
+      }
       if (i < s.length) i++;
     } else if (c === '"') {
       has = true;
@@ -124,7 +230,11 @@ function splitEnvString(s: string): string[] {
       const n = s[i + 1]!;
       if (n === "c") break; // GNU env -S stops parsing at \c
       if (n === "_") {
-        if (has) { out.push(cur); cur = ""; has = false; }
+        if (has) {
+          out.push(cur);
+          cur = "";
+          has = false;
+        }
         i += 2;
         continue;
       }
@@ -132,7 +242,11 @@ function splitEnvString(s: string): string[] {
       cur += n;
       i += 2;
     } else if (/\s/.test(c)) {
-      if (has) { out.push(cur); cur = ""; has = false; }
+      if (has) {
+        out.push(cur);
+        cur = "";
+        has = false;
+      }
       i++;
     } else {
       has = true;
@@ -144,14 +258,25 @@ function splitEnvString(s: string): string[] {
   return out;
 }
 
-function judgeEnv(tokens: string[], depth = 0, hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
+function judgeEnv(
+  tokens: string[],
+  depth = 0,
+  hereStrings: string[] = [],
+  prevPipeTokens?: string[],
+): string | undefined {
   if (depth > 4) return undefined;
   let i = 0;
   while (i < tokens.length) {
     const raw = tokens[i]!;
     const t = stripBackslash(raw);
-    if (t === "--") { i++; break; }
-    if (t === "-") { i++; continue; } // GNU env treats bare "-" as -i
+    if (t === "--") {
+      i++;
+      break;
+    }
+    if (t === "-") {
+      i++;
+      continue;
+    } // GNU env treats bare "-" as -i
     if (t === "-S" || t === "--split-string") {
       if (i + 1 < tokens.length) {
         const words = splitEnvString(tokens[i + 1]!);
@@ -166,8 +291,14 @@ function judgeEnv(tokens: string[], depth = 0, hereStrings: string[] = [], prevP
       const words = splitEnvString(payload);
       return judgeEnv([...words, ...tokens.slice(i + 1)], depth + 1, hereStrings, prevPipeTokens);
     }
-    if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir" || t === "-a" || t === "--argv0") { i += 2; continue; }
-    if (t.startsWith("--")) { i++; continue; }
+    if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir" || t === "-a" || t === "--argv0") {
+      i += 2;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      i++;
+      continue;
+    }
     if (!t.startsWith("-")) break;
     if (t.length > 1) {
       let step = 1;
@@ -175,9 +306,7 @@ function judgeEnv(tokens: string[], depth = 0, hereStrings: string[] = [], prevP
         const ch = t[k]!;
         if (ch === "S") {
           const sIdx = raw.indexOf("S");
-          const payload = k < t.length - 1
-            ? (sIdx >= 0 ? raw.slice(sIdx + 1) : t.slice(k + 1))
-            : tokens[i + 1];
+          const payload = k < t.length - 1 ? (sIdx >= 0 ? raw.slice(sIdx + 1) : t.slice(k + 1)) : tokens[i + 1];
           const nextIdx = k < t.length - 1 ? i + 1 : i + 2;
           if (payload !== undefined) {
             const words = splitEnvString(payload);
@@ -238,8 +367,14 @@ function judgeSegment(tokens: string[], hereStrings: string[] = [], prevPipeToke
   const skipPrefixes = () => {
     while (i < tokens.length) {
       const norm = stripBackslash(tokens[i]!);
-      if (ASSIGNMENT.test(norm)) { i++; continue; }
-      if (RESERVED_KEYWORDS[norm] === true) { i++; continue; }
+      if (ASSIGNMENT.test(norm)) {
+        i++;
+        continue;
+      }
+      if (RESERVED_KEYWORDS[norm] === true) {
+        i++;
+        continue;
+      }
       break;
     }
   };
@@ -421,7 +556,11 @@ function splitPowerShellSegments(s: string): string[] {
     if (quote === "'") {
       cur += c;
       if (c === "'") {
-        if (s[i + 1] === "'") { cur += "'"; i += 2; continue; }
+        if (s[i + 1] === "'") {
+          cur += "'";
+          i += 2;
+          continue;
+        }
         quote = undefined;
       }
       i++;
@@ -429,9 +568,17 @@ function splitPowerShellSegments(s: string): string[] {
     }
     if (quote === '"') {
       cur += c;
-      if (c === "`" && i + 1 < s.length) { cur += s[i + 1]!; i += 2; continue; }
+      if (c === "`" && i + 1 < s.length) {
+        cur += s[i + 1]!;
+        i += 2;
+        continue;
+      }
       if (c === '"') {
-        if (s[i + 1] === '"') { cur += '"'; i += 2; continue; }
+        if (s[i + 1] === '"') {
+          cur += '"';
+          i += 2;
+          continue;
+        }
         quote = undefined;
       }
       i++;
@@ -471,7 +618,10 @@ function judgePowerShell(tokens: string[]): string | undefined {
       break;
     }
     if (lower === "-noprofile" || lower === "-noninteractive" || lower === "-nologo") continue;
-    if (lower === "-executionpolicy" || lower === "-ep" || lower === "-windowstyle" || lower === "-outputformat") { i++; continue; }
+    if (lower === "-executionpolicy" || lower === "-ep" || lower === "-windowstyle" || lower === "-outputformat") {
+      i++;
+      continue;
+    }
     if (!lower.startsWith("-")) {
       cmdParts = tokens.slice(i);
       break;
@@ -515,13 +665,19 @@ function readDollarParen(s: string, start: number): [string, number] {
     if (!word) return;
     if (word === "case") caseDepth++;
     else if (caseDepth > 0 && word === "in") inCasePattern = true;
-    else if (caseDepth > 0 && word === "esac") { caseDepth--; inCasePattern = caseDepth > 0; }
+    else if (caseDepth > 0 && word === "esac") {
+      caseDepth--;
+      inCasePattern = caseDepth > 0;
+    }
     word = "";
   };
   while (i < s.length) {
     const c = s[i]!;
     if (c === "\\") {
-      if (s[i + 1] === "\n") { i += 2; continue; }
+      if (s[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
       inner += c + (s[i + 1] ?? "");
       word += c + (s[i + 1] ?? "");
       atWordStart = false;
@@ -540,8 +696,10 @@ function readDollarParen(s: string, start: number): [string, number] {
       let j = i + 2;
       while (j < s.length) {
         if (s[j] === "\\") j += 2;
-        else if (s[j] === "'") { j++; break; }
-        else j++;
+        else if (s[j] === "'") {
+          j++;
+          break;
+        } else j++;
       }
       inner += s.slice(i, j);
       atWordStart = false;
@@ -564,8 +722,10 @@ function readDollarParen(s: string, start: number): [string, number] {
       let j = i + 1;
       while (j < s.length) {
         if (s[j] === "\\") j += 2;
-        else if (s[j] === c) { j++; break; }
-        else j++;
+        else if (s[j] === c) {
+          j++;
+          break;
+        } else j++;
       }
       inner += s.slice(i, j);
       atWordStart = false;
@@ -681,7 +841,10 @@ export function findDeleteCommand(command: string): string | undefined {
       i += 2;
       while (i < command.length) {
         const d = command[i]!;
-        if (d === "'") { i++; break; }
+        if (d === "'") {
+          i++;
+          break;
+        }
         if (d === "\\" && i + 1 < command.length) {
           const n = command[i + 1]!;
           if (n === "x" && /^[0-9a-fA-F]{2}/.test(command.slice(i + 2, i + 4))) {
@@ -722,7 +885,10 @@ export function findDeleteCommand(command: string): string | undefined {
         }
         if (d === "\\" && i + 1 < command.length) {
           const n = command[i + 1]!;
-          if (n === "\n") { i += 2; continue; }
+          if (n === "\n") {
+            i += 2;
+            continue;
+          }
           word += n === "$" || n === "`" || n === '"' || n === "\\" ? n : d + n; // keep Windows path separators
           i += 2;
           continue;
@@ -747,7 +913,10 @@ export function findDeleteCommand(command: string): string | undefined {
         i++;
       }
     } else if (c === "\\") {
-      if (command[i + 1] === "\n") { i += 2; continue; } // line continuation
+      if (command[i + 1] === "\n") {
+        i += 2;
+        continue;
+      } // line continuation
       word += c + (command[i + 1] ?? ""); // `\rm` reaches the basename check, `C:\bin\rm` keeps its separators
       hasWord = true;
       i += 2;
@@ -771,14 +940,15 @@ export function findDeleteCommand(command: string): string | undefined {
     } else if (!hasWord && c === "#") {
       const nl = command.indexOf("\n", i + 1);
       i = nl === -1 ? command.length : nl;
-    } else if (
-      c === ">" || c === "<" || (c === "&" && command[i + 1] === ">")
-    ) {
+    } else if (c === ">" || c === "<" || (c === "&" && command[i + 1] === ">")) {
       // Tokenize redirection operators atomically BEFORE `&`/`|` segment splitting so `2>&1`, `>&2`, `>|`, `&>`, `<<<`
       // never break the segment apart.
       let op = "";
       for (const cand of ["&>>", "&>", "<<<", "<<-", "<<", ">>", "<>", ">|", ">&", "<&", ">", "<"]) {
-        if (command.startsWith(cand, i)) { op = cand; break; }
+        if (command.startsWith(cand, i)) {
+          op = cand;
+          break;
+        }
       }
       let tok = op;
       if (hasWord && /^\d+$/.test(word)) {
@@ -791,7 +961,10 @@ export function findDeleteCommand(command: string): string | undefined {
       i += op.length;
       if (op === ">&" || op === "<&") {
         const m = /^(?:\d+-?|-)(?=$|[\s;|&()<>])/.exec(command.slice(i));
-        if (m) { tok += m[0]; i += m[0].length; }
+        if (m) {
+          tok += m[0];
+          i += m[0].length;
+        }
       }
       tokens.push({ text: tok, redir: true });
     } else if (c === "|") {
@@ -799,7 +972,7 @@ export function findDeleteCommand(command: string): string | undefined {
       const isPipeErr = command[i + 1] === "&";
       const hit = endSegment(!isOr);
       if (hit) return hit;
-      i += (isOr || isPipeErr) ? 2 : 1;
+      i += isOr || isPipeErr ? 2 : 1;
     } else if (c === ";" || c === "&" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
       const hit = endSegment(false);
       if (hit) return hit;
@@ -812,7 +985,6 @@ export function findDeleteCommand(command: string): string | undefined {
   }
   return endSegment(false);
 }
-
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
 // `budget` is shared by both pipes; `over` fires once per pipe when the command has written more than we want to keep.
@@ -837,10 +1009,16 @@ function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, 
     }
     if (!hit) text += decoder.decode(); // a multi-byte char split across the last chunks
   })();
-  return { done, get text() { return text; }, cancel: () => reader.cancel().catch(() => {}) };
+  return {
+    done,
+    get text() {
+      return text;
+    },
+    cancel: () => reader.cancel().catch(() => {}),
+  };
 }
 
-export const shell: Tool = {
+export const shell: Tool<string> = {
   name: "shell",
   description: POSIX_BASH
     ? "Run a shell command (bash) in the working directory. Returns stdout and stderr; a non-zero exit appends 'exit code: N'."
@@ -859,7 +1037,8 @@ export const shell: Tool = {
     if (!command.trim()) throw new Error("command is empty");
     // Refused before any spawn: a deletion command must never run, even if the user picked [a]lways for shell.
     const hit = findDeleteCommand(command);
-    if (hit) throw new Error(`blocked: file deletion is forbidden in mte (${hit}). Ask the user to delete files manually.`);
+    if (hit)
+      throw new Error(`blocked: file deletion is forbidden in mte (${hit}). Ask the user to delete files manually.`);
     // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
     const secs = typeof args.timeout === "number" && args.timeout > 0 ? Math.min(args.timeout, MAX_SECS) : 120;
     signal.throwIfAborted(); // a pre-aborted signal must never start the command
@@ -879,7 +1058,13 @@ export const shell: Tool = {
       if (proc.exitCode !== null) return; // its PID may belong to someone else by now, and the tree is orphaned anyway
       try {
         if (posix) process.kill(-proc.pid, "SIGKILL");
-        else killed = spawnTool(["taskkill", "/T", "/F", "/PID", String(proc.pid)], { stdout: "ignore", stderr: "ignore" }).exited.then((c) => { if (c && proc.exitCode === null) proc.kill(); });
+        else
+          killed = spawnTool(["taskkill", "/T", "/F", "/PID", String(proc.pid)], {
+            stdout: "ignore",
+            stderr: "ignore",
+          }).exited.then((c) => {
+            if (c && proc.exitCode === null) proc.kill();
+          });
       } catch {
         proc.kill("SIGKILL"); // group kill or taskkill unavailable: at least take down the main process
       }
@@ -919,10 +1104,16 @@ export const shell: Tool = {
       await Promise.all([out.cancel(), err.cancel()]); // no-op on a closed pipe; frees one an escaped descendant holds
       // Keep what was printed before the kill: it shows the model where the command hung.
       const text = out.text + err.text; // already capped at MAX_OUT by the shared budget in collect()
-      if (why) throw new Error(`command ${why}: ${command}
+      if (why)
+        throw new Error(`command ${why}: ${command}
 ${text}`);
-      return text + (proc.exitCode ? `
-exit code: ${proc.exitCode}` : "");
+      return (
+        text +
+        (proc.exitCode
+          ? `
+exit code: ${proc.exitCode}`
+          : "")
+      );
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);

@@ -4,24 +4,39 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { AgentEvent, Approval } from "./agent.ts";
+import { type Config, realOrResolve } from "./config.ts";
 import {
-  compactMessages, estimateMessagesTokens, fmtElapsed, fmtTokens, isContextOverflowError, isReasoningRejectError,
-  stripReasoningFields, type CompactResult, type ContextTracker, type UsageFingerprint,
+  type CompactResult,
+  type ContextTracker,
+  compactMessages,
+  estimateMessagesTokens,
+  fmtElapsed,
+  fmtTokens,
+  isContextOverflowError,
+  isReasoningRejectError,
+  stripReasoningFields,
+  type UsageFingerprint,
 } from "./context.ts";
-import { realOrResolve, type Config } from "./config.ts";
 import { distillMemoryFromSummary, type MemoryDistillResult } from "./memory.ts";
 import { createProvider, type Message, type Provider, type ToolCall, type Usage } from "./provider.ts";
 import { providersPath } from "./providers.ts";
-import { SUMMARY_HEADER, formatCompactionMessage, type GitSnapshot, type SessionEntry, type SessionStore } from "./session.ts";
+import {
+  formatCompactionMessage,
+  type GitSnapshot,
+  type SessionEntry,
+  type SessionStore,
+  SUMMARY_HEADER,
+} from "./session.ts";
 import { runSubagent, type SubagentProfile } from "./subagent.ts";
 import { formatTasksForContext, type TaskBridge, type TaskItem } from "./tasks.ts";
-import { assertSafeLiveDir, ensurePrivateDir, writePrivateFile, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { assertSafeLiveDir, ensurePrivateDir, type Tool, type ToolCtx, writePrivateFile } from "./tools/guard.ts";
 import type { SyncInResult, TranscriptSync, TranscriptWriter } from "./transcript.ts";
 import { trustedPath } from "./trust.ts";
 
 export function extraProtectedPaths(cwd: string, home: string): string[] {
   return [
     realOrResolve(join(home, ".mte", "mcp.json")),
+    realOrResolve(join(home, ".mte", "mcp-state.json")),
     realOrResolve(trustedPath(home)),
     realOrResolve(join(cwd, ".mte", "mcp.json")),
   ];
@@ -69,7 +84,9 @@ export function mergeActiveTools(
 export const sha256Hex = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
 
 export function computeToolsHash(toolList: readonly Tool[]): string {
-  return sha256Hex(JSON.stringify(toolList.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))));
+  return sha256Hex(
+    JSON.stringify(toolList.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters }))),
+  );
 }
 
 export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
@@ -87,10 +104,18 @@ export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
     }
     await ensurePrivateDir(dir);
     archiveSeq++;
-    await writePrivateFile(join(dir, `compact-${String(archiveSeq).padStart(3, "0")}.json`), JSON.stringify(messages, null, 2));
+    await writePrivateFile(
+      join(dir, `compact-${String(archiveSeq).padStart(3, "0")}.json`),
+      JSON.stringify(messages, null, 2),
+    );
   };
 
-  const spillOutput = async (_toolName: string, callIndex: number, turn: number, fullOutput: string): Promise<string | undefined> => {
+  const spillOutput = async (
+    _toolName: string,
+    callIndex: number,
+    turn: number,
+    fullOutput: string,
+  ): Promise<string | undefined> => {
     const root = getLiveRoot();
     if (!root) return undefined;
     try {
@@ -296,9 +321,9 @@ export function createSessionRuntime(o: {
     opts: { emit?: boolean; hasUnpersistedTrailingUser?: boolean } = {},
   ): Promise<void> => {
     const lastSource = source.at(-1);
-    const trailingUnpersisted = opts.hasUnpersistedTrailingUser ?? (
-      lastSource !== undefined && lastSource.role === "user" && !o.getEntryId().has(lastSource)
-    );
+    const trailingUnpersisted =
+      opts.hasUnpersistedTrailingUser ??
+      (lastSource !== undefined && lastSource.role === "user" && !o.getEntryId().has(lastSource));
     const firstKept = source[res.firstKeptIndex];
     const session = o.getSession();
     const inferredTrailingUnpersisted = opts.hasUnpersistedTrailingUser === undefined;
@@ -339,8 +364,9 @@ export function createSessionRuntime(o: {
       firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
     }
     if (session) {
-      const needsTranscript = (res.fallback && !res.summary && res.split)
-        || (firstKept !== undefined && !isUnpersistedTrailingUser && firstKeptEntryId === null);
+      const needsTranscript =
+        (res.fallback && !res.summary && res.split) ||
+        (firstKept !== undefined && !isUnpersistedTrailingUser && firstKeptEntryId === null);
       let settled: readonly Message[] | undefined;
       if (needsTranscript) {
         const lastRes = res.messages.at(-1);
@@ -358,20 +384,24 @@ export function createSessionRuntime(o: {
         }
       }
       if (settled && settled.length > 0) {
-        await session.appendTranscript({
-          messages: [...settled],
-          tokensBefore: res.tokensBefore,
-          tokensAfter: res.tokensAfter,
-          ...(res.summary ? { summary: res.summary } : {}),
-        }).catch(o.warnSession);
+        await session
+          .appendTranscript({
+            messages: [...settled],
+            tokensBefore: res.tokensBefore,
+            tokensAfter: res.tokensAfter,
+            ...(res.summary ? { summary: res.summary } : {}),
+          })
+          .catch(o.warnSession);
       } else {
-        await session.appendCompaction({
-          summary: res.summary,
-          firstKeptEntryId,
-          tokensBefore: res.tokensBefore,
-          tokensAfter: res.tokensAfter,
-          ...(res.chunks && { chunks: res.chunks }),
-        }).catch(o.warnSession);
+        await session
+          .appendCompaction({
+            summary: res.summary,
+            firstKeptEntryId,
+            tokensBefore: res.tokensBefore,
+            tokensAfter: res.tokensAfter,
+            ...(res.chunks && { chunks: res.chunks }),
+          })
+          .catch(o.warnSession);
       }
     }
     o.setPreviousSummary(res.summary || undefined);
@@ -422,7 +452,9 @@ export function createSessionRuntime(o: {
         const settled = working.at(-1)?.role === "user" ? working.slice(0, -1) : working;
         const session = o.getSession();
         if (session && settled.length > 0) {
-          await session.appendTranscript({ messages: settled, tokensBefore: beforeTokens, tokensAfter: afterTokens }).catch(o.warnSession);
+          await session
+            .appendTranscript({ messages: settled, tokensBefore: beforeTokens, tokensAfter: afterTokens })
+            .catch(o.warnSession);
         }
         o.emitContext?.({ type: "context", action: "transcript_sync", before: beforeTokens, after: afterTokens });
       } else if (sync?.status === "rolled_back") {
@@ -515,7 +547,10 @@ export function createSessionRuntime(o: {
       .catch(o.warnSession);
   };
 
-  const formatContextMeter = (messages: readonly Message[], meta?: { turn: number; maxTurns: number; elapsedMs: number }) => {
+  const formatContextMeter = (
+    messages: readonly Message[],
+    meta?: { turn: number; maxTurns: number; elapsedMs: number },
+  ) => {
     const transcriptSync = o.getTranscriptSync();
     if (!transcriptSync) return undefined;
     const st = o.getTracker().status(messages, o.getFingerprint());

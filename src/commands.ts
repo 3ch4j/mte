@@ -1,47 +1,110 @@
 // Interactive REPL slash-command handlers and `/providers` TUI flows. Extracted from src/index.ts.
-import { errText, type Agent } from "./agent.ts";
+import { type Agent, errText } from "./agent.ts";
 import type { Config, ContextSource } from "./config.ts";
 import { findCachedModel, findExactCachedModel } from "./config.ts";
 import {
-  DEFAULT_CONTEXT_WINDOW, compactMessages, fmtTokens, parseContextWindow, type CompactResult, type ContextTracker, type UsageFingerprint,
+  type CompactResult,
+  type ContextTracker,
+  compactMessages,
+  DEFAULT_CONTEXT_WINDOW,
+  fmtTokens,
+  parseContextWindow,
+  type UsageFingerprint,
 } from "./context.ts";
+import type { McpActionResult, McpManager, McpServerStatus } from "./mcp.ts";
 import {
-  appendMemoryNote, deleteMemoryNote, isValidTopic, listShards, readShard, recallMemory,
-  searchMemory, type MemoryScope,
+  appendMemoryNote,
+  deleteMemoryNote,
+  isValidTopic,
+  listShards,
+  type MemoryScope,
+  readShard,
+  recallMemory,
+  searchMemory,
 } from "./memory.ts";
-import type { McpManager } from "./mcp.ts";
 import type { CatalogRefreshResult, CatalogSnapshot } from "./model-catalog.ts";
 import {
-  effortOptionsFor, effortWarningFor, formatModelDetails, formatModelHeading, nativeMappedEffortLabel,
-  originOf, stripUrlQuery, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
+  effortOptionsFor,
+  effortWarningFor,
+  formatModelDetails,
+  formatModelHeading,
+  nativeMappedEffortLabel,
+  originOf,
+  stripUrlQuery,
+  suggestProfileName,
+  validateDiscoveryUrl,
+  validateManualModelId,
 } from "./model-info.ts";
-import { loadPluginTools, pluginsSummary, type PluginLoadResult } from "./plugins.ts";
+import { loadPluginTools, type PluginLoadResult, pluginsSummary } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
 import {
-  EXTRA_BODY_JSON_HINT, EXTRA_HEADERS_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError,
-  makeDiscoveryError, parseExtraBody, parseExtraHeaders, type Message, type ModelInfo, type Provider,
+  classifyDiscoveryError,
+  discoverModels,
+  EXTRA_BODY_JSON_HINT,
+  EXTRA_HEADERS_JSON_HINT,
+  isDiscoveryError,
+  type Message,
+  type ModelInfo,
+  makeDiscoveryError,
+  type Provider,
+  parseExtraBody,
+  parseExtraHeaders,
 } from "./provider.ts";
 import {
-  DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, getActiveProvider, hostOf, isProtocol, isValidProviderName,
-  loadProviders, maskApiKey, mergeEditedProfile, presetByName, protocolOf, removeProvider, saveProviders, setActiveProvider,
-  setProviderModel, upsertProvider, validateProfile, type ProviderProfile, type ProvidersStore,
+  DEFAULT_PROTOCOL,
+  getActiveProvider,
+  hostOf,
+  isProtocol,
+  isValidProviderName,
+  loadProviders,
+  maskApiKey,
+  mergeEditedProfile,
+  PROTOCOLS,
+  PROVIDER_PRESETS,
+  type ProviderProfile,
+  type ProvidersStore,
+  presetByName,
+  protocolOf,
+  removeProvider,
+  saveProviders,
+  setActiveProvider,
+  setProviderModel,
+  upsertProvider,
+  validateProfile,
 } from "./providers.ts";
 import { profileSaved } from "./providers-cli.ts";
-import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat, type Effort } from "./reasoning.ts";
+import { DEFAULT_FORMAT, EFFORTS, type Effort, FORMATS, isEffort, isFormat } from "./reasoning.ts";
+import { sha256Hex } from "./runtime.ts";
 import {
-  buildSessionContext, buildSessionTree, captureGitSnapshot, listSessions, loadSession, restoreGitSnapshot,
-  type SessionStore, type SessionSummary, type TreeNode,
+  buildSessionContext,
+  buildSessionTree,
+  captureGitSnapshot,
+  listSessions,
+  loadSession,
+  restoreGitSnapshot,
+  type SessionStore,
+  type SessionSummary,
+  type TreeNode,
 } from "./session.ts";
 import { expandSkillPrompt, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
-import { formatTaskList, writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
+import { formatTaskList, type TaskBridge, type TaskItem, writeTasksMirror } from "./tasks.ts";
 import type { PromptRequest, Term } from "./term.ts";
 import { cutAt, gitEnv, realTargetIn, replaceFile, safeGitArgs, spawnTool } from "./tools/guard.ts";
 import { isProjectTrusted } from "./trust.ts";
 import {
-  SLASH_COMMANDS, clean, formatHelp, formatPresetList, formatProviderDetail, formatProviderList, formatSessionMarkdown,
-  formatStatus, formatThinking, formatTreeLine, parseApproval, type RouteCommandName,
+  clean,
+  formatHelp,
+  formatPresetList,
+  formatProviderDetail,
+  formatProviderList,
+  formatSessionMarkdown,
+  formatStatus,
+  formatThinking,
+  formatTreeLine,
+  parseApproval,
+  type RouteCommandName,
+  SLASH_COMMANDS,
 } from "./ui.ts";
-import { sha256Hex } from "./runtime.ts";
 
 export type CommandCtx = {
   cwd: string;
@@ -83,6 +146,7 @@ export type CommandCtx = {
   setSoftCap: (cap: number | null | undefined) => void;
   getSystem: () => string;
   setSystem: (sys: string, hash: string) => void;
+  refreshSystemPrompt?: () => Promise<void>;
   recomputeToolsHash: () => void;
   getFingerprint: () => UsageFingerprint;
   getPreviousSummary: () => string | undefined;
@@ -191,18 +255,25 @@ export function createProviderCommands(ctx: CommandCtx) {
       } catch (e) {
         ctx.print(`${warnSave(e)}\n`);
       }
-      ctx.print(`saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`);
+      ctx.print(
+        `saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`,
+      );
       return;
     }
     const cfg = ctx.cfg;
     cfg.baseUrl = profile.baseUrl;
     cfg.apiKey = profile.apiKey;
     cfg.protocol = protocolOf(profile);
-    if (profile.authHeader) cfg.authHeader = profile.authHeader; else delete cfg.authHeader;
-    if (profile.authScheme !== undefined) cfg.authScheme = profile.authScheme; else delete cfg.authScheme;
-    if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers }; else delete cfg.extraHeaders;
-    if (profile.extraBody && Object.keys(profile.extraBody).length) cfg.extraBody = { ...profile.extraBody }; else delete cfg.extraBody;
-    if (profile.autoDiscover !== undefined) cfg.autoDiscover = profile.autoDiscover; else delete cfg.autoDiscover;
+    if (profile.authHeader) cfg.authHeader = profile.authHeader;
+    else delete cfg.authHeader;
+    if (profile.authScheme !== undefined) cfg.authScheme = profile.authScheme;
+    else delete cfg.authScheme;
+    if (profile.headers && Object.keys(profile.headers).length) cfg.extraHeaders = { ...profile.headers };
+    else delete cfg.extraHeaders;
+    if (profile.extraBody && Object.keys(profile.extraBody).length) cfg.extraBody = { ...profile.extraBody };
+    else delete cfg.extraBody;
+    if (profile.autoDiscover !== undefined) cfg.autoDiscover = profile.autoDiscover;
+    else delete cfg.autoDiscover;
     cfg.reasoningFormat = profile.reasoningFormat;
     ctx.setActiveProvider(profile);
     ctx.setMode("profile");
@@ -232,7 +303,9 @@ export function createProviderCommands(ctx: CommandCtx) {
     }
     if (ctx.autoMode()) await ctx.loadContextForSwitch(cfg.model);
     else if (ctx.isCatalogOptedIn?.()) void ctx.refreshCatalog?.({ manual: false });
-    ctx.print(`${head} · model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${ctx.getContextSource()})\n`);
+    ctx.print(
+      `${head} · model: ${clean(cfg.model)} (context: ${fmtTokens(cfg.contextWindow)} ${ctx.getContextSource()})\n`,
+    );
   };
 
   const promptManualModelTui = async (term: Term): Promise<string | undefined> => {
@@ -303,7 +376,9 @@ export function createProviderCommands(ctx: CommandCtx) {
         if (rawName === undefined) return false;
         const candidate = rawName.trim() || suggested;
         if (!isValidProviderName(candidate)) {
-          ctx.print(`invalid provider name "${clean(candidate)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`);
+          ctx.print(
+            `invalid provider name "${clean(candidate)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`,
+          );
           continue;
         }
         if (existingNames.includes(candidate)) {
@@ -315,7 +390,10 @@ export function createProviderCommands(ctx: CommandCtx) {
       }
 
       const key = await term.prompt({
-        title: !originChanged && draft.apiKey ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)` : "API key (Enter for none)",
+        title:
+          !originChanged && draft.apiKey
+            ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)`
+            : "API key (Enter for none)",
         mask: true,
         placeholder: "paste the key",
       });
@@ -324,7 +402,8 @@ export function createProviderCommands(ctx: CommandCtx) {
       if (trimmedKey || originChanged) draft.apiKey = trimmedKey;
 
       if (validated.strippedEndpoint === "/responses" || validated.strippedEndpoint === "/messages") {
-        const inferred: "responses" | "anthropic" = validated.strippedEndpoint === "/responses" ? "responses" : "anthropic";
+        const inferred: "responses" | "anthropic" =
+          validated.strippedEndpoint === "/responses" ? "responses" : "anthropic";
         const confirmed = await term.pick({
           title: `Confirm protocol for ${validated.strippedEndpoint}`,
           items: [
@@ -340,7 +419,10 @@ export function createProviderCommands(ctx: CommandCtx) {
       const adv = await term.pick({
         title: "Connection options",
         items: [
-          { value: "defaults", label: `Use defaults (${protocolOf(draft)}, ${draft.authHeader ?? "Authorization"}/${draft.authScheme === "" ? "none" : draft.authScheme ?? (draft.authHeader ? "none" : "Bearer")})` },
+          {
+            value: "defaults",
+            label: `Use defaults (${protocolOf(draft)}, ${draft.authHeader ?? "Authorization"}/${draft.authScheme === "" ? "none" : (draft.authScheme ?? (draft.authHeader ? "none" : "Bearer"))})`,
+          },
           { value: "advanced", label: "Advanced options (protocol, auth, headers, format, extra body)" },
         ],
         selected: 0,
@@ -348,9 +430,14 @@ export function createProviderCommands(ctx: CommandCtx) {
       if (!adv) return false;
       if (adv === "advanced") {
         const headerBefore = draft.authHeader;
-        const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
+        const header = await term.prompt({
+          title: "Auth header (Enter for Authorization)",
+          initial: draft.authHeader ?? "",
+          placeholder: "Authorization",
+        });
         if (header === undefined) return false;
-        if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
+        if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim();
+        else delete draft.authHeader;
         if ((draft.authHeader ?? undefined) !== headerBefore) delete draft.authScheme;
         const scheme = await term.prompt({
           title: `Auth scheme ("none" = raw key, "default" = unset)`,
@@ -359,8 +446,9 @@ export function createProviderCommands(ctx: CommandCtx) {
         });
         if (scheme === undefined) return false;
         const sw = scheme.trim();
-        if (!sw) { /* keep */ }
-        else if (sw.toLowerCase() === "default") delete draft.authScheme;
+        if (!sw) {
+          /* keep */
+        } else if (sw.toLowerCase() === "default") delete draft.authScheme;
         else if (sw.toLowerCase() === "none") draft.authScheme = "";
         else draft.authScheme = sw;
         for (;;) {
@@ -372,10 +460,14 @@ export function createProviderCommands(ctx: CommandCtx) {
           if (rawHeaders === undefined) return false;
           const ht = rawHeaders.trim();
           if (!ht) break;
-          if (ht === "{}") { delete draft.headers; break; }
+          if (ht === "{}") {
+            delete draft.headers;
+            break;
+          }
           try {
             const parsed = parseExtraHeaders(ht, "headers", EXTRA_HEADERS_JSON_HINT);
-            if (Object.keys(parsed).length) draft.headers = parsed; else delete draft.headers;
+            if (Object.keys(parsed).length) draft.headers = parsed;
+            else delete draft.headers;
             break;
           } catch (e) {
             ctx.print(`${clean(errText(e))}\n`);
@@ -406,10 +498,14 @@ export function createProviderCommands(ctx: CommandCtx) {
           if (rawBody === undefined) return false;
           const bt = rawBody.trim();
           if (!bt) break;
-          if (bt === "{}") { delete draft.extraBody; break; }
+          if (bt === "{}") {
+            delete draft.extraBody;
+            break;
+          }
           try {
             const parsed = parseExtraBody(bt, "extraBody", EXTRA_BODY_JSON_HINT, draft.protocol);
-            if (Object.keys(parsed).length) draft.extraBody = parsed; else delete draft.extraBody;
+            if (Object.keys(parsed).length) draft.extraBody = parsed;
+            else delete draft.extraBody;
             break;
           } catch (e) {
             ctx.print(`${clean(errText(e))}\n`);
@@ -417,7 +513,10 @@ export function createProviderCommands(ctx: CommandCtx) {
         }
       }
       const err = validateProfile(draft);
-      if (err) { ctx.print(`${clean(err)}\n`); return false; }
+      if (err) {
+        ctx.print(`${clean(err)}\n`);
+        return false;
+      }
       ctx.print(`destination: ${clean(previewHost)}${clean(previewPath)}\n`);
       return true;
     };
@@ -456,13 +555,16 @@ export function createProviderCommands(ctx: CommandCtx) {
       let models: ModelInfo[] | undefined;
       let discoveryErr: string | undefined;
       try {
-        models = await discoverModels({
-          baseUrl: draft.baseUrl,
-          apiKey: draft.apiKey,
-          ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
-          ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
-          ...(draft.headers ? { extraHeaders: draft.headers } : {}),
-        }, { protocol: protocolOf(draft), signal: ctl.signal });
+        models = await discoverModels(
+          {
+            baseUrl: draft.baseUrl,
+            apiKey: draft.apiKey,
+            ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
+            ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
+            ...(draft.headers ? { extraHeaders: draft.headers } : {}),
+          },
+          { protocol: protocolOf(draft), signal: ctl.signal },
+        );
         if (!models.length) discoveryErr = makeDiscoveryError("no_compatible_models").message;
       } catch (e) {
         if (ctl.signal.aborted || (isDiscoveryError(e) && e.discovery.code === "aborted")) {
@@ -490,7 +592,10 @@ export function createProviderCommands(ctx: CommandCtx) {
           selected: 0,
         });
         if (!next || next === "cancel") return;
-        if (next === "manual") { action = "manual"; continue; }
+        if (next === "manual") {
+          action = "manual";
+          continue;
+        }
         if (next === "edit") {
           if (!(await editConnection())) return;
           action = undefined;
@@ -537,7 +642,10 @@ export function createProviderCommands(ctx: CommandCtx) {
         notice: `Auto-refresh model list about once a minute while active: ${autoRefresh ? "On" : "Off"}`,
         items: [
           { value: "save", label: `Save ${clean(draft.name)} (${clean(draft.model ?? "")})` },
-          { value: "toggle", label: `Auto-refresh model list about once a minute while active: ${autoRefresh ? "On" : "Off"} (Enter to toggle)` },
+          {
+            value: "toggle",
+            label: `Auto-refresh model list about once a minute while active: ${autoRefresh ? "On" : "Off"} (Enter to toggle)`,
+          },
           { value: "cancel", label: "Cancel" },
         ],
         selected: 0,
@@ -555,7 +663,10 @@ export function createProviderCommands(ctx: CommandCtx) {
     else if (usedDiscovery) draft.autoDiscover = false;
     else delete draft.autoDiscover;
     const err = validateProfile(draft);
-    if (err) { ctx.print(`${clean(err)}\n`); return; }
+    if (err) {
+      ctx.print(`${clean(err)}\n`);
+      return;
+    }
     ctx.print(`${formatProviderDetail({ ...draft, baseUrl: stripUrlQuery(draft.baseUrl) }, ctx.color)}\n`);
     let first: boolean;
     try {
@@ -567,7 +678,10 @@ export function createProviderCommands(ctx: CommandCtx) {
       return;
     }
     ctx.print(`${profileSaved(draft)}\n`);
-    if (first && ctx.configOnly) ctx.print(`saved provider "${clean(draft.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`);
+    if (first && ctx.configOnly)
+      ctx.print(
+        `saved provider "${clean(draft.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`,
+      );
     else if (first) await applyProviderSwitch(draft);
   };
 
@@ -579,7 +693,10 @@ export function createProviderCommands(ctx: CommandCtx) {
       const v = await term.prompt(req);
       if (v === undefined) return undefined;
       const err = check(v);
-      if (err) { ctx.print(`${err}\n`); return undefined; }
+      if (err) {
+        ctx.print(`${err}\n`);
+        return undefined;
+      }
       return v;
     };
     const url = await ask(
@@ -595,15 +712,23 @@ export function createProviderCommands(ctx: CommandCtx) {
       ctx.print("origin changed: re-enter API key and custom headers\n");
     }
     const key = await term.prompt({
-      title: mode === "edit" && draft.apiKey && !originChanged ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)` : "API key (Enter for none)",
+      title:
+        mode === "edit" && draft.apiKey && !originChanged
+          ? `API key (${maskApiKey(draft.apiKey)}; Enter keeps it)`
+          : "API key (Enter for none)",
       mask: true,
       placeholder: "paste the key",
     });
     if (key === undefined) return undefined;
     if (key.trim() || mode === "add" || originChanged) draft.apiKey = key.trim();
-    const header = await term.prompt({ title: "Auth header (Enter for Authorization)", initial: draft.authHeader ?? "", placeholder: "Authorization" });
+    const header = await term.prompt({
+      title: "Auth header (Enter for Authorization)",
+      initial: draft.authHeader ?? "",
+      placeholder: "Authorization",
+    });
     if (header === undefined) return undefined;
-    if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim(); else delete draft.authHeader;
+    if (header.trim() && header.trim().toLowerCase() !== "authorization") draft.authHeader = header.trim();
+    else delete draft.authHeader;
     const scheme = await term.prompt({
       title: `Auth scheme (Enter keeps ${draft.authScheme === undefined ? "unset" : draft.authScheme === "" ? "none (raw key)" : draft.authScheme}; "none" = raw key, "default" = unset)`,
       initial: draft.authScheme === undefined ? "" : draft.authScheme === "" ? "none" : draft.authScheme,
@@ -611,8 +736,9 @@ export function createProviderCommands(ctx: CommandCtx) {
     });
     if (scheme === undefined) return undefined;
     const sw = scheme.trim();
-    if (!sw) { /* keep */ }
-    else if (sw.toLowerCase() === "default") delete draft.authScheme;
+    if (!sw) {
+      /* keep */
+    } else if (sw.toLowerCase() === "default") delete draft.authScheme;
     else if (sw.toLowerCase() === "none") draft.authScheme = "";
     else draft.authScheme = sw;
     const protocol = await term.pick({
@@ -631,49 +757,76 @@ export function createProviderCommands(ctx: CommandCtx) {
       if (!fmt || !isFormat(fmt)) return undefined;
       draft.reasoningFormat = fmt;
     }
-    const model = await term.prompt({ title: "Default model (Enter for none)", initial: draft.model ?? "", placeholder: "e.g. gpt-4o-mini" });
+    const model = await term.prompt({
+      title: "Default model (Enter for none)",
+      initial: draft.model ?? "",
+      placeholder: "e.g. gpt-4o-mini",
+    });
     if (model === undefined) return undefined;
-    if (model.trim()) draft.model = model.trim(); else delete draft.model;
+    if (model.trim()) draft.model = model.trim();
+    else delete draft.model;
     for (;;) {
       const raw = await term.prompt({
-        title: mode === "edit" ? "Extra body JSON (Enter keeps current; {} clears)" : "Extra body JSON (optional; Enter skips)",
+        title:
+          mode === "edit"
+            ? "Extra body JSON (Enter keeps current; {} clears)"
+            : "Extra body JSON (optional; Enter skips)",
         initial: "",
         placeholder: '{"top_p":0.9}',
       });
       if (raw === undefined) return undefined;
       const text = raw.trim();
       if (!text) break;
-      if (text === "{}" || text.toLowerCase() === "clear") { delete draft.extraBody; break; }
+      if (text === "{}" || text.toLowerCase() === "clear") {
+        delete draft.extraBody;
+        break;
+      }
       try {
         const parsed = parseExtraBody(text, "extraBody", EXTRA_BODY_JSON_HINT, draft.protocol);
-        if (Object.keys(parsed).length) draft.extraBody = parsed; else delete draft.extraBody;
+        if (Object.keys(parsed).length) draft.extraBody = parsed;
+        else delete draft.extraBody;
         break;
       } catch (e) {
         ctx.print(`${clean(errText(e))}\n`);
       }
     }
     const err = validateProfile(draft);
-    if (err) { ctx.print(`${clean(err)}\n`); return undefined; }
+    if (err) {
+      ctx.print(`${clean(err)}\n`);
+      return undefined;
+    }
     return draft;
   };
 
   const addProvider = async (arg: string) => {
     const preset = presetByName(arg);
     const name = preset?.name ?? arg;
-    if (name && !isValidProviderName(name)) { ctx.print(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`); return; }
+    if (name && !isValidProviderName(name)) {
+      ctx.print(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`);
+      return;
+    }
     if (!name) {
-      if (!ctx.term) { ctx.print("usage: /providers add <preset-or-name>\n"); return; }
+      if (!ctx.term) {
+        ctx.print("usage: /providers add <preset-or-name>\n");
+        return;
+      }
       const picked = await ctx.term.pick({
         title: "Add provider",
         items: [
-          ...PROVIDER_PRESETS.map((p) => ({ value: p.name, label: `${p.name}${p.requiresKey ? "" : " (no key)"} · ${p.baseUrl}` })),
+          ...PROVIDER_PRESETS.map((p) => ({
+            value: p.name,
+            label: `${p.name}${p.requiresKey ? "" : " (no key)"} · ${p.baseUrl}`,
+          })),
           { value: "custom", label: "Custom (URL & model discovery)" },
         ],
         selected: 0,
         searchable: true,
       });
       if (!picked) return;
-      if (picked !== "custom") { await addProvider(picked); return; }
+      if (picked !== "custom") {
+        await addProvider(picked);
+        return;
+      }
       await customWizardTui();
       return;
     }
@@ -692,12 +845,17 @@ export function createProviderCommands(ctx: CommandCtx) {
       reasoningFormat: preset?.reasoningFormat ?? DEFAULT_FORMAT,
     };
     if (!ctx.term) {
-      ctx.print(`add ${name}: the URL is required (set it in the TUI, or use the CLI: mte providers add ${name} --url <url> --key <key>)\n`);
+      ctx.print(
+        `add ${name}: the URL is required (set it in the TUI, or use the CLI: mte providers add ${name} --url <url> --key <key>)\n`,
+      );
       return;
     }
     const profile = await promptProfile(base, "add");
     if (!profile) return;
-    if (preset?.requiresKey && !profile.apiKey) { ctx.print(`the ${preset.name} preset needs an API key\n`); return; }
+    if (preset?.requiresKey && !profile.apiKey) {
+      ctx.print(`the ${preset.name} preset needs an API key\n`);
+      return;
+    }
     let first: boolean;
     try {
       const onDisk = await reloadStore();
@@ -708,7 +866,10 @@ export function createProviderCommands(ctx: CommandCtx) {
       return;
     }
     ctx.print(`${profileSaved(profile)}\n`);
-    if (first && ctx.configOnly) ctx.print(`saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`);
+    if (first && ctx.configOnly)
+      ctx.print(
+        `saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`,
+      );
     else if (first) await applyProviderSwitch(profile);
   };
 
@@ -722,11 +883,18 @@ export function createProviderCommands(ctx: CommandCtx) {
     }
     let name = arg || s.active || "";
     if (!name && ctx.term) {
-      const picked = await ctx.term.pick({ title: "Edit provider", items: s.providers.map((p) => ({ value: p.name, label: p.name })), selected: 0 });
+      const picked = await ctx.term.pick({
+        title: "Edit provider",
+        items: s.providers.map((p) => ({ value: p.name, label: p.name })),
+        selected: 0,
+      });
       if (!picked) return;
       name = picked;
     }
-    if (!name) { ctx.print("usage: /providers edit <name>\n"); return; }
+    if (!name) {
+      ctx.print("usage: /providers edit <name>\n");
+      return;
+    }
     let base: ProviderProfile;
     try {
       base = findProvider(s, name);
@@ -734,14 +902,24 @@ export function createProviderCommands(ctx: CommandCtx) {
       ctx.print(`${clean(errText(e))}\n`);
       return;
     }
-    if (!ctx.term) { ctx.print(`edit ${clean(name)}: use the TUI form or the CLI (mte providers edit ${clean(name)} --url <url> …)\n`); return; }
+    if (!ctx.term) {
+      ctx.print(`edit ${clean(name)}: use the TUI form or the CLI (mte providers edit ${clean(name)} --url <url> …)\n`);
+      return;
+    }
     const profile = await promptProfile(base, "edit");
     if (!profile) return;
     let mergedProfile: ProviderProfile;
     try {
       const latest = await reloadStore();
-      const merged = mergeEditedProfile(base, latest.providers.find((x) => x.name === base.name), profile);
-      if (typeof merged === "string") { ctx.print(`${clean(merged)}\n`); return; }
+      const merged = mergeEditedProfile(
+        base,
+        latest.providers.find((x) => x.name === base.name),
+        profile,
+      );
+      if (typeof merged === "string") {
+        ctx.print(`${clean(merged)}\n`);
+        return;
+      }
       mergedProfile = merged;
       await saveStore(upsertProvider(latest, mergedProfile));
     } catch (e) {
@@ -749,11 +927,15 @@ export function createProviderCommands(ctx: CommandCtx) {
       return;
     }
     ctx.print(`${profileSaved(mergedProfile)}\n`);
-    if (ctx.getMode() === "profile" && ctx.getActiveProvider()?.name === mergedProfile.name) await applyProviderSwitch(mergedProfile);
+    if (ctx.getMode() === "profile" && ctx.getActiveProvider()?.name === mergedProfile.name)
+      await applyProviderSwitch(mergedProfile);
   };
 
   const removeProviderCmd = async (arg: string) => {
-    if (!arg && !ctx.term) { ctx.print("usage: /providers remove <name>\n"); return; }
+    if (!arg && !ctx.term) {
+      ctx.print("usage: /providers remove <name>\n");
+      return;
+    }
     let s: ProvidersStore;
     try {
       s = await reloadStore();
@@ -761,10 +943,17 @@ export function createProviderCommands(ctx: CommandCtx) {
       ctx.print(`${clean(errText(e))}\n`);
       return;
     }
-    if (!s.providers.length && !arg) { ctx.print("no saved providers\n"); return; }
+    if (!s.providers.length && !arg) {
+      ctx.print("no saved providers\n");
+      return;
+    }
     let name = arg;
     if (!s.providers.some((p) => p.name === name) && ctx.term) {
-      const picked = await ctx.term.pick({ title: "Remove provider", items: s.providers.map((p) => ({ value: p.name, label: p.name })), selected: 0 });
+      const picked = await ctx.term.pick({
+        title: "Remove provider",
+        items: s.providers.map((p) => ({ value: p.name, label: p.name })),
+        selected: 0,
+      });
       if (!picked) return;
       name = picked;
     }
@@ -778,14 +967,28 @@ export function createProviderCommands(ctx: CommandCtx) {
     if (ctx.term) {
       const ok = await ctx.term.pick({
         title: `Remove provider ${clean(victim.name)}?`,
-        items: [{ value: "no", label: "No, keep it" }, { value: "yes", label: "Yes, remove it and its key" }],
+        items: [
+          { value: "no", label: "No, keep it" },
+          { value: "yes", label: "Yes, remove it and its key" },
+        ],
         selected: 0,
       });
-      if (ok !== "yes") { ctx.print("cancelled\n"); return; }
+      if (ok !== "yes") {
+        ctx.print("cancelled\n");
+        return;
+      }
     } else {
-      const answer = await ctx.askLine(`remove provider "${clean(victim.name)}" (${clean(hostOf(victim.baseUrl))}) and its key? [y/N] `);
-      if (answer === undefined) { ctx.print("cancelled\n"); return; }
-      if (parseApproval(answer) !== "yes") { ctx.print("cancelled\n"); return; }
+      const answer = await ctx.askLine(
+        `remove provider "${clean(victim.name)}" (${clean(hostOf(victim.baseUrl))}) and its key? [y/N] `,
+      );
+      if (answer === undefined) {
+        ctx.print("cancelled\n");
+        return;
+      }
+      if (parseApproval(answer) !== "yes") {
+        ctx.print("cancelled\n");
+        return;
+      }
     }
     try {
       await saveStore(removeProvider(await reloadStore(), victim.name));
@@ -834,13 +1037,25 @@ export function createProviderCommands(ctx: CommandCtx) {
     const picked = await ctx.term.pick({
       title: "Providers",
       items,
-      selected: Math.max(0, s.providers.findIndex((p) => p.name === s.active)),
+      selected: Math.max(
+        0,
+        s.providers.findIndex((p) => p.name === s.active),
+      ),
       hint: "↑/↓ move · Enter select · Esc cancel",
     });
     if (!picked) return;
-    if (picked === "add") { await addProvider(""); return; }
-    if (picked === "edit") { await editProvider(""); return; }
-    if (picked === "remove") { await removeProviderCmd(""); return; }
+    if (picked === "add") {
+      await addProvider("");
+      return;
+    }
+    if (picked === "edit") {
+      await editProvider("");
+      return;
+    }
+    if (picked === "remove") {
+      await removeProviderCmd("");
+      return;
+    }
     await providerUser(picked.slice("use:".length));
   };
 
@@ -865,14 +1080,20 @@ export function createProviderCommands(ctx: CommandCtx) {
         try {
           const s = await reloadStore();
           const name = arg || s.active || "";
-          if (!name) { ctx.print(s.providers.length ? "usage: /providers show <name>\n" : "no saved providers\n"); return; }
+          if (!name) {
+            ctx.print(s.providers.length ? "usage: /providers show <name>\n" : "no saved providers\n");
+            return;
+          }
           ctx.print(`${formatProviderDetail(findProvider(s, name), ctx.color)}\n`);
         } catch (e) {
           ctx.print(`${clean(errText(e))}\n`);
         }
         return;
       case "use":
-        if (!arg) { ctx.print("usage: /providers use <name>\n"); return; }
+        if (!arg) {
+          ctx.print("usage: /providers use <name>\n");
+          return;
+        }
         await providerUser(arg);
         return;
       case "add":
@@ -885,7 +1106,9 @@ export function createProviderCommands(ctx: CommandCtx) {
         await removeProviderCmd(arg);
         return;
       default:
-        ctx.print(`unknown /providers subcommand "${clean(sub)}" (use list, presets, show, use, add, edit or remove)\n`);
+        ctx.print(
+          `unknown /providers subcommand "${clean(sub)}" (use list, presets, show, use, add, edit or remove)\n`,
+        );
     }
   };
 
@@ -948,7 +1171,9 @@ export async function selectManualModel(
       if (findCachedModel(ctx.modelCache, ctx.cfg.model)) ctx.resolveModelContext();
       else ctx.loadContextInBackground(ctx.cfg.model);
     }
-    ctx.print(`model: ${clean(ctx.cfg.model)} (context: ${fmtTokens(ctx.cfg.contextWindow)} ${ctx.getContextSource()})\n`);
+    ctx.print(
+      `model: ${clean(ctx.cfg.model)} (context: ${fmtTokens(ctx.cfg.contextWindow)} ${ctx.getContextSource()})\n`,
+    );
   }
   if (warning) ctx.print(`⚠ ${clean(warning)}\n`);
 }
@@ -967,7 +1192,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     if (typeof softCap === "number") return ` · cap: ${fmtTokens(softCap)} (manual)`;
     return cfg.contextWindow > 250_000 ? ` · cap: ${fmtTokens(200_000)} (default)` : "";
   };
-  const thinkingName = () => ((cfg.protocol ?? DEFAULT_PROTOCOL) === DEFAULT_PROTOCOL ? cfg.reasoningFormat : cfg.protocol!);
+  const thinkingName = () =>
+    (cfg.protocol ?? DEFAULT_PROTOCOL) === DEFAULT_PROTOCOL ? cfg.reasoningFormat : cfg.protocol!;
 
   switch (name) {
     case "exit":
@@ -1025,7 +1251,9 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         if (!findCachedModel(ctx.modelCache, startModel)) {
           if (ctx.getBusy()) {
             ctx.applyContext(DEFAULT_CONTEXT_WINDOW, "default");
-            print(`context: ${fmtTokens(cfg.contextWindow)} (${ctx.getContextSource()}; model metadata unavailable while busy)\n`);
+            print(
+              `context: ${fmtTokens(cfg.contextWindow)} (${ctx.getContextSource()}; model metadata unavailable while busy)\n`,
+            );
             return;
           }
           if (ctx.isCatalogOptedIn?.() && ctx.refreshCatalog) {
@@ -1055,7 +1283,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
             // R04: recheck all captured guards after awaiting before applying context.
             if (ctx.getContextGen && ctx.getContextGen() !== ctxGen) return;
             if (rGen !== undefined && ctx.getRouterGen && ctx.getRouterGen() !== rGen) return;
-            if (catGen !== undefined && ctx.getCatalogSnapshot && ctx.getCatalogSnapshot().generation !== catGen) return;
+            if (catGen !== undefined && ctx.getCatalogSnapshot && ctx.getCatalogSnapshot().generation !== catGen)
+              return;
             if (cfg.model !== startModel) return;
             if (!res.ok) print(`${clean(res.error.message)}\n`);
           } else {
@@ -1080,7 +1309,9 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       if (!arg) {
         const st = tracker.status(agent.messages, ctx.getFingerprint());
         const cache = st.cacheHitRate !== undefined ? ` · cache: ${Math.round(st.cacheHitRate * 100)}%` : "";
-        print(`context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · limit: ${st.limit} (${ctx.getContextSource()})${capSuffix()}${cache}\n`);
+        print(
+          `context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · limit: ${st.limit} (${ctx.getContextSource()})${capSuffix()}${cache}\n`,
+        );
         return;
       }
       const limit = parseContextWindow(arg);
@@ -1098,7 +1329,9 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushTools();
       const tn = thinkingName();
       const proto = cfg.protocol ?? DEFAULT_PROTOCOL;
-      const capModel = ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model);
+      const capModel = ctx.getCapabilityModel
+        ? ctx.getCapabilityModel()
+        : findExactCachedModel(ctx.modelCache, cfg.model);
       const level = args.toLowerCase();
       if (level) {
         if (isEffort(level)) cfg.reasoningEffort = level;
@@ -1119,9 +1352,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         const buildItems = (m?: ModelInfo) => {
           const opts = effortOptionsFor(m, proto);
           // R01: display advertised levels in provider order, marking unrepresentable ones unavailable without substituting.
-          const list: Effort[] = opts.restricted && !opts.thinkingDisabled
-            ? [...opts.advertised, "default"]
-            : [...opts.options];
+          const list: Effort[] =
+            opts.restricted && !opts.thinkingDisabled ? [...opts.advertised, "default"] : [...opts.options];
           // Keep current setting visible in the picker if it disappeared from the newly advertised list.
           if (!list.includes(cfg.reasoningEffort)) list.unshift(cfg.reasoningEffort);
           return list.map((lv) => {
@@ -1141,21 +1373,32 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         const picked = await term.pick({
           title: `Thinking effort (${tn})`,
           items,
-          selected: Math.max(0, items.findIndex((i) => i.value === cfg.reasoningEffort)),
+          selected: Math.max(
+            0,
+            items.findIndex((i) => i.value === cfg.reasoningEffort),
+          ),
           notice: snap?.stale ? `stale catalog${snap.error ? `: ${snap.error.message}` : ""}` : undefined,
           hint: "↑/↓ move · Enter select · Esc cancel · Ctrl+T cycle",
-          subscribe: optedIn && ctx.subscribeCatalog
-            ? (update) => ctx.subscribeCatalog!((nextSnap) => {
-              const nextModel = ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model);
-              update({
-                items: buildItems(nextModel),
-                notice: nextSnap.stale ? `stale catalog${nextSnap.error ? `: ${nextSnap.error.message}` : ""}` : undefined,
-              });
-            })
-            : undefined,
+          subscribe:
+            optedIn && ctx.subscribeCatalog
+              ? (update) =>
+                  ctx.subscribeCatalog!((nextSnap) => {
+                    const nextModel = ctx.getCapabilityModel
+                      ? ctx.getCapabilityModel()
+                      : findExactCachedModel(ctx.modelCache, cfg.model);
+                    update({
+                      items: buildItems(nextModel),
+                      notice: nextSnap.stale
+                        ? `stale catalog${nextSnap.error ? `: ${nextSnap.error.message}` : ""}`
+                        : undefined,
+                    });
+                  })
+              : undefined,
           canConfirm: (val) => {
             if (!isEffort(val)) return false;
-            const latestModel = ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model);
+            const latestModel = ctx.getCapabilityModel
+              ? ctx.getCapabilityModel()
+              : findExactCachedModel(ctx.modelCache, cfg.model);
             const latestOpts = effortOptionsFor(latestModel, proto);
             if (lvIsUnavailable(val, latestOpts.unavailable)) return "not available with this protocol";
             if (optedIn && val !== cfg.reasoningEffort && !latestOpts.options.includes(val)) return false;
@@ -1165,7 +1408,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         if (picked && isEffort(picked)) {
           cfg.reasoningEffort = picked;
           term.setEffort(picked);
-          const warn = effortWarningFor(picked, ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model));
+          const warn = effortWarningFor(
+            picked,
+            ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model),
+          );
           if (warn) print(`⚠ ${clean(warn)}\n`);
         }
         return;
@@ -1193,7 +1439,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       return;
     }
     case "clear": {
-      if (ctx.getBusy()) { ctx.refuseBusy("clear"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("clear");
+        return;
+      }
       agent.clearApprovals();
       agent.replaceMessages([]);
       ctx.setPreviousSummary(undefined);
@@ -1205,11 +1454,19 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.setCurrentTasks([]);
       term?.setTasks(undefined);
       await ctx.refreshLiveSkills();
-      try {
-        const sys = await buildSystem(cwd, { home: configHome, skills: ctx.getSkillList() });
-        ctx.setSystem(sys, sha256Hex(sys));
-      } catch (e) {
-        print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+      if (ctx.refreshSystemPrompt) {
+        await ctx.refreshSystemPrompt();
+      } else {
+        try {
+          const sys = await buildSystem(cwd, {
+            home: configHome,
+            skills: ctx.getSkillList(),
+            mcpCatalog: ctx.mcpManager?.catalog(),
+          });
+          ctx.setSystem(sys, sha256Hex(sys));
+        } catch (e) {
+          print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+        }
       }
       const nextSession = await ctx.startSession();
       ctx.setSession(nextSession);
@@ -1220,11 +1477,18 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       tracker.reset();
       await ctx.refreshTranscriptSync();
       ctx.setMeter();
-      print(nextSession ? `cleared: started new session ${nextSession.id.slice(0, 8)}\n` : "cleared: history reset (sessions unavailable)\n");
+      print(
+        nextSession
+          ? `cleared: started new session ${nextSession.id.slice(0, 8)}\n`
+          : "cleared: history reset (sessions unavailable)\n",
+      );
       return;
     }
     case "undo": {
-      if (ctx.getBusy()) { ctx.refuseBusy("undo"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("undo");
+        return;
+      }
       if (ctx.getRetracted()) {
         ctx.setRetracted(false);
         print("nothing to undo\n");
@@ -1248,19 +1512,32 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.seat(built);
       const tasks = session.activeTasks();
       ctx.setCurrentTasks(tasks);
-      term?.setTasks(tasks.length ? { done: tasks.filter((t) => t.status === "done").length, total: tasks.length } : undefined);
+      term?.setTasks(
+        tasks.length ? { done: tasks.filter((t) => t.status === "done").length, total: tasks.length } : undefined,
+      );
       agent.emit({ type: "tasks", tasks });
-      { const root = ctx.liveRoot(); if (root) await writeTasksMirror(root, tasks); }
+      {
+        const root = ctx.liveRoot();
+        if (root) await writeTasksMirror(root, tasks);
+      }
       await ctx.transcriptOut(agent.messages);
       if (lastTurn.checkpoint.git) {
-        const r = await restoreGitSnapshot(cwd, lastTurn.checkpoint.git).catch((e) => ({ ok: false, restored: 0, removed: 0, reason: errText(e) }));
+        const r = await restoreGitSnapshot(cwd, lastTurn.checkpoint.git).catch((e) => ({
+          ok: false,
+          restored: 0,
+          removed: 0,
+          reason: errText(e),
+        }));
         if (r.ok) print(`undid last turn (restored ${r.restored} files, removed ${r.removed} files)\n`);
         else print(`undid last turn in chat; files not restored: ${clean(r.reason ?? "unknown error")}\n`);
       } else print("undid last turn\n");
       return;
     }
     case "resume": {
-      if (ctx.getBusy()) { ctx.refuseBusy("resume"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("resume");
+        return;
+      }
       let sessions: SessionSummary[];
       try {
         sessions = await listSessions(cwd, { home: configHome });
@@ -1297,7 +1574,12 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         if (!picked) return;
         target = sessions.find((s) => s.id === picked);
       } else {
-        const rows = sessions.slice(0, 10).map((s, i) => `${i + 1}. ${s.id.slice(0, 8)} · ${s.messageCount} messages · ${clean(s.preview || "(no preview)")}`);
+        const rows = sessions
+          .slice(0, 10)
+          .map(
+            (s, i) =>
+              `${i + 1}. ${s.id.slice(0, 8)} · ${s.messageCount} messages · ${clean(s.preview || "(no preview)")}`,
+          );
         print(`sessions:\n${rows.join("\n")}\nresume with /resume <id>\n`);
         return;
       }
@@ -1312,27 +1594,42 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         agent.replaceMessages(built.messages);
         ctx.hydrateSessionUsage(loaded.activeLineage());
         await ctx.refreshLiveSkills();
-        try {
-          const sys = await buildSystem(cwd, { home: configHome, skills: ctx.getSkillList() });
-          ctx.setSystem(sys, sha256Hex(sys));
-        } catch (e) {
-          print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+        if (ctx.refreshSystemPrompt) {
+          await ctx.refreshSystemPrompt();
+        } else {
+          try {
+            const sys = await buildSystem(cwd, {
+              home: configHome,
+              skills: ctx.getSkillList(),
+              mcpCatalog: ctx.mcpManager?.catalog(),
+            });
+            ctx.setSystem(sys, sha256Hex(sys));
+          } catch (e) {
+            print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
+          }
         }
         tracker.setSystem(ctx.getSystem());
         tracker.setSoftCap(ctx.getSoftCap());
         ctx.seat(built);
         const tasks = loaded.activeTasks();
         ctx.setCurrentTasks(tasks);
-        term?.setTasks(tasks.length ? { done: tasks.filter((t) => t.status === "done").length, total: tasks.length } : undefined);
+        term?.setTasks(
+          tasks.length ? { done: tasks.filter((t) => t.status === "done").length, total: tasks.length } : undefined,
+        );
         agent.emit({ type: "tasks", tasks });
         await ctx.refreshTranscriptSync();
-        { const root = ctx.liveRoot(); if (root) await writeTasksMirror(root, tasks); }
+        {
+          const root = ctx.liveRoot();
+          if (root) await writeTasksMirror(root, tasks);
+        }
         const header = loaded.entries()[0];
         if (header?.type === "session" && header.git) {
           const now = await captureGitSnapshot(cwd).catch(() => undefined);
           if (!now || now.head !== header.git.head || now.branch !== header.git.branch) {
             const cur = now ? clean(ctx.gitLabel(now)) : "not a git repository";
-            print(`⚠ Repo state changed since session was saved (saved: ${clean(ctx.gitLabel(header.git))}, now: ${cur}). /undo will not overwrite newer commits.\n`);
+            print(
+              `⚠ Repo state changed since session was saved (saved: ${clean(ctx.gitLabel(header.git))}, now: ${cur}). /undo will not overwrite newer commits.\n`,
+            );
           }
         }
         print(`resumed session ${loaded.id.slice(0, 8)} (${built.messages.length} messages)\n`);
@@ -1342,7 +1639,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       return;
     }
     case "tree": {
-      if (ctx.getBusy()) { ctx.refuseBusy("tree"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("tree");
+        return;
+      }
       const session = ctx.getSession();
       if (!session) {
         print("no active session\n");
@@ -1367,7 +1667,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         }
         target = matches[0]!;
       } else if (term) {
-        const selected = Math.max(0, nodes.findIndex((n) => n.isHead));
+        const selected = Math.max(
+          0,
+          nodes.findIndex((n) => n.isHead),
+        );
         const picked = await term.pick({
           title: "Session tree",
           items: nodes.map((n) => ({ value: n.id, label: formatTreeLine(n) })),
@@ -1401,9 +1704,14 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.seat(built);
       const tasks = session.activeTasks();
       ctx.setCurrentTasks(tasks);
-      term?.setTasks(tasks.length ? { done: tasks.filter((t) => t.status === "done").length, total: tasks.length } : undefined);
+      term?.setTasks(
+        tasks.length ? { done: tasks.filter((t) => t.status === "done").length, total: tasks.length } : undefined,
+      );
       agent.emit({ type: "tasks", tasks });
-      { const root = ctx.liveRoot(); if (root) await writeTasksMirror(root, tasks); }
+      {
+        const root = ctx.liveRoot();
+        if (root) await writeTasksMirror(root, tasks);
+      }
       await ctx.transcriptOut(agent.messages);
       print(`switched to ${target.id.slice(0, 8)} (${built.messages.length} messages)\n`);
       return;
@@ -1473,7 +1781,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         if (entry.scope === "project") {
           const trusted = await (ctx.checkProjectTrust
             ? ctx.checkProjectTrust()
-            : isProjectTrusted(ctx.cwd, { home: ctx.configHome })).catch(() => false);
+            : isProjectTrusted(ctx.cwd, { home: ctx.configHome })
+          ).catch(() => false);
           if (!trusted) {
             print(`project skill "${clean(entry.name)}" skipped: project trust changed or revoked\n`);
             return;
@@ -1492,7 +1801,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     case "skill": {
       ctx.flushText();
       ctx.flushTools();
-      if (ctx.getBusy()) { ctx.refuseBusy("skill"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("skill");
+        return;
+      }
       const rest = args.trim();
       if (!rest) {
         print("usage: /skill <name> [args]\n");
@@ -1509,7 +1821,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       if (entry.scope === "project") {
         const trusted = await (ctx.checkProjectTrust
           ? ctx.checkProjectTrust()
-          : isProjectTrusted(ctx.cwd, { home: ctx.configHome })).catch(() => false);
+          : isProjectTrusted(ctx.cwd, { home: ctx.configHome })
+        ).catch(() => false);
         if (!trusted) {
           print(`project skill "${clean(entry.name)}" skipped: project trust changed or revoked\n`);
           if (!term) print("› ");
@@ -1530,50 +1843,235 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     case "mcp": {
       ctx.flushText();
       ctx.flushTools();
-      if (ctx.getBusy()) { ctx.refuseBusy("mcp"); return; }
-      const arg = args.trim();
-      const mcpManager = ctx.mcpManager;
-      const statusLines = (only?: string) => {
-        const rows = (mcpManager?.servers() ?? []).filter((s) => !only || s.name === only);
-        if (!rows.length) return only ? `unknown MCP server "${clean(only)}"` : "no MCP servers configured";
-        return rows
-          .map((s) => {
-            const bits = [s.name, s.status, s.transport, `${s.toolCount} tool${s.toolCount === 1 ? "" : "s"}`];
-            if (s.error) bits.push(`error: ${clean(s.error)}`);
-            return bits.join(" · ");
-          })
-          .join("\n");
-      };
-      if (arg === "" || arg === "list") {
-        print(`${statusLines()}\n`);
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("mcp");
         return;
       }
-      if (arg === "reconnect" || arg.startsWith("reconnect ")) {
-        const target = arg === "reconnect" ? undefined : arg.slice("reconnect ".length).trim();
-        if (!mcpManager) {
-          print(`${statusLines(target)}\n`);
-          return;
+      const arg = args.trim();
+      const mcpManager = ctx.mcpManager;
+      const usage =
+        "usage: /mcp [list | status [server] | inspect <server> | start <server> | stop [server] | enable <server> | disable <server> | reconnect [server] | reload | doctor [server]]\n";
+      const statusLine = (s: McpServerStatus): string => {
+        const bits = [
+          clean(s.name),
+          s.status,
+          s.scope,
+          s.startup,
+          s.transport,
+          `${s.toolCount} tool${s.toolCount === 1 ? "" : "s"}`,
+        ];
+        if (s.inFlight > 0) bits.push(`inFlight: ${s.inFlight}`);
+        if (s.disabledSource) bits.push(`disabledSource: ${s.disabledSource}`);
+        if (s.driftedTools?.length) bits.push(`driftedTools: ${s.driftedTools.map(clean).join(", ")}`);
+        if (s.error) bits.push(`error: ${clean(s.error)}`);
+        return bits.join(" · ");
+      };
+      const statusLines = (only?: string): string => {
+        const all = mcpManager?.servers() ?? [];
+        const rows = only === undefined ? all : all.filter((s) => s.name === only);
+        if (!rows.length)
+          return only !== undefined ? `unknown MCP server "${clean(only)}"` : "no MCP servers configured";
+        return rows.map(statusLine).join("\n");
+      };
+      const printNewWarnings = (seen: number) => {
+        if (!mcpManager) return;
+        for (const w of mcpManager.warnings().slice(seen)) print(`⚠ ${clean(w)}\n`);
+      };
+      const refreshPrompt = async (needed: boolean) => {
+        if (!needed) return;
+        try {
+          await ctx.refreshSystemPrompt?.();
+        } catch (e) {
+          print(`⚠ could not rebuild system prompt: ${clean(errText(e))}\n`);
         }
-        if (target && !mcpManager.servers().some((s) => s.name === target)) {
-          print(`unknown MCP server "${clean(target)}"\n`);
-          return;
-        }
-        const seenWarnings = mcpManager.warnings().length;
-        await mcpManager.reconnect(target);
-        for (const w of mcpManager.warnings().slice(seenWarnings)) print(`⚠ ${clean(w)}\n`);
+      };
+      const afterMutation = async (seenWarnings: number, refreshCatalog: boolean) => {
+        printNewWarnings(seenWarnings);
+        await refreshPrompt(refreshCatalog);
         ctx.recomputeToolsHash();
         tracker.reset();
         ctx.setMeter();
-        print(`${statusLines(target)}\n`);
-        return;
+      };
+      const showResult = (res: McpActionResult, statusTarget: string | undefined, showAll: boolean) => {
+        print(`${res.ok ? "" : "✗ "}${clean(res.message)}\n`);
+        if (!res.ok) return;
+        print(`${statusLines(showAll ? undefined : statusTarget)}\n`);
+      };
+      const space = arg.indexOf(" ");
+      const sub = space < 0 ? arg : arg.slice(0, space);
+      const target = (space < 0 ? "" : arg.slice(space + 1)).trim();
+      switch (sub) {
+        case "":
+        case "list": {
+          if (target) {
+            print(usage);
+            return;
+          }
+          print(`${statusLines()}\n`);
+          return;
+        }
+        case "status": {
+          print(`${statusLines(target || undefined)}\n`);
+          return;
+        }
+        case "inspect": {
+          if (!target) {
+            print(usage);
+            return;
+          }
+          const info = mcpManager?.inspect(target);
+          if (!info) {
+            print(`unknown MCP server "${clean(target)}"\n`);
+            return;
+          }
+          const lines: string[] = [];
+          lines.push(`MCP server ${clean(info.name)}`);
+          lines.push(`  scope: ${info.scope}`);
+          lines.push(`  startup: ${info.startup}`);
+          lines.push(
+            `  status: ${info.status}${info.disabledSource ? ` (disabledSource: ${info.disabledSource})` : ""}`,
+          );
+          lines.push(`  transport: ${info.transport}`);
+          lines.push(`  target: ${clean(info.target)}`);
+          if (info.cwd) lines.push(`  cwd: ${clean(info.cwd)}`);
+          if (info.description) lines.push(`  description: ${clean(info.description)}`);
+          lines.push(`  envKeys: ${info.envKeys.length ? info.envKeys.map(clean).join(", ") : "(none)"}`);
+          lines.push(`  headerKeys: ${info.headerKeys.length ? info.headerKeys.map(clean).join(", ") : "(none)"}`);
+          lines.push(
+            `  bounds: idleTimeoutMs=${info.bounds.idleTimeoutMs} · maxConcurrent=${info.bounds.maxConcurrent} · timeoutMs=${info.bounds.timeoutMs ?? "default"} · maxResultBytes=${info.bounds.maxResultBytes}`,
+          );
+          lines.push(`  autoApprove: ${info.autoApprove.length ? info.autoApprove.map(clean).join(", ") : "(none)"}`);
+          lines.push(
+            `  driftedTools: ${info.driftedTools.length ? info.driftedTools.map(clean).join(", ") : "(none)"}`,
+          );
+          if (info.tools.length) {
+            lines.push(`  tools (${info.tools.length}):`);
+            for (const t of info.tools) {
+              lines.push(
+                `    - ${clean(t.name)} (requiresApproval: ${t.requiresApproval}, autoApprove: ${t.autoApprove})`,
+              );
+            }
+          } else {
+            lines.push("  tools: (none)");
+          }
+          if (info.error) lines.push(`  error: ${clean(info.error)}`);
+          print(`${lines.join("\n")}\n`);
+          return;
+        }
+        case "start": {
+          if (!target) {
+            print(usage);
+            return;
+          }
+          if (!mcpManager) {
+            print(`${statusLines(target)}\n`);
+            return;
+          }
+          const seen = mcpManager.warnings().length;
+          const res = await mcpManager.start(target);
+          await afterMutation(seen, false);
+          showResult(res, target, false);
+          return;
+        }
+        case "stop": {
+          if (!mcpManager) {
+            print(`${statusLines(target || undefined)}\n`);
+            return;
+          }
+          const seen = mcpManager.warnings().length;
+          const res = await mcpManager.stop(target || undefined);
+          await afterMutation(seen, false);
+          showResult(res, target || undefined, !target);
+          return;
+        }
+        case "enable": {
+          if (!target) {
+            print(usage);
+            return;
+          }
+          if (!mcpManager) {
+            print(`${statusLines(target)}\n`);
+            return;
+          }
+          const seen = mcpManager.warnings().length;
+          const res = await mcpManager.enable(target);
+          await afterMutation(seen, res.ok);
+          showResult(res, target, false);
+          return;
+        }
+        case "disable": {
+          if (!target) {
+            print(usage);
+            return;
+          }
+          if (!mcpManager) {
+            print(`${statusLines(target)}\n`);
+            return;
+          }
+          const seen = mcpManager.warnings().length;
+          const res = await mcpManager.disable(target);
+          await afterMutation(seen, res.ok);
+          showResult(res, target, false);
+          return;
+        }
+        case "reconnect": {
+          if (!mcpManager) {
+            print(`${statusLines(target || undefined)}\n`);
+            return;
+          }
+          const seen = mcpManager.warnings().length;
+          await mcpManager.reconnect(target || undefined);
+          await afterMutation(seen, false);
+          print(`${statusLines(target || undefined)}\n`);
+          return;
+        }
+        case "reload": {
+          if (target) {
+            print(usage);
+            return;
+          }
+          if (!mcpManager) {
+            print(`${statusLines()}\n`);
+            return;
+          }
+          const seen = mcpManager.warnings().length;
+          const res = await mcpManager.reload();
+          await afterMutation(seen, res.ok);
+          showResult(res, undefined, true);
+          return;
+        }
+        case "doctor": {
+          if (!mcpManager) {
+            print(target ? `unknown MCP server "${clean(target)}"\n` : "no MCP servers configured\n");
+            return;
+          }
+          try {
+            const checks = await mcpManager.doctor(target || undefined);
+            if (!checks.length) {
+              print("no diagnostics\n");
+              return;
+            }
+            for (const check of checks) {
+              const server = check.server ? `${clean(check.server)} ` : "";
+              print(`${check.ok ? "✓" : "✗"} ${server}${clean(check.check)}: ${clean(check.message)}\n`);
+            }
+          } catch (e) {
+            print(`mcp doctor failed: ${clean(errText(e))}\n`);
+          }
+          return;
+        }
+        default:
+          print(usage);
+          return;
       }
-      print("usage: /mcp [list | reconnect [server]]\n");
-      return;
     }
     case "plugins": {
       ctx.flushText();
       ctx.flushTools();
-      if (ctx.getBusy()) { ctx.refuseBusy("plugins"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("plugins");
+        return;
+      }
       const arg = args.trim();
       if (arg === "" || arg === "list") {
         print(`${pluginsSummary(ctx.getPluginState())}\n`);
@@ -1587,7 +2085,12 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           env: { ...ctx.mcpConfigEnv, HOME: configHome, USERPROFILE: configHome },
           trusted,
           bustCache: true,
-        }).catch((e) => ({ tools: [], files: [], warnings: [`plugin reload failed: ${errText(e)}`], skippedProject: false }));
+        }).catch((e) => ({
+          tools: [],
+          files: [],
+          warnings: [`plugin reload failed: ${errText(e)}`],
+          skippedProject: false,
+        }));
         ctx.setPluginState(reloaded);
         ctx.recomputeToolsHash();
         tracker.reset();
@@ -1599,7 +2102,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       return;
     }
     case "compact": {
-      if (ctx.getBusy()) { ctx.refuseBusy("compact"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("compact");
+        return;
+      }
       ctx.flushText();
       ctx.flushTools();
       ctx.setBusy(true);
@@ -1687,7 +2193,8 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushText();
       ctx.flushTools();
       const arg = args.trim();
-      const usage = "usage: /memory [list | read [global:]<topic> | search <query> | recall <query> | delete [global:]<topic> <match>]\n";
+      const usage =
+        "usage: /memory [list | read [global:]<topic> | search <query> | recall <query> | delete [global:]<topic> <match>]\n";
       const scopedTopic = (raw: string): { scope: MemoryScope; topic: string } => {
         const value = raw.trim();
         return value.startsWith("global:")
@@ -1703,8 +2210,14 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           if (!project.length && !global.length) print("no memory shards yet\n");
           else {
             const rows = [
-              ...project.map((s) => `memory/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`),
-              ...global.map((s) => `memory/_global/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`),
+              ...project.map(
+                (s) =>
+                  `memory/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`,
+              ),
+              ...global.map(
+                (s) =>
+                  `memory/_global/${s.topic}.md · ${s.lines} lines · ${s.chars} chars\n  ${clean(s.summary || "(no summary)")}`,
+              ),
             ];
             print(`${rows.join("\n")}\n`);
           }
@@ -1718,7 +2231,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       const rest = space < 0 ? "" : arg.slice(space + 1).trim();
       if (verb === "read") {
         const { scope, topic } = scopedTopic(rest);
-        if (!topic) { print(usage); return; }
+        if (!topic) {
+          print(usage);
+          return;
+        }
         if (!isValidTopic(topic)) {
           print(`invalid topic "${clean(topic)}" (lowercase letters, digits, dashes)\n`);
           return;
@@ -1726,7 +2242,9 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         try {
           const text = await readShard(cwd, topic, { home: configHome, scope });
           if (text === undefined) {
-            print(scope === "global" ? `no global memory shard "${clean(topic)}"\n` : `no memory shard "${clean(topic)}"\n`);
+            print(
+              scope === "global" ? `no global memory shard "${clean(topic)}"\n` : `no memory shard "${clean(topic)}"\n`,
+            );
           } else print(clean(text).replace(/\n?$/, "\n"));
         } catch (e) {
           print(`memory failed: ${clean(errText(e))}\n`);
@@ -1734,7 +2252,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         return;
       }
       if (verb === "search" || verb === "recall") {
-        if (!rest) { print(usage); return; }
+        if (!rest) {
+          print(usage);
+          return;
+        }
         try {
           if (verb === "search") {
             const hits = await searchMemory(cwd, rest, { home: configHome, scope: "all" });
@@ -1743,7 +2264,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           } else {
             const hits = await recallMemory(cwd, rest, { home: configHome, scope: "all" });
             if (!hits.length) print(`no relevant memory found for "${clean(rest)}"\n`);
-            else print(`${hits.map((h) => `[${h.scope}:${h.topic}${h.date ? ` ${h.date}` : ""}] ${clean(h.note).replace(/\s*\n+\s*/g, " ")}`).join("\n")}\n`);
+            else
+              print(
+                `${hits.map((h) => `[${h.scope}:${h.topic}${h.date ? ` ${h.date}` : ""}] ${clean(h.note).replace(/\s*\n+\s*/g, " ")}`).join("\n")}\n`,
+              );
           }
         } catch (e) {
           print(`memory failed: ${clean(errText(e))}\n`);
@@ -1752,7 +2276,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       }
       if (verb === "delete") {
         const parts = rest.match(/^(\S+)\s+([\s\S]+)$/);
-        if (!parts) { print(usage); return; }
+        if (!parts) {
+          print(usage);
+          return;
+        }
         const { scope, topic } = scopedTopic(parts[1]!);
         if (!isValidTopic(topic)) {
           print(`invalid topic "${clean(topic)}" (lowercase letters, digits, dashes)\n`);
@@ -1760,9 +2287,11 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         }
         try {
           const r = await deleteMemoryNote(cwd, topic, parts[2]!, { home: configHome, scope });
-          print(r.shardRemoved
-            ? `deleted note and removed empty shard ${shardLabel(scope, topic)}\n`
-            : `deleted note from ${shardLabel(scope, topic)}\n`);
+          print(
+            r.shardRemoved
+              ? `deleted note and removed empty shard ${shardLabel(scope, topic)}\n`
+              : `deleted note from ${shardLabel(scope, topic)}\n`,
+          );
         } catch (e) {
           print(`memory failed: ${clean(errText(e))}\n`);
         }
@@ -1784,47 +2313,55 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       const sessionUsage = ctx.getSessionUsage();
       const softCap = ctx.getSoftCap();
       const currentTasks = ctx.getCurrentTasks();
-      print(`${formatStatus({
-        provider: ctx.getActiveProvider()?.name,
-        protocol: cfg.protocol ?? DEFAULT_PROTOCOL,
-        model: cfg.model,
-        thinking: formatThinking(thinkingName(), cfg.reasoningEffort, {
-          model: ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model),
+      print(
+        `${formatStatus({
+          provider: ctx.getActiveProvider()?.name,
           protocol: cfg.protocol ?? DEFAULT_PROTOCOL,
-        }).split("\n")[0]!.replace(/^thinking: /, ""),
-        showReasoning: ctx.getShowReasoning(),
-        contextUsed: fmtTokens(st.used),
-        contextLimit: fmtTokens(st.limit),
-        contextPercent: st.percent,
-        contextSource: ctx.getContextSource(),
-        compactLimit: fmtTokens(st.compactLimit),
-        softCap: softCap === null ? "off" : typeof softCap === "number" ? fmtTokens(softCap) : undefined,
-        cacheHitRate: st.cacheHitRate,
-        sessionId: ctx.getSession()?.id,
-        messageCount: agent.messages.length,
-        promptTokens: fmtTokens(sessionUsage.prompt),
-        completionTokens: fmtTokens(sessionUsage.completion),
-        cachedTokens: fmtTokens(sessionUsage.cached),
-        usageCalls: sessionUsage.calls,
-        planMode: ctx.getPlanMode(),
-        tasksDone: currentTasks.filter((t) => t.status === "done").length,
-        tasksTotal: currentTasks.length,
-        skillsCount: ctx.getSkillList().length,
-        pluginsCount: ctx.getPluginState().tools.length,
-        mcpCount: ctx.mcpManager?.servers().length ?? 0,
-      })}\n`);
+          model: cfg.model,
+          thinking: formatThinking(thinkingName(), cfg.reasoningEffort, {
+            model: ctx.getCapabilityModel ? ctx.getCapabilityModel() : findExactCachedModel(ctx.modelCache, cfg.model),
+            protocol: cfg.protocol ?? DEFAULT_PROTOCOL,
+          })
+            .split("\n")[0]!
+            .replace(/^thinking: /, ""),
+          showReasoning: ctx.getShowReasoning(),
+          contextUsed: fmtTokens(st.used),
+          contextLimit: fmtTokens(st.limit),
+          contextPercent: st.percent,
+          contextSource: ctx.getContextSource(),
+          compactLimit: fmtTokens(st.compactLimit),
+          softCap: softCap === null ? "off" : typeof softCap === "number" ? fmtTokens(softCap) : undefined,
+          cacheHitRate: st.cacheHitRate,
+          sessionId: ctx.getSession()?.id,
+          messageCount: agent.messages.length,
+          promptTokens: fmtTokens(sessionUsage.prompt),
+          completionTokens: fmtTokens(sessionUsage.completion),
+          cachedTokens: fmtTokens(sessionUsage.cached),
+          usageCalls: sessionUsage.calls,
+          planMode: ctx.getPlanMode(),
+          tasksDone: currentTasks.filter((t) => t.status === "done").length,
+          tasksTotal: currentTasks.length,
+          skillsCount: ctx.getSkillList().length,
+          pluginsCount: ctx.getPluginState().tools.length,
+          mcpCount: ctx.mcpManager?.servers().length ?? 0,
+        })}\n`,
+      );
       return;
     }
     case "diff": {
       ctx.flushText();
       ctx.flushTools();
-      if (ctx.getBusy()) { ctx.refuseBusy("diff"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("diff");
+        return;
+      }
       const mode = args.trim();
-      const diffArgs = mode === "--stat"
-        ? ["diff", "--no-ext-diff", "--no-textconv", "--stat"]
-        : mode === "staged"
-          ? ["diff", "--no-ext-diff", "--no-textconv", "--cached"]
-          : ["diff", "--no-ext-diff", "--no-textconv"];
+      const diffArgs =
+        mode === "--stat"
+          ? ["diff", "--no-ext-diff", "--no-textconv", "--stat"]
+          : mode === "staged"
+            ? ["diff", "--no-ext-diff", "--no-textconv", "--cached"]
+            : ["diff", "--no-ext-diff", "--no-textconv"];
       const ctl = new AbortController();
       ctx.setCmdAbort(ctl);
       const timer = setTimeout(() => ctl.abort(), 5_000);
@@ -1832,7 +2369,12 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       try {
         const env = gitEnv();
         const insideProc = spawnTool(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], {
-          cwd, env, stdout: "pipe", stderr: "ignore", stdin: "ignore", signal: ctl.signal,
+          cwd,
+          env,
+          stdout: "pipe",
+          stderr: "ignore",
+          stdin: "ignore",
+          signal: ctl.signal,
         });
         const [insideOut, insideCode] = await Promise.all([new Response(insideProc.stdout).text(), insideProc.exited]);
         if (insideCode !== 0 || insideOut.trim() !== "true") {
@@ -1840,7 +2382,12 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           return;
         }
         const proc = spawnTool(["git", ...safeGitArgs(diffArgs)], {
-          cwd, env, stdout: "pipe", stderr: "pipe", stdin: "ignore", signal: ctl.signal,
+          cwd,
+          env,
+          stdout: "pipe",
+          stderr: "pipe",
+          stdin: "ignore",
+          signal: ctl.signal,
         });
         const errP = new Response(proc.stderr).text().catch(() => "");
         const reader = proc.stdout.getReader();
@@ -1899,7 +2446,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     case "export": {
       ctx.flushText();
       ctx.flushTools();
-      if (ctx.getBusy()) { ctx.refuseBusy("export"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("export");
+        return;
+      }
       if (!agent.messages.length) {
         print("nothing to export (conversation is empty)\n");
         return;
@@ -1920,7 +2470,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       return;
     }
     case "providers": {
-      if (ctx.getBusy()) { ctx.refuseBusy("providers"); return; }
+      if (ctx.getBusy()) {
+        ctx.refuseBusy("providers");
+        return;
+      }
       ctx.flushText();
       ctx.flushTools();
       await createProviderCommands(ctx).providerCommand(args);

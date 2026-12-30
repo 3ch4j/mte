@@ -1,8 +1,17 @@
 // The model-facing memory tool v2: strictly sandboxed inside ~/.mte/memory/ (project scope) and
 // ~/.mte/memory/_global/ (global scope), never the cwd. See docs/plan-memory-v2.md §3.2.
 import {
-  appendMemoryNote, consolidateShard, deleteMemoryNote, isValidTopic, listShards, readShard, recallMemory, searchMemory,
-  updateMemoryNote, type MemoryQueryScope, type MemoryScope,
+  appendMemoryNote,
+  consolidateShard,
+  deleteMemoryNote,
+  isValidTopic,
+  listShards,
+  type MemoryQueryScope,
+  type MemoryScope,
+  readShard,
+  recallMemory,
+  searchMemory,
+  updateMemoryNote,
 } from "../memory.ts";
 import { int, str, type Tool } from "./guard.ts";
 
@@ -13,11 +22,12 @@ const SCOPES = ["project", "global", "all"] as const;
 const row = (s: { topic: string; lines: number; chars: number; summary: string }) =>
   `- ${s.topic} (${s.lines} line${s.lines === 1 ? "" : "s"}, ${s.chars} chars): ${s.summary}`;
 
-export const memory: Tool = {
+export const memory: Tool<string> = {
   name: "memory",
   description:
     "Durable cross-session memory outside the working directory. Supports project and global shards: list, read, search, recall, save, update/delete (unique match), or consolidate.",
-  readOnlyAllowed: (args) => typeof args?.action === "string" && ["list", "read", "search", "recall"].includes(args.action),
+  readOnlyAllowed: (args) =>
+    typeof args?.action === "string" && ["list", "read", "search", "recall"].includes(args.action),
   parameters: {
     type: "object",
     properties: {
@@ -146,6 +156,8 @@ export const memory: Tool = {
       limit,
     });
     if (!hits.length) return `no relevant memory found for "${query}"`;
-    return hits.map((h) => `[${h.scope}:${h.topic}${h.date ? ` ${h.date}` : ""}] ${h.note.replace(/\s*\n+\s*/g, " ")}`).join("\n");
+    return hits
+      .map((h) => `[${h.scope}:${h.topic}${h.date ? ` ${h.date}` : ""}] ${h.note.replace(/\s*\n+\s*/g, " ")}`)
+      .join("\n");
   },
 };

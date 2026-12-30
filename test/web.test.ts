@@ -15,7 +15,7 @@ import { formatToolHead } from "../src/ui.ts";
 // ---------- harness ----------
 const enc = new TextEncoder();
 const ctx = (signal: AbortSignal = new AbortController().signal): ToolCtx => ({ cwd: process.cwd(), signal });
-const runWeb = (t: Tool, args: unknown, signal?: AbortSignal) => t.run(args, ctx(signal));
+const runWeb = (t: Tool<string>, args: unknown, signal?: AbortSignal) => t.run(args, ctx(signal));
 const fail = async (p: Promise<unknown>): Promise<Error> => {
   try {
     await p;
@@ -32,13 +32,19 @@ function trailerOf(body: string): Trailer | null {
   if (!m) return null;
   return { shown: m[1]!, start: Number(m[2]), end: Number(m[3]), total: Number(m[4]), next: Number(m[5]) };
 }
-const htmlResponse = (s: string, status = 200) => new Response(s, { status, headers: { "content-type": "text/html; charset=utf-8" } });
-const textResponse = (s: string, status = 200, mime = "text/plain; charset=utf-8") => new Response(s, { status, headers: { "content-type": mime } });
+const htmlResponse = (s: string, status = 200) =>
+  new Response(s, { status, headers: { "content-type": "text/html; charset=utf-8" } });
+const textResponse = (s: string, status = 200, mime = "text/plain; charset=utf-8") =>
+  new Response(s, { status, headers: { "content-type": mime } });
 
 let server: Server<undefined> | undefined;
 let origin = "";
 const routes = new Map<string, (req: Request, url: URL) => Response | Promise<Response>>();
-type InspectedSchema = { type?: string; required?: unknown; properties: Record<string, { type?: string; minimum?: number }> };
+type InspectedSchema = {
+  type?: string;
+  required?: unknown;
+  properties: Record<string, { type?: string; minimum?: number }>;
+};
 
 beforeEach(() => {
   routes.clear();
@@ -66,7 +72,14 @@ type FakeHandler = (url: string, init: RequestInit) => Response | Promise<Respon
 function fakeFetch(handler: FakeHandler) {
   const calls: FakeCall[] = [];
   const fetchImpl = (async (input: unknown, init: RequestInit = {}) => {
-    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input instanceof Request ? input.url : String(input);
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input instanceof Request
+            ? input.url
+            : String(input);
     calls.push({ url, init, request: input instanceof Request ? input : undefined });
     const signal = init.signal ?? (input instanceof Request ? input.signal : undefined);
     return handler(url, signal && !init.signal ? { ...init, signal } : init);
@@ -132,7 +145,9 @@ describe("L1 contract basics", () => {
 
   test("fetches a local HTML page without any key and returns status, URL, mime and text", async () => {
     routes.set("/hello", () =>
-      htmlResponse("<!doctype html><html><head><title>Hello</title></head><body><h1>Hello world</h1><p>Second line</p></body></html>"),
+      htmlResponse(
+        "<!doctype html><html><head><title>Hello</title></head><body><h1>Hello world</h1><p>Second line</p></body></html>",
+      ),
     );
     const out = await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/hello` });
     expect(headerOf(out)).toBe(`HTTP 200 · ${origin}/hello · text/html · title: Hello`);
@@ -194,7 +209,9 @@ describe("L2 format and framing", () => {
   });
 
   test("an omitted </head> and </body> still yields the body text after the title", async () => {
-    routes.set("/no-head-end", () => htmlResponse("<!doctype html><html lang=en><head><title>T</title><p>hello</p></html>"));
+    routes.set("/no-head-end", () =>
+      htmlResponse("<!doctype html><html lang=en><head><title>T</title><p>hello</p></html>"),
+    );
     const out = await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/no-head-end` });
     expect(headerOf(out)).toBe(`HTTP 200 · ${origin}/no-head-end · text/html · title: T`);
     expect(bodyOf(out)).toBe("hello");
@@ -203,7 +220,7 @@ describe("L2 format and framing", () => {
   test("body-level script, style and template are skipped and an SVG title is not the page title", async () => {
     routes.set("/body-skips", () =>
       htmlResponse(
-        '<!doctype html><html><head><title>Real</title></head><body>' +
+        "<!doctype html><html><head><title>Real</title></head><body>" +
           "<script>bodyScriptSecret()</script><style>.bodyStyleSecret{}</style><template>bodyTemplateSecret</template>" +
           "<svg><title>svgTitleSecret</title><text>svgTextSecret</text></svg><p>Visible text</p></body></html>",
       ),
@@ -212,14 +229,24 @@ describe("L2 format and framing", () => {
     expect(headerOf(out)).toBe(`HTTP 200 · ${origin}/body-skips · text/html · title: Real`);
     const body = bodyOf(out);
     expect(body).toBe("Visible text");
-    for (const secret of ["bodyScriptSecret", "bodyStyleSecret", "bodyTemplateSecret", "svgTitleSecret", "svgTextSecret"]) {
+    for (const secret of [
+      "bodyScriptSecret",
+      "bodyStyleSecret",
+      "bodyTemplateSecret",
+      "svgTitleSecret",
+      "svgTextSecret",
+    ]) {
       expect(body).not.toContain(secret);
     }
     expect(headerOf(out)).not.toContain("svgTitleSecret");
   });
 
   test("block tags break lines and consecutive whitespace collapses outside pre", async () => {
-    routes.set("/blocks", () => htmlResponse("<p>one</p><p>two</p><div>three</div><div>four</div><ul><li>five</li><li>six</li></ul><p>a<br>b</p>"));
+    routes.set("/blocks", () =>
+      htmlResponse(
+        "<p>one</p><p>two</p><div>three</div><div>four</div><ul><li>five</li><li>six</li></ul><p>a<br>b</p>",
+      ),
+    );
     const body = bodyOf(await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/blocks` }));
     expect(body).toMatch(/one\n+two/);
     expect(body).toMatch(/two\n+three/);
@@ -239,7 +266,9 @@ describe("L2 format and framing", () => {
   });
 
   test("entities are decoded exactly once outside and inside pre, even when split across text nodes", async () => {
-    routes.set("/entity-once", () => htmlResponse("<p>&amp;lt; &amp;amp;</p><pre>&amp;lt; &amp;amp; &am<span></span>p;lt;</pre>"));
+    routes.set("/entity-once", () =>
+      htmlResponse("<p>&amp;lt; &amp;amp;</p><pre>&amp;lt; &amp;amp; &am<span></span>p;lt;</pre>"),
+    );
     const body = bodyOf(await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/entity-once` }));
     expect(body).toContain("&lt; &amp;");
     expect(body).toContain("&amp; &lt;");
@@ -260,25 +289,36 @@ describe("L2 format and framing", () => {
   });
 
   test("an empty title is omitted from the header", async () => {
-    routes.set("/blank-title", () => htmlResponse("<html><head><title>   </title></head><body><p>Body</p></body></html>"));
+    routes.set("/blank-title", () =>
+      htmlResponse("<html><head><title>   </title></head><body><p>Body</p></body></html>"),
+    );
     const out = await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/blank-title` });
     expect(headerOf(out)).not.toContain("title:");
     expect(bodyOf(out)).toBe("Body");
   });
 
   test("charset comes from the Content-Type header (windows-1252 and iso-8859-1)", async () => {
-    routes.set("/cp1252", () =>
-      new Response(Uint8Array.from([...enc.encode("<p>"), 0x93, ...enc.encode("quoted"), 0x94, ...enc.encode("</p>")]), {
-        headers: { "content-type": "text/html; charset=windows-1252" },
-      }),
+    routes.set(
+      "/cp1252",
+      () =>
+        new Response(
+          Uint8Array.from([...enc.encode("<p>"), 0x93, ...enc.encode("quoted"), 0x94, ...enc.encode("</p>")]),
+          {
+            headers: { "content-type": "text/html; charset=windows-1252" },
+          },
+        ),
     );
-    routes.set("/latin1", () =>
-      new Response(Uint8Array.from([...enc.encode("<p>caf"), 0xe9, ...enc.encode("</p>")]), {
-        headers: { "content-type": "text/html; charset=iso-8859-1" },
-      }),
+    routes.set(
+      "/latin1",
+      () =>
+        new Response(Uint8Array.from([...enc.encode("<p>caf"), 0xe9, ...enc.encode("</p>")]), {
+          headers: { "content-type": "text/html; charset=iso-8859-1" },
+        }),
     );
-    routes.set("/bad-charset", () =>
-      new Response(enc.encode("<p>héllo</p>"), { headers: { "content-type": "text/html; charset=not-a-charset" } }),
+    routes.set(
+      "/bad-charset",
+      () =>
+        new Response(enc.encode("<p>héllo</p>"), { headers: { "content-type": "text/html; charset=not-a-charset" } }),
     );
     const t = createWeb({ allowPrivate: true });
     expect(bodyOf(await runWeb(t, { url: `${origin}/cp1252` }))).toBe("“quoted”");
@@ -296,8 +336,15 @@ describe("L2 format and framing", () => {
       ["/markdown", "text/markdown; charset=utf-8", "# Title\n\n- item"],
       ["/csv", "text/csv", "a,b\n1,2"],
     ];
-    routes.set("/xhtml", () => new Response("<html><body><p>XHTML &amp; text</p></body></html>", { headers: { "content-type": "application/xhtml+xml" } }));
-    for (const [path, mime, text] of raw) routes.set(path, () => new Response(text, { headers: { "content-type": mime } }));
+    routes.set(
+      "/xhtml",
+      () =>
+        new Response("<html><body><p>XHTML &amp; text</p></body></html>", {
+          headers: { "content-type": "application/xhtml+xml" },
+        }),
+    );
+    for (const [path, mime, text] of raw)
+      routes.set(path, () => new Response(text, { headers: { "content-type": mime } }));
     const t = createWeb({ allowPrivate: true });
     for (const [path, mime, text] of raw) {
       const out = await runWeb(t, { url: `${origin}${path}` });
@@ -323,10 +370,11 @@ describe("L2 format and framing", () => {
     const longText = "text/plain" + "x".repeat(35_000);
     const longBinary = "application/x-" + "z".repeat(35_000);
     const page = "y".repeat(40_000);
-    const { fetchImpl } = fakeFetch((url) =>
-      new Response(url.endsWith("/text-mime") ? page : "binary-ish", {
-        headers: { "content-type": url.endsWith("/text-mime") ? longText : longBinary },
-      }),
+    const { fetchImpl } = fakeFetch(
+      (url) =>
+        new Response(url.endsWith("/text-mime") ? page : "binary-ish", {
+          headers: { "content-type": url.endsWith("/text-mime") ? longText : longBinary },
+        }),
     );
     const t = createWeb({ allowPrivate: true, fetchImpl });
     const textUrl = "http://127.0.0.1/text-mime";
@@ -357,7 +405,9 @@ describe("L2 format and framing", () => {
     expect(call.init.redirect ?? req?.redirect).toBe("manual");
     const headers = new Headers(req?.headers ?? call.init.headers);
     expect(headers.get("user-agent")).toBe("mte-web/1");
-    expect(headers.get("accept")).toBe("text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.1");
+    expect(headers.get("accept")).toBe(
+      "text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.1",
+    );
     expect(headers.get("authorization")).toBeNull();
     expect(headers.get("cookie")).toBeNull();
   });
@@ -462,7 +512,9 @@ describe("L2 format and framing", () => {
   });
 
   test("legacy named entities decode without ';' unless a letter, digit or '=' follows", async () => {
-    routes.set("/legacy", () => htmlResponse("<p>&copy 2024 &amp more &lt;b&gt &quot;q&quot &reg.</p><p>a&nbspb &ampx ?a=1&lt=2 &amp</p>"));
+    routes.set("/legacy", () =>
+      htmlResponse("<p>&copy 2024 &amp more &lt;b&gt &quot;q&quot &reg.</p><p>a&nbspb &ampx ?a=1&lt=2 &amp</p>"),
+    );
     const body = bodyOf(await runWeb(createWeb({ allowPrivate: true }), { url: `${origin}/legacy` }));
     expect(body).toBe('© 2024 & more <b> "q" ®.\n\na&nbspb &ampx ?a=1&lt=2 &');
   });
@@ -507,7 +559,14 @@ describe("L3 errors and recovery", () => {
   test("URL scheme, credentials and length are checked with exact messages", async () => {
     const { fetchImpl, calls } = fakeFetch(() => textResponse("unused"));
     const t = createWeb({ allowPrivate: true, fetchImpl });
-    for (const url of ["file:///etc/passwd", "data:text/plain,hi", "ftp://example.com/x", "/relative", "http://", "example.com"]) {
+    for (const url of [
+      "file:///etc/passwd",
+      "data:text/plain,hi",
+      "ftp://example.com/x",
+      "/relative",
+      "http://",
+      "example.com",
+    ]) {
       const e = await fail(runWeb(t, { url }));
       expect(e.message).toBe("url must be an http:// or https:// URL");
     }
@@ -589,7 +648,11 @@ describe("L3 errors and recovery", () => {
       expect(e.message).toMatch(/ is not a public address$/);
       expect(calls).toHaveLength(0);
     }
-    const loopback = await fail(runWeb(createWeb({ fetchImpl: fakeFetch(() => textResponse("x")).fetchImpl, lookup: noLookup }), { url: "http://[::1]/" }));
+    const loopback = await fail(
+      runWeb(createWeb({ fetchImpl: fakeFetch(() => textResponse("x")).fetchImpl, lookup: noLookup }), {
+        url: "http://[::1]/",
+      }),
+    );
     expect(loopback.message).toMatch(/^blocked: \[?::1\]? is not a public address$/);
   });
 
@@ -709,8 +772,12 @@ describe("L3 errors and recovery", () => {
       ["/bin", "application/octet-stream"],
       ["/video", "video/mp4"],
     ];
-    for (const [path, mime] of types) routes.set(path, () => new Response("binary-ish", { headers: { "content-type": mime } }));
-    routes.set("/mixed-case", () => new Response("binary-ish", { headers: { "content-type": "Application/PDF; charset=binary" } }));
+    for (const [path, mime] of types)
+      routes.set(path, () => new Response("binary-ish", { headers: { "content-type": mime } }));
+    routes.set(
+      "/mixed-case",
+      () => new Response("binary-ish", { headers: { "content-type": "Application/PDF; charset=binary" } }),
+    );
     const t = createWeb({ allowPrivate: true });
     for (const [path, mime] of types) {
       const e = await fail(runWeb(t, { url: `${origin}${path}` }));
@@ -721,7 +788,14 @@ describe("L3 errors and recovery", () => {
   });
 
   test("HTTP 4xx/5xx are returned with status and body instead of thrown", async () => {
-    routes.set("/404", () => new Response("<html><head><title>Missing</title></head><body><h1>Not found</h1></body></html>", { status: 404, headers: { "content-type": "text/html" } }));
+    routes.set(
+      "/404",
+      () =>
+        new Response("<html><head><title>Missing</title></head><body><h1>Not found</h1></body></html>", {
+          status: 404,
+          headers: { "content-type": "text/html" },
+        }),
+    );
     routes.set("/500", () => new Response("boom", { status: 500, headers: { "content-type": "text/plain" } }));
     const t = createWeb({ allowPrivate: true });
     const notFound = await runWeb(t, { url: `${origin}/404` });
@@ -735,7 +809,11 @@ describe("L3 errors and recovery", () => {
   test("an empty body and a 204 say (empty body); a JS shell says it has no readable text", async () => {
     routes.set("/empty", () => new Response("", { headers: { "content-type": "text/plain" } }));
     routes.set("/204", () => new Response(null, { status: 204 }));
-    routes.set("/shell", () => htmlResponse("<html><head><title>App</title><script>boot()</script></head><body><div id=\"root\"></div><noscript>enable js</noscript></body></html>"));
+    routes.set("/shell", () =>
+      htmlResponse(
+        '<html><head><title>App</title><script>boot()</script></head><body><div id="root"></div><noscript>enable js</noscript></body></html>',
+      ),
+    );
     const t = createWeb({ allowPrivate: true });
     const empty = await runWeb(t, { url: `${origin}/empty` });
     expect(bodyOf(empty)).toBe("(empty body)");
@@ -805,7 +883,9 @@ describe("L3 errors and recovery", () => {
         abortedCancel = true;
       },
     });
-    const { fetchImpl: abortFetch } = fakeFetch(() => new Response(hanging, { headers: { "content-type": "text/plain" } }));
+    const { fetchImpl: abortFetch } = fakeFetch(
+      () => new Response(hanging, { headers: { "content-type": "text/plain" } }),
+    );
     const controller = new AbortController();
     const run = runWeb(
       createWeb({ allowPrivate: true, fetchImpl: abortFetch, timeoutMs: 10_000 }),
@@ -868,7 +948,9 @@ describe("L3 errors and recovery", () => {
         c.enqueue(enc.encode("partial"));
       },
     });
-    const { fetchImpl: bodyFetch } = fakeFetch(() => new Response(bodyStream, { headers: { "content-type": "text/plain" } }));
+    const { fetchImpl: bodyFetch } = fakeFetch(
+      () => new Response(bodyStream, { headers: { "content-type": "text/plain" } }),
+    );
     const body = createWeb({
       allowPrivate: true,
       fetchImpl: bodyFetch,
@@ -898,7 +980,9 @@ describe("L3 errors and recovery", () => {
         cancelled = true;
       },
     });
-    const { fetchImpl } = fakeFetch(() => new Response(stream, { headers: { "content-type": "text/plain", "content-length": "8" } }));
+    const { fetchImpl } = fakeFetch(
+      () => new Response(stream, { headers: { "content-type": "text/plain", "content-length": "8" } }),
+    );
     const out = await runWeb(createWeb({ allowPrivate: true, fetchImpl }), { url: "http://127.0.0.1/cap" });
     expect(out.length).toBeLessThanOrEqual(30_000);
     expect(headerOf(out)).toBe("HTTP 200 · http://127.0.0.1/cap · text/plain · body cut at 2 MiB");
@@ -930,10 +1014,14 @@ describe("L3 errors and recovery", () => {
   });
 
   test("a transport failure names the fetch and the host, and keeps the cause", async () => {
-    const { fetchImpl } = fakeFetch(() => { throw new TypeError("Unable to connect. Is the computer able to access the url?"); });
+    const { fetchImpl } = fakeFetch(() => {
+      throw new TypeError("Unable to connect. Is the computer able to access the url?");
+    });
     const t = createWeb({ lookup: async () => [PUBLIC_IP], fetchImpl });
     const e = await fail(runWeb(t, { url: "https://public.example:8443/page" }));
-    expect(e.message).toBe("fetch failed: public.example:8443: Unable to connect. Is the computer able to access the url?");
+    expect(e.message).toBe(
+      "fetch failed: public.example:8443: Unable to connect. Is the computer able to access the url?",
+    );
   });
 
   test("a body that errors mid-read is a fetch failure naming the final host", async () => {
@@ -952,7 +1040,14 @@ describe("L3 errors and recovery", () => {
 
 describe("L4 real-world edges", () => {
   test("numeric/octal/hex IPv4 forms and a trailing dot are normalized and blocked as private", async () => {
-    for (const url of ["http://2130706433/", "http://127.1/", "http://0x7f.0.0.1/", "http://0177.0.0.1/", "http://0x7f000001/", "http://127.0.0.1./"]) {
+    for (const url of [
+      "http://2130706433/",
+      "http://127.1/",
+      "http://0x7f.0.0.1/",
+      "http://0177.0.0.1/",
+      "http://0x7f000001/",
+      "http://127.0.0.1./",
+    ]) {
       const { fetchImpl, calls } = fakeFetch(() => {
         throw new Error("fetch must not run for a normalized private address");
       });
@@ -1020,10 +1115,19 @@ describe("L4 real-world edges", () => {
 
   test("300, 304, 305 and 306 are responses, not redirects", async () => {
     routes.set("/final", () => textResponse("target"));
-    routes.set("/300", () => new Response("multiple", { status: 300, headers: { "content-type": "text/plain", location: "/final" } }));
+    routes.set(
+      "/300",
+      () => new Response("multiple", { status: 300, headers: { "content-type": "text/plain", location: "/final" } }),
+    );
     routes.set("/304", () => new Response(null, { status: 304, headers: { location: "/final" } }));
-    routes.set("/305", () => new Response("proxy", { status: 305, headers: { "content-type": "text/plain", location: "/final" } }));
-    routes.set("/306", () => new Response("switch", { status: 306, headers: { "content-type": "text/plain", location: "/final" } }));
+    routes.set(
+      "/305",
+      () => new Response("proxy", { status: 305, headers: { "content-type": "text/plain", location: "/final" } }),
+    );
+    routes.set(
+      "/306",
+      () => new Response("switch", { status: 306, headers: { "content-type": "text/plain", location: "/final" } }),
+    );
     const t = createWeb({ allowPrivate: true });
     const three = await runWeb(t, { url: `${origin}/300` });
     expect(headerOf(three)).toBe(`HTTP 300 · ${origin}/300 · text/plain`);
@@ -1179,7 +1283,8 @@ describe("L4 real-world edges", () => {
     expect(bodyOf(out)).toBe("secure");
 
     const downgrade = fakeFetch((url) => {
-      if (url === start) return new Response(null, { status: 302, headers: { location: "https://public.example/hop" } });
+      if (url === start)
+        return new Response(null, { status: 302, headers: { location: "https://public.example/hop" } });
       if (url === "https://public.example/hop")
         return new Response(null, { status: 302, headers: { location: "http://public.example/target" } });
       throw new Error("the downgrade target must not be fetched");
@@ -1198,7 +1303,9 @@ describe("L4 real-world edges", () => {
   });
   test("self-closing svg/style/script in foreign content do not throw and do not hide what follows", async () => {
     routes.set("/svg-sc", () => htmlResponse('<p>before</p><svg width="10"/><p>after</p>'));
-    routes.set("/svg-nested", () => htmlResponse("<p>a</p><svg><style/><script/><svg/><text>svgSecret</text></svg><p>b</p>"));
+    routes.set("/svg-nested", () =>
+      htmlResponse("<p>a</p><svg><style/><script/><svg/><text>svgSecret</text></svg><p>b</p>"),
+    );
     routes.set("/html-script-sc", () => htmlResponse("<p>x</p><script/>scriptSecret()</script><p>y</p>"));
     const t = createWeb({ allowPrivate: true });
     expect(bodyOf(await runWeb(t, { url: `${origin}/svg-sc` }))).toBe("before\n\nafter");
@@ -1214,8 +1321,12 @@ describe("L4 real-world edges", () => {
       return bodyOf(await runWeb(t, { url: `${origin}${path}` }));
     };
     expect(await page("/cells", "<table><tr><td>name</td><td>string</td></tr></table>")).toBe("name string");
-    expect(await page("/rows", "<table><caption>Fields</caption><tr><th>Name</th><th>Type</th></tr><tr><td>id</td><td>int</td></tr></table>"))
-      .toBe("Fields\n\nName Type\n\nid int");
+    expect(
+      await page(
+        "/rows",
+        "<table><caption>Fields</caption><tr><th>Name</th><th>Type</th></tr><tr><td>id</td><td>int</td></tr></table>",
+      ),
+    ).toBe("Fields\n\nName Type\n\nid int");
     expect(await page("/hr", "a<hr>b")).toBe("a\nb");
     expect(await page("/options", "<select><option>One<option>Two</select>")).toBe("One\nTwo");
     expect(await page("/dl", "x<dl><dt>k</dt><dd>v</dd></dl>y")).toBe("x\n\nk\n\nv\n\ny");
@@ -1245,7 +1356,9 @@ describe("L4 real-world edges", () => {
     routes.set("/svg-style", () => htmlResponse("<svg><style>.a{}<script>x()<p>visible</p></style><p>tail</p>"));
     expect(bodyOf(await runWeb(t, { url: `${origin}/svg-style` }))).toBe("visible\n\ntail");
     // a closed style inside an svg still leaves the svg's text hidden and the page after it shown
-    routes.set("/svg-style-closed", () => htmlResponse("<svg><style>.a{}</style><text>svgSecret</text></svg><p>after</p>"));
+    routes.set("/svg-style-closed", () =>
+      htmlResponse("<svg><style>.a{}</style><text>svgSecret</text></svg><p>after</p>"),
+    );
     expect(bodyOf(await runWeb(t, { url: `${origin}/svg-style-closed` }))).toBe("after");
     // the stray </style> or </script> after the breakout must not close anything again: the text right after it shows
     routes.set("/svg-style-stray", () => htmlResponse("<svg><style>.a{}<p>visible</p></style>after <a>link</a>"));
@@ -1256,8 +1369,14 @@ describe("L4 real-world edges", () => {
 
   test("source and config types served as application/* are read as text", async () => {
     const mimes = [
-      "application/javascript", "application/ecmascript", "application/x-javascript", "application/typescript",
-      "application/yaml", "application/x-yaml", "application/toml", "application/x-sh",
+      "application/javascript",
+      "application/ecmascript",
+      "application/x-javascript",
+      "application/typescript",
+      "application/yaml",
+      "application/x-yaml",
+      "application/toml",
+      "application/x-sh",
     ];
     const t = createWeb({ allowPrivate: true });
     for (const mime of mimes) {
@@ -1306,7 +1425,7 @@ const SEARCH_ENDPOINT = "https://api.tavily.com/search";
 const searchTool = (opts: { fetchImpl?: typeof fetch; timeoutMs?: number } = {}) =>
   createWeb({ searchUrl: `${origin}/search`, ...opts });
 const runSearch = (
-  t: Tool,
+  t: Tool<string>,
   args: unknown,
   env: Record<string, string | undefined> = { TAVILY_API_KEY: SEARCH_KEY },
   signal?: AbortSignal,
@@ -1320,7 +1439,11 @@ describe("L1 search contract basics", () => {
       searchResponse({
         results: [
           { title: "Bun docs", url: "https://bun.sh/docs", content: "Bun is a fast all-in-one JavaScript runtime." },
-          { title: "TypeScript docs", url: "https://www.typescriptlang.org/docs/", content: "TypeScript adds syntax for types." },
+          {
+            title: "TypeScript docs",
+            url: "https://www.typescriptlang.org/docs/",
+            content: "TypeScript adds syntax for types.",
+          },
         ],
       }),
     );
@@ -1419,7 +1542,7 @@ describe("L2 search format and framing", () => {
     );
     const out = await runSearch(searchTool(), { query: "cap" });
     const m = out.match(
-      /^Search "cap" · 2 results\n\n1\. Tags\n   https:\/\/example\.com\/tags\n   (.*)\n2\. Long\n   https:\/\/example\.com\/long\n   (.*)$/,
+      /^Search "cap" · 2 results\n\n1\. Tags\n {3}https:\/\/example\.com\/tags\n {3}(.*)\n2\. Long\n {3}https:\/\/example\.com\/long\n {3}(.*)$/,
     );
     expect(m).not.toBeNull();
     expect(m![1]).toBe("z".repeat(50));
@@ -1502,12 +1625,18 @@ describe("L2 search format and framing", () => {
     routes.set("/search", () =>
       searchResponse({
         results: [
-          { title: "Map<K, V> and Promise<void>", url: "https://example.com/ts", content: "Use <b>Array<string></b> or a < b > c" },
+          {
+            title: "Map<K, V> and Promise<void>",
+            url: "https://example.com/ts",
+            content: "Use <b>Array<string></b> or a < b > c",
+          },
         ],
       }),
     );
     const out = await runSearch(searchTool(), { query: "generics" });
-    expect(out).toBe('Search "generics" · 1 results\n\n1. Map<K, V> and Promise<void>\n   https://example.com/ts\n   Use Array<string> or a < b > c');
+    expect(out).toBe(
+      'Search "generics" · 1 results\n\n1. Map<K, V> and Promise<void>\n   https://example.com/ts\n   Use Array<string> or a < b > c',
+    );
   });
 });
 
@@ -1528,7 +1657,8 @@ describe("L3 search errors and recovery", () => {
   test("offset only applies to url", async () => {
     const { fetchImpl, calls } = fakeFetch(() => searchResponse({ results: [] }));
     const t = createWeb({ fetchImpl });
-    for (const offset of [5, 1]) { // 0 is the default and is accepted with a query (review round 1 C1)
+    for (const offset of [5, 1]) {
+      // 0 is the default and is accepted with a query (review round 1 C1)
       expect((await fail(runSearch(t, { query: "search", offset }))).message).toBe("offset only applies to url");
     }
     expect(calls).toHaveLength(0);
@@ -1549,8 +1679,14 @@ describe("L3 search errors and recovery", () => {
       [401, "search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)"],
       [403, "search failed: HTTP 403 (Tavily key or plan does not allow search)"],
       [429, "search failed: HTTP 429 (rate limited)"],
-      [432, "search failed: HTTP 432 (Tavily key or plan credit limit reached; upgrade the plan or use another TAVILY_API_KEY)"],
-      [433, "search failed: HTTP 433 (Tavily pay-as-you-go limit reached; raise the limit or use another TAVILY_API_KEY)"],
+      [
+        432,
+        "search failed: HTTP 432 (Tavily key or plan credit limit reached; upgrade the plan or use another TAVILY_API_KEY)",
+      ],
+      [
+        433,
+        "search failed: HTTP 433 (Tavily pay-as-you-go limit reached; raise the limit or use another TAVILY_API_KEY)",
+      ],
       [400, "search failed: HTTP 400"],
       [500, "search failed: HTTP 500"],
     ] as const) {
@@ -1571,8 +1707,8 @@ describe("L3 search errors and recovery", () => {
 
   test("every 3xx is refused as a redirect and the Location is never followed", async () => {
     for (const status of [300, 301, 302, 303, 304, 307, 308]) {
-      const { fetchImpl, calls } = fakeFetch(() =>
-        new Response(null, { status, headers: { location: "https://attacker.example/steal" } }),
+      const { fetchImpl, calls } = fakeFetch(
+        () => new Response(null, { status, headers: { location: "https://attacker.example/steal" } }),
       );
       const e = await fail(runSearch(createWeb({ fetchImpl }), { query: "redirect" }));
       expect(e.message).toBe(`search failed: HTTP ${status} (redirect refused)`);
@@ -1583,8 +1719,8 @@ describe("L3 search errors and recovery", () => {
 
   test("invalid JSON or a shapeless response is one exact error", async () => {
     for (const body of ["not json", "", "null", '"text"', "[]", "{}", '{"results":"nope"}', '{"results":{"0":{}}}']) {
-      const { fetchImpl } = fakeFetch(() =>
-        new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
+      const { fetchImpl } = fakeFetch(
+        () => new Response(body, { status: 200, headers: { "content-type": "application/json" } }),
       );
       expect((await fail(runSearch(createWeb({ fetchImpl }), { query: "bad" }))).message).toBe(
         "search returned invalid JSON",
@@ -1619,7 +1755,9 @@ describe("L3 search errors and recovery", () => {
         c.enqueue(enc.encode('{"results":'));
       },
     });
-    const { fetchImpl: abortFetch } = fakeFetch(() => new Response(hanging, { headers: { "content-type": "application/json" } }));
+    const { fetchImpl: abortFetch } = fakeFetch(
+      () => new Response(hanging, { headers: { "content-type": "application/json" } }),
+    );
     const controller = new AbortController();
     const run = runSearch(
       createWeb({ fetchImpl: abortFetch, timeoutMs: 10_000 }),
@@ -1635,21 +1773,36 @@ describe("L3 search errors and recovery", () => {
   test("null url beside a query is absent, and offset 0 or null (the default) is accepted with a query", async () => {
     const { fetchImpl, calls } = fakeFetch(() => searchResponse({ results: [] }));
     const t = createWeb({ fetchImpl });
-    for (const args of [{ url: null, query: "x" }, { query: "x", offset: 0 }, { query: "x", offset: null }, { url: null, query: "x", offset: null }]) {
+    for (const args of [
+      { url: null, query: "x" },
+      { query: "x", offset: 0 },
+      { query: "x", offset: null },
+      { url: null, query: "x", offset: null },
+    ]) {
       expect(await runSearch(t, args)).toBe('Search "x" · 0 results');
     }
     expect(calls).toHaveLength(4);
   });
 
   test("a transport failure is a search failure, and the key never appears in it", async () => {
-    const { fetchImpl } = fakeFetch(() => { throw new TypeError(`socket hang up (Authorization: Bearer ${SEARCH_KEY})`); });
+    const { fetchImpl } = fakeFetch(() => {
+      throw new TypeError(`socket hang up (Authorization: Bearer ${SEARCH_KEY})`);
+    });
     const e = await fail(runSearch(createWeb({ fetchImpl }), { query: "down" }));
     expect(e.message).toBe("search failed: socket hang up (Authorization: Bearer ***)");
     expect(e.message).not.toContain(SEARCH_KEY);
 
-    const broken = new ReadableStream<Uint8Array>({ start(c) { c.error(new Error("connection reset")); } });
-    const { fetchImpl: bodyFetch } = fakeFetch(() => new Response(broken, { headers: { "content-type": "application/json" } }));
-    expect((await fail(runSearch(createWeb({ fetchImpl: bodyFetch }), { query: "reset" }))).message).toBe("search failed: connection reset");
+    const broken = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.error(new Error("connection reset"));
+      },
+    });
+    const { fetchImpl: bodyFetch } = fakeFetch(
+      () => new Response(broken, { headers: { "content-type": "application/json" } }),
+    );
+    expect((await fail(runSearch(createWeb({ fetchImpl: bodyFetch }), { query: "reset" }))).message).toBe(
+      "search failed: connection reset",
+    );
   });
 });
 
@@ -1739,7 +1892,7 @@ describe("L4 search real-world edges", () => {
       "   https://example.com/a",
     ]);
     expect(out).toContain("\n3. Upper\n");
-    expect(out).toMatch(/^   b$/m);
+    expect(out).toMatch(/^ {3}b$/m);
   });
 
   test("an external abort during search throws instead of becoming a timeout", async () => {

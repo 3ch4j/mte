@@ -199,33 +199,6 @@
   },
   {
     "file": "test/agent.test.ts",
-    "title": "L3 errors and recovery > Ctrl+C before any reply retracts the prompt: the model never sees it",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/agent.test.ts",
-    "title": "L3 errors and recovery > a UI onEvent that throws mid tool round never leaves tool_calls without results",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/agent.test.ts",
-    "title": "L3 errors and recovery > a UI onEvent that throws on ANY event never makes prompt() reject or break the history",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/agent.test.ts",
     "title": "L3 errors and recovery > a follow-up that started a new model call but failed is retracted, the answered part stays",
     "os": [
       "linux",
@@ -271,7 +244,7 @@
   },
   {
     "file": "test/agent.test.ts",
-    "title": "L3 errors and recovery > a steer that WAS answered keeps its 'user sent a new message' skips",
+    "title": "L3 errors and recovery > a steer that landed after a tool round but was never answered is retracted when the run is cancelled",
     "os": [
       "linux",
       "darwin",
@@ -280,7 +253,7 @@
   },
   {
     "file": "test/agent.test.ts",
-    "title": "L3 errors and recovery > a steer that landed after a tool round but was never answered is retracted when the run is cancelled",
+    "title": "L3 errors and recovery > a steer that WAS answered keeps its 'user sent a new message' skips",
     "os": [
       "linux",
       "darwin",
@@ -299,6 +272,24 @@
   {
     "file": "test/agent.test.ts",
     "title": "L3 errors and recovery > a tool that throws becomes an error result; the loop does not crash",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/agent.test.ts",
+    "title": "L3 errors and recovery > a UI onEvent that throws mid tool round never leaves tool_calls without results",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/agent.test.ts",
+    "title": "L3 errors and recovery > a UI onEvent that throws on ANY event never makes prompt() reject or break the history",
     "os": [
       "linux",
       "darwin",
@@ -398,6 +389,15 @@
   {
     "file": "test/agent.test.ts",
     "title": "L3 errors and recovery > arguments that parse to a non-object ([], null, 123) get an error result and the tool is not run",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/agent.test.ts",
+    "title": "L3 errors and recovery > Ctrl+C before any reply retracts the prompt: the model never sees it",
     "os": [
       "linux",
       "darwin",
@@ -666,6 +666,51 @@
     ]
   },
   {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L1 contract basics > runCliSmoke passes all three checks against the real mte entrypoint",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L2 format and framing > CLI prints pass lines for each check and exits 0",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L3 errors and recovery > fails cleanly when entrypoint is missing or exits non-zero",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L3 errors and recovery > parseSmokeArgs rejects invalid arguments and CLI exits 2",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/ci-smoke.test.ts",
+    "title": "L4 real-world edges > isolated run succeeds even when parent environment defines conflicting provider variables",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/context-flex.test.ts",
     "title": "L1 contract basics > ContextTracker.setLimit moves the ceiling and keeps the router's recorded usage",
     "os": [
@@ -739,15 +784,6 @@
   },
   {
     "file": "test/context-flex.test.ts",
-    "title": "L2 format and framing > TUI picker labels carry the context badge, and the selection resolves the router's limit",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/context-flex.test.ts",
     "title": "L2 format and framing > a router that sends several context fields gets the first in priority order",
     "os": [
       "linux",
@@ -776,6 +812,15 @@
   {
     "file": "test/context-flex.test.ts",
     "title": "L2 format and framing > the status meter renders k and M and keeps the 75/90 tone thresholds",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/context-flex.test.ts",
+    "title": "L2 format and framing > TUI picker labels carry the context badge, and the selection resolves the router's limit",
     "os": [
       "linux",
       "darwin",
@@ -820,7 +865,7 @@
   },
   {
     "file": "test/context-flex.test.ts",
-    "title": "L3 errors and recovery > a background /models that fails (HTTP 500) is silent and leaves 128k (default)",
+    "title": "L3 errors and recovery > a background /models that fails (a missing model list) is silent and leaves 128k (default)",
     "os": [
       "linux",
       "darwin",
@@ -829,7 +874,7 @@
   },
   {
     "file": "test/context-flex.test.ts",
-    "title": "L3 errors and recovery > a background /models that fails (a missing model list) is silent and leaves 128k (default)",
+    "title": "L3 errors and recovery > a background /models that fails (HTTP 500) is silent and leaves 128k (default)",
     "os": [
       "linux",
       "darwin",
@@ -964,24 +1009,6 @@
   },
   {
     "file": "test/context-flex.test.ts",
-    "title": "L4 real-world edges > CONTEXT_WINDOW in .env pins the limit: no background /models at startup, and /model cannot move it",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/context-flex.test.ts",
-    "title": "L4 real-world edges > Ctrl+C while a switch waits on a slow /models cancels that fetch alone: 128k default, and the session lives on",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/context-flex.test.ts",
     "title": "L4 real-world edges > a hanging /models never delays a clean exit",
     "os": [
       "linux",
@@ -1014,6 +1041,24 @@
       "linux"
     ],
     "reason": "Linux FIFO timing fixture; Bun's macOS FIFO reader never sees EOF (oven-sh/bun#30520, #37823) and Windows has no FIFO"
+  },
+  {
+    "file": "test/context-flex.test.ts",
+    "title": "L4 real-world edges > CONTEXT_WINDOW in .env pins the limit: no background /models at startup, and /model cannot move it",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/context-flex.test.ts",
+    "title": "L4 real-world edges > Ctrl+C while a switch waits on a slow /models cancels that fetch alone: 128k default, and the session lives on",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   },
   {
     "file": "test/context-flex.test.ts",
@@ -1089,15 +1134,6 @@
   },
   {
     "file": "test/context-resilience-e2e.test.ts",
-    "title": "L3 context-resilience e2e: reactive recovery > HTTP 413 force-compacts, archives the old history and retries once",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/context-resilience-e2e.test.ts",
     "title": "L3 context-resilience e2e: reactive recovery > a 400 reasoning rejection strips the echoed reasoning and retries once",
     "os": [
       "linux",
@@ -1126,6 +1162,15 @@
   {
     "file": "test/context-resilience-e2e.test.ts",
     "title": "L3 context-resilience e2e: reactive recovery > an effort-validation 400 is never treated as a reasoning rejection",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/context-resilience-e2e.test.ts",
+    "title": "L3 context-resilience e2e: reactive recovery > HTTP 413 force-compacts, archives the old history and retries once",
     "os": [
       "linux",
       "darwin",
@@ -1845,7 +1890,7 @@
   },
   {
     "file": "test/edit.test.ts",
-    "title": "L2 format and framing > CRLF: an LF-only old_string does not match a CRLF file (no normalising)",
+    "title": "L2 format and framing > a UTF-8 BOM is kept",
     "os": [
       "linux",
       "darwin",
@@ -1863,7 +1908,7 @@
   },
   {
     "file": "test/edit.test.ts",
-    "title": "L2 format and framing > a UTF-8 BOM is kept",
+    "title": "L2 format and framing > CRLF: an LF-only old_string does not match a CRLF file (no normalising)",
     "os": [
       "linux",
       "darwin",
@@ -1899,15 +1944,6 @@
   },
   {
     "file": "test/edit.test.ts",
-    "title": "L2 review fixes: trimming edge shapes > CRLF vs LF lines count as different and are shown without \\r",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/edit.test.ts",
     "title": "L2 review fixes: trimming edge shapes > a pure insertion shows no removed lines; a pure removal shows no added lines",
     "os": [
       "linux",
@@ -1918,6 +1954,15 @@
   {
     "file": "test/edit.test.ts",
     "title": "L2 review fixes: trimming edge shapes > a repeated line shared at both ends is not counted twice",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/edit.test.ts",
+    "title": "L2 review fixes: trimming edge shapes > CRLF vs LF lines count as different and are shown without \\r",
     "os": [
       "linux",
       "darwin",
@@ -1953,15 +1998,6 @@
   },
   {
     "file": "test/edit.test.ts",
-    "title": "L3 errors and recovery (holdout): check order and file system > BOM + CRLF together stay byte-exact around the edit",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/edit.test.ts",
     "title": "L3 errors and recovery (holdout): check order and file system > a link to a directory inside cwd is not a file",
     "os": [
       "linux",
@@ -1986,6 +2022,15 @@
       "darwin"
     ],
     "reason": "POSIX chmod mode bits; root ignores them and Windows has no equivalent"
+  },
+  {
+    "file": "test/edit.test.ts",
+    "title": "L3 errors and recovery (holdout): check order and file system > BOM + CRLF together stay byte-exact around the edit",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   },
   {
     "file": "test/edit.test.ts",
@@ -2241,15 +2286,6 @@
   },
   {
     "file": "test/edit.test.ts",
-    "title": "L4 approval and UI (holdout): display rules > CRLF lines in the preview carry no \\r",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/edit.test.ts",
     "title": "L4 approval and UI (holdout): display rules > a non-string new_string gets the refusal marker, not the deletion marker",
     "os": [
       "linux",
@@ -2269,6 +2305,15 @@
   {
     "file": "test/edit.test.ts",
     "title": "L4 approval and UI (holdout): display rules > boundary: exactly 3 lines hide nothing; 4 lines hide one",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/edit.test.ts",
+    "title": "L4 approval and UI (holdout): display rules > CRLF lines in the preview carry no \\r",
     "os": [
       "linux",
       "darwin",
@@ -2628,15 +2673,6 @@
   },
   {
     "file": "test/editable-transcript.test.ts",
-    "title": "L2 format and framing > CJK, emoji and reasoning fields survive a write/read round trip byte for byte",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/editable-transcript.test.ts",
     "title": "L2 format and framing > a missing file is unchanged, and an empty synced transcript stays unchanged",
     "os": [
       "linux",
@@ -2674,6 +2710,15 @@
   {
     "file": "test/editable-transcript.test.ts",
     "title": "L2 format and framing > an in-flight tail is merged, and two adjacent user turns are fused",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/editable-transcript.test.ts",
+    "title": "L2 format and framing > CJK, emoji and reasoning fields survive a write/read round trip byte for byte",
     "os": [
       "linux",
       "darwin",
@@ -2835,15 +2880,6 @@
   },
   {
     "file": "test/eval-context-v2.test.ts",
-    "title": "L1 contract basics > Markdown renders a single target and an A/B matrix; HTML renders escaped tables",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/eval-context-v2.test.ts",
     "title": "L1 contract basics > all six synthetic suites pass end-to-end with a scripted router",
     "os": [
       "linux",
@@ -2854,6 +2890,15 @@
   {
     "file": "test/eval-context-v2.test.ts",
     "title": "L1 contract basics > each suite fails when the model is a liar: the harness must not pass a broken pipeline",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/eval-context-v2.test.ts",
+    "title": "L1 contract basics > Markdown renders a single target and an A/B matrix; HTML renders escaped tables",
     "os": [
       "linux",
       "darwin",
@@ -3033,15 +3078,6 @@
   },
   {
     "file": "test/eval-context-v2.test.ts",
-    "title": "L4 real-world edges > HTML and Markdown reports escape and redact hostile content",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/eval-context-v2.test.ts",
     "title": "L4 real-world edges > a router without usage never produces NaN or fake cache metrics",
     "os": [
       "linux",
@@ -3052,6 +3088,15 @@
   {
     "file": "test/eval-context-v2.test.ts",
     "title": "L4 real-world edges > createSandbox creates a private temp layout and removes it",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/eval-context-v2.test.ts",
+    "title": "L4 real-world edges > HTML and Markdown reports escape and redact hostile content",
     "os": [
       "linux",
       "darwin",
@@ -3294,24 +3339,6 @@
   },
   {
     "file": "test/hardening-scale.test.ts",
-    "title": "L2 hardening & scale: format and framing > MCP HTTP transport merges lowercase headers case-insensitively",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hardening-scale.test.ts",
-    "title": "L2 hardening & scale: format and framing > MCP stdio transport responds to server-initiated ping requests",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hardening-scale.test.ts",
     "title": "L2 hardening & scale: format and framing > estimateTextTokens matches reference loop and ContextTracker preserves usage/fingerprint rules",
     "os": [
       "linux",
@@ -3322,6 +3349,24 @@
   {
     "file": "test/hardening-scale.test.ts",
     "title": "L2 hardening & scale: format and framing > findDeleteCommand handles comments, backslash escapes, .exe, find -exec, and nested shells",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hardening-scale.test.ts",
+    "title": "L2 hardening & scale: format and framing > MCP HTTP transport merges lowercase headers case-insensitively",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hardening-scale.test.ts",
+    "title": "L2 hardening & scale: format and framing > MCP stdio transport responds to server-initiated ping requests",
     "os": [
       "linux",
       "darwin",
@@ -3393,15 +3438,6 @@
   },
   {
     "file": "test/hardening-scale.test.ts",
-    "title": "L4 hardening & scale: concurrency and large-scale edges > MCP stdio fast-exit captures stderr and oversized stdout line fails cleanly",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hardening-scale.test.ts",
     "title": "L4 hardening & scale: concurrency and large-scale edges > concurrent appendMemoryNote calls serialize cleanly and deduplicate multi-line CRLF notes",
     "os": [
       "linux",
@@ -3421,6 +3457,303 @@
   {
     "file": "test/hardening-scale.test.ts",
     "title": "L4 hardening & scale: concurrency and large-scale edges > listSessions loads 25 sessions concurrently and returns exact newest-first order",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hardening-scale.test.ts",
+    "title": "L4 hardening & scale: concurrency and large-scale edges > MCP stdio fast-exit captures stderr and oversized stdout line fails cleanly",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > agent PreToolUse asks before running eval:context without --list and allows --list",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > agent PreToolUse blocks direct src/index.ts without --no-env-file, secret .env reads, and force-push to main",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > git pre-commit guards block main commits, sensitive files, and focused .only() tests",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L2 format and framing > agent-hooks CLI returns valid strict camelCase JSON on stdout for pre-tool and stop",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L2 format and framing > extractEditedFilePath and isAutoFormattableRepoFile scope formatting to repo TS and config files only",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L3 errors and recovery > git-hooks CLI exits 2 on unknown mode and agent-hooks tolerates malformed stdin",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L4 real-world edges > .agents/hooks.json is valid JSON referencing existing scripts and post-tool silently formats edited TS",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > 0 configured/enabled servers produces undefined metaTool and empty catalog",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > default on-demand startup launches 0 processes and exposes 0 server tool schemas until start()",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > disable/enable persists in ~/.mte/mcp-state.json without mutating mcp.json and obeys config hard-lock",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > mcp-state.json is listed in extraProtectedPaths",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > meta-tool supports offline list and gated activate with alwaysable=false",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > startup: 'eager' connects at startup while sibling on-demand server stays stopped",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L1 MCP lifecycle contract basics > StructuredToolResult flows from MCP tool through agent.ts tool_end without losing structuredContent",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L2 MCP lifecycle format, routing, CLI flags and list_changed > buildSystem includes compact MCP catalog only when enabled servers exist and omits secrets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L2 MCP lifecycle format, routing, CLI flags and list_changed > formatNdjsonEvent recursively redacts secrets inside structured field",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L2 MCP lifecycle format, routing, CLI flags and list_changed > image content blocks are omitted safely without forwarding base64 bytes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L2 MCP lifecycle format, routing, CLI flags and list_changed > parseCliFlags parses repeatable --mcp and requires --print",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L2 MCP lifecycle format, routing, CLI flags and list_changed > routeInput parses all new /mcp subcommands while rejecting extra tokens",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > -p mode enforces --mcp, --yes and --plan launch gates end-to-end",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > agent revokes session 'always' approval when a tool's fingerprint changes even on the same object reference",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > concurrency limit fails fast, timeout/abort sends notifications/cancelled and reports uncertain outcome without replay",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > corrupt ~/.mte/mcp-state.json warns and fails safe without crashing",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > inspect and doctor stay strictly offline and never leak configured secrets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > notifications/tools/list_changed debounces bursts, drops invalid schemas, and revokes autoApprove on schema drift (anti-rug-pull)",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > project trust revocation blocks start() and reload() stops revoked project server",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L4 MCP lifecycle real-world edges & 0-vs-20 benchmark > benchmark: 0 vs 20 configured servers, then 1 selected — process starts, schema bytes, latency, memory and clean shutdown",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L4 MCP lifecycle real-world edges & 0-vs-20 benchmark > idle timeout stops on-demand server when idle without interrupting in-flight call; eager server stays connected",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L4 MCP lifecycle real-world edges & 0-vs-20 benchmark > R1 regression: coalesced start() isolates caller AbortSignals without aborting sibling waiters",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L4 MCP lifecycle real-world edges & 0-vs-20 benchmark > R1 regression: dynamically injected tool via tools/list_changed is stripped from autoApprove",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L4 MCP lifecycle real-world edges & 0-vs-20 benchmark > R1 regression: reload() drops revoked project servers cleanly and doctor() inspects fresh disk config",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-lifecycle.test.ts",
+    "title": "L4 MCP lifecycle real-world edges & 0-vs-20 benchmark > R1 regression: remote McpRpcError mentioning 'timed out' is not misclassified as local uncertain-outcome timeout",
     "os": [
       "linux",
       "darwin",
@@ -3492,15 +3825,6 @@
   },
   {
     "file": "test/memory-v2.test.ts",
-    "title": "L2 format and framing > UTF-8/CJK/emoji and multiple => in SUPERSEDE split on the first =>",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/memory-v2.test.ts",
     "title": "L2 format and framing > consolidateShard upserts non-existent shard and auto-prepends heading only when missing",
     "os": [
       "linux",
@@ -3537,7 +3861,7 @@
   },
   {
     "file": "test/memory-v2.test.ts",
-    "title": "L3 errors and recovery > SUPERSEDE falls back to ADD on 0 matches/missing shard, skips on ambiguous (>1) matches, and handles ephemeral words in <old>",
+    "title": "L2 format and framing > UTF-8/CJK/emoji and multiple => in SUPERSEDE split on the first =>",
     "os": [
       "linux",
       "darwin",
@@ -3565,6 +3889,15 @@
   {
     "file": "test/memory-v2.test.ts",
     "title": "L3 errors and recovery > memory tool rejects scope:'all' on single-shard ops and invalid actions/scopes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/memory-v2.test.ts",
+    "title": "L3 errors and recovery > SUPERSEDE falls back to ADD on 0 matches/missing shard, skips on ambiguous (>1) matches, and handles ephemeral words in <old>",
     "os": [
       "linux",
       "darwin",
@@ -3861,15 +4194,6 @@
   },
   {
     "file": "test/model-catalog.test.ts",
-    "title": "L3 backoff, Retry-After, and 401/403 revocation (D04-D06) > R02: Retry-After beyond setTimeout MAX_TIMER_MS steps in bounded intervals without early requests",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-catalog.test.ts",
     "title": "L3 backoff, Retry-After, and 401/403 revocation (D04-D06) > R02: invalid or past Retry-After falls back to local backoff without retryAfterAt",
     "os": [
       "linux",
@@ -3878,8 +4202,8 @@
     ]
   },
   {
-    "file": "test/model-discovery.test.ts",
-    "title": "L1 contract basics (model discovery & metadata) > A01/A02: validateDiscoveryUrl accepts HTTPS and exact loopback HTTP, strips one endpoint suffix, preserves path and query",
+    "file": "test/model-catalog.test.ts",
+    "title": "L3 backoff, Retry-After, and 401/403 revocation (D04-D06) > R02: Retry-After beyond setTimeout MAX_TIMER_MS steps in bounded intervals without early requests",
     "os": [
       "linux",
       "darwin",
@@ -3889,6 +4213,15 @@
   {
     "file": "test/model-discovery.test.ts",
     "title": "L1 contract basics (model discovery & metadata) > A01: rejects userinfo, fragments, relative URLs, non-http schemes, deceptive loopback, and remote HTTP",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-discovery.test.ts",
+    "title": "L1 contract basics (model discovery & metadata) > A01/A02: validateDiscoveryUrl accepts HTTPS and exact loopback HTTP, strips one endpoint suffix, preserves path and query",
     "os": [
       "linux",
       "darwin",
@@ -3924,6 +4257,15 @@
   },
   {
     "file": "test/model-discovery.test.ts",
+    "title": "L2 format, metadata parsing, and framing (B01-B05) > B01: parses array, {data:[]}, Gemini {models:[]}, ID-only rows, and null fields",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-discovery.test.ts",
     "title": "L2 format, metadata parsing, and framing (B01-B05) > B01/B05: ignores invalid numeric limits individually, never derives limits from context, explicit false wins",
     "os": [
       "linux",
@@ -3934,15 +4276,6 @@
   {
     "file": "test/model-discovery.test.ts",
     "title": "L2 format, metadata parsing, and framing (B01-B05) > B01/C01/C02: effort list rules — sparse order, dedup, incomplete, conflicting max, max alone",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-discovery.test.ts",
-    "title": "L2 format, metadata parsing, and framing (B01-B05) > B01: parses array, {data:[]}, Gemini {models:[]}, ID-only rows, and null fields",
     "os": [
       "linux",
       "darwin",
@@ -3969,15 +4302,6 @@
   },
   {
     "file": "test/model-discovery.test.ts",
-    "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A03/R03: refuses 301/302/303/307/308 redirects (including same-origin 303) with zero follow-up traffic",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-discovery.test.ts",
     "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A03: refuses cross-origin and protocol-relative pagination URLs with zero follow-up traffic",
     "os": [
       "linux",
@@ -3987,7 +4311,7 @@
   },
   {
     "file": "test/model-discovery.test.ts",
-    "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A05/B02: distinguishes invalid ID-filtered catalog from real empty and protocol-incompatible catalogs",
+    "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A03/R03: refuses 301/302/303/307/308 redirects (including same-origin 303) with zero follow-up traffic",
     "os": [
       "linux",
       "darwin",
@@ -4006,6 +4330,15 @@
   {
     "file": "test/model-discovery.test.ts",
     "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A05: redacts sentinel secrets echoed in display_name and skips model IDs echoing a credential",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-discovery.test.ts",
+    "title": "L3 errors, redirects, secret redaction, and control stripping (A03-A06, B02, B06) > A05/B02: distinguishes invalid ID-filtered catalog from real empty and protocol-incompatible catalogs",
     "os": [
       "linux",
       "darwin",
@@ -4167,33 +4500,6 @@
   },
   {
     "file": "test/model-flex.test.ts",
-    "title": "L3 errors and recovery > HTTP 401: one clear line, the key is never shown",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-flex.test.ts",
-    "title": "L3 errors and recovery > HTTP 404: one clear line, the key is never shown",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-flex.test.ts",
-    "title": "L3 errors and recovery > HTTP 500: one clear line, the key is never shown",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-flex.test.ts",
     "title": "L3 errors and recovery > a prompt without a model is refused before any chat request",
     "os": [
       "linux",
@@ -4240,6 +4546,33 @@
   {
     "file": "test/model-flex.test.ts",
     "title": "L3 errors and recovery > has_more without any cursor is an error, not a silent partial list",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-flex.test.ts",
+    "title": "L3 errors and recovery > HTTP 401: one clear line, the key is never shown",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-flex.test.ts",
+    "title": "L3 errors and recovery > HTTP 404: one clear line, the key is never shown",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-flex.test.ts",
+    "title": "L3 errors and recovery > HTTP 500: one clear line, the key is never shown",
     "os": [
       "linux",
       "darwin",
@@ -4311,6 +4644,33 @@
   },
   {
     "file": "test/model-flex.test.ts",
+    "title": "L4 real-world edges > a model ID with ANSI is shown escaped in the picker and the line-mode list, never as a real escape",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-flex.test.ts",
+    "title": "L4 real-world edges > line mode: /model lists every model with a manual-select hint and no truncation",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-flex.test.ts",
+    "title": "L4 real-world edges > saveModelToEnv serializes concurrent saves: the last call wins and leaves no temp file",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/model-flex.test.ts",
     "title": "L4 real-world edges > TUI with no MODEL: Esc keeps the CLI alive, and /model <name> is the manual way out",
     "os": [
       "linux",
@@ -4357,33 +4717,6 @@
   {
     "file": "test/model-flex.test.ts",
     "title": "L4 real-world edges > TUI: Enter with no matches keeps the searchable picker open; Backspace restores the list",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-flex.test.ts",
-    "title": "L4 real-world edges > a model ID with ANSI is shown escaped in the picker and the line-mode list, never as a real escape",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-flex.test.ts",
-    "title": "L4 real-world edges > line mode: /model lists every model with a manual-select hint and no truncation",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/model-flex.test.ts",
-    "title": "L4 real-world edges > saveModelToEnv serializes concurrent saves: the last call wins and leaves no temp file",
     "os": [
       "linux",
       "darwin",
@@ -4455,15 +4788,6 @@
   },
   {
     "file": "test/native-endpoints.test.ts",
-    "title": "L1 contract basics: protocol schema & profiles > PROTOCOLS are fixed, the default is chat-completions, and validation names an invalid protocol",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/native-endpoints.test.ts",
     "title": "L1 contract basics: protocol schema & profiles > cleanProfile omits the default protocol and persists native protocols; an old store loads unchanged",
     "os": [
       "linux",
@@ -4483,6 +4807,15 @@
   {
     "file": "test/native-endpoints.test.ts",
     "title": "L1 contract basics: protocol schema & profiles > listModels serves all four protocols, including Gemini's catalog, filters and nextPageToken",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/native-endpoints.test.ts",
+    "title": "L1 contract basics: protocol schema & profiles > PROTOCOLS are fixed, the default is chat-completions, and validation names an invalid protocol",
     "os": [
       "linux",
       "darwin",
@@ -4563,15 +4896,6 @@
   },
   {
     "file": "test/native-endpoints.test.ts",
-    "title": "L3 errors and recovery > HTTP errors keep the raw status and body for every native protocol",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/native-endpoints.test.ts",
     "title": "L3 errors and recovery > an AbortSignal mid-stream surfaces as an abort instead of a fake finish",
     "os": [
       "linux",
@@ -4591,6 +4915,15 @@
   {
     "file": "test/native-endpoints.test.ts",
     "title": "L3 errors and recovery > context overflow and reasoning-rejection classifiers cover the native wordings",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/native-endpoints.test.ts",
+    "title": "L3 errors and recovery > HTTP errors keep the raw status and body for every native protocol",
     "os": [
       "linux",
       "darwin",
@@ -4626,7 +4959,7 @@
   },
   {
     "file": "test/native-endpoints.test.ts",
-    "title": "L4 real-world edges > Anthropic normalizes a zero-argument tool_use to valid JSON across a protocol switch",
+    "title": "L4 real-world edges > a mid-session protocol switch never leaks foreign native_reasoning onto the wire",
     "os": [
       "linux",
       "darwin",
@@ -4635,7 +4968,7 @@
   },
   {
     "file": "test/native-endpoints.test.ts",
-    "title": "L4 real-world edges > a mid-session protocol switch never leaks foreign native_reasoning onto the wire",
+    "title": "L4 real-world edges > Anthropic normalizes a zero-argument tool_use to valid JSON across a protocol switch",
     "os": [
       "linux",
       "darwin",
@@ -4689,6 +5022,15 @@
   },
   {
     "file": "test/native-endpoints.test.ts",
+    "title": "L4 regression: native endpoint hardening > a non-array native reasoning block list is ignored instead of crashing the request",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/native-endpoints.test.ts",
     "title": "L4 regression: native endpoint hardening > Anthropic drops blank text blocks (and a whitespace system) instead of an uncacheable request",
     "os": [
       "linux",
@@ -4716,33 +5058,6 @@
   },
   {
     "file": "test/native-endpoints.test.ts",
-    "title": "L4 regression: native endpoint hardening > Responses appends every output_item.done message when no text delta arrived",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/native-endpoints.test.ts",
-    "title": "L4 regression: native endpoint hardening > Responses keeps output_item.added arguments separate from the deltas, and falls back when nothing follows",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/native-endpoints.test.ts",
-    "title": "L4 regression: native endpoint hardening > a non-array native reasoning block list is ignored instead of crashing the request",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/native-endpoints.test.ts",
     "title": "L4 regression: native endpoint hardening > estimateMessageTokens counts native_reasoning",
     "os": [
       "linux",
@@ -4762,6 +5077,24 @@
   {
     "file": "test/native-endpoints.test.ts",
     "title": "L4 regression: native endpoint hardening > response.incomplete with an empty reason still maps to length",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/native-endpoints.test.ts",
+    "title": "L4 regression: native endpoint hardening > Responses appends every output_item.done message when no text delta arrived",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/native-endpoints.test.ts",
+    "title": "L4 regression: native endpoint hardening > Responses keeps output_item.added arguments separate from the deltas, and falls back when nothing follows",
     "os": [
       "linux",
       "darwin",
@@ -4798,15 +5131,6 @@
   {
     "file": "test/platform-coverage-checker.test.ts",
     "title": "L2 coverage checker fixture formats > simple JUnit fixture handles Windows separators, CRLF, Unicode/XML entities, duplicate titles across files and empty expected suites",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/platform-coverage-checker.test.ts",
-    "title": "L3 coverage checker errors > XML attributes without separating whitespace are rejected as malformed",
     "os": [
       "linux",
       "darwin",
@@ -4887,7 +5211,7 @@
   },
   {
     "file": "test/platform-coverage-checker.test.ts",
-    "title": "L3 coverage checker errors > malformed XML report fails verification",
+    "title": "L3 coverage checker errors > malformed numeric character references are rejected",
     "os": [
       "linux",
       "darwin",
@@ -4896,7 +5220,7 @@
   },
   {
     "file": "test/platform-coverage-checker.test.ts",
-    "title": "L3 coverage checker errors > malformed numeric character references are rejected",
+    "title": "L3 coverage checker errors > malformed XML report fails verification",
     "os": [
       "linux",
       "darwin",
@@ -5022,6 +5346,15 @@
   },
   {
     "file": "test/platform-coverage-checker.test.ts",
+    "title": "L3 coverage checker errors > XML attributes without separating whitespace are rejected as malformed",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/platform-coverage-checker.test.ts",
     "title": "L4 coverage checker real-world edges > filtered-out skipped cases from other levels are tolerated while wrong-level passes fail",
     "os": [
       "linux",
@@ -5067,15 +5400,6 @@
   },
   {
     "file": "test/pr10-e2e.test.ts",
-    "title": "L2 format and framing > NO_COLOR: same compact text, zero styling bytes",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-e2e.test.ts",
     "title": "L2 format and framing > a completed read row keeps its last character at the screen edge",
     "os": [
       "linux",
@@ -5086,6 +5410,15 @@
   {
     "file": "test/pr10-e2e.test.ts",
     "title": "L2 format and framing > a long shell result is a short head/tail preview, never a wall of output",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-e2e.test.ts",
+    "title": "L2 format and framing > NO_COLOR: same compact text, zero styling bytes",
     "os": [
       "linux",
       "darwin",
@@ -5274,42 +5607,6 @@
   },
   {
     "file": "test/pr10-impl.test.ts",
-    "title": "L1 §7c English strings > a command too long to show uses the English marker with the deny hint",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-impl.test.ts",
-    "title": "L1 §7c English strings > a tool result hides middle lines with the English marker",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-impl.test.ts",
-    "title": "L1 §7c English strings > a write outside the working directory carries the English refusal note",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-impl.test.ts",
-    "title": "L1 §7c English strings > a write preview counts the lines it does not show in English",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-impl.test.ts",
     "title": "L1 §7c approval block > other tools: the head alone, arg cut at 500",
     "os": [
       "linux",
@@ -5472,6 +5769,42 @@
   },
   {
     "file": "test/pr10-impl.test.ts",
+    "title": "L1 §7c English strings > a command too long to show uses the English marker with the deny hint",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-impl.test.ts",
+    "title": "L1 §7c English strings > a tool result hides middle lines with the English marker",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-impl.test.ts",
+    "title": "L1 §7c English strings > a write outside the working directory carries the English refusal note",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-impl.test.ts",
+    "title": "L1 §7c English strings > a write preview counts the lines it does not show in English",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-impl.test.ts",
     "title": "L2 §7c block rows > a tab never pushes a block row past the width or out of its indent",
     "os": [
       "linux",
@@ -5508,15 +5841,6 @@
   },
   {
     "file": "test/pr10-ui.test.ts",
-    "title": "L1 contract basics > English markers in result and approval text",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-ui.test.ts",
     "title": "L1 contract basics > busy toggling never changes the number of bar rows",
     "os": [
       "linux",
@@ -5527,6 +5851,15 @@
   {
     "file": "test/pr10-ui.test.ts",
     "title": "L1 contract basics > busy: a transient spinner activity row above the > prompt, and the frame changes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-ui.test.ts",
+    "title": "L1 contract basics > English markers in result and approval text",
     "os": [
       "linux",
       "darwin",
@@ -5590,6 +5923,15 @@
   {
     "file": "test/pr10-ui.test.ts",
     "title": "L1 contract basics > status row: left-aligned model · cwd, never wider than cols",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-ui.test.ts",
+    "title": "L2 format and framing > ~ only on a path boundary; Windows separators too",
     "os": [
       "linux",
       "darwin",
@@ -5670,15 +6012,6 @@
   },
   {
     "file": "test/pr10-ui.test.ts",
-    "title": "L2 format and framing > ~ only on a path boundary; Windows separators too",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-ui.test.ts",
     "title": "L3 errors and recovery > a huge question does not break the layout",
     "os": [
       "linux",
@@ -5751,15 +6084,6 @@
   },
   {
     "file": "test/pr10-ui.test.ts",
-    "title": "L4 real-world edges > IDE panel 60x10: two input rows max, scroll area keeps at least half the screen",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/pr10-ui.test.ts",
     "title": "L4 real-world edges > a model name wider than the screen is clipped, never wraps",
     "os": [
       "linux",
@@ -5797,6 +6121,15 @@
   {
     "file": "test/pr10-ui.test.ts",
     "title": "L4 real-world edges > busy at 6+ rows but under 12 cols: activity is clipped above the > input row",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/pr10-ui.test.ts",
+    "title": "L4 real-world edges > IDE panel 60x10: two input rows max, scroll area keeps at least half the screen",
     "os": [
       "linux",
       "darwin",
@@ -6210,6 +6543,15 @@
   },
   {
     "file": "test/print-secret-redaction.test.ts",
+    "title": "L2 plain output at ANSI and pending credential boundaries > a pending credential does not delay already safe plain text",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/print-secret-redaction.test.ts",
     "title": "L2 plain output at ANSI and pending credential boundaries > C1 ST interrupting ESC or CSI does not become visible",
     "os": [
       "linux",
@@ -6220,15 +6562,6 @@
   {
     "file": "test/print-secret-redaction.test.ts",
     "title": "L2 plain output at ANSI and pending credential boundaries > DEL padding inside CSI does not end the sequence",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/print-secret-redaction.test.ts",
-    "title": "L2 plain output at ANSI and pending credential boundaries > a pending credential does not delay already safe plain text",
     "os": [
       "linux",
       "darwin",
@@ -6516,24 +6849,6 @@
   },
   {
     "file": "test/print-secret-redaction.test.ts",
-    "title": "L4 realistic combinations > URL password, nested tool data and hidden versus shown reasoning",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/print-secret-redaction.test.ts",
-    "title": "L4 realistic combinations > URL password, query secret, Tavily key and isolated header token are masked",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/print-secret-redaction.test.ts",
     "title": "L4 realistic combinations > credential split across tool events and channel switches is masked per channel",
     "os": [
       "linux",
@@ -6562,6 +6877,24 @@
   {
     "file": "test/print-secret-redaction.test.ts",
     "title": "L4 realistic combinations > overlapping prefixes pick the longest valid match and leave adjacent text intact",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/print-secret-redaction.test.ts",
+    "title": "L4 realistic combinations > URL password, nested tool data and hidden versus shown reasoning",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/print-secret-redaction.test.ts",
+    "title": "L4 realistic combinations > URL password, query secret, Tavily key and isolated header token are masked",
     "os": [
       "linux",
       "darwin",
@@ -6660,6 +6993,15 @@
   },
   {
     "file": "test/prompt.test.ts",
+    "title": "L3 errors and recovery > ~/.mte as a regular file (ENOTDIR) throws rather than silently skipping",
+    "os": [
+      "linux",
+      "darwin"
+    ],
+    "reason": "ENOTDIR for a path through a regular file; Windows maps this to ENOENT and src readMemory treats ENOENT as absent"
+  },
+  {
+    "file": "test/prompt.test.ts",
     "title": "L3 errors and recovery > real index.ts exits 1 with a single Error line when project AGENTS.md is unreadable",
     "os": [
       "linux",
@@ -6693,15 +7035,6 @@
       "darwin",
       "win32"
     ]
-  },
-  {
-    "file": "test/prompt.test.ts",
-    "title": "L3 errors and recovery > ~/.mte as a regular file (ENOTDIR) throws rather than silently skipping",
-    "os": [
-      "linux",
-      "darwin"
-    ],
-    "reason": "ENOTDIR for a path through a regular file; Windows maps this to ENOENT and src readMemory treats ENOENT as absent"
   },
   {
     "file": "test/prompt.test.ts",
@@ -6894,7 +7227,7 @@
   },
   {
     "file": "test/protocol-agent-logic.test.ts",
-    "title": "L3 protocol & agent logic: errors and recovery > MCP HTTP SSE ignores server-initiated request with matching id; MCP stdio handles batch arrays and ignores malformed replies",
+    "title": "L3 protocol & agent logic: errors and recovery > createSubagentRunner preserves invalid profile and non-numeric max_turns validation errors",
     "os": [
       "linux",
       "darwin",
@@ -6903,7 +7236,7 @@
   },
   {
     "file": "test/protocol-agent-logic.test.ts",
-    "title": "L3 protocol & agent logic: errors and recovery > createSubagentRunner preserves invalid profile and non-numeric max_turns validation errors",
+    "title": "L3 protocol & agent logic: errors and recovery > MCP HTTP SSE ignores server-initiated request with matching id; MCP stdio handles batch arrays and ignores malformed replies",
     "os": [
       "linux",
       "darwin",
@@ -6940,51 +7273,6 @@
   {
     "file": "test/protocol-agent-logic.test.ts",
     "title": "L3 protocol & agent logic: errors and recovery > streamChatCompletions excludes request-parameter and Pydantic top-level reasoning errors while retrying message-level reasoning_content",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/protocol-agent-logic.test.ts",
-    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP HTTP JSON handles batch id:null error and rejects mismatched id error; stdio fails fast on id:null error and defers it in batches",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/protocol-agent-logic.test.ts",
-    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP accepts method:empty-string responses on stdio, HTTP JSON, and HTTP SSE",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/protocol-agent-logic.test.ts",
-    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP classifies semantic RPC requests vs responses with empty or whitespace method",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/protocol-agent-logic.test.ts",
-    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP stdio rejects leading-zero string id '01' and HTTP SSE fails fast on id:null JSON-RPC error",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/protocol-agent-logic.test.ts",
-    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP treats method:null as a response on stdio, HTTP JSON, and HTTP SSE, and skips stdio batch id:null error with multiple pending",
     "os": [
       "linux",
       "darwin",
@@ -7066,6 +7354,51 @@
   {
     "file": "test/protocol-agent-logic.test.ts",
     "title": "L4 protocol & agent logic: agent loop and session state edges > isReasoningRejectError recovers OpenRouter reasoning.summary replay blocks while skipping plain param errors",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/protocol-agent-logic.test.ts",
+    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP accepts method:empty-string responses on stdio, HTTP JSON, and HTTP SSE",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/protocol-agent-logic.test.ts",
+    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP classifies semantic RPC requests vs responses with empty or whitespace method",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/protocol-agent-logic.test.ts",
+    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP HTTP JSON handles batch id:null error and rejects mismatched id error; stdio fails fast on id:null error and defers it in batches",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/protocol-agent-logic.test.ts",
+    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP stdio rejects leading-zero string id '01' and HTTP SSE fails fast on id:null JSON-RPC error",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/protocol-agent-logic.test.ts",
+    "title": "L4 protocol & agent logic: agent loop and session state edges > MCP treats method:null as a response on stdio, HTTP JSON, and HTTP SSE, and skips stdio batch id:null error with multiple pending",
     "os": [
       "linux",
       "darwin",
@@ -7254,15 +7587,6 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L1 CLI and /providers live switch > TUI /providers edit and add: Extra body JSON validates, re-asks and cancels without the .env hint",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
     "title": "L1 CLI and /providers live switch > env mode: /providers use switches live and clears the .env extras",
     "os": [
       "linux",
@@ -7282,6 +7606,15 @@
   {
     "file": "test/provider-flex.test.ts",
     "title": "L1 CLI and /providers live switch > mte providers edit without --extra-body keeps the saved extraBody",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L1 CLI and /providers live switch > TUI /providers edit and add: Extra body JSON validates, re-asks and cancels without the .env hint",
     "os": [
       "linux",
       "darwin",
@@ -7371,6 +7704,33 @@
   },
   {
     "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > a control character in a header name is escaped, so the error stays one line",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > childEnv never hands the provider extras to a shell child",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > createProvider defensively skips owned keys, __proto__ and an empty key",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
     "title": "L3 errors and security > EXTRA_BODY errors name at most the key, never the value",
     "os": [
       "linux",
@@ -7389,34 +7749,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_BODY rejects 1",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
     "title": "L3 errors and security > EXTRA_BODY rejects []",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_BODY rejects null",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_BODY rejects true",
     "os": [
       "linux",
       "darwin",
@@ -7434,7 +7767,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_BODY rejects {\"\":1}",
+    "title": "L3 errors and security > EXTRA_BODY rejects {\"__proto__\":{\"polluted\":true}}",
     "os": [
       "linux",
       "darwin",
@@ -7443,7 +7776,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_BODY rejects {\"__proto__\":{\"polluted\":true}}",
+    "title": "L3 errors and security > EXTRA_BODY rejects {\"\":1}",
     "os": [
       "linux",
       "darwin",
@@ -7488,6 +7821,33 @@
   },
   {
     "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > EXTRA_BODY rejects 1",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > EXTRA_BODY rejects null",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > EXTRA_BODY rejects true",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
     "title": "L3 errors and security > EXTRA_HEADERS rejects \"x\"",
     "os": [
       "linux",
@@ -7497,25 +7857,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_HEADERS rejects 1",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
     "title": "L3 errors and security > EXTRA_HEADERS rejects []",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_HEADERS rejects null",
     "os": [
       "linux",
       "darwin",
@@ -7569,6 +7911,33 @@
   },
   {
     "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > EXTRA_HEADERS rejects {\"transfer-encoding\":\"chunked\"}",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > EXTRA_HEADERS rejects {\"Ünïcode\":\"x\"}",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
+    "title": "L3 errors and security > EXTRA_HEADERS rejects {\"X-A\":\"1\",\"x-a\":\"2\"}",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-flex.test.ts",
     "title": "L3 errors and security > EXTRA_HEADERS rejects {\"X\":\"a\\nb\"}",
     "os": [
       "linux",
@@ -7596,7 +7965,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_HEADERS rejects {\"X-A\":\"1\",\"x-a\":\"2\"}",
+    "title": "L3 errors and security > EXTRA_HEADERS rejects 1",
     "os": [
       "linux",
       "darwin",
@@ -7605,43 +7974,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_HEADERS rejects {\"transfer-encoding\":\"chunked\"}",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > EXTRA_HEADERS rejects {\"Ünïcode\":\"x\"}",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > a control character in a header name is escaped, so the error stays one line",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > childEnv never hands the provider extras to a shell child",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-flex.test.ts",
-    "title": "L3 errors and security > createProvider defensively skips owned keys, __proto__ and an empty key",
+    "title": "L3 errors and security > EXTRA_HEADERS rejects null",
     "os": [
       "linux",
       "darwin",
@@ -7776,7 +8109,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L4 real-world edges > HTTP 400 with extras adds a names-only hint to err.message, never to err.body",
+    "title": "L4 real-world edges > extras apply on every request, and extraHeaders also go to GET /models",
     "os": [
       "linux",
       "darwin",
@@ -7785,7 +8118,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L4 real-world edges > extras apply on every request, and extraHeaders also go to GET /models",
+    "title": "L4 real-world edges > HTTP 400 with extras adds a names-only hint to err.message, never to err.body",
     "os": [
       "linux",
       "darwin",
@@ -7884,15 +8217,6 @@
   },
   {
     "file": "test/provider-retry.test.ts",
-    "title": "L2 format and framing > Retry-After response header drives the delay across retries (delta and HTTP-date)",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-retry.test.ts",
     "title": "L2 format and framing > computeRetryDelay clamps extreme Retry-After, cap < base, and base = 0",
     "os": [
       "linux",
@@ -7912,6 +8236,15 @@
   {
     "file": "test/provider-retry.test.ts",
     "title": "L2 format and framing > retry works uniformly across all 4 protocols (chat-completions, anthropic, responses, gemini)",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-retry.test.ts",
+    "title": "L2 format and framing > Retry-After response header drives the delay across retries (delta and HTTP-date)",
     "os": [
       "linux",
       "darwin",
@@ -7983,15 +8316,6 @@
   },
   {
     "file": "test/provider-retry.test.ts",
-    "title": "L4 real-world edges > REPL E2E: transient 429 prints retry status line and recovers with the final answer",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider-retry.test.ts",
     "title": "L4 real-world edges > a stalled 503 error body still retries cleanly with a fresh idle controller",
     "os": [
       "linux",
@@ -8029,6 +8353,15 @@
   {
     "file": "test/provider-retry.test.ts",
     "title": "L4 real-world edges > pre-aborted signal makes zero requests and sleepAbortable rejects immediately even when ms=0",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider-retry.test.ts",
+    "title": "L4 real-world edges > REPL E2E: transient 429 prints retry status line and recovers with the final answer",
     "os": [
       "linux",
       "darwin",
@@ -8568,15 +8901,6 @@
   },
   {
     "file": "test/provider.test.ts",
-    "title": "L4 real-world edges > Ctrl+C while an HTTP error body is being read is an abort, not 'stalled'",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/provider.test.ts",
     "title": "L4 real-world edges > a 2xx response with no body at all is a clear provider error, not an engine TypeError",
     "os": [
       "linux",
@@ -8713,6 +9037,15 @@
   {
     "file": "test/provider.test.ts",
     "title": "L4 real-world edges > connectTimeoutMs bounds the wait for headers separately from the idle gap",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/provider.test.ts",
+    "title": "L4 real-world edges > Ctrl+C while an HTTP error body is being read is an abort, not 'stalled'",
     "os": [
       "linux",
       "darwin",
@@ -8919,15 +9252,6 @@
   },
   {
     "file": "test/providers.test.ts",
-    "title": "L1 contract basics > PROVIDER_PRESETS names the routers mte knows, commandcode first, and the local ones need no key",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
     "title": "L1 contract basics > loadProviders/saveProviders round-trip, 0600 on the store and 0700 on its directory, no temp file left",
     "os": [
       "linux",
@@ -8964,6 +9288,15 @@
   },
   {
     "file": "test/providers.test.ts",
+    "title": "L1 contract basics > PROVIDER_PRESETS names the routers mte knows, commandcode first, and the local ones need no key",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
     "title": "L1 contract basics > routeInput: /providers and its subcommands are commands; a sentence that starts with it is text for the model",
     "os": [
       "linux",
@@ -8991,15 +9324,6 @@
   },
   {
     "file": "test/providers.test.ts",
-    "title": "L2 format and framing > Content-Type and Accept are overridden case-insensitively by profile headers, with no duplicate key",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
     "title": "L2 format and framing > authScheme \"\" round-trips through save/load and through the CLI edit (never reverted to Bearer)",
     "os": [
       "linux",
@@ -9010,6 +9334,15 @@
   {
     "file": "test/providers.test.ts",
     "title": "L2 format and framing > completionsUrl keeps subpaths and query strings and drops a doubled /chat/completions",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L2 format and framing > Content-Type and Accept are overridden case-insensitively by profile headers, with no duplicate key",
     "os": [
       "linux",
       "darwin",
@@ -9243,87 +9576,6 @@
   },
   {
     "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > A04: interactive edit changing origin clears saved API key and custom headers",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > Custom CLI wizard: rejects remote HTTP, discovers models with details, persists autoDiscover: true (and F02 toggle Off saves false)",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > E01/E03: autoDiscover validation, round-trip, flag preservation, and mergeEditedProfile conflict guard",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > Enter model ID manually and /model <id> share context loading in auto mode and respect pinned context",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > Enter model ID manually and /model <id> share context loading with delayed 250ms /models responses",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > F02/E02: opted-in profile polls even when CONTEXT_WINDOW is pinned; autoDiscover: false and --config send zero background GETs",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > R04: /context auto waiter superseded by model/context change never applies stale context or clears another command's busy state",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > TUI custom wizard: Edit connection keeps query on empty Enter and drops query when replacement URL is entered",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
-    "title": "L4 real-world edges > a TUI switch asks for a model with the picker, and the pick is saved on the profile",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/providers.test.ts",
     "title": "L4 real-world edges > a control byte in a prompt value is drawn as an escape, never sent to the terminal (round-2 fix)",
     "os": [
       "linux",
@@ -9405,6 +9657,24 @@
   },
   {
     "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > a TUI switch asks for a model with the picker, and the pick is saved on the profile",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > A04: interactive edit changing origin clears saved API key and custom headers",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
     "title": "L4 real-world edges > adding a profile to a store with rows and active:null does not activate it (round-2 fix)",
     "os": [
       "linux",
@@ -9450,6 +9720,42 @@
   },
   {
     "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > Custom CLI wizard: rejects remote HTTP, discovers models with details, persists autoDiscover: true (and F02 toggle Off saves false)",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > E01/E03: autoDiscover validation, round-trip, flag preservation, and mergeEditedProfile conflict guard",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > Enter model ID manually and /model <id> share context loading in auto mode and respect pinned context",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > Enter model ID manually and /model <id> share context loading with delayed 250ms /models responses",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
     "title": "L4 real-world edges > env-mode /model saves into the .env, even though a (empty) store path exists (round-3 fix)",
     "os": [
       "linux",
@@ -9459,7 +9765,25 @@
   },
   {
     "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > F02/E02: opted-in profile polls even when CONTEXT_WINDOW is pinned; autoDiscover: false and --config send zero background GETs",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
     "title": "L4 real-world edges > line mode keeps the usage line for a bare remove (there is nothing to pick)",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > R04: /context auto waiter superseded by model/context change never applies stale context or clears another command's busy state",
     "os": [
       "linux",
       "darwin",
@@ -9505,6 +9829,15 @@
   {
     "file": "test/providers.test.ts",
     "title": "L4 real-world edges > the TUI scheme field's placeholder is the effective default, so it follows the auth header (round-3 follow-up)",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/providers.test.ts",
+    "title": "L4 real-world edges > TUI custom wizard: Edit connection keeps query on empty Enter and drops query when replacement URL is entered",
     "os": [
       "linux",
       "darwin",
@@ -10323,6 +10656,15 @@
   },
   {
     "file": "test/reasoning.coordinator.test.ts",
+    "title": "L4 real-world edges: split tool call extra_content (H2) > {} first, thought signature later: the signature is kept and replayed",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.coordinator.test.ts",
     "title": "L4 real-world edges: split tool call extra_content (H2) > a key already set is never replaced by a later fragment",
     "os": [
       "linux",
@@ -10333,15 +10675,6 @@
   {
     "file": "test/reasoning.coordinator.test.ts",
     "title": "L4 real-world edges: split tool call extra_content (H2) > an unrelated key first does not block a later signature; both are kept",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.coordinator.test.ts",
-    "title": "L4 real-world edges: split tool call extra_content (H2) > {} first, thought signature later: the signature is kept and replayed",
     "os": [
       "linux",
       "darwin",
@@ -10503,6 +10836,78 @@
   },
   {
     "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a later null never erases the format/id already set on the open text block",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a later summary fragment fills the id the earlier one did not carry",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a non-array reasoning_details never throws and never pushes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a signature that is already set is never overwritten by a later null",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a signed text block closes; the next text fragment starts a NEW detail",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a split tool call keeps the first extra_content when a later fragment sends {}",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > a summary's missing format is filled in by a later fragment",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > an encrypted fragment with the same id but no data continues the blob and only fills its format",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
     "title": "L2 format and framing (reasoning_details merge) > DeepSeek e2e: the placeholder goes on tool-call turns only, never when thinking is off",
     "os": [
       "linux",
@@ -10530,7 +10935,43 @@
   },
   {
     "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > encrypted fragments sharing an id are one blob",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > extra_content: [] is not an object and is never attached to a tool call",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
     "title": "L2 format and framing (reasoning_details merge) > Gemini 3+ extra_content survives the stream and the next request, including content:null + tool_calls",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > many summary fragments at index 0 become one summary",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > non-object items inside a valid array are skipped, not pushed",
     "os": [
       "linux",
       "darwin",
@@ -10638,123 +11079,6 @@
   },
   {
     "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > SSE split mid-JSON and mid-UTF-8 still merges reasoning",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a later null never erases the format/id already set on the open text block",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a later summary fragment fills the id the earlier one did not carry",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a non-array reasoning_details never throws and never pushes",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a signature that is already set is never overwritten by a later null",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a signed text block closes; the next text fragment starts a NEW detail",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a split tool call keeps the first extra_content when a later fragment sends {}",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > a summary's missing format is filled in by a later fragment",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > an encrypted fragment with the same id but no data continues the blob and only fills its format",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > encrypted fragments sharing an id are one blob",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > extra_content: [] is not an object and is never attached to a tool call",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > many summary fragments at index 0 become one summary",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L2 format and framing (reasoning_details merge) > non-object items inside a valid array are skipped, not pushed",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
     "title": "L2 format and framing (reasoning_details merge) > reasoning_details survives the agent's content:null branch shape",
     "os": [
       "linux",
@@ -10765,6 +11089,15 @@
   {
     "file": "test/reasoning.test.ts",
     "title": "L2 format and framing (reasoning_details merge) > several details inside one chunk merge in arrival order",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L2 format and framing (reasoning_details merge) > SSE split mid-JSON and mid-UTF-8 still merges reasoning",
     "os": [
       "linux",
       "darwin",
@@ -10810,24 +11143,6 @@
   {
     "file": "test/reasoning.test.ts",
     "title": "L2 format and framing (reasoning_details merge) > two encrypted blobs with different ids stay whole and never concatenate data",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L3 errors and recovery (reasoning) > REASONING_FORMAT is validated at startup with the variable name and value",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L3 errors and recovery (reasoning) > REASONING_FORMAT without REASONING_EFFORT is valid and sends no field",
     "os": [
       "linux",
       "darwin",
@@ -11007,7 +11322,7 @@
   },
   {
     "file": "test/reasoning.test.ts",
-    "title": "L4 real-world edges (reasoning) > C01-C04/R01/F01: formatThinking reflects known sparse capabilities, unrepresentable native levels, explicit thinking=true with unknown list, disabled thinking, and unadvertised warning",
+    "title": "L3 errors and recovery (reasoning) > REASONING_FORMAT is validated at startup with the variable name and value",
     "os": [
       "linux",
       "darwin",
@@ -11016,7 +11331,16 @@
   },
   {
     "file": "test/reasoning.test.ts",
-    "title": "L4 real-world edges (reasoning) > C03: DeepSeek none vs default tool replay and native protocol POST payloads stay unchanged",
+    "title": "L3 errors and recovery (reasoning) > REASONING_FORMAT without REASONING_EFFORT is valid and sends no field",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L4 real-world edges (reasoning) > a __proto__ key already set in the first fragment is kept, and its object value is merged with a later one",
     "os": [
       "linux",
       "darwin",
@@ -11035,15 +11359,6 @@
   {
     "file": "test/reasoning.test.ts",
     "title": "L4 real-world edges (reasoning) > a JSON __proto__ key with a non-object value is echoed as an own key too",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/reasoning.test.ts",
-    "title": "L4 real-world edges (reasoning) > a __proto__ key already set in the first fragment is kept, and its object value is merged with a later one",
     "os": [
       "linux",
       "darwin",
@@ -11080,6 +11395,24 @@
   {
     "file": "test/reasoning.test.ts",
     "title": "L4 real-world edges (reasoning) > both reasoning and reasoning_content are kept exactly as received",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L4 real-world edges (reasoning) > C01-C04/R01/F01: formatThinking reflects known sparse capabilities, unrepresentable native levels, explicit thinking=true with unknown list, disabled thinking, and unadvertised warning",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/reasoning.test.ts",
+    "title": "L4 real-world edges (reasoning) > C03: DeepSeek none vs default tool replay and native protocol POST payloads stay unchanged",
     "os": [
       "linux",
       "darwin",
@@ -11168,6 +11501,132 @@
     ]
   },
   {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > a version flag run leaves no config, session, or HOME side effects",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > mte --version and mte -v print exactly the package version plus a newline",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > package.json is the version source and is bumped to 0.1.0",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > parseCliFlags recognises both version aliases without touching other flags",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L2 help format > formatUsage and USAGE carry the version first and stay byte-stable",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L2 help format > mte --help and mte -h show the version and document both aliases",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L2 help format > providers help is unchanged and never shows the root usage",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L3 version works without configuration > --version never starts onboarding on an empty HOME with no config",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L3 version works without configuration > --version succeeds when the config file is invalid",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L3 version works without configuration > --version succeeds with a missing --config path and does not create it",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L4 normal CLI routing is unchanged > -p --help prints the root help and never contacts the router",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L4 normal CLI routing is unchanged > existing usage errors keep exit code 2 and naming",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L4 normal CLI routing is unchanged > print mode still streams through the configured router",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L1 contract basics (packaging) > package.json exposes an `mte` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/repl.test.ts",
     "title": "L1 contract basics (PR B: Tavily key) > --setup with an old key uses the keep prompt, and Enter keeps it (a blank answer never deletes it)",
     "os": [
@@ -11205,24 +11664,6 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L1 contract basics (packaging) > package.json exposes an `mte` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
-    "title": "L1 contract basics (round 6) > the shell prompt says [a]lways covers every later call of that tool for the rest of the session",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
     "title": "L1 contract basics (round 6, batch 2) > every commented example in .env.example is a valid setting once uncommented",
     "os": [
       "linux",
@@ -11233,6 +11674,15 @@
   {
     "file": "test/repl.test.ts",
     "title": "L1 contract basics (round 6, batch 2) > the wizard's temp file <mte>/.env.tmp is git-ignored, like .env",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L1 contract basics (round 6) > the shell prompt says [a]lways covers every later call of that tool for the rest of the session",
     "os": [
       "linux",
       "darwin",
@@ -11313,33 +11763,6 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L2 format (round 6) > a multi-line paste at the idle prompt is ONE prompt with its newlines kept, not a prompt plus steers",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
-    "title": "L2 format (round 6) > a pasted block that starts with /model or /exit is text for the model, not a command",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
-    "title": "L2 format (round 6) > a trailing newline starts no line in the shell approval: 20 lines + '\n' hide nothing",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
     "title": "L2 format (round 6, batch 2) > a CRLF paste is one prompt with LF newlines and no stray CR",
     "os": [
       "linux",
@@ -11359,6 +11782,33 @@
   {
     "file": "test/repl.test.ts",
     "title": "L2 format (round 6, batch 2) > a pasted '/model' line followed by a model name is ONE prompt, never a model switch",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L2 format (round 6) > a multi-line paste at the idle prompt is ONE prompt with its newlines kept, not a prompt plus steers",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L2 format (round 6) > a pasted block that starts with /model or /exit is text for the model, not a command",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L2 format (round 6) > a trailing newline starts no line in the shell approval: 20 lines + '\n' hide nothing",
     "os": [
       "linux",
       "darwin",
@@ -11502,24 +11952,6 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L3 errors (round 6) > --setup with an unwritable config path fails BEFORE asking for the API key, and names the path",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
-    "title": "L3 errors (round 6) > every child process goes through one spawn helper in guard.ts: no direct Bun.spawn elsewhere in src",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
     "title": "L3 errors (round 6, batch 2) > a failed final rename leaves no <file>.tmp behind: the API key is not left in a temp file",
     "os": [
       "linux",
@@ -11539,6 +11971,24 @@
   {
     "file": "test/repl.test.ts",
     "title": "L3 errors (round 6, batch 2) > a stale <file>.tmp from an old crash is replaced, and gone after a successful setup",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L3 errors (round 6) > --setup with an unwritable config path fails BEFORE asking for the API key, and names the path",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L3 errors (round 6) > every child process goes through one spawn helper in guard.ts: no direct Bun.spawn elsewhere in src",
     "os": [
       "linux",
       "darwin",
@@ -11646,24 +12096,6 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges (round 6) > [a]lways is not offered for write: every write asks, even after the user tries 'a'",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
-    "title": "L4 real-world edges (round 6) > the write tool line shows where the file really lands, not the path the model typed",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
     "title": "L4 real-world edges (round 6, batch 2) > after 'a' on shell, a later write still asks: 'always' is per tool, never a session-wide pass",
     "os": [
       "linux",
@@ -11691,7 +12123,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > '>>' while a tool runs queues a follow-up: the tool still finishes, then the follow-up is its own turn",
+    "title": "L4 real-world edges (round 6) > [a]lways is not offered for write: every write asks, even after the user tries 'a'",
     "os": [
       "linux",
       "darwin",
@@ -11700,7 +12132,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > 'a' approves that tool for the rest of the session: the second call does not ask",
+    "title": "L4 real-world edges (round 6) > the write tool line shows where the file really lands, not the path the model typed",
     "os": [
       "linux",
       "darwin",
@@ -11781,6 +12213,24 @@
   },
   {
     "file": "test/repl.test.ts",
+    "title": "L4 real-world edges > '>>' while a tool runs queues a follow-up: the tool still finishes, then the follow-up is its own turn",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L4 real-world edges > 'a' approves that tool for the rest of the session: the second call does not ask",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
     "title": "L4 real-world edges > /exit while a tool runs exits promptly and kills the running command",
     "os": [
       "linux",
@@ -11799,24 +12249,6 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > SIGTERM while a tool runs exits promptly and kills the running command (POSIX)",
-    "os": [
-      "linux",
-      "darwin"
-    ],
-    "reason": "POSIX SIGTERM graceful shutdown; Windows cannot deliver SIGTERM to another process"
-  },
-  {
-    "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > a CRLF split across two streamed deltas prints as one newline, never a stray carriage-return glyph",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repl.test.ts",
     "title": "L4 real-world edges > a blank line while idle shows the prompt again and is not sent to the model",
     "os": [
       "linux",
@@ -11827,6 +12259,15 @@
   {
     "file": "test/repl.test.ts",
     "title": "L4 real-world edges > a config without MODEL starts, says how to pick one, and does not send a prompt before that",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repl.test.ts",
+    "title": "L4 real-world edges > a CRLF split across two streamed deltas prints as one newline, never a stray carriage-return glyph",
     "os": [
       "linux",
       "darwin",
@@ -12006,6 +12447,15 @@
   },
   {
     "file": "test/repl.test.ts",
+    "title": "L4 real-world edges > SIGTERM while a tool runs exits promptly and kills the running command (POSIX)",
+    "os": [
+      "linux",
+      "darwin"
+    ],
+    "reason": "POSIX SIGTERM graceful shutdown; Windows cannot deliver SIGTERM to another process"
+  },
+  {
+    "file": "test/repl.test.ts",
     "title": "L4 real-world edges > streamed model text is cleaned: ESC OSC and BEL are not printed raw",
     "os": [
       "linux",
@@ -12104,8 +12554,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L1 version contract > package.json is the version source and is bumped to 0.1.0",
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > detects focused .only() calls, conflict markers, and tracked secret files",
     "os": [
       "linux",
       "darwin",
@@ -12113,8 +12563,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L1 version contract > mte --version and mte -v print exactly the package version plus a newline",
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > rejects runtime dependencies and disallowed provider SDKs",
     "os": [
       "linux",
       "darwin",
@@ -12122,8 +12572,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L1 version contract > parseCliFlags recognises both version aliases without touching other flags",
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > valid minimal repository passes all policy checks",
     "os": [
       "linux",
       "darwin",
@@ -12131,8 +12581,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L1 version contract > a version flag run leaves no config, session, or HOME side effects",
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > validates test/platform-manifest.json schema, OS list, duplicates, and file existence",
     "os": [
       "linux",
       "darwin",
@@ -12140,8 +12590,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L2 help format > mte --help and mte -h show the version and document both aliases",
+    "file": "test/repo-policy.test.ts",
+    "title": "L2 format and framing > handles CRLF files, ignores .env.example, and never prints secret contents",
     "os": [
       "linux",
       "darwin",
@@ -12149,8 +12599,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L2 help format > formatUsage and USAGE carry the version first and stay byte-stable",
+    "file": "test/repo-policy.test.ts",
+    "title": "L3 errors and recovery > parsePolicyArgs rejects unknown flags and missing --root values with exit 2 in CLI",
     "os": [
       "linux",
       "darwin",
@@ -12158,8 +12608,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L2 help format > providers help is unchanged and never shows the root usage",
+    "file": "test/repo-policy.test.ts",
+    "title": "L3 errors and recovery > reports missing .gitignore and corrupt JSON files cleanly without throwing",
     "os": [
       "linux",
       "darwin",
@@ -12167,53 +12617,8 @@
     ]
   },
   {
-    "file": "test/release-version.test.ts",
-    "title": "L3 version works without configuration > --version succeeds with a missing --config path and does not create it",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/release-version.test.ts",
-    "title": "L3 version works without configuration > --version succeeds when the config file is invalid",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/release-version.test.ts",
-    "title": "L3 version works without configuration > --version never starts onboarding on an empty HOME with no config",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/release-version.test.ts",
-    "title": "L4 normal CLI routing is unchanged > print mode still streams through the configured router",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/release-version.test.ts",
-    "title": "L4 normal CLI routing is unchanged > -p --help prints the root help and never contacts the router",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/release-version.test.ts",
-    "title": "L4 normal CLI routing is unchanged > existing usage errors keep exit code 2 and naming",
+    "file": "test/repo-policy.test.ts",
+    "title": "L4 real-world edges > real mte repository passes scripts/check-repo-policy.ts via CLI",
     "os": [
       "linux",
       "darwin",
@@ -12339,24 +12744,6 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
-    "title": "L3 injection, redirects, headers, secrets & runtime isolation > FORBIDDEN_HEADERS and Gemini system_instruction are rejected",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security-boundaries.test.ts",
-    "title": "L3 injection, redirects, headers, secrets & runtime isolation > MCP reconnect re-checks project trust and closes revoked project servers",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security-boundaries.test.ts",
     "title": "L3 injection, redirects, headers, secrets & runtime isolation > agent.clearApprovals resets session always set and worker honors live readOnlyMode",
     "os": [
       "linux",
@@ -12375,7 +12762,25 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
+    "title": "L3 injection, redirects, headers, secrets & runtime isolation > FORBIDDEN_HEADERS and Gemini system_instruction are rejected",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security-boundaries.test.ts",
     "title": "L3 injection, redirects, headers, secrets & runtime isolation > listModels refuses same-origin pagination cursor escaping base path",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security-boundaries.test.ts",
+    "title": "L3 injection, redirects, headers, secrets & runtime isolation > MCP reconnect re-checks project trust and closes revoked project servers",
     "os": [
       "linux",
       "darwin",
@@ -12420,25 +12825,16 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
+    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > childEnv strips OPENAI_API_KEY and bash startup env; scrubProcessSecrets trims",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security-boundaries.test.ts",
     "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > MCP enforces tools/list pagination cap",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security-boundaries.test.ts",
-    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: Gemini thoughtSignature empty-text round-trip, snake_case rejection, and generation_config cleanup",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security-boundaries.test.ts",
-    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: MCP SSE enforces cumulative totalBytes cap across keepalives",
     "os": [
       "linux",
       "darwin",
@@ -12456,7 +12852,25 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
+    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: Gemini thoughtSignature empty-text round-trip, snake_case rejection, and generation_config cleanup",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security-boundaries.test.ts",
     "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: git snapshot/restore neutralizes .git/config filters and handles glob metacharacters in app/[id]",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security-boundaries.test.ts",
+    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: MCP SSE enforces cumulative totalBytes cap across keepalives",
     "os": [
       "linux",
       "darwin",
@@ -12556,15 +12970,6 @@
   {
     "file": "test/security-boundaries.test.ts",
     "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 4: pinnedFetch handles pre-aborted signal without uncaught error, 0-byte 200, and premature close",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security-boundaries.test.ts",
-    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > childEnv strips OPENAI_API_KEY and bash startup env; scrubProcessSecrets trims",
     "os": [
       "linux",
       "darwin",
@@ -12798,32 +13203,6 @@
   },
   {
     "file": "test/security.test.ts",
-    "title": "L4 real-world edges > CLI: config inside cwd is refused to the model, and no tool result carries its key",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security.test.ts",
-    "title": "L4 real-world edges > CLI: with the config outside cwd, the project's own .env is a normal file",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/security.test.ts",
-    "title": "L4 real-world edges > Windows: protected paths match case-insensitively",
-    "os": [
-      "win32"
-    ],
-    "reason": "Windows path matching is case-insensitive; Linux/macOS filesystems are case-sensitive"
-  },
-  {
-    "file": "test/security.test.ts",
     "title": "L4 real-world edges > a cwd .env that links to a config outside cwd is not loaded into the shell child",
     "os": [
       "linux",
@@ -12869,6 +13248,24 @@
   },
   {
     "file": "test/security.test.ts",
+    "title": "L4 real-world edges > CLI: config inside cwd is refused to the model, and no tool result carries its key",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security.test.ts",
+    "title": "L4 real-world edges > CLI: with the config outside cwd, the project's own .env is a normal file",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/security.test.ts",
     "title": "L4 real-world edges > group- or other-readable modes warn with the exact chmod message and are not chmodded",
     "os": [
       "linux",
@@ -12884,6 +13281,14 @@
       "darwin",
       "win32"
     ]
+  },
+  {
+    "file": "test/security.test.ts",
+    "title": "L4 real-world edges > Windows: protected paths match case-insensitively",
+    "os": [
+      "win32"
+    ],
+    "reason": "Windows path matching is case-insensitive; Linux/macOS filesystems are case-sensitive"
   },
   {
     "file": "test/security.test.ts",
@@ -13436,7 +13841,7 @@
   },
   {
     "file": "test/simple-ui-e2e.test.ts",
-    "title": "L3 approval selector and SHELL separation > Ctrl+C while the selector is up cancels the turn, not the session",
+    "title": "L3 approval selector and SHELL separation > a: Always approves two shell calls and prints two separate SHELL blocks (never TOOLS)",
     "os": [
       "linux",
       "darwin",
@@ -13445,7 +13850,7 @@
   },
   {
     "file": "test/simple-ui-e2e.test.ts",
-    "title": "L3 approval selector and SHELL separation > a: Always approves two shell calls and prints two separate SHELL blocks (never TOOLS)",
+    "title": "L3 approval selector and SHELL separation > Ctrl+C while the selector is up cancels the turn, not the session",
     "os": [
       "linux",
       "darwin",
@@ -13481,7 +13886,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L1 approval details > APPROVE SHELL, APPROVE WRITE, APPROVE EDIT, APPROVE TOOL badges",
+    "title": "L1 approval details > approval badges and diff signs carry semantic palette colours with no fill",
     "os": [
       "linux",
       "darwin",
@@ -13490,7 +13895,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L1 approval details > approval badges and diff signs carry semantic palette colours with no fill",
+    "title": "L1 approval details > APPROVE SHELL, APPROVE WRITE, APPROVE EDIT, APPROVE TOOL badges",
     "os": [
       "linux",
       "darwin",
@@ -13625,15 +14030,6 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L1 theme and semantic palette > NO_COLOR=1 (or color=false) yields zero ANSI bytes from every wrapper",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/simple-ui.test.ts",
     "title": "L1 theme and semantic palette > activityRow / shimmer spins with Braille frames and colours by category",
     "os": [
       "linux",
@@ -13643,7 +14039,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L1 theme and semantic palette > semantic category colours are exact and distinct",
+    "title": "L1 theme and semantic palette > NO_COLOR=1 (or color=false) yields zero ANSI bytes from every wrapper",
     "os": [
       "linux",
       "darwin",
@@ -13652,7 +14048,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L2 bar layout > Ctrl+T parses cleanly and inline picker always fits rows - 2",
+    "title": "L1 theme and semantic palette > semantic category colours are exact and distinct",
     "os": [
       "linux",
       "darwin",
@@ -13671,6 +14067,15 @@
   {
     "file": "test/simple-ui.test.ts",
     "title": "L2 bar layout > approval selector: title, choices, hint; Always only when alwaysable; compact under 10 rows",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/simple-ui.test.ts",
+    "title": "L2 bar layout > Ctrl+T parses cleanly and inline picker always fits rows - 2",
     "os": [
       "linux",
       "darwin",
@@ -13724,7 +14129,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L2 stream framing > CRLF split across deltas stays one line break; a lone CR becomes ␍",
+    "title": "L2 stream framing > a high surrogate split across deltas stays whole",
     "os": [
       "linux",
       "darwin",
@@ -13733,7 +14138,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L2 stream framing > a high surrogate split across deltas stays whole",
+    "title": "L2 stream framing > CRLF split across deltas stays one line break; a lone CR becomes ␍",
     "os": [
       "linux",
       "darwin",
@@ -13967,6 +14372,15 @@
   },
   {
     "file": "test/step6-edge-regressions.test.ts",
+    "title": "L3 step 6 edge regressions > context tracker setSystem updates estimates and invalidates stale usage",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/step6-edge-regressions.test.ts",
     "title": "L3 step 6 edge regressions > MCP config symlink is skipped with a warning instead of being parsed",
     "os": [
       "linux",
@@ -13977,15 +14391,6 @@
   {
     "file": "test/step6-edge-regressions.test.ts",
     "title": "L3 step 6 edge regressions > MCP initialize falls back only for protocol-version errors",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/step6-edge-regressions.test.ts",
-    "title": "L3 step 6 edge regressions > context tracker setSystem updates estimates and invalidates stale usage",
     "os": [
       "linux",
       "darwin",
@@ -14174,24 +14579,6 @@
   },
   {
     "file": "test/step6-mcp.test.ts",
-    "title": "L4 real-world edges > HTTP 401 with valid auth header echo is masked and manager status carries no secret",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/step6-mcp.test.ts",
-    "title": "L4 real-world edges > HTTP pagination, notifications response 202 and multiple pages",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/step6-mcp.test.ts",
     "title": "L4 real-world edges > close during an in-flight reconnect kills the newly spawned child (no orphan)",
     "os": [
       "linux",
@@ -14202,6 +14589,24 @@
   {
     "file": "test/step6-mcp.test.ts",
     "title": "L4 real-world edges > close kills the whole stdio process tree quickly",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/step6-mcp.test.ts",
+    "title": "L4 real-world edges > HTTP 401 with valid auth header echo is masked and manager status carries no secret",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/step6-mcp.test.ts",
+    "title": "L4 real-world edges > HTTP pagination, notifications response 202 and multiple pages",
     "os": [
       "linux",
       "darwin",
@@ -15020,7 +15425,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L1 contract basics (review fixes) > [#1] ESC ESC: the first is a lone Esc, the second starts a sequence, so ESC ESC[D is just 'left' with no stray text",
+    "title": "L1 contract basics (review fixes) > [#1] a lone ESC at the end waits in rest (createTerm drops it after 50 ms), it does not become text",
     "os": [
       "linux",
       "darwin",
@@ -15029,7 +15434,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L1 contract basics (review fixes) > [#1] a lone ESC at the end waits in rest (createTerm drops it after 50 ms), it does not become text",
+    "title": "L1 contract basics (review fixes) > [#1] ESC ESC: the first is a lone Esc, the second starts a sequence, so ESC ESC[D is just 'left' with no stray text",
     "os": [
       "linux",
       "darwin",
@@ -15155,7 +15560,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L2 format (PR 8 round 1) > [P8 #13] left over a long run of flags agrees with segmenting the whole text, from every boundary",
+    "title": "L2 format (PR 8 round 1) > [P8 #1] a newline is a new row in any draft: next to a tab, an emoji, CJK or a combining accent",
     "os": [
       "linux",
       "darwin",
@@ -15164,7 +15569,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L2 format (PR 8 round 1) > [P8 #1] a newline is a new row in any draft: next to a tab, an emoji, CJK or a combining accent",
+    "title": "L2 format (PR 8 round 1) > [P8 #13] left over a long run of flags agrees with segmenting the whole text, from every boundary",
     "os": [
       "linux",
       "darwin",
@@ -15443,15 +15848,6 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L2 format > parseKeys: Home/End in all their spellings, SS3 arrows, and unknown sequences produce no stray text",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
     "title": "L2 format > parseKeys: a key sequence cut at ANY point across two chunks gives the same events as one chunk",
     "os": [
       "linux",
@@ -15462,6 +15858,15 @@
   {
     "file": "test/term.test.ts",
     "title": "L2 format > parseKeys: a paste is ONE event, CRLF and CR become LF, and control bytes inside it are text, not keys",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L2 format > parseKeys: Home/End in all their spellings, SS3 arrows, and unknown sequences produce no stray text",
     "os": [
       "linux",
       "darwin",
@@ -15605,7 +16010,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L3 errors (PR 9 round 1) > [B1] Esc + emoji then a long line typed into the bar: no crash while moving the cursor, and nothing broken is sent",
+    "title": "L3 errors (PR 9 round 1) > [B1] a draft that starts with a lone low surrogate never throws, at every cursor and for every key",
     "os": [
       "linux",
       "darwin",
@@ -15614,7 +16019,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L3 errors (PR 9 round 1) > [B1] a draft that starts with a lone low surrogate never throws, at every cursor and for every key",
+    "title": "L3 errors (PR 9 round 1) > [B1] Esc + emoji then a long line typed into the bar: no crash while moving the cursor, and nothing broken is sent",
     "os": [
       "linux",
       "darwin",
@@ -15776,6 +16181,15 @@
   },
   {
     "file": "test/term.test.ts",
+    "title": "L3 errors (review round 2, in-process) > [R8] when stdin ends, submissions already queued are still read, then read() reports the end",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
     "title": "L3 errors (review round 2) > [R12] a 1 MB draft: an arrow or a delete takes under 20 ms, and drawing the bar under 50 ms",
     "os": [
       "linux",
@@ -15821,15 +16235,6 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L3 errors (review round 2, in-process) > [R8] when stdin ends, submissions already queued are still read, then read() reports the end",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
     "title": "L3 errors > Ctrl+C while idle exits 0 and gives the terminal back (paste mode off, cursor visible)",
     "os": [
       "linux",
@@ -15845,24 +16250,6 @@
       "darwin",
       "win32"
     ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L3 errors > NO_TUI=1 in a real terminal runs the line mode: no bar, no status row",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L3 errors > SIGTERM while idle exits 0 and gives the terminal back",
-    "os": [
-      "linux",
-      "darwin"
-    ],
-    "reason": "POSIX SIGTERM delivery to the terminal child; ConPTY has no SIGTERM delivery"
   },
   {
     "file": "test/term.test.ts",
@@ -15885,6 +16272,15 @@
   {
     "file": "test/term.test.ts",
     "title": "L3 errors > history: up/down walk it, the draft comes back, a recalled entry edited does not change history, repeats are kept once",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L3 errors > NO_TUI=1 in a real terminal runs the line mode: no bar, no status row",
     "os": [
       "linux",
       "darwin",
@@ -15920,6 +16316,15 @@
   },
   {
     "file": "test/term.test.ts",
+    "title": "L3 errors > SIGTERM while idle exits 0 and gives the terminal back",
+    "os": [
+      "linux",
+      "darwin"
+    ],
+    "reason": "POSIX SIGTERM delivery to the terminal child; ConPTY has no SIGTERM delivery"
+  },
+  {
+    "file": "test/term.test.ts",
     "title": "L4 real-world edges (CSI/SS3 fold) > [N1] 5000 random ESC [ / ESC O sequences: the folded scanner gives the reference's events and rest",
     "os": [
       "linux",
@@ -15938,7 +16343,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (Esc + control key) > Esc and Ctrl+C batched mid-turn stop the turn; Alt+Enter breaks the line and a plain Enter sends both lines",
+    "title": "L4 real-world edges (Esc + control key) > a terminal that batches Esc and Ctrl+C into one write: idle mte still exits 0",
     "os": [
       "linux",
       "darwin",
@@ -15947,7 +16352,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (Esc + control key) > a terminal that batches Esc and Ctrl+C into one write: idle mte still exits 0",
+    "title": "L4 real-world edges (Esc + control key) > Esc and Ctrl+C batched mid-turn stop the turn; Alt+Enter breaks the line and a plain Enter sends both lines",
     "os": [
       "linux",
       "darwin",
@@ -16037,7 +16442,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 1, in-process) > [P8 #7] CR and LF of one Enter cut across two chunks: one send, not a line break",
+    "title": "L4 real-world edges (PR 8 round 1, in-process) > [P8 #7] a Ctrl+J (LF) pressed well after an Enter is its own Enter, not the dropped half of a CRLF",
     "os": [
       "linux",
       "darwin",
@@ -16046,7 +16451,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 1, in-process) > [P8 #7] a Ctrl+J (LF) pressed well after an Enter is its own Enter, not the dropped half of a CRLF",
+    "title": "L4 real-world edges (PR 8 round 1, in-process) > [P8 #7] CR and LF of one Enter cut across two chunks: one send, not a line break",
     "os": [
       "linux",
       "darwin",
@@ -16065,15 +16470,6 @@
   {
     "file": "test/term.test.ts",
     "title": "L4 real-world edges (PR 8 round 1, in-process) > [P8 #9] text typed before a paste that goes over the cap, in the same chunk, is kept",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 2) > [B7] a crash while a tool waits for approval: the stack is readable and the turn's own 'aborted' line still shows under it",
     "os": [
       "linux",
       "darwin",
@@ -16109,34 +16505,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 3) > [B] a steer typed just before an approval question comes up reaches the model as a steer, never as the answer",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 3) > [C1] a crash right after a submission resolved: no new turn starts and nothing is prompted under the stack",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 3) > [C2] a crash while text streams (no tool pending) still says the running turn was aborted, under the stack",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 8 round 3) > [D1] every joiner that pairs with a base letter or prepends one: left/right step over the whole cluster and the layout never splits it",
+    "title": "L4 real-world edges (PR 8 round 2) > [B7] a crash while a tool waits for approval: the stack is readable and the turn's own 'aborted' line still shows under it",
     "os": [
       "linux",
       "darwin",
@@ -16182,6 +16551,42 @@
   {
     "file": "test/term.test.ts",
     "title": "L4 real-world edges (PR 8 round 3, in-process) > [A4] chunks that yield no key keep arriving after Enter: the send still happens on time, not when they stop",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges (PR 8 round 3) > [B] a steer typed just before an approval question comes up reaches the model as a steer, never as the answer",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges (PR 8 round 3) > [C1] a crash right after a submission resolved: no new turn starts and nothing is prompted under the stack",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges (PR 8 round 3) > [C2] a crash while text streams (no tool pending) still says the running turn was aborted, under the stack",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges (PR 8 round 3) > [D1] every joiner that pairs with a base letter or prepends one: left/right step over the whole cluster and the layout never splits it",
     "os": [
       "linux",
       "darwin",
@@ -16253,24 +16658,6 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 9 round 4: Enter timing) > F03/R05: removed ID reappearing stays unselected; Ctrl+S honors canConfirm and refuses stale save",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 9 round 4: Enter timing) > R05/E04: slow Ctrl+S after picker replacement never mutates new picker; narrow terminal clips CJK/emoji details within rows - 2",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
     "title": "L4 real-world edges (PR 9 round 4: Enter timing) > [D] every cut of the resumed paste gives the same single draft, never a split send",
     "os": [
       "linux",
@@ -16298,6 +16685,15 @@
   },
   {
     "file": "test/term.test.ts",
+    "title": "L4 real-world edges (PR 9 round 4: Enter timing) > F03/R05: removed ID reappearing stays unselected; Ctrl+S honors canConfirm and refuses stale save",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
     "title": "L4 real-world edges (PR 9 round 4: Enter timing) > picker live refresh keeps selection by ID, clears disappeared selection, and renders details/notice",
     "os": [
       "linux",
@@ -16307,7 +16703,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (PR 9 round 4: parser, in-process) > [R4/R6] a non-ASCII key right after an unknown SS3 or F1-F5 prefix is typed as itself",
+    "title": "L4 real-world edges (PR 9 round 4: Enter timing) > R05/E04: slow Ctrl+S after picker replacement never mutates new picker; narrow terminal clips CJK/emoji details within rows - 2",
     "os": [
       "linux",
       "darwin",
@@ -16317,6 +16713,15 @@
   {
     "file": "test/term.test.ts",
     "title": "L4 real-world edges (PR 9 round 4: parser, in-process) > [R4] Shift+F1 and a modified arrow on the bar leave no '2P'/'1;5A' text, and a real key behind them works",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges (PR 9 round 4: parser, in-process) > [R4/R6] a non-ASCII key right after an unknown SS3 or F1-F5 prefix is typed as itself",
     "os": [
       "linux",
       "darwin",
@@ -16451,6 +16856,24 @@
   },
   {
     "file": "test/term.test.ts",
+    "title": "L4 real-world edges (review round 2, in-process) > [R6] a lone Enter with nothing after it still sends, after the short wait",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges (review round 2, in-process) > [R6] an Enter at the END of one chunk with more text arriving inside 15 ms is a line break, not a send",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
     "title": "L4 real-world edges (review round 2) > [R1] a streamed line keeps its column when the bar grows and shrinks between deltas",
     "os": [
       "linux",
@@ -16496,51 +16919,6 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (review round 2, in-process) > [R6] a lone Enter with nothing after it still sends, after the short wait",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges (review round 2, in-process) > [R6] an Enter at the END of one chunk with more text arriving inside 15 ms is a line break, not a send",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges > Ctrl+C mid-turn stops the turn and the bar goes back to idle; mte keeps running",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges > Ctrl+D while the model runs is ignored: the turn finishes and mte stays up",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
-    "title": "L4 real-world edges > a Vietnamese IME that replaces letters with backspaces ends up with the right word",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/term.test.ts",
     "title": "L4 real-world edges > a long streamed answer scrolls above the bar and never overwrites it",
     "os": [
       "linux",
@@ -16551,6 +16929,15 @@
   {
     "file": "test/term.test.ts",
     "title": "L4 real-world edges > a tool approval asks in the bar, the box is in the output, and 'y' typed in the bar runs the tool",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges > a Vietnamese IME that replaces letters with backspaces ends up with the right word",
     "os": [
       "linux",
       "darwin",
@@ -16595,6 +16982,24 @@
   },
   {
     "file": "test/term.test.ts",
+    "title": "L4 real-world edges > Ctrl+C mid-turn stops the turn and the bar goes back to idle; mte keeps running",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
+    "title": "L4 real-world edges > Ctrl+D while the model runs is ignored: the turn finishes and mte stays up",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/term.test.ts",
     "title": "L4 real-world edges > mte turns bracketed paste on, so a real terminal wraps a paste in markers",
     "os": [
       "linux",
@@ -16613,7 +17018,7 @@
   },
   {
     "file": "test/terminal-ui-fixes.test.ts",
-    "title": "L1 contract basics (terminal UI #16/#22) > blockRows breaks at word boundaries for Vietnamese text",
+    "title": "L1 contract basics (terminal UI #16/#22) > blockRows breaks at word boundaries for plain ASCII prose",
     "os": [
       "linux",
       "darwin",
@@ -16622,7 +17027,7 @@
   },
   {
     "file": "test/terminal-ui-fixes.test.ts",
-    "title": "L1 contract basics (terminal UI #16/#22) > blockRows breaks at word boundaries for plain ASCII prose",
+    "title": "L1 contract basics (terminal UI #16/#22) > blockRows breaks at word boundaries for Vietnamese text",
     "os": [
       "linux",
       "darwin",
@@ -16775,15 +17180,6 @@
   },
   {
     "file": "test/tools.test.ts",
-    "title": "L2 format and encoding (3b) > CRLF files are sliced by line and keep their line endings",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/tools.test.ts",
     "title": "L2 format and encoding (3b) > a file with very long lines is cut by size too, on a line boundary, never past ~30K chars",
     "os": [
       "linux",
@@ -16821,6 +17217,15 @@
   {
     "file": "test/tools.test.ts",
     "title": "L2 format and encoding (3b) > continuing with offset reads the rest and reports the real line numbers",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/tools.test.ts",
+    "title": "L2 format and encoding (3b) > CRLF files are sliced by line and keep their line endings",
     "os": [
       "linux",
       "darwin",
@@ -17621,15 +18026,6 @@
   },
   {
     "file": "test/tree-browser.test.ts",
-    "title": "L3 errors and recovery > REPL /tree reports unknown id, ambiguous prefix, and refuses while busy",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/tree-browser.test.ts",
     "title": "L3 errors and recovery > buildSessionTree handles dangling parentId and cycles without hanging",
     "os": [
       "linux",
@@ -17640,6 +18036,15 @@
   {
     "file": "test/tree-browser.test.ts",
     "title": "L3 errors and recovery > moveHead rejects unknown IDs and head marker targets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/tree-browser.test.ts",
+    "title": "L3 errors and recovery > REPL /tree reports unknown id, ambiguous prefix, and refuses while busy",
     "os": [
       "linux",
       "darwin",
@@ -17981,15 +18386,6 @@
   },
   {
     "file": "test/upgrades.test.ts",
-    "title": "L4 /export and slash-command Tab completion > REPL /export writes default and custom paths, refuses empty or escaping targets",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/upgrades.test.ts",
     "title": "L4 /export and slash-command Tab completion > completeSlashCommand handles unique, LCP, multi-match no-op, skills, and non-command inputs",
     "os": [
       "linux",
@@ -18000,6 +18396,15 @@
   {
     "file": "test/upgrades.test.ts",
     "title": "L4 /export and slash-command Tab completion > formatSessionMarkdown renders user, assistant, tool calls, and safe backtick fences",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/upgrades.test.ts",
+    "title": "L4 /export and slash-command Tab completion > REPL /export writes default and custom paths, refuses empty or escaping targets",
     "os": [
       "linux",
       "darwin",
@@ -18026,7 +18431,7 @@
   },
   {
     "file": "test/upgrades.test.ts",
-    "title": "L4 REPL /help, /status, /diff, and KEY_ARG > KEY_ARG shows readable primary arguments for glob, memory, task, skill, and subagent",
+    "title": "L4 REPL /help, /status, /diff, and KEY_ARG > formatHelp and formatStatus render clean expected sections",
     "os": [
       "linux",
       "darwin",
@@ -18035,7 +18440,7 @@
   },
   {
     "file": "test/upgrades.test.ts",
-    "title": "L4 REPL /help, /status, /diff, and KEY_ARG > formatHelp and formatStatus render clean expected sections",
+    "title": "L4 REPL /help, /status, /diff, and KEY_ARG > KEY_ARG shows readable primary arguments for glob, memory, task, skill, and subagent",
     "os": [
       "linux",
       "darwin",
@@ -18134,15 +18539,6 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L2 format and framing > HTML becomes text: head/script/style/svg/iframe/template excluded, entities decoded, blocks and pre kept",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/web.test.ts",
     "title": "L2 format and framing > a huge Content-Type is capped at 200 characters in the header and in the error",
     "os": [
       "linux",
@@ -18225,6 +18621,15 @@
   {
     "file": "test/web.test.ts",
     "title": "L2 format and framing > entities decode before whitespace normalization: encoded spaces collapse outside pre, stay inside it",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/web.test.ts",
+    "title": "L2 format and framing > HTML becomes text: head/script/style/svg/iframe/template excluded, entities decoded, blocks and pre kept",
     "os": [
       "linux",
       "darwin",
@@ -18395,42 +18800,6 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L3 errors and recovery > HTTP 4xx/5xx are returned with status and body instead of thrown",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/web.test.ts",
-    "title": "L3 errors and recovery > IPv4-mapped and NAT64 literals are decoded and their embedded address is checked",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/web.test.ts",
-    "title": "L3 errors and recovery > URL scheme, credentials and length are checked with exact messages",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/web.test.ts",
-    "title": "L3 errors and recovery > a URL of exactly 2048 characters is accepted",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/web.test.ts",
     "title": "L3 errors and recovery > a body that errors mid-read is a fetch failure naming the final host",
     "os": [
       "linux",
@@ -18459,6 +18828,15 @@
   {
     "file": "test/web.test.ts",
     "title": "L3 errors and recovery > a transport failure names the fetch and the host, and keeps the cause",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/web.test.ts",
+    "title": "L3 errors and recovery > a URL of exactly 2048 characters is accepted",
     "os": [
       "linux",
       "darwin",
@@ -18504,6 +18882,24 @@
   {
     "file": "test/web.test.ts",
     "title": "L3 errors and recovery > exactly one of url or query is required at runtime",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/web.test.ts",
+    "title": "L3 errors and recovery > HTTP 4xx/5xx are returned with status and body instead of thrown",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/web.test.ts",
+    "title": "L3 errors and recovery > IPv4-mapped and NAT64 literals are decoded and their embedded address is checked",
     "os": [
       "linux",
       "darwin",
@@ -18602,7 +18998,7 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L3 errors and recovery > the URL length limit applies to the serialized URL, the same as for redirect hops",
+    "title": "L3 errors and recovery > the body is capped at 2 MiB while streaming: Content-Length is ignored and the reader is cancelled",
     "os": [
       "linux",
       "darwin",
@@ -18611,7 +19007,7 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L3 errors and recovery > the body is capped at 2 MiB while streaming: Content-Length is ignored and the reader is cancelled",
+    "title": "L3 errors and recovery > the URL length limit applies to the serialized URL, the same as for redirect hops",
     "os": [
       "linux",
       "darwin",
@@ -18638,7 +19034,7 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L3 search errors and recovery > 429 and 500 issue exactly one fetch, with no retry",
+    "title": "L3 errors and recovery > URL scheme, credentials and length are checked with exact messages",
     "os": [
       "linux",
       "darwin",
@@ -18647,7 +19043,7 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L3 search errors and recovery > HTTP failures map to exact messages that never include the key",
+    "title": "L3 search errors and recovery > 429 and 500 issue exactly one fetch, with no retry",
     "os": [
       "linux",
       "darwin",
@@ -18693,6 +19089,15 @@
   {
     "file": "test/web.test.ts",
     "title": "L3 search errors and recovery > every 3xx is refused as a redirect and the Location is never followed",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/web.test.ts",
+    "title": "L3 search errors and recovery > HTTP failures map to exact messages that never include the key",
     "os": [
       "linux",
       "darwin",
@@ -18935,15 +19340,6 @@
   },
   {
     "file": "test/web.test.ts",
-    "title": "L4 search real-world edges > Tavily extras (answer, images, score, raw_content) are ignored",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/web.test.ts",
     "title": "L4 search real-world edges > a model-supplied key or endpoint is ignored: only ctx.env and the fixed Tavily URL are used",
     "os": [
       "linux",
@@ -18971,187 +19367,16 @@
   },
   {
     "file": "test/web.test.ts",
+    "title": "L4 search real-world edges > Tavily extras (answer, images, score, raw_content) are ignored",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/web.test.ts",
     "title": "L4 search real-world edges > the key is read from ctx.env only, never from process.env",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/ci-smoke.test.ts",
-    "title": "L1 contract basics > runCliSmoke passes all three checks against the real mte entrypoint",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/ci-smoke.test.ts",
-    "title": "L2 format and framing > CLI prints pass lines for each check and exits 0",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/ci-smoke.test.ts",
-    "title": "L3 errors and recovery > parseSmokeArgs rejects invalid arguments and CLI exits 2",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/ci-smoke.test.ts",
-    "title": "L3 errors and recovery > fails cleanly when entrypoint is missing or exits non-zero",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/ci-smoke.test.ts",
-    "title": "L4 real-world edges > isolated run succeeds even when parent environment defines conflicting provider variables",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L1 contract basics > valid minimal repository passes all policy checks",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L1 contract basics > rejects runtime dependencies and disallowed provider SDKs",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L1 contract basics > detects focused .only() calls, conflict markers, and tracked secret files",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L1 contract basics > validates test/platform-manifest.json schema, OS list, duplicates, and file existence",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L2 format and framing > handles CRLF files, ignores .env.example, and never prints secret contents",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L3 errors and recovery > parsePolicyArgs rejects unknown flags and missing --root values with exit 2 in CLI",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L3 errors and recovery > reports missing .gitignore and corrupt JSON files cleanly without throwing",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/repo-policy.test.ts",
-    "title": "L4 real-world edges > real mte repository passes scripts/check-repo-policy.ts via CLI",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L1 contract basics > agent PreToolUse blocks direct src/index.ts without --no-env-file, secret .env reads, and force-push to main",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L1 contract basics > agent PreToolUse asks before running eval:context without --list and allows --list",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L1 contract basics > git pre-commit guards block main commits, sensitive files, and focused .only() tests",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L2 format and framing > extractEditedFilePath and isAutoFormattableRepoFile scope formatting to repo TS and config files only",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L2 format and framing > agent-hooks CLI returns valid strict camelCase JSON on stdout for pre-tool and stop",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L3 errors and recovery > git-hooks CLI exits 2 on unknown mode and agent-hooks tolerates malformed stdin",
-    "os": [
-      "linux",
-      "darwin",
-      "win32"
-    ]
-  },
-  {
-    "file": "test/hooks.test.ts",
-    "title": "L4 real-world edges > .agents/hooks.json is valid JSON referencing existing scripts and post-tool silently formats edited TS",
     "os": [
       "linux",
       "darwin",

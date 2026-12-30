@@ -1,23 +1,42 @@
 import { realpathSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import { cutAt, foldPath, gitEnv, isProtectedReal, realTargetIn, safeGitArgs, spawnTool, str, type Tool } from "./guard.ts";
+import {
+  cutAt,
+  foldPath,
+  gitEnv,
+  isProtectedReal,
+  realTargetIn,
+  safeGitArgs,
+  spawnTool,
+  str,
+  type Tool,
+} from "./guard.ts";
 
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 const MAX_CONTEXT = 10;
 
 type Hit = "ok" | "link" | "protected"; // protected: the mte config, never shown (not even a count, which would probe its contents)
 
-export const search: Tool = {
+export const search: Tool<string> = {
   name: "search",
-  description: "Search file contents with an extended regex (git grep). Respects .gitignore and skips binary files. Returns file:line:text.",
+  description:
+    "Search file contents with an extended regex (git grep). Respects .gitignore and skips binary files. Returns file:line:text.",
   parameters: {
     type: "object",
     properties: {
       pattern: { type: "string", description: "Extended regular expression" },
-      path: { type: "string", description: "Limit the search to this file or directory (relative to the working directory)" },
+      path: {
+        type: "string",
+        description: "Limit the search to this file or directory (relative to the working directory)",
+      },
       ignore_case: { type: "boolean", description: "Case-insensitive matching (default false)" },
       glob: { type: "string", description: "Filter files by glob pattern (e.g. '*.ts', 'src/**/*.py')" },
-      context: { type: "integer", minimum: 0, maximum: MAX_CONTEXT, description: `Number of context lines before and after each match (0-${MAX_CONTEXT}, default 0)` },
+      context: {
+        type: "integer",
+        minimum: 0,
+        maximum: MAX_CONTEXT,
+        description: `Number of context lines before and after each match (0-${MAX_CONTEXT}, default 0)`,
+      },
     },
     required: ["pattern"],
   },
@@ -29,7 +48,12 @@ export const search: Tool = {
     const ignoreCase = args.ignore_case === true;
     let context = 0;
     if (args.context !== undefined && args.context !== null) {
-      if (typeof args.context !== "number" || !Number.isInteger(args.context) || args.context < 0 || args.context > MAX_CONTEXT) {
+      if (
+        typeof args.context !== "number" ||
+        !Number.isInteger(args.context) ||
+        args.context < 0 ||
+        args.context > MAX_CONTEXT
+      ) {
         throw new Error(`argument "context" must be an integer between 0 and ${MAX_CONTEXT}`);
       }
       context = args.context;
@@ -53,7 +77,9 @@ export const search: Tool = {
     if (globSpec !== undefined) {
       if (where !== ".") {
         let isDir = false;
-        try { isDir = statSync(resolvedPath!).isDirectory(); } catch {}
+        try {
+          isDir = statSync(resolvedPath!).isDirectory();
+        } catch {}
         if (!isDir) throw new Error("glob can only be used with a directory path");
         pathspec = `:(glob)${where}/${globSpec}`;
       } else {
@@ -63,12 +89,20 @@ export const search: Tool = {
       pathspec = where === "." ? "." : `:(literal)${where}`;
     }
     // -z: NUL after the file name, so odd names are never quoted/escaped. --no-color: a user's color=always must not break parsing.
-    const grepArgs = ["git", ...safeGitArgs(["grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E"])];
+    const grepArgs = [
+      "git",
+      ...safeGitArgs(["grep", "--no-index", "--no-color", "--exclude-standard", "-z", "-n", "-I", "-E"]),
+    ];
     if (ignoreCase) grepArgs.push("-i");
     if (context > 0) grepArgs.push("-C", String(context));
     grepArgs.push("-e", pattern, "--", pathspec);
     const proc = spawnTool(grepArgs, {
-      cwd, env: gitEnv(), stdout: "pipe", stderr: "pipe", stdin: "ignore", signal,
+      cwd,
+      env: gitEnv(),
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+      signal,
     });
     // git grep walks into links (Windows junctions, loops): keep only hits whose real path is their plain path, so no link was crossed.
     // That drops escapes outside cwd and duplicate aliases alike. Case-insensitive where the filesystem is. The config is dropped
@@ -80,8 +114,14 @@ export const search: Tool = {
         const plain = resolve(root, f);
         try {
           const realPath = realpathSync.native(plain);
-          v = isProtectedReal(realPath, protectedPaths) ? "protected" : foldPath(realPath) === foldPath(plain) ? "ok" : "link";
-        } catch { v = "link"; }
+          v = isProtectedReal(realPath, protectedPaths)
+            ? "protected"
+            : foldPath(realPath) === foldPath(plain)
+              ? "ok"
+              : "link";
+        } catch {
+          v = "link";
+        }
         checked.set(f, v);
       }
       return v;
@@ -100,10 +140,14 @@ export const search: Tool = {
       if (i < 0) return;
       const hit = direct(rec.slice(0, i));
       if (hit === "protected") return; // no note: a count would let the model probe the config's contents
-      if (hit === "link") { skipped++; return; }
+      if (hit === "link") {
+        skipped++;
+        return;
+      }
       const line = rec.replace(/\r$/, "").replaceAll("\0", ":");
       const sepCost = pendingSep ? 3 : 0; // "--\n"
-      if (size + sepCost + line.length + 1 > MAX_OUT) cut = true; // one broad pattern can match hundreds of MB; never buffer it all
+      if (size + sepCost + line.length + 1 > MAX_OUT)
+        cut = true; // one broad pattern can match hundreds of MB; never buffer it all
       else {
         if (pendingSep) {
           hits.push("--");
@@ -133,7 +177,7 @@ export const search: Tool = {
           const room = MAX_OUT - size - 1;
           if (room > 0) add(tail.slice(0, cutAt(tail, room)));
           cut = true;
-          break chunks;
+          break;
         }
       }
       if (!cut) {

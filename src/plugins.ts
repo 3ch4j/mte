@@ -5,7 +5,7 @@ import { lstat, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { isInside, clip, type Tool, type ToolCtx } from "./tools/guard.ts";
+import { clip, isInside, type Tool, type ToolCtx } from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES as TOOL_NAMES } from "./tools/index.ts";
 import { isProjectTrusted, type TrustStore } from "./trust.ts";
 
@@ -39,7 +39,7 @@ export type PluginLoadOpts = {
 };
 
 export type PluginLoadResult = {
-  tools: Tool[];
+  tools: Tool<string>[];
   files: PluginFileInfo[];
   warnings: string[];
   skippedProject: boolean; // true when untrusted project plugin files existed and were not imported
@@ -121,7 +121,7 @@ export async function discoverPluginFiles(cwd: string, home?: string): Promise<P
 
 let reloadSeq = 0;
 
-function wrapTool(raw: any): Tool {
+function wrapTool(raw: any): Tool<string> {
   const run = async (args: any, ctx: ToolCtx): Promise<string> => {
     try {
       const out = await raw.run(args, ctx);
@@ -130,7 +130,7 @@ function wrapTool(raw: any): Tool {
       throw new Error(clip(errText(e)));
     }
   };
-  const tool: Tool = {
+  const tool: Tool<string> = {
     name: raw.name,
     description: raw.description,
     parameters: raw.parameters,
@@ -139,14 +139,16 @@ function wrapTool(raw: any): Tool {
   };
   if (raw.alwaysable !== undefined) tool.alwaysable = typeof raw.alwaysable === "boolean" ? raw.alwaysable : false;
   if (raw.requiresApproval !== undefined) {
-    tool.requiresApproval = typeof raw.requiresApproval === "boolean" || typeof raw.requiresApproval === "function"
-      ? raw.requiresApproval
-      : true; // fail closed
+    tool.requiresApproval =
+      typeof raw.requiresApproval === "boolean" || typeof raw.requiresApproval === "function"
+        ? raw.requiresApproval
+        : true; // fail closed
   }
   if (raw.readOnlyAllowed !== undefined) {
-    tool.readOnlyAllowed = typeof raw.readOnlyAllowed === "boolean" || typeof raw.readOnlyAllowed === "function"
-      ? raw.readOnlyAllowed
-      : false; // fail closed
+    tool.readOnlyAllowed =
+      typeof raw.readOnlyAllowed === "boolean" || typeof raw.readOnlyAllowed === "function"
+        ? raw.readOnlyAllowed
+        : false; // fail closed
   }
   return tool;
 }
@@ -155,7 +157,7 @@ export async function loadPluginTools(opts: PluginLoadOpts): Promise<PluginLoadR
   const { cwd } = opts;
   const home = opts.home ?? opts.env?.HOME ?? opts.env?.USERPROFILE ?? homedir();
   const warnings: string[] = [];
-  const tools: Tool[] = [];
+  const tools: Tool<string>[] = [];
   const files: PluginFileInfo[] = [];
   const seenNames = new Map<string, string>(); // plugin tool name -> source file
   let skippedProject = false;
@@ -234,7 +236,9 @@ export async function loadPluginTools(opts: PluginLoadOpts): Promise<PluginLoadR
       }
       const name = (raw as { name?: unknown }).name;
       if (typeof name !== "string" || !PLUGIN_TOOL_NAME_RE.test(name)) {
-        warnings.push(`plugin ${file.path}: invalid tool name ${JSON.stringify(name)} (must match ${PLUGIN_TOOL_NAME_RE}); skipped`);
+        warnings.push(
+          `plugin ${file.path}: invalid tool name ${JSON.stringify(name)} (must match ${PLUGIN_TOOL_NAME_RE}); skipped`,
+        );
         continue;
       }
       if (name.startsWith("mcp__")) {
@@ -267,7 +271,9 @@ export async function loadPluginTools(opts: PluginLoadOpts): Promise<PluginLoadR
       }
       const r = raw as Record<string, unknown>;
       if (r.dangerous !== undefined && typeof r.dangerous !== "boolean" && typeof r.dangerous !== "function") {
-        warnings.push(`plugin ${file.path}: tool "${name}": dangerous must be a boolean or function; defaulting to true`);
+        warnings.push(
+          `plugin ${file.path}: tool "${name}": dangerous must be a boolean or function; defaulting to true`,
+        );
       }
       const tool = wrapTool({
         ...raw,
@@ -276,7 +282,9 @@ export async function loadPluginTools(opts: PluginLoadOpts): Promise<PluginLoadR
         parameters,
         run,
         dangerous:
-          r.dangerous === undefined || (typeof r.dangerous !== "boolean" && typeof r.dangerous !== "function") ? true : r.dangerous,
+          r.dangerous === undefined || (typeof r.dangerous !== "boolean" && typeof r.dangerous !== "function")
+            ? true
+            : r.dangerous,
       });
       seenNames.set(name, file.path);
       tools.push(tool);

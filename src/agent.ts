@@ -1,18 +1,42 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
-import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
+
 import type { ContextStatus } from "./context.ts";
-import { exactRealPath, foldPath, isToolDangerous, realTargetIn, type Tool, type ToolCtx } from "./tools/guard.ts";
-import { clip, MAX_RESULT } from "./tools/index.ts";
+import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { TaskBridge, TaskItem } from "./tasks.ts";
+import {
+  exactRealPath,
+  foldPath,
+  formatToolOutputForModel,
+  isStructuredToolResult,
+  isToolDangerous,
+  realTargetIn,
+  type Tool,
+  type ToolCtx,
+} from "./tools/guard.ts";
+import { clip, MAX_RESULT } from "./tools/index.ts";
 
 export type AgentEvent =
   | { type: "text"; delta: string }
   | { type: "reasoning"; delta: string }
   | { type: "tool_start"; call: ToolCall }
-  | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
+  | { type: "tool_end"; call: ToolCall; result: string; error: boolean; structured?: unknown }
   | { type: "user"; text: string; via: "prompt" | "steer" | "follow_up" }
   | { type: "usage"; usage: Usage; context?: ContextStatus }
-  | { type: "context"; action: "prune" | "compact" | "fallback" | "overflow_retry" | "reasoning_strip" | "transcript_sync" | "transcript_rollback"; before: number; after: number; chunks?: number; warning?: string }
+  | {
+      type: "context";
+      action:
+        | "prune"
+        | "compact"
+        | "fallback"
+        | "overflow_retry"
+        | "reasoning_strip"
+        | "transcript_sync"
+        | "transcript_rollback";
+      before: number;
+      after: number;
+      chunks?: number;
+      warning?: string;
+    }
   | { type: "retry"; attempt: number; maxRetries: number; delayMs: number; status?: number; reason: string }
   | { type: "tasks"; tasks: TaskItem[] }
   | { type: "subagent_start"; id: string; profile: "research" | "worker"; model: string; task: string }
@@ -47,7 +71,9 @@ function orAbort<T, F>(signal: AbortSignal, p: Promise<T> | T, fallback: F): Pro
     const abort = () => resolve(fallback);
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
-    Promise.resolve(p).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+    Promise.resolve(p)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
   });
 }
 
@@ -97,16 +123,22 @@ export function createAgent(o: {
   const now = o.now ?? Date.now;
   let byName = new Map<string, Tool>();
   let schemas: { type: "function"; function: { name: string; description: string; parameters: object } }[] = [];
-  const always = new Set<string>(); // dangerous tools the user approved for the whole session (never one that is not alwaysable)
+  const always = new Map<string, Tool["fingerprint"]>(); // snapshot the capability at approval, even for a mutable tool
   // Dynamic registry (step 6c): /mcp reconnect and /plugins reload replace active tools without recreating the agent.
   // A removed or replaced tool (same name, new implementation) loses its session-wide "always" approval: reloading a
   // trusted plugin/MCP server must not carry an old approval over to new code.
   const refreshTools = () => {
     const list = typeof o.tools === "function" ? o.tools() : o.tools;
     const next = new Map(list.map((t) => [t.name, t]));
-    for (const [name, prev] of byName) if (next.get(name) !== prev) always.delete(name);
+    for (const [name, fingerprint] of always) {
+      const nextTool = next.get(name);
+      if (!nextTool || nextTool !== byName.get(name) || nextTool.fingerprint !== fingerprint) always.delete(name);
+    }
     byName = next;
-    schemas = list.map((t) => ({ type: "function" as const, function: { name: t.name, description: t.description, parameters: t.parameters } }));
+    schemas = list.map((t) => ({
+      type: "function" as const,
+      function: { name: t.name, description: t.description, parameters: t.parameters },
+    }));
   };
   refreshTools();
   const steers: string[] = [];
@@ -179,9 +211,8 @@ export function createAgent(o: {
   const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
-    const message: { role: "user"; content: string } = last?.role === "user"
-      ? { role: "user", content: `${last.content}\n\n${text}` }
-      : { role: "user", content: text };
+    const message: { role: "user"; content: string } =
+      last?.role === "user" ? { role: "user", content: `${last.content}\n\n${text}` } : { role: "user", content: text };
     if (last?.role === "user") messages[messages.length - 1] = message;
     else messages.push(message);
     pendingUserText = pendingUserText === undefined ? text : `${pendingUserText}\n\n${text}`;
@@ -204,8 +235,11 @@ export function createAgent(o: {
     return true;
   };
 
-  // One tool call -> [result, isError]. Never throws: every failure becomes a result the model can read.
-  async function execute(c: ToolCall, signal: AbortSignal): Promise<[string, boolean]> {
+  // Only the formatted text enters history. The optional payload belongs to the tool_end event.
+  async function execute(
+    c: ToolCall,
+    signal: AbortSignal,
+  ): Promise<[result: string, error: boolean, structured?: unknown]> {
     const tool = byName.get(c.function.name);
     if (!tool) return [`Error: unknown tool "${c.function.name}"`, true];
     let args: unknown;
@@ -214,42 +248,57 @@ export function createAgent(o: {
     } catch (e) {
       return [`Error: arguments are not valid JSON (${errText(e)}). Send the call again with valid JSON.`, true];
     }
-    if (typeof args !== "object" || args === null || Array.isArray(args)) return ["Error: arguments must be a JSON object", true];
+    if (typeof args !== "object" || args === null || Array.isArray(args))
+      return ["Error: arguments must be a JSON object", true];
     // /plan is fail-closed: a dangerous tool (per call, via conditional dangerous) is blocked before approve(), "always"
     // and the transcript auto-approve bypass. The tool_call still gets its paired role:"tool" result below.
     const dangerous = isToolDangerous(tool, args);
     if (o.readOnlyMode?.()) {
       const ro = tool.readOnlyAllowed;
-      const allowedInPlan = typeof ro === "function" ? (() => { try { return Boolean(ro(args)); } catch { return false; } })() : ro;
+      const allowedInPlan =
+        typeof ro === "function"
+          ? (() => {
+              try {
+                return Boolean(ro(args));
+              } catch {
+                return false;
+              }
+            })()
+          : ro;
       if (dangerous || allowedInPlan === false) {
-        return [`Error: tool "${tool.name}" is blocked in plan (read-only) mode. Tell the user when ready to exit /plan mode.`, true];
+        return [
+          `Error: tool "${tool.name}" is blocked in plan (read-only) mode. Tell the user when ready to exit /plan mode.`,
+          true,
+        ];
       }
     }
-    const needsApproval = tool.requiresApproval === undefined
-      ? dangerous
-      : (() => {
-          if (typeof tool.requiresApproval !== "function") return Boolean(tool.requiresApproval);
-          try {
-            return Boolean(tool.requiresApproval(args));
-          } catch {
-            return true; // fail closed: a broken predicate asks the user instead of silently bypassing approval
-          }
-        })();
+    const needsApproval =
+      tool.requiresApproval === undefined
+        ? dangerous
+        : (() => {
+            if (typeof tool.requiresApproval !== "function") return Boolean(tool.requiresApproval);
+            try {
+              return Boolean(tool.requiresApproval(args));
+            } catch {
+              return true; // fail closed: a broken predicate asks the user instead of silently bypassing approval
+            }
+          })();
     // The live transcript is the only write that skips the prompt: only when the REAL target is exactly an auto-approve file.
     // Every failure (a bad path, a link pointing elsewhere) falls through to the normal approve(), so a broken check can only
     // ask one more question, never write more.
     const auto = o.autoApproveWritePaths?.();
     const path = "path" in args ? args.path : undefined;
-    const bypass = (tool.name === "edit" || tool.name === "write") && auto?.length && typeof path === "string"
-      ? (() => {
-          try {
-            const real = realTargetIn(o.cwd, path, o.protectedPaths, { allowedPaths: auto });
-            return auto.some((p) => foldPath(real) === foldPath(exactRealPath(p)));
-          } catch {
-            return false;
-          }
-        })()
-      : false;
+    const bypass =
+      (tool.name === "edit" || tool.name === "write") && auto?.length && typeof path === "string"
+        ? (() => {
+            try {
+              const real = realTargetIn(o.cwd, path, o.protectedPaths, { allowedPaths: auto });
+              return auto.some((p) => foldPath(real) === foldPath(exactRealPath(p)));
+            } catch {
+              return false;
+            }
+          })()
+        : false;
     if (needsApproval && !always.has(tool.name) && !bypass) {
       let answer: Approval;
       try {
@@ -262,29 +311,39 @@ export function createAgent(o: {
       if (signal.aborted) return ["aborted", true];
       // Fail-closed: only "yes" runs the tool, and "always" runs it too (once, when the tool cannot be remembered). Anything
       // else (a UI bug returning undefined, an unknown answer) denies: a dangerous tool must never run on a broken approval.
-      if (answer === "always" && tool.alwaysable !== false) always.add(tool.name);
-      else if (answer !== "yes" && answer !== "always") return ["Error: denied: the user declined to run this tool", true];
+      if (answer === "always" && tool.alwaysable !== false) always.set(tool.name, tool.fingerprint);
+      else if (answer !== "yes" && answer !== "always")
+        return ["Error: denied: the user declined to run this tool", true];
     }
     let allowProjectSkills = false;
     if (tool.name === "skill" && o.allowProjectSkills) {
-      try { allowProjectSkills = Boolean(await o.allowProjectSkills()); } catch { allowProjectSkills = false; }
+      try {
+        allowProjectSkills = Boolean(await o.allowProjectSkills());
+      } catch {
+        allowProjectSkills = false;
+      }
     }
     emit({ type: "tool_start", call: c });
     try {
-      const pending = Promise.resolve(tool.run(args, {
-        cwd: o.cwd,
-        signal,
-        env: o.env,
-        protectedPaths: o.protectedPaths,
-        allowedReadDirs: o.allowedReadDirs?.(),
-        allowedWritePaths: o.allowedWritePaths?.(),
-        tasks: o.tasks,
-        onSkillsChanged: o.onSkillsChanged,
-        allowProjectSkills,
-        runSubagent: o.runSubagent,
-      }));
+      const pending = Promise.resolve(
+        tool.run(args, {
+          cwd: o.cwd,
+          signal,
+          env: o.env,
+          protectedPaths: o.protectedPaths,
+          allowedReadDirs: o.allowedReadDirs?.(),
+          allowedWritePaths: o.allowedWritePaths?.(),
+          tasks: o.tasks,
+          onSkillsChanged: o.onSkillsChanged,
+          allowProjectSkills,
+          runSubagent: o.runSubagent,
+        }),
+      );
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
-      if (out !== ABORTED) return [String(out ?? ""), false]; // a non-string result must not break clip()
+      if (out !== ABORTED) {
+        if (isStructuredToolResult(out)) return [formatToolOutputForModel(out), false, out.structured];
+        return [String(out ?? ""), false]; // tolerate legacy non-string results without breaking clip()
+      }
       // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.
       let t: Timer | undefined;
       await Promise.race([pending.catch(() => {}), new Promise((r) => (t = setTimeout(r, TEARDOWN_MS)))]);
@@ -356,7 +415,8 @@ export function createAgent(o: {
 
       const calls = reply.tool_calls ?? [];
       const cutOff = finishReason === "length" || finishReason === "content_filter";
-      if (cutOff) error(new Error(`reply ended early: finish_reason "${finishReason}" (length limit or content filter)`));
+      if (cutOff)
+        error(new Error(`reply ended early: finish_reason "${finishReason}" (length limit or content filter)`));
       const blank = !reply.content?.trim(); // whitespace-only text counts as no text
       const empty = blank && !calls.length;
       if (empty && !cutOff) error(new Error("empty reply from the model"));
@@ -377,13 +437,14 @@ export function createAgent(o: {
       // Exactly one result per call, in order, before anything else is appended.
       for (const [callIdx, c] of calls.entries()) {
         let result = "";
+        let structured: unknown;
         let isError = true;
         let wasSkipped = false;
         if (signal.aborted) result = "aborted";
         else if (steers.length) {
           result = SKIPPED;
           wasSkipped = true;
-        } else [result, isError] = await execute(c, signal);
+        } else [result, isError, structured] = await execute(c, signal);
         // A result over the clip limit is written out in full first, so the model can read the whole thing instead of a marker.
         let spillPath: string | undefined;
         if (result.length > MAX_RESULT && o.spillOutput) {
@@ -397,7 +458,13 @@ export function createAgent(o: {
         const message: Message = { role: "tool", tool_call_id: c.id, content };
         messages.push(message);
         if (wasSkipped) skippedForUser.push(message);
-        emit({ type: "tool_end", call: c, result: content, error: isError });
+        emit({
+          type: "tool_end",
+          call: c,
+          result: content,
+          error: isError,
+          ...(structured !== undefined && { structured }),
+        });
         notify(message);
       }
       if (signal.aborted) return;

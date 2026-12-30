@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { tools, type Tool } from "../src/tools/index.ts";
+import { type Tool, tools } from "../src/tools/index.ts";
 import { findDeleteCommand } from "../src/tools/shell.ts";
 
 let cwd: string; // a real temp dir, not inside any git repo
@@ -12,16 +12,24 @@ beforeEach(() => {
   cwd = realpathSync(mkdtempSync(join(tmpdir(), "del-guard-")));
 });
 afterEach(() => {
-  try { rmSync(cwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  try {
+    rmSync(cwd, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
-const shellTool = (): Tool => {
+const shellTool = (): Tool<string> => {
   const t = tools.find((t) => t.name === "shell");
   if (!t) throw new Error("shell tool not registered");
-  return t;
+  return t as Tool<string>;
 };
 const runShell = (command: string) => shellTool().run({ command }, { cwd, signal: new AbortController().signal });
-const fail = (p: Promise<unknown>) => p.then(() => { throw new Error("expected rejection"); }, (e: Error) => e);
+const fail = (p: Promise<unknown>) =>
+  p.then(
+    () => {
+      throw new Error("expected rejection");
+    },
+    (e: Error) => e,
+  );
 
 describe("L1 contract basics", () => {
   test("finds every direct deletion command and names it", () => {
