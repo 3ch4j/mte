@@ -6,7 +6,11 @@ This directory documents where merge-gate evidence lives for `mte` and how exact
 
 The repository does **not** store historical 3× `bun test` transcripts, hidden-test logs, screenshots, or mutation tables for PRs #66–#70 in git. The only pre-existing in-tree evidence report is [`../results-reasoning-refactor.html`](../results-reasoning-refactor.html) (paired with [`../review-reasoning-refactor.md`](../review-reasoning-refactor.md)) from an earlier refactor.
 
-Historical entries below record **verifiable GitHub PR/CI links** and distinguish them from unverified or missing in-repo artifacts. Do not interpret this index as retroactively certifying historical PRs as `PASS` under every current `CLAUDE.md` gate.
+Historical entries below record **verifiable GitHub PR/CI links** and distinguish them from unverified or missing in-repo artifacts. Do not interpret this index as retroactively certifying historical PRs as `PASS` under every current [`docs/review-workflow.md`](../review-workflow.md) merge gate.
+
+### CI gates from PR #86 and PR #87 onward
+
+Starting with PR #86 and PR #87, CI enforces additional merge gates on Linux, macOS, and Windows: exact-SHA JUnit platform coverage verified by [`scripts/check-platform-coverage.ts`](../../scripts/check-platform-coverage.ts) against [`test/platform-manifest.json`](../../test/platform-manifest.json), Biome lint/format checks, repository policy checks (`bun run check:policy`), security gates (Gitleaks secret scan and `bun audit`), and the out-of-repo CLI smoke test (`bun run smoke`).
 
 ## Historical PR index (#66–#70)
 
@@ -21,15 +25,15 @@ Historical entries below record **verifiable GitHub PR/CI links** and distinguis
 ### Notes and gaps
 
 - **PR bodies vs verified logs:** PR #70's body records local typecheck, focused test, mutation, and hidden-holdout summaries, while full 3× `bun test` transcripts, screenshots, and raw hidden-test logs are not committed under `docs/`.
-- **Platform skips in CI:** GitHub Actions `SUCCESS` indicates exit code `0`, not zero skipped tests. Baseline CI on `main` (`47690d0`) passed on all three operating systems while reporting platform-conditional skips (see [#76](https://github.com/3ch4j/mte/issues/76)). Always inspect the full CI job logs when evaluating the merge gate in `CLAUDE.md`.
+- **Platform skips in CI:** GitHub Actions `SUCCESS` indicates exit code `0`, not zero skipped tests. Baseline CI on `main` (`47690d0`) passed on all three operating systems while reporting platform-conditional skips (see [#76](https://github.com/3ch4j/mte/issues/76)). Always inspect the full CI job logs when evaluating the merge gate in [`docs/review-workflow.md`](../review-workflow.md).
 - **Uncommitted / unavailable records:** No missing historical logs are reconstructed or fabricated here.
 
 ## Publishing exact-head Pass evidence for future PRs
 
-Per `CLAUDE.md`, every mergeable PR requires a Pass evidence artifact for the **exact current head commit** (any new push invalidates previous results). Store or link each artifact cleanly:
+Per [`docs/review-workflow.md`](../review-workflow.md), every mergeable PR requires a Pass evidence artifact for the **exact current head commit** (any new push invalidates previous results). Store or link each artifact cleanly:
 
 1. Create a folder or file keyed by PR and short SHA (for example, `docs/evidence/pr-<n>-<sha>.md` or link an immutable published artifact from the PR body).
-2. Include all required sections from `CLAUDE.md`:
+2. Include all required sections from [`docs/review-workflow.md`](../review-workflow.md):
    - **Process audit (coordinator):** sign-off date/link for `docs/plan-<feature>.md`, scope check, confirmation that coordinator tests were not tampered with, isolated reviewer worktree path/SHA, hidden-test result, and zero remaining blocking bugs.
    - **Problem statement:** what `L1`–`L4` and hidden holdouts verify and why.
    - **Logs & log inspection:** results of 3 consecutive `bun test` runs, hidden holdout tests, `bun run typecheck`, and the 3-OS GitHub Actions run URL for the exact head SHA — including explicit skip/warning/stderr findings.
@@ -37,4 +41,4 @@ Per `CLAUDE.md`, every mergeable PR requires a Pass evidence artifact for the **
    - **Metrics:** pass/fail/skip counts and duration per level (including hidden tests) and mutation score.
    - **Detailed measurement table:** one row per non-equivalent mutant, naming the test that caught it.
 3. Link the Pass evidence artifact from the PR description and add a row to the table above once merged.
-4. Keep the current merge gates unchanged; this index does not waive `CLAUDE.md`'s zero-skip, exact-head, or owner sign-off requirements.
+4. Keep the current merge gates unchanged; this index does not waive [`docs/review-workflow.md`](../review-workflow.md)'s exact-head, clean-run, signed-off plan, or published Pass evidence requirements.
