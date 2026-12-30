@@ -5,7 +5,7 @@ import { parseArgs, parseEnv } from "node:util";
 import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { createContextTracker } from "./context.ts";
-import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
+import { createMcpManager, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
 import {
@@ -85,6 +85,7 @@ export function formatUsage(version: string = packageVersion()): string {
     "  -r, --resume <id>   Resume a saved session by id or unique prefix",
     "  -p, --print         Run one non-interactive turn and exit",
     "  --model <name>      Override model for this invocation (requires --print)",
+    "  --mcp <name>        Start an MCP server before the turn (repeatable; requires --print)",
     "  --plan              Read-only plan mode; overrides --yes (requires --print)",
     "  -y, --yes           Auto-approve dangerous tools (requires --print)",
     "  --json              Emit NDJSON events on stdout (requires --print)",
@@ -104,6 +105,7 @@ export type CliFlags = {
   resume?: string;
   print?: boolean;
   model?: string;
+  mcp?: string[];
   plan?: boolean;
   yes?: boolean;
   json?: boolean;
@@ -118,7 +120,7 @@ export type PrintNdjsonEvent =
   | { type: "text"; delta: string }
   | { type: "reasoning"; delta: string }
   | { type: "tool_start"; call: ToolCall }
-  | { type: "tool_end"; call: ToolCall; result: string; error: boolean }
+  | { type: "tool_end"; call: ToolCall; result: string; error: boolean; structured?: unknown }
   | { type: "usage"; usage: Usage }
   | { type: "error"; message: string }
   | { type: "result"; ok: boolean; text: string; exitCode: 0 | 1 };
@@ -141,6 +143,7 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
       resume: { type: "string", short: "r" },
       print: { type: "boolean", short: "p" },
       model: { type: "string" },
+      mcp: { type: "string", multiple: true },
       plan: { type: "boolean" },
       yes: { type: "boolean", short: "y" },
       json: { type: "boolean" },
@@ -161,6 +164,7 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
       resume: values.resume,
       print: values.print,
       model: values.model,
+      mcp: values.mcp,
       plan: values.plan,
       yes: values.yes,
       json: values.json,
@@ -172,6 +176,8 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
   if (values.config === "") throw new Error("Option '--config' needs a file path");
   if (values.resume !== undefined && !values.resume.trim()) throw new Error("Option '--resume' needs a session id");
   if (values.model !== undefined && !values.model.trim()) throw new Error("Option '--model' needs a model name");
+  const mcp = values.mcp?.map((name) => name.trim());
+  if (mcp?.includes("")) throw new Error("Option '--mcp' needs a server name");
   if (values.continue && values.resume !== undefined) throw new Error("--continue cannot be combined with --resume");
   if ((values.continue || values.resume !== undefined) && values.setup)
     throw new Error("--continue/--resume cannot be combined with --setup");
@@ -195,6 +201,7 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
     if (values["no-session"]) throw new Error("Option '--no-session' requires --print");
     if (values.plan) throw new Error("Option '--plan' requires --print");
     if (values.model !== undefined) throw new Error("Option '--model' requires --print");
+    if (mcp) throw new Error("Option '--mcp' requires --print");
     if (values["max-turns"] !== undefined) throw new Error("Option '--max-turns' requires --print");
     if (positionals.length > 0) throw new Error(`Unexpected argument '${positionals[0]}'`);
   }
@@ -206,6 +213,7 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
     ...(values.resume !== undefined && { resume: values.resume.trim() }),
     ...(values.print && { print: true }),
     ...(values.model !== undefined && { model: values.model.trim() }),
+    ...(mcp && { mcp: [...new Set(mcp)] }),
     ...(values.plan && { plan: true }),
     ...(values.yes && { yes: true }),
     ...(values.json && { json: true }),
@@ -507,6 +515,7 @@ export function createAnsiDecoder(onVisible: (text: string) => void) {
 }
 
 const PROTOCOL_CONSTANT_PATHS = new Set(["type", "call.type"]);
+const MAX_STRUCTURED_BYTES = 256 * 1024;
 
 function sanitizeValue<T>(value: T, secrets: readonly string[], path = ""): T {
   if (typeof value === "string") {
@@ -515,14 +524,34 @@ function sanitizeValue<T>(value: T, secrets: readonly string[], path = ""): T {
   }
   if (Array.isArray(value)) return value.map((item, i) => sanitizeValue(item, secrets, `${path}[${i}]`)) as T;
   if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = sanitizeValue(v, secrets, path ? `${path}.${k}` : k);
+    // Structured payloads can contain arbitrary keys (including __proto__) as well as string values.
+    const out: Record<string, unknown> = Object.create(null);
+    for (const [k, v] of Object.entries(value)) {
+      const key = path.startsWith("structured") ? clean(redactSecrets(k, secrets)) : k;
+      if (Object.hasOwn(out, key)) throw new Error("duplicate sanitized key");
+      out[key] = sanitizeValue(v, secrets, path ? `${path}.${k}` : k);
+    }
     return out as T;
   }
   return value;
 }
 
+function boundedStructured(value: unknown, secrets: readonly string[]): unknown {
+  try {
+    const safe = sanitizeValue(value, secrets, "structured");
+    // Redaction and control escaping can expand the server's already-bounded JSON.
+    if (Buffer.byteLength(JSON.stringify(safe)) <= MAX_STRUCTURED_BYTES) return safe;
+  } catch {
+    // A cycle, BigInt or other non-JSON tool result must not lose the terminal event.
+  }
+  return "[structured output truncated]";
+}
+
 export function formatNdjsonEvent(event: PrintNdjsonEvent, secrets: readonly string[] = []): string {
+  if (event.type === "tool_end" && event.structured !== undefined) {
+    const { structured, ...base } = event;
+    return `${JSON.stringify({ ...sanitizeValue(base, secrets), structured: boundedStructured(structured, secrets) })}\n`;
+  }
   return `${JSON.stringify(sanitizeValue(event, secrets))}\n`;
 }
 
@@ -749,7 +778,7 @@ export async function runPrintMode(o: {
     mcpConfigEnv = {};
   }
 
-  let startupWarnings: string[] = [];
+  const startupWarnings: string[] = [];
   const projectMcpPath = join(cwd, ".mte", "mcp.json");
   let hasProjectMcp = false;
   try {
@@ -799,16 +828,6 @@ export async function runPrintMode(o: {
   };
   await refreshLiveSkills();
 
-  let system: string;
-  try {
-    system = await buildSystem(cwd, { home, skills: skillList });
-  } catch (e) {
-    emitError(e);
-    finalize(1);
-    return 1;
-  }
-  const systemHash = sha256Hex(system);
-
   const pluginState: PluginLoadResult = await loadPluginTools({
     cwd,
     home,
@@ -848,40 +867,87 @@ export async function runPrintMode(o: {
   for (const sig of signals) process.on(sig, onSignal);
 
   const protectedPaths = buildProtectedPaths(envFile, cwd, home);
+  const effectiveBuiltIns: Tool[] = flags.noSession
+    ? tools.map((t) => {
+        if (t.name !== "memory") return t;
+        return {
+          ...t,
+          async run(args, ctx) {
+            const action = typeof args?.action === "string" ? args.action : "";
+            if (["save", "update", "delete", "consolidate"].includes(action)) {
+              throw new Error("memory writes are disabled with --no-session");
+            }
+            return t.run(args, ctx);
+          },
+        };
+      })
+    : tools;
+  let system = "";
+  let systemHash = "";
+  let toolsHash = "";
+  const activeTools = (): Tool[] => {
+    const mcpMeta = mcpManager?.metaTool();
+    return mergeActiveTools(
+      mcpMeta ? [...effectiveBuiltIns, mcpMeta] : effectiveBuiltIns,
+      pluginState.tools,
+      mcpManager?.tools() ?? [],
+    );
+  };
   try {
-    mcpManager = await connectMcpServers({
+    let mcpInitError: unknown;
+    const warnedStartup = new Set<string>();
+    const flushStartupWarnings = () => {
+      for (const w of startupWarnings) {
+        if (warnedStartup.has(w)) continue;
+        warnedStartup.add(w);
+        warn(w);
+      }
+    };
+    mcpManager = await createMcpManager({
       cwd,
       home,
       configEnv: mcpConfigEnv,
       allowProject: projectTrusted,
       isProjectAllowed: () => isProjectTrusted(cwd, { home }),
       protectedPaths,
+      defaultStartup: "on-demand",
+      onChange: () => {
+        toolsHash = computeToolsHash(activeTools());
+      },
       onWarning: (w) => startupWarnings.push(w),
     }).catch((e) => {
+      mcpInitError = e;
       startupWarnings.push(`MCP startup failed: ${errText(e)}`);
       return undefined;
     });
     for (const w of skillWarnings) startupWarnings.push(`skill ${w.path}: ${w.reason}`);
-    startupWarnings = [...new Set(startupWarnings)];
-    for (const w of startupWarnings) warn(w);
+    flushStartupWarnings();
 
-    const effectiveBuiltIns: Tool[] = flags.noSession
-      ? tools.map((t) => {
-          if (t.name !== "memory") return t;
-          return {
-            ...t,
-            async run(args, ctx) {
-              const action = typeof args?.action === "string" ? args.action : "";
-              if (["save", "update", "delete", "consolidate"].includes(action)) {
-                throw new Error("memory writes are disabled with --no-session");
-              }
-              return t.run(args, ctx);
-            },
-          };
-        })
-      : tools;
-    const activeTools = (): Tool[] => mergeActiveTools(effectiveBuiltIns, pluginState.tools, mcpManager?.tools() ?? []);
-    const toolsHash = computeToolsHash(activeTools());
+    for (const name of flags.mcp ?? []) {
+      if (!mcpManager) {
+        flushStartupWarnings();
+        emitError(
+          mcpInitError !== undefined
+            ? `MCP startup failed: ${errText(mcpInitError)}`
+            : "MCP manager is unavailable; cannot start requested MCP servers",
+        );
+        await cleanupMcp();
+        finalize(1);
+        return 1;
+      }
+      const res = await mcpManager.start(name);
+      if (!res.ok) {
+        flushStartupWarnings();
+        emitError(`MCP server "${name}" failed to start: ${res.message}`);
+        await cleanupMcp();
+        finalize(1);
+        return 1;
+      }
+    }
+    flushStartupWarnings();
+    system = await buildSystem(cwd, { home, skills: skillList, mcpCatalog: mcpManager?.catalog() });
+    systemHash = sha256Hex(system);
+    toolsHash = computeToolsHash(activeTools());
     const fingerprint = () => ({ model: cfg.model, systemHash, toolsHash });
     const tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
     const provider = createProvider(cfg);
@@ -1009,7 +1075,18 @@ export async function runPrintMode(o: {
           const result = wasDenied ? `Error: ${DENY_HINT}` : e.result;
           const isError = wasDenied ? true : e.error;
           if (flags.json) {
-            writeStdout(formatNdjsonEvent({ type: "tool_end", call: e.call, result, error: isError }, secrets));
+            writeStdout(
+              formatNdjsonEvent(
+                {
+                  type: "tool_end",
+                  call: e.call,
+                  result,
+                  error: isError,
+                  ...(!wasDenied && e.structured !== undefined ? { structured: e.structured } : {}),
+                },
+                secrets,
+              ),
+            );
           } else if (wasDenied) {
             writeStderr(`Error: ${clean(redactSecrets(`${e.call.function.name}: ${DENY_HINT}`, secrets))}\n`);
           }

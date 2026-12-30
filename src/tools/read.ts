@@ -7,9 +7,10 @@ export const MAX_READ_FILE_BYTES = 20 * 1024 * 1024; // 20 MiB cap before readin
 // Split keeping each line's own "\n" (and "\r\n"): joining a prefix reproduces the stored text exactly.
 const splitLines = (s: string) => s.match(/[^\n]*\n|[^\n]+$/g) ?? [];
 
-export const read: Tool = {
+export const read: Tool<string> = {
   name: "read",
-  description: "Read a text file inside the working directory. Returns it exactly when small, otherwise the requested line range cut at line boundaries with a trailer saying how to continue.",
+  description:
+    "Read a text file inside the working directory. Returns it exactly when small, otherwise the requested line range cut at line boundaries with a trailer saying how to continue.",
   parameters: {
     type: "object",
     properties: {
@@ -35,7 +36,9 @@ export const read: Tool = {
       if (probeBytes[i] === 0) throw new Error(`binary file cannot be read as text: ${path} (${st.size} bytes)`);
     }
     if (st.size > MAX_READ_FILE_BYTES) {
-      throw new Error(`file is too large to read as text: ${path} (${st.size} bytes; max ${MAX_READ_FILE_BYTES} bytes)`);
+      throw new Error(
+        `file is too large to read as text: ${path} (${st.size} bytes; max ${MAX_READ_FILE_BYTES} bytes)`,
+      );
     }
     const bytes = await file.bytes();
     const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
@@ -58,7 +61,10 @@ export const read: Tool = {
         // A first line longer than the body budget: keep its start with a note, never an error.
         const pre = `\n… [line ${i + 1} truncated at `;
         const post = ` of ${line.length} chars]${i + 1 < all.length ? ` Use offset=${i + 2} to read on.` : ""}`;
-        const trailer = i + 1 < all.length ? `\n[showing lines ${offset}-${i + 1} of ${all.length}. Use offset=${i + 2} to read more.]` : "";
+        const trailer =
+          i + 1 < all.length
+            ? `\n[showing lines ${offset}-${i + 1} of ${all.length}. Use offset=${i + 2} to read more.]`
+            : "";
         const room = MAX_RESULT - Math.max(pre.length + post.length + String(MAX_RESULT).length, trailer.length);
         const cut = cutAt(line, room);
         if (cut < line.length) return line.slice(0, cut) + pre + cut + post;
@@ -69,6 +75,8 @@ export const read: Tool = {
     }
     const end = offset - 1 + shown.length;
     const body = shown.join("");
-    return end < all.length ? body + `\n[showing lines ${offset}-${end} of ${all.length}. Use offset=${end + 1} to read more.]` : body;
+    return end < all.length
+      ? body + `\n[showing lines ${offset}-${end} of ${all.length}. Use offset=${end + 1} to read more.]`
+      : body;
   },
 };

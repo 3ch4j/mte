@@ -7,16 +7,50 @@
 import { realpathSync } from "node:fs";
 import { relative } from "node:path";
 import type { Approval } from "./agent.ts";
-import { effortOptionsFor, effortWarningFor, nativeMappedEffortLabel, type ModelInfo } from "./model-info.ts";
-import { sanitizeUrlForError, type Message, type ToolCall } from "./provider.ts";
-import { DEFAULT_PROTOCOL, maskApiKey, protocolOf, shownName, type Protocol, type ProviderProfile, type ProvidersStore, PROVIDER_PRESETS, effectiveScheme, hostOf } from "./providers.ts";
+import { effortOptionsFor, effortWarningFor, type ModelInfo, nativeMappedEffortLabel } from "./model-info.ts";
+import { type Message, sanitizeUrlForError, type ToolCall } from "./provider.ts";
+import {
+  DEFAULT_PROTOCOL,
+  effectiveScheme,
+  hostOf,
+  maskApiKey,
+  PROVIDER_PRESETS,
+  type Protocol,
+  type ProviderProfile,
+  type ProvidersStore,
+  protocolOf,
+  shownName,
+} from "./providers.ts";
 import { EFFORTS, isEffort } from "./reasoning.ts";
 import type { TreeNode } from "./session.ts";
 import * as theme from "./theme.ts";
 import { cutAt, realTargetIn } from "./tools/guard.ts";
 
 const W = 160; // max width of one displayed line
-export type RouteCommandName = "exit" | "help" | "status" | "diff" | "export" | "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "clear" | "undo" | "compact" | "remember" | "memory" | "providers" | "tasks" | "plan" | "skills" | "skill" | "mcp" | "plugins";
+export type RouteCommandName =
+  | "exit"
+  | "help"
+  | "status"
+  | "diff"
+  | "export"
+  | "model"
+  | "thinking"
+  | "reasoning"
+  | "resume"
+  | "context"
+  | "tree"
+  | "clear"
+  | "undo"
+  | "compact"
+  | "remember"
+  | "memory"
+  | "providers"
+  | "tasks"
+  | "plan"
+  | "skills"
+  | "skill"
+  | "mcp"
+  | "plugins";
 type Input =
   | { kind: "prompt"; text: string }
   | { kind: "steer"; text: string }
@@ -54,7 +88,12 @@ export function routeInput(line: string, running: boolean): Input | null {
   if (cap) return { kind: "command", name: "context", args: `cap${cap[1] ? ` ${cap[1]}` : ""}` };
   // Exactly one token: `/thinking about it` is a sentence for the model, not a command.
   const cmd = t.match(/^\/(model|thinking|reasoning|resume|context|tree|export)(?:\s+(\S+))?$/);
-  if (cmd) return { kind: "command", name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "export", args: cmd[2] ?? "" };
+  if (cmd)
+    return {
+      kind: "command",
+      name: cmd[1] as "model" | "thinking" | "reasoning" | "resume" | "context" | "tree" | "export",
+      args: cmd[2] ?? "",
+    };
   // /providers: a bare command, or one of its fixed subcommands. `rm` is the alias of `remove` (also alone); the name is the argument.
   // The alias is rewritten by the SAME single-space rule `remove` obeys (PROVIDERS_ARGS), never a looser `\s+`: `/providers rm\nalpha`
   // or `rm\talpha` must stay text exactly like `/providers remove\nalpha`, or the alias would be a second, laxer command grammar.
@@ -67,7 +106,8 @@ export function routeInput(line: string, running: boolean): Input | null {
   const compact = t.match(/^\/compact(?:\s+(.+))?$/);
   if (compact) return { kind: "command", name: "compact", args: (compact[1] ?? "").trim() };
   // Step 6a: /tasks [clear] and /plan [on|off]. A bad /plan argument is still a command so the handler prints usage.
-  if (t === "/tasks" || t === "/tasks clear") return { kind: "command", name: "tasks", args: t === "/tasks" ? "" : "clear" };
+  if (t === "/tasks" || t === "/tasks clear")
+    return { kind: "command", name: "tasks", args: t === "/tasks" ? "" : "clear" };
   const plan = t.match(/^\/plan(?:\s+(\S+))?$/);
   if (plan) return { kind: "command", name: "plan", args: plan[1] ?? "" };
   // Step 6b: /skills [list | reload | read <name>] and /skill <name> [args].
@@ -78,16 +118,18 @@ export function routeInput(line: string, running: boolean): Input | null {
   if (skillsRead) return { kind: "command", name: "skills", args: `read ${skillsRead[1]}` };
   const skillCmd = t.match(/^\/skill(?:\s+([\s\S]+))?$/);
   if (skillCmd) return { kind: "command", name: "skill", args: (skillCmd[1] ?? "").trim() };
-  // Step 6c: /mcp [list | reconnect [server]] and /plugins [list | reload].
-  if (t === "/mcp" || t === "/mcp list") return { kind: "command", name: "mcp", args: t === "/mcp" ? "" : "list" };
-  if (t === "/mcp reconnect") return { kind: "command", name: "mcp", args: "reconnect" };
-  const mcpReconnect = t.match(/^\/mcp reconnect (\S+)$/);
-  if (mcpReconnect) return { kind: "command", name: "mcp", args: `reconnect ${mcpReconnect[1]}` };
-  if (t === "/plugins" || t === "/plugins list") return { kind: "command", name: "plugins", args: t === "/plugins" ? "" : "list" };
+  // Literal spaces and exact arity: extra words or whitespace must never trigger a server action.
+  const mcp = t.match(
+    /^\/mcp(?: (list|reload|(?:status|stop|reconnect|doctor)(?: \S+)?|(?:inspect|start|enable|disable) \S+))?$/,
+  );
+  if (mcp) return { kind: "command", name: "mcp", args: mcp[1] ?? "" };
+  if (t === "/plugins" || t === "/plugins list")
+    return { kind: "command", name: "plugins", args: t === "/plugins" ? "" : "list" };
   if (t === "/plugins reload") return { kind: "command", name: "plugins", args: "reload" };
   const remember = t.match(/^\/remember(?:\s+(.+))?$/);
   if (remember) return { kind: "command", name: "remember", args: (remember[1] ?? "").trim() };
-  if (t === "/memory" || t === "/memory list") return { kind: "command", name: "memory", args: t === "/memory" ? "" : "list" };
+  if (t === "/memory" || t === "/memory list")
+    return { kind: "command", name: "memory", args: t === "/memory" ? "" : "list" };
   const memRead = t.match(/^\/memory read (\S+)$/);
   if (memRead) return { kind: "command", name: "memory", args: `read ${memRead[1]}` };
   // The query forms take the rest of the line; a bare `/memory search` stays text, exactly like the old `/memory read`.
@@ -123,9 +165,10 @@ export function formatThinking(
   effort: string,
   opts?: { model?: ModelInfo; protocol?: Protocol },
 ): string {
-  const unset = format === "deepseek"
-    ? "default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)"
-    : "default (no field sent)";
+  const unset =
+    format === "deepseek"
+      ? "default (no level field; reasoning_content placeholder still sent on tool-call turns — /thinking none to stop it)"
+      : "default (no field sent)";
   const level = effort === "default" ? unset : effort;
   if (!opts?.model) {
     return `thinking: ${format} · ${level}\nlevels: ${EFFORTS.join("|")} (the route may accept fewer)`;
@@ -214,7 +257,12 @@ export function formatHelp(): string {
     "    /skills [list|reload|read <name>]  List, reload, or inspect skills",
     "    /skill <name> [args]               Expand and run a skill (or /<skill-name>)",
     "    /plugins [list|reload]             List or reload local plugin tools",
-    "    /mcp [list|reconnect [server]]     List or reconnect MCP servers",
+    "    /mcp [list|reload]                 List MCP servers or reload configuration",
+    "    /mcp status|doctor [server]        Show status or run offline diagnostics",
+    "    /mcp inspect <server>              Inspect a server without starting it",
+    "    /mcp start <server>                Start an MCP server",
+    "    /mcp stop|reconnect [server]       Stop or reconnect one server or all active servers",
+    "    /mcp enable|disable <server>       Enable or disable an MCP server",
     "  Workspace:",
     "    /diff [--stat|staged]              Show working tree or staged git diff",
     "",
@@ -237,9 +285,10 @@ export function formatStatus(info: StatusInfo): string {
   const capPart = info.softCap ? ` · cap ${info.softCap}` : "";
   const contextLine = `context:  ${info.contextUsed}/${info.contextLimit} (${info.contextPercent}%) · source ${info.contextSource} · compact at ${info.compactLimit}${capPart}${cachePart}`;
   const sessionPart = info.sessionId ? info.sessionId.slice(0, 8) : "(none)";
-  const usagePart = info.usageCalls > 0
-    ? ` · tokens ${info.promptTokens} in / ${info.completionTokens} out (${info.cachedTokens} cached, ${info.usageCalls} call${info.usageCalls === 1 ? "" : "s"})`
-    : "";
+  const usagePart =
+    info.usageCalls > 0
+      ? ` · tokens ${info.promptTokens} in / ${info.completionTokens} out (${info.cachedTokens} cached, ${info.usageCalls} call${info.usageCalls === 1 ? "" : "s"})`
+      : "";
   const sessionLine = `session:  ${sessionPart} · ${info.messageCount} messages${usagePart}`;
   const modeLine = `mode:     ${info.planMode ? "plan (read-only)" : "normal"} · tasks ${info.tasksDone}/${info.tasksTotal} · skills ${info.skillsCount} · plugins ${info.pluginsCount} · mcp ${info.mcpCount}`;
   return [providerLine, modelLine, thinkingLine, contextLine, sessionLine, modeLine].join("\n");
@@ -452,7 +501,10 @@ export function formatToolEnd(result: string, error: boolean): string {
   const hidden = lines.length - 4;
   // only the lines that are shown get cleaned (the result may be 30 KB); one hidden line costs as much room as its own marker,
   // so the marker appears from two hidden lines on
-  const shown = hidden >= 2 ? [...lines.slice(0, 3).map(shortLine), `… (+${hidden} hidden lines)`, shortLine(lines.at(-1)!)] : lines.map(shortLine);
+  const shown =
+    hidden >= 2
+      ? [...lines.slice(0, 3).map(shortLine), `… (+${hidden} hidden lines)`, shortLine(lines.at(-1)!)]
+      : lines.map(shortLine);
   // No block indent here: Term.block (and the line-mode block writer) adds the 2 columns to every row. Continuation lines
   // sit two columns in from the └/✗ so a multi-line result reads as one block.
   return `${error ? "✗" : "└"} ${shown.join("\n  ")}`;
@@ -476,7 +528,8 @@ function wrap(s: string): string {
   for (let i = 0; i < src.length; i++) {
     let line = src[i]!;
     do {
-      if (out.length >= MAX_CMD_LINES) return `${out.join("\n")}\n… (+${total - i} hidden lines: command too long, deny if unsure)`;
+      if (out.length >= MAX_CMD_LINES)
+        return `${out.join("\n")}\n… (+${total - i} hidden lines: command too long, deny if unsure)`;
       if (line.length <= W) {
         out.push(line);
         break;
@@ -518,7 +571,8 @@ function firstLines(text: string, max: number) {
     total++;
     from = i + 1;
   }
-  if (from < text.length || total === 0) { // a last line without a newline, or the only line
+  if (from < text.length || total === 0) {
+    // a last line without a newline, or the only line
     total++;
     if (head.length < max) head.push(text.slice(from));
   }
@@ -557,7 +611,10 @@ const same = (n: number, where: string) => `(${n} same line${n === 1 ? "" : "s"}
 function editRows(a: any): string[] {
   const o = a.old_string;
   const n = a.new_string;
-  const whole = () => [...sideRows(o, "-", 3, "(empty: the tool will refuse)"), ...sideRows(n, "+", 3, "(deletes the matched text)")];
+  const whole = () => [
+    ...sideRows(o, "-", 3, "(empty: the tool will refuse)"),
+    ...sideRows(n, "+", 3, "(deletes the matched text)"),
+  ];
   if (typeof o !== "string" || typeof n !== "string" || !o || !n) return whole();
   const ol = splitLines(o);
   const nl = splitLines(n);
@@ -668,9 +725,19 @@ export function formatApprovalBlock(call: ToolCall, cwd = process.cwd()): string
   const a = argsOf(call);
   if (name === "shell" && typeof a?.command === "string") return `$ ${wrap(a.command)}`;
   if (PATH_TOOLS.has(name) && typeof a?.path === "string") {
-    return `${name} ${clean(writeTarget(a.path, cwd))}` + changeRows(name, a).map((l) => `\n  ${l}`).join("");
+    return (
+      `${name} ${clean(writeTarget(a.path, cwd))}` +
+      changeRows(name, a)
+        .map((l) => `\n  ${l}`)
+        .join("")
+    );
   }
-  return short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500);
+  return short(
+    clean(`${name} ${argText(call, cwd)}`)
+      .replace(/\s+/g, " ")
+      .trim(),
+    500,
+  );
 }
 
 // What the user is agreeing to, shown in the approval prompt: the whole command, or the real target and changeRows of a
@@ -680,7 +747,12 @@ export function formatApproval(call: ToolCall, cwd: string): string {
   const a = argsOf(call);
   if (name === "shell" && typeof a?.command === "string") return wrap(a.command);
   if (PATH_TOOLS.has(name) && typeof a?.path === "string") {
-    return wrap(writeTarget(a.path, cwd)) + changeRows(name, a).map((l) => `\n    ${l}`).join("");
+    return (
+      wrap(writeTarget(a.path, cwd)) +
+      changeRows(name, a)
+        .map((l) => `\n    ${l}`)
+        .join("")
+    );
   }
   return shorten(call.function.arguments, 500);
 }
@@ -701,7 +773,8 @@ export function displayPath(p: string, home?: string): string {
 // `mte · <model> · <cwd> (<branch>)`: clean single-line startup header.
 // Plain text when color is off; truncated to `width` display columns with `…`.
 export function formatHeader(
-  model: string, cwd: string,
+  model: string,
+  cwd: string,
   o: { home?: string; branch?: string; color?: boolean; width?: number } = {},
 ): string {
   const color = o.color ?? true;
@@ -733,7 +806,9 @@ export function formatUserCard(text: string, width: number, color = true): strin
   const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1) - 2);
   const header = theme.badge(theme.palette.user, "YOU", color);
   const rail = theme.user("│ ", color);
-  return `${header}\n${blockRows(clean(text), w).map((row) => rail + row).join("\n")}`;
+  return `${header}\n${blockRows(clean(text), w)
+    .map((row) => rail + row)
+    .join("\n")}`;
 }
 
 // The LLM response category badge emitted once before a streamed assistant reply.
@@ -742,7 +817,13 @@ export function formatAssistantHeader(color = true): string {
 }
 
 // The live activity label: a present participle plus the tool's main argument. One cleaned, collapsed line.
-const PARTICIPLE: Record<string, string> = { shell: "Running", read: "Reading", write: "Writing", edit: "Editing", search: "Searching" };
+const PARTICIPLE: Record<string, string> = {
+  shell: "Running",
+  read: "Reading",
+  write: "Writing",
+  edit: "Editing",
+  search: "Searching",
+};
 export function formatToolActivity(call: ToolCall, cwd = process.cwd()): string {
   const name = call.function.name;
   if (name === "web") {
@@ -803,9 +884,10 @@ export function formatShellBlock(command: string, result: string, error: boolean
   while (lines.length && !lines.at(-1)!.trim()) lines.pop();
   while (lines.length && !lines[0]!.trim()) lines.shift();
   if (!lines.length) return head;
-  const shown = lines.length > 5
-    ? [...lines.slice(0, 3).map(shortLine), `… (+${lines.length - 4} hidden lines)`, shortLine(lines.at(-1)!)]
-    : lines.map(shortLine);
+  const shown =
+    lines.length > 5
+      ? [...lines.slice(0, 3).map(shortLine), `… (+${lines.length - 4} hidden lines)`, shortLine(lines.at(-1)!)]
+      : lines.map(shortLine);
   const rail = error ? theme.error("│", color) : theme.shell("│", color);
   const body = shown.map((l) => `  ${rail} ${error ? theme.error(l, color) : theme.dim(l, color)}`);
   return `${head}\n${body.join("\n")}`;
@@ -813,7 +895,10 @@ export function formatShellBlock(command: string, result: string, error: boolean
 
 // The error detail row under a single non-shell tool.
 function toolErrorDetail(result: string): string {
-  const lines = clean(result).split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = clean(result)
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
   if (!lines.length) return "failed";
   const first = shortLine(lines[0]!);
   return lines.length > 1 ? `${first} … ${shortLine(lines.at(-1)!)}` : first;
@@ -834,9 +919,7 @@ export function formatToolGroup(records: ToolRecord[], cwd = process.cwd(), colo
     if (pending.length === 1) {
       const r = pending[0]!;
       const badge = theme.badge(theme.palette.tool, "TOOL", color);
-      let out = r.error
-        ? `${badge} ${theme.error("✗", color)} ${summary(r)}`
-        : `${badge}   ${summary(r)}`;
+      let out = r.error ? `${badge} ${theme.error("✗", color)} ${summary(r)}` : `${badge}   ${summary(r)}`;
       if (r.error) out += `\n  ${theme.dim("└", color)} ${theme.error(toolErrorDetail(r.result), color)}`;
       segments.push(out);
     } else {
@@ -882,13 +965,22 @@ export function formatApprovalDetails(call: ToolCall, cwd = process.cwd(), color
     const target = clean(writeTarget(a.path, cwd)).split("\n");
     const head = [`${header}  ${target[0]}`, ...target.slice(1).map((l) => `  ${l}`)];
     const rows = changeRows(name, a).map((line) => {
-      const styled = line.startsWith("+ ") ? theme.diffAdd(line, color) : line.startsWith("- ") ? theme.diffDel(line, color) : theme.dim(line, color);
+      const styled = line.startsWith("+ ")
+        ? theme.diffAdd(line, color)
+        : line.startsWith("- ")
+          ? theme.diffDel(line, color)
+          : theme.dim(line, color);
       return `  ${styled}`;
     });
     return [...head, ...rows].join("\n");
   }
   const header = theme.badge(theme.palette.tool, "APPROVE TOOL", color);
-  return `${header}  ${short(clean(`${name} ${argText(call, cwd)}`).replace(/\s+/g, " ").trim(), 500)}`;
+  return `${header}  ${short(
+    clean(`${name} ${argText(call, cwd)}`)
+      .replace(/\s+/g, " ")
+      .trim(),
+    500,
+  )}`;
 }
 
 // `/providers list`: one row per saved profile, the active one marked, the key always masked (maskApiKey never returns the whole
@@ -925,12 +1017,10 @@ export function formatProviderList(store: ProvidersStore, fallback?: string, col
 
 // `/providers presets`: the routers mte knows by name, with whether they need a key.
 export function formatPresetList(color = true): string {
-  return PROVIDER_PRESETS.map(
-    (p) => {
-      const shape = p.protocol && p.protocol !== DEFAULT_PROTOCOL ? p.protocol : p.reasoningFormat;
-      return `  ${clean(p.name)}${theme.dim(` · ${clean(p.baseUrl)} · ${clean(shape)}${p.requiresKey ? "" : " · no key needed"}`, color)}`;
-    },
-  ).join("\n");
+  return PROVIDER_PRESETS.map((p) => {
+    const shape = p.protocol && p.protocol !== DEFAULT_PROTOCOL ? p.protocol : p.reasoningFormat;
+    return `  ${clean(p.name)}${theme.dim(` · ${clean(p.baseUrl)} · ${clean(shape)}${p.requiresKey ? "" : " · no key needed"}`, color)}`;
+  }).join("\n");
 }
 
 // `/providers show`: every field of one profile. The key is masked here too: no code path prints a full key.

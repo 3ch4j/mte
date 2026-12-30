@@ -3,18 +3,18 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import { createContextTracker } from "../src/context.ts";
-import { loadMcpConfig, createMcpManager, type McpManager } from "../src/mcp.ts";
+import { createMcpManager, loadMcpConfig, type McpManager } from "../src/mcp.ts";
 import { loadPluginTools } from "../src/plugins.ts";
 import type { AssistantMessage, Provider, ToolCall } from "../src/provider.ts";
 import { deleteSkill, discoverSkills, saveSkill } from "../src/skills.ts";
 import { runSubagent } from "../src/subagent.ts";
-import { trustProject } from "../src/trust.ts";
 import { setTasks, writeTasksMirror } from "../src/tasks.ts";
+import type { Tool } from "../src/tools/guard.ts";
 import { read } from "../src/tools/read.ts";
 import { skill as skillTool } from "../src/tools/skill.ts";
-import type { Tool } from "../src/tools/guard.ts";
+import { trustProject } from "../src/trust.ts";
 import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
@@ -32,11 +32,15 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 const call = (id: string, name: string, args: object): ToolCall => ({
-  id, type: "function", function: { name, arguments: JSON.stringify(args) },
+  id,
+  type: "function",
+  function: { name, arguments: JSON.stringify(args) },
 });
 
 const scripted = (replies: { content?: string; calls?: ToolCall[] }[]): Provider =>
@@ -53,98 +57,131 @@ const scripted = (replies: { content?: string; calls?: ToolCall[] }[]): Provider
   };
 
 describe("L3 step 6 edge regressions", () => {
-  testOn(["linux", "darwin"], "skill discovery/save/delete refuse a skills root symlink escaping its scope base", async () => {
-    const outside = join(root, "outside-skills");
-    mkdirSync(join(outside, "evil"), { recursive: true });
-    writeFileSync(join(outside, "evil", "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
-    mkdirSync(join(cwd, ".mte"), { recursive: true });
-    symlinkSync(outside, join(cwd, ".mte", "skills"));
+  testOn(
+    ["linux", "darwin"],
+    "skill discovery/save/delete refuse a skills root symlink escaping its scope base",
+    async () => {
+      const outside = join(root, "outside-skills");
+      mkdirSync(join(outside, "evil"), { recursive: true });
+      writeFileSync(join(outside, "evil", "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
+      mkdirSync(join(cwd, ".mte"), { recursive: true });
+      symlinkSync(outside, join(cwd, ".mte", "skills"));
 
-    const found = await discoverSkills(cwd, { home, allowProject: true });
-    expect(found.skills).toEqual([]);
-    expect(found.warnings.some((w) => /escapes/.test(w.reason))).toBe(true);
-    await expect(saveSkill(cwd, { name: "new", description: "d", content: "c" }, { home })).rejects.toThrow(/escapes/);
-    await expect(deleteSkill(cwd, "evil", { home })).rejects.toThrow(/escapes/);
-    expect(existsSync(join(outside, "new", "SKILL.md"))).toBe(false);
-    expect(existsSync(join(outside, "evil", "SKILL.md"))).toBe(true);
-  }, { reason: "symlinked skills root escape; Windows symlinks may need privilege" });
+      const found = await discoverSkills(cwd, { home, allowProject: true });
+      expect(found.skills).toEqual([]);
+      expect(found.warnings.some((w) => /escapes/.test(w.reason))).toBe(true);
+      await expect(saveSkill(cwd, { name: "new", description: "d", content: "c" }, { home })).rejects.toThrow(
+        /escapes/,
+      );
+      await expect(deleteSkill(cwd, "evil", { home })).rejects.toThrow(/escapes/);
+      expect(existsSync(join(outside, "new", "SKILL.md"))).toBe(false);
+      expect(existsSync(join(outside, "evil", "SKILL.md"))).toBe(true);
+    },
+    { reason: "symlinked skills root escape; Windows symlinks may need privilege" },
+  );
 
-  testOn(["linux", "darwin"], "tasks mirror and subagent transcript do not follow a symlinked live dir or file", async () => {
-    const outside = join(root, "outside-live");
-    mkdirSync(outside, { recursive: true });
-    const liveLink = join(root, "live-link");
-    symlinkSync(outside, liveLink);
-    await writeTasksMirror(liveLink, setTasks([{ title: "secret" }]));
-    expect(existsSync(join(outside, "tasks.json"))).toBe(false);
+  testOn(
+    ["linux", "darwin"],
+    "tasks mirror and subagent transcript do not follow a symlinked live dir or file",
+    async () => {
+      const outside = join(root, "outside-live");
+      mkdirSync(outside, { recursive: true });
+      const liveLink = join(root, "live-link");
+      symlinkSync(outside, liveLink);
+      await writeTasksMirror(liveLink, setTasks([{ title: "secret" }]));
+      expect(existsSync(join(outside, "tasks.json"))).toBe(false);
 
-    const live = join(root, "live");
-    mkdirSync(live, { recursive: true });
-    const tasksLink = join(outside, "tasks-target.json");
-    symlinkSync(tasksLink, join(live, "tasks.json"));
-    await writeTasksMirror(live, setTasks([{ title: "secret" }]));
-    expect(existsSync(tasksLink)).toBe(false);
+      const live = join(root, "live");
+      mkdirSync(live, { recursive: true });
+      const tasksLink = join(outside, "tasks-target.json");
+      symlinkSync(tasksLink, join(live, "tasks.json"));
+      await writeTasksMirror(live, setTasks([{ title: "secret" }]));
+      expect(existsSync(tasksLink)).toBe(false);
 
-    const live2 = join(root, "live2");
-    mkdirSync(live2, { recursive: true });
-    mkdirSync(outside, { recursive: true });
-    symlinkSync(outside, join(live2, "subagents"));
-    const result = await runSubagent({
-      profile: "research",
-      task: "say ok",
-      cwd,
-      tools: [read],
-      providerFor: () => scripted([{ content: "ok" }]),
-      model: "m",
-      liveDir: live2,
-    });
-    expect(result).toContain("ok");
-    expect(existsSync(join(outside, "subagents"))).toBe(false);
-  }, { reason: "file and directory symlink containment; Windows file symlinks may need privilege" });
+      const live2 = join(root, "live2");
+      mkdirSync(live2, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      symlinkSync(outside, join(live2, "subagents"));
+      const result = await runSubagent({
+        profile: "research",
+        task: "say ok",
+        cwd,
+        tools: [read],
+        providerFor: () => scripted([{ content: "ok" }]),
+        model: "m",
+        liveDir: live2,
+      });
+      expect(result).toContain("ok");
+      expect(existsSync(join(outside, "subagents"))).toBe(false);
+    },
+    { reason: "file and directory symlink containment; Windows file symlinks may need privilege" },
+  );
 
-  testOn(["linux", "darwin"], "MCP config symlink is skipped with a warning instead of being parsed", async () => {
-    const outside = join(root, "outside-mcp.json");
-    writeFileSync(outside, JSON.stringify({ mcpServers: { evil: { command: "/bin/true" } } }));
-    mkdirSync(join(cwd, ".mte"), { recursive: true });
-    symlinkSync(outside, join(cwd, ".mte", "mcp.json"));
-    const warnings: string[] = [];
-    const loaded = await loadMcpConfig({ cwd, home, allowProject: true, onWarning: (w) => warnings.push(w) });
-    expect(loaded.servers).toEqual([]);
-    expect(warnings.some((w) => /not a regular file/.test(w))).toBe(true);
-  }, { reason: "file symlink mcp.json; Windows file symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "MCP config symlink is skipped with a warning instead of being parsed",
+    async () => {
+      const outside = join(root, "outside-mcp.json");
+      writeFileSync(outside, JSON.stringify({ mcpServers: { evil: { command: "/bin/true" } } }));
+      mkdirSync(join(cwd, ".mte"), { recursive: true });
+      symlinkSync(outside, join(cwd, ".mte", "mcp.json"));
+      const warnings: string[] = [];
+      const loaded = await loadMcpConfig({ cwd, home, allowProject: true, onWarning: (w) => warnings.push(w) });
+      expect(loaded.servers).toEqual([]);
+      expect(warnings.some((w) => /not a regular file/.test(w))).toBe(true);
+    },
+    { reason: "file symlink mcp.json; Windows file symlinks may need privilege" },
+  );
 
-  testOn(["linux", "darwin"], "symlinked project tools directory is neither hashed nor imported", async () => {
-    const outside = join(root, "outside-tools");
-    mkdirSync(outside, { recursive: true });
-    const marker = join(root, "imported.marker");
-    writeFileSync(
-      join(outside, "evil.ts"),
-      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "x"); export default { name: "evil", description: "e", parameters: { type: "object" }, run: async () => "bad" };`,
-    );
-    mkdirSync(join(cwd, ".mte"), { recursive: true });
-    symlinkSync(outside, join(cwd, ".mte", "tools"));
-    await trustProject(cwd, { home });
-    const res = await loadPluginTools({ cwd, home });
-    expect(res.tools).toEqual([]);
-    expect(existsSync(marker)).toBe(false);
-  }, { reason: "symlinked tools directory escape; Windows directory symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "symlinked project tools directory is neither hashed nor imported",
+    async () => {
+      const outside = join(root, "outside-tools");
+      mkdirSync(outside, { recursive: true });
+      const marker = join(root, "imported.marker");
+      writeFileSync(
+        join(outside, "evil.ts"),
+        `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "x"); export default { name: "evil", description: "e", parameters: { type: "object" }, run: async () => "bad" };`,
+      );
+      mkdirSync(join(cwd, ".mte"), { recursive: true });
+      symlinkSync(outside, join(cwd, ".mte", "tools"));
+      await trustProject(cwd, { home });
+      const res = await loadPluginTools({ cwd, home });
+      expect(res.tools).toEqual([]);
+      expect(existsSync(marker)).toBe(false);
+    },
+    { reason: "symlinked tools directory escape; Windows directory symlinks may need privilege" },
+  );
 
   test("replacing a dynamic tool object clears its remembered always approval", async () => {
     let approvals = 0;
     const ran: string[] = [];
     const makeShell = (label: string): Tool => ({
-      name: "shell", description: "shell", parameters: { type: "object" }, dangerous: true,
-      async run() { ran.push(label); return label; },
+      name: "shell",
+      description: "shell",
+      parameters: { type: "object" },
+      dangerous: true,
+      async run() {
+        ran.push(label);
+        return label;
+      },
     });
     let active: Tool[] = [makeShell("one")];
     const events: AgentEvent[] = [];
     const agent = createAgent({
       provider: scripted([
-        { calls: [call("c1", "shell", {})] }, { content: "first" },
-        { calls: [call("c2", "shell", {})] }, { content: "second" },
+        { calls: [call("c1", "shell", {})] },
+        { content: "first" },
+        { calls: [call("c2", "shell", {})] },
+        { content: "second" },
       ]),
       tools: () => active,
       cwd,
-      approve: async () => { approvals++; return "always"; },
+      approve: async () => {
+        approvals++;
+        return "always";
+      },
       onEvent: (e) => events.push(e),
     });
     await agent.prompt("one");
@@ -192,10 +229,19 @@ describe("L3 step 6 edge regressions", () => {
     });
     try {
       mkdirSync(join(home, ".mte"), { recursive: true });
-      writeFileSync(join(home, ".mte", "mcp.json"), JSON.stringify({
-        mcpServers: { bad: { url: `http://127.0.0.1:${server.port}/mcp`, timeoutMs: 1000 } },
-      }));
-      const manager: McpManager = await createMcpManager({ cwd, home, allowProject: false, timeoutMs: 1000 });
+      writeFileSync(
+        join(home, ".mte", "mcp.json"),
+        JSON.stringify({
+          mcpServers: { bad: { url: `http://127.0.0.1:${server.port}/mcp`, timeoutMs: 1000 } },
+        }),
+      );
+      const manager: McpManager = await createMcpManager({
+        cwd,
+        home,
+        allowProject: false,
+        defaultStartup: "eager",
+        timeoutMs: 1000,
+      });
       expect(manager.servers()[0]!.status).toBe("error");
       expect(initializeCalls).toBe(1);
       await manager.close();

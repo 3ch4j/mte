@@ -7,8 +7,8 @@ import {
   formatSkillsIndex,
   readSkill,
   readSkillFile,
-  saveSkill,
   type SkillScope,
+  saveSkill,
 } from "../skills.ts";
 import { str, type Tool } from "./guard.ts";
 
@@ -31,7 +31,7 @@ function optScope(args: any): SkillScope | undefined {
   return v as SkillScope;
 }
 
-export const skill: Tool = {
+export const skill: Tool<string> = {
   name: "skill",
   description:
     "Discover, read, save or delete reusable skills (project or global scope). Skills wrap instructions and companion files, and can be invoked with /<name>.",

@@ -24,7 +24,44 @@ export type PathAccessOpts = {
   allowedPaths?: readonly string[];
 };
 
-export type Tool = {
+export type StructuredToolBlock =
+  | { type: "text"; text: string }
+  | { type: "resource"; uri?: string; text?: string; mimeType?: string }
+  | { type: "image"; mimeType: string; omitted: true }
+  | { type: "other"; data: unknown };
+
+export type StructuredToolResult = {
+  text: string;
+  structured?: unknown;
+  blocks?: StructuredToolBlock[];
+};
+
+export type ToolOutput = string | StructuredToolResult;
+
+const safeToolJson = (v: unknown): string => {
+  try {
+    return JSON.stringify(v) ?? String(v);
+  } catch {
+    return String(v);
+  }
+};
+
+export function isStructuredToolResult(v: unknown): v is StructuredToolResult {
+  return typeof v === "object" && v !== null && !Array.isArray(v) && typeof (v as { text?: unknown }).text === "string";
+}
+
+// The model-facing form of a tool result: plain strings pass through; structured results keep the
+// human-readable text and append the structured payload in a clearly delimited block.
+export function formatToolOutputForModel(out: ToolOutput): string {
+  if (typeof out === "string") return out;
+  if (out.structured !== undefined) {
+    const json = safeToolJson(out.structured);
+    return out.text.trim() ? `${out.text}\n\n[structured]\n${json}` : json;
+  }
+  return out.text;
+}
+
+export type Tool<TOut extends ToolOutput = ToolOutput> = {
   name: string;
   description: string;
   parameters: object; // JSON Schema
@@ -32,7 +69,8 @@ export type Tool = {
   requiresApproval?: boolean | ((args: any) => boolean); // optional override of the approval rule (default derived from dangerous)
   readOnlyAllowed?: boolean | ((args: any) => boolean); // optional explicit /plan gate override (false = blocked in /plan)
   alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
-  run(args: any, ctx: ToolCtx): Promise<string>;
+  fingerprint?: string; // capability fingerprint; a change revokes a session-wide "always" approval even when the name is unchanged
+  run(args: any, ctx: ToolCtx): Promise<TOut>;
 };
 
 // Whether a call needs approval / is blocked by /plan mode. Conditional dangerous functions decide from the call arguments.
@@ -73,8 +111,10 @@ export const childEnv = () => {
 
 // Prepend flags that neutralize executable repository config (fsmonitor/hooks) for git invocations in untrusted repos.
 export const safeGitArgs = (args: readonly string[]): string[] => [
-  "-c", "core.fsmonitor=false",
-  "-c", "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
   ...args,
 ];
 
@@ -99,7 +139,10 @@ export const stripBunEnvFileFlags = (opts: string | undefined): string => {
   const tokens = opts.split(/\s+/).filter(Boolean);
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
-    if (t === "--env-file") { i++; continue; }
+    if (t === "--env-file") {
+      i++;
+      continue;
+    }
     if (t.startsWith("--env-file=")) continue;
     if (t === "--no-env-file") continue;
     kept.push(t);
@@ -111,17 +154,37 @@ export const stripBunEnvFileFlags = (opts: string | undefined): string => {
 // Check whether any protected `.env*` file (or symlink resolving to a protected path) exists inside or above `cwd`.
 export const hasProtectedEnvFileAbove = (cwd: string, protectedPaths?: readonly string[]): boolean => {
   if (!protectedPaths?.length) return false;
-  const root = (() => { try { return realpathSync.native(cwd); } catch { return resolve(cwd); } })();
+  const root = (() => {
+    try {
+      return realpathSync.native(cwd);
+    } catch {
+      return resolve(cwd);
+    }
+  })();
   for (const p of protectedPaths) {
-    const canonicalP = (() => { try { return realpathSync.native(p); } catch { return resolve(p); } })();
+    const canonicalP = (() => {
+      try {
+        return realpathSync.native(p);
+      } catch {
+        return resolve(p);
+      }
+    })();
     if (isInside(root, canonicalP) && (isEnvBasename(p) || isEnvBasename(canonicalP))) return true;
   }
   for (let dir = root, up = ""; dir !== up; up = dir, dir = dirname(dir)) {
     let names: string[];
-    try { names = readdirSync(dir); } catch { continue; }
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
     const hit = names.some((n) => {
       if (!isEnvBasename(n)) return false;
-      try { return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths); } catch { return false; }
+      try {
+        return isProtectedReal(realpathSync.native(join(dir, n)), protectedPaths);
+      } catch {
+        return false;
+      }
     });
     if (hit) return true;
   }
@@ -177,7 +240,8 @@ export const str = (args: any, key: string): string => {
 export const int = (args: any, key: string, def: number): number => {
   const v = args?.[key];
   if (v == null) return def; // models send null for an optional they mean to omit
-  if (typeof v !== "number" || !Number.isInteger(v) || v < 1) throw new Error(`argument "${key}" must be a positive integer`);
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1)
+    throw new Error(`argument "${key}" must be a positive integer`);
   return v;
 };
 
@@ -195,7 +259,12 @@ export const realTarget = (abs: string): string => {
     try {
       return join(realpathSync.native(q), relative(q, abs));
     } catch {
-      try { lstatSync(q); } catch { if (dirname(q) !== q) continue; throw new Error(`cannot resolve ${abs}`); }
+      try {
+        lstatSync(q);
+      } catch {
+        if (dirname(q) !== q) continue;
+        throw new Error(`cannot resolve ${abs}`);
+      }
       throw new Error(`${abs}: unresolvable link (outside working directory?)`);
     }
   }
@@ -211,7 +280,10 @@ export const canonicalPath = (p: string): string => {
     try {
       return join(realpathSync.native(q), relative(q, abs));
     } catch {
-      try { lstatSync(q); return abs; } catch {
+      try {
+        lstatSync(q);
+        return abs;
+      } catch {
         if (dirname(q) !== q) continue;
         return abs;
       }
@@ -220,7 +292,11 @@ export const canonicalPath = (p: string): string => {
 };
 
 const isSymlinkPath = (p: string): boolean => {
-  try { return lstatSync(p).isSymbolicLink(); } catch { return false; }
+  try {
+    return lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
 };
 
 // Guard a session `.live/` directory (and optional direct subdirectory like `outputs`/`archives`/`subagents`) against
@@ -228,20 +304,37 @@ const isSymlinkPath = (p: string): boolean => {
 export function assertSafeLiveDir(liveDir: string, sub?: string): string {
   const absLive = resolve(liveDir);
   if (isSymlinkPath(absLive)) throw new Error("live directory must not be a symlink");
-  const stLive = (() => { try { return lstatSync(absLive); } catch { return undefined; } })();
+  const stLive = (() => {
+    try {
+      return lstatSync(absLive);
+    } catch {
+      return undefined;
+    }
+  })();
   if (stLive && !stLive.isDirectory()) throw new Error("live directory is not a directory");
   const realLive = realTarget(absLive);
   if (!sub) return realLive;
   const absSub = resolve(absLive, sub);
   if (isSymlinkPath(absSub)) throw new Error(`live subdirectory "${sub}" must not be a symlink`);
-  const stSub = (() => { try { return lstatSync(absSub); } catch { return undefined; } })();
+  const stSub = (() => {
+    try {
+      return lstatSync(absSub);
+    } catch {
+      return undefined;
+    }
+  })();
   if (stSub && !stSub.isDirectory()) throw new Error(`live subdirectory "${sub}" is not a directory`);
   const realSub = realTarget(absSub);
   if (!isInside(realLive, realSub)) throw new Error(`live subdirectory "${sub}" escapes the live directory`);
   return realSub;
 }
 
-export function realTargetIn(cwd: string, p: string, protectedPaths?: readonly string[], opts?: PathAccessOpts): string {
+export function realTargetIn(
+  cwd: string,
+  p: string,
+  protectedPaths?: readonly string[],
+  opts?: PathAccessOpts,
+): string {
   const abs = resolve(cwd, p);
   let real: string | undefined;
   if (isInside(cwd, abs)) {
@@ -313,19 +406,24 @@ export function resolveIn(cwd: string, p: string, protectedPaths?: readonly stri
 // between the last check and rename is not caught.
 export async function replaceFile(real: string, data: string, opts?: { private?: boolean }): Promise<number> {
   const dir = dirname(real);
-  const old = await stat(real).catch((e: any) => { if (e?.code === "ENOENT") return undefined; throw e; });
-  if (old?.isDirectory()) throw Object.assign(new Error(`EISDIR: illegal operation on a directory, write '${real}'`), { code: "EISDIR" }); // bun's own words: the tool would only get here for a directory
+  const old = await stat(real).catch((e: any) => {
+    if (e?.code === "ENOENT") return undefined;
+    throw e;
+  });
+  if (old?.isDirectory())
+    throw Object.assign(new Error(`EISDIR: illegal operation on a directory, write '${real}'`), { code: "EISDIR" }); // bun's own words: the tool would only get here for a directory
   if (old) await access(real, constants.W_OK); // EACCES, like Bun.write on a read-only file
   // The nearest existing ancestor must still be the real path that was judged, checked BEFORE mkdir: a link swapped in after the
   // check would otherwise send mkdir outside cwd. realTarget follows links, so a swapped ancestor shows as a different path.
   const unmoved = () => {
-    if (realTarget(dir) !== dir) throw new Error(`${real}: the directory changed during the write; nothing was written`);
+    if (realTarget(dir) !== dir)
+      throw new Error(`${real}: the directory changed during the write; nothing was written`);
   };
   unmoved();
   if (!old) await mkdir(dir, { recursive: true }); // write creates missing parent directories
   unmoved(); // `dir` itself (now made) again, before the temp file: a swap in between is refused
   const tmp = join(dir, `.mte-${crypto.randomUUID().slice(0, 8)}.tmp`); // short and fixed: a 255-byte file name still gets a name ENAMETOOLONG does not hit
-  const mode = opts?.private ? 0o600 : (old ? old.mode & 0o777 : 0o666 & ~process.umask()); // private writes stay 0o600; existing files drop setuid/setgid/sticky
+  const mode = opts?.private ? 0o600 : old ? old.mode & 0o777 : 0o666 & ~process.umask(); // private writes stay 0o600; existing files drop setuid/setgid/sticky
   try {
     await writeFile(tmp, "", { mode: 0o600, flag: "wx" }); // Bun.write would create it with the umask (e.g. 0o644) before the data
     const n = await Bun.write(tmp, data); // written under 0o600: private content is never briefly world-readable

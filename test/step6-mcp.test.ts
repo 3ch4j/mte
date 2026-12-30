@@ -15,7 +15,7 @@ import {
   mcpToolName,
   resolveConfigEnv,
 } from "../src/mcp.ts";
-import type { Tool, ToolCtx } from "../src/tools/guard.ts";
+import { formatToolOutputForModel, type Tool, type ToolCtx } from "../src/tools/guard.ts";
 
 const enc = new TextEncoder();
 
@@ -485,14 +485,16 @@ describe("L1 contract basics", () => {
     expect(noSchema.description.length).toBeGreaterThan(0);
 
     expect(await echo.run({ message: "hi" }, ctx())).toBe(JSON.stringify({ message: "hi" }));
-    const envOut = JSON.parse(await tool(m, "mcp__local__env").run({ keys: ["API_KEY", "PATH"] }, ctx()));
+    const envOut = JSON.parse(
+      formatToolOutputForModel(await tool(m, "mcp__local__env").run({ keys: ["API_KEY", "PATH"] }, ctx())),
+    );
     expect(envOut.API_KEY).toBe("[redacted]");
     expect(typeof envOut.PATH).toBe("string");
 
     const failure = await fail(tool(m, "mcp__local__fail").run({ text: "boom failure" }, ctx()));
     expect(failure.message).toContain("boom failure");
 
-    const mixed = await tool(m, "mcp__local__mixed").run({}, ctx());
+    const mixed = formatToolOutputForModel(await tool(m, "mcp__local__mixed").run({}, ctx()));
     expect(mixed).toContain("hello");
     expect(mixed).toContain("res text");
     expect(mixed).toContain("file:///tmp/b");
@@ -500,8 +502,9 @@ describe("L1 contract basics", () => {
     expect(mixed).toContain("[image: unknown]");
     expect(mixed).toContain('{"type":"custom","value":7}');
 
-    expect(await tool(m, "mcp__local__structured").run({}, ctx())).toBe('{"ok":true}');
-    const large = await tool(m, "mcp__local__large").run({}, ctx());
+    const structuredRes = await tool(m, "mcp__local__structured").run({}, ctx());
+    expect(formatToolOutputForModel(structuredRes)).toContain('{"ok":true}');
+    const large = formatToolOutputForModel(await tool(m, "mcp__local__large").run({}, ctx()));
     expect(large.length).toBeLessThanOrEqual(30_000);
     expect(large).toContain("clipped");
 
@@ -534,7 +537,14 @@ describe("L1 contract basics", () => {
       },
     });
     const m = track(
-      await createMcpManager({ cwd, home, configEnv: { HTTP_TOKEN: token }, allowProject: false, timeoutMs: 3000 }),
+      await createMcpManager({
+        cwd,
+        home,
+        configEnv: { HTTP_TOKEN: token },
+        allowProject: false,
+        defaultStartup: "eager",
+        timeoutMs: 3000,
+      }),
     );
     expect(m.servers()[0]).toMatchObject({ name: "remote", transport: "http", status: "connected", toolCount: 1 });
     expect(tool(m, "mcp__remote__echo").requiresApproval).toBe(false);
@@ -669,7 +679,9 @@ describe("L2 format and framing", () => {
           allowProject: false,
         }),
       );
-      const out = JSON.parse(await tool(m2, "mcp__envtest__env").run({ keys: ["LEAK"] }, ctx()));
+      const out = JSON.parse(
+        formatToolOutputForModel(await tool(m2, "mcp__envtest__env").run({ keys: ["LEAK"] }, ctx())),
+      );
       expect(out.LEAK).toBe("from-config-env");
     } finally {
       delete process.env.MCP_TEST_LEAK_VAR;
@@ -898,7 +910,7 @@ describe("L4 real-world edges", () => {
     const fake = fakeServer("tree", { tools: [toolDesc("spawn_child")] });
     writeGlobal({ tree: fake.config });
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 3000 }));
-    const out = await tool(m, "mcp__tree__spawn_child").run({}, ctx());
+    const out = formatToolOutputForModel(await tool(m, "mcp__tree__spawn_child").run({}, ctx()));
     const [serverPid, childPid] = out.split(":").map(Number) as [number, number];
     expect(alive(serverPid)).toBe(true);
     expect(alive(childPid)).toBe(true);

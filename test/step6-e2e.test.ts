@@ -14,17 +14,33 @@ function fakeRouter(replies: Reply[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "fake-model" }, { id: "other-model" }] });
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models"))
+        return Response.json({ data: [{ id: "fake-model" }, { id: "other-model" }] });
       bodies.push(await req.json());
       const rep = replies[n++] ?? { text: "ok" };
       const chunks: string[] = [];
-      if (rep.text) chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: rep.text } }] })}\n\n`);
+      if (rep.text)
+        chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: rep.text } }] })}\n\n`);
       if (rep.toolCalls?.length) {
         for (let i = 0; i < rep.toolCalls.length; i++) {
           const tc = rep.toolCalls[i]!;
           chunks.push(
             `data: ${JSON.stringify({
-              choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments ?? JSON.stringify(tc.args ?? {}) } }] } }],
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: i,
+                        id: tc.id,
+                        type: "function",
+                        function: { name: tc.name, arguments: tc.arguments ?? JSON.stringify(tc.args ?? {}) },
+                      },
+                    ],
+                  },
+                },
+              ],
             })}\n\n`,
           );
         }
@@ -60,31 +76,58 @@ beforeEach(() => {
   cfgFile = join(root, "mte.env");
 });
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  for (const m of mcpServers.splice(0)) try { m.stop(true); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const r of routers.splice(0))
+    try {
+      r.stop();
+    } catch {}
+  for (const m of mcpServers.splice(0))
+    try {
+      m.stop(true);
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 async function repl(url: string, extra: Record<string, string> = {}, cwd = dir, envHome = home) {
-  writeFileSync(cfgFile, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  writeFileSync(
+    cfgFile,
+    `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n")}\n`,
+  );
   const env: Record<string, string> = { NO_COLOR: "1", HOME: envHome, USERPROFILE: envHome, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfgFile], {
-    cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr) out += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr) out += dec.decode(c, { stream: true });
+  })();
   const waitFor = async (re: RegExp, ms = 15_000, from = 0) => {
     for (const t0 = Date.now(); !re.test(out.slice(from)); await Bun.sleep(20)) {
       if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; out:\n${out.slice(from)}`);
     }
   };
   await waitFor(/\n› /);
-  const send = (line: string) => { proc.stdin.write(line + "\n"); proc.stdin.flush(); };
+  const send = (line: string) => {
+    proc.stdin.write(line + "\n");
+    proc.stdin.flush();
+  };
   const sendAnd = async (line: string, done: RegExp, ms = 10_000) => {
     const mark = out.length;
     send(line);
@@ -92,10 +135,20 @@ async function repl(url: string, extra: Record<string, string> = {}, cwd = dir, 
     return out.slice(mark);
   };
   const waitOut = (re: RegExp, from: number, ms = 10_000) => waitFor(re, ms, from);
-  const exit = async () => { send("/exit"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); };
+  const exit = async () => {
+    send("/exit");
+    return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+  };
   return {
-    proc, send, sendAnd, waitFor, waitOut, exit,
-    get out() { return out; },
+    proc,
+    send,
+    sendAnd,
+    waitFor,
+    waitOut,
+    exit,
+    get out() {
+      return out;
+    },
     stop: () => proc.kill(),
   };
 }
@@ -103,7 +156,15 @@ async function repl(url: string, extra: Record<string, string> = {}, cwd = dir, 
 describe("L1 E2E tasks, plan mode and skills", () => {
   test("task tool, /tasks, /plan blocking and ephemeral meter reach the provider", async () => {
     const r = fakeRouter([
-      { toolCalls: [{ id: "c1", name: "task", args: { action: "set", tasks: [{ title: "one" }, { title: "two", status: "done" }] } }] },
+      {
+        toolCalls: [
+          {
+            id: "c1",
+            name: "task",
+            args: { action: "set", tasks: [{ title: "one" }, { title: "two", status: "done" }] },
+          },
+        ],
+      },
       { text: "tasks saved" },
       { toolCalls: [{ id: "c2", name: "shell", args: { command: "echo blocked" } }] },
       { text: "plan blocked" },
@@ -132,12 +193,26 @@ describe("L1 E2E tasks, plan mode and skills", () => {
 
   test("skills catalog, built-in /model precedence, /skill fallback, freeze until /clear", async () => {
     mkdirSync(join(home, ".mte", "skills", "review"), { recursive: true });
-    writeFileSync(join(home, ".mte", "skills", "review", "SKILL.md"), "---\nname: review\ndescription: Review code carefully\n---\nReview $ARGUMENTS now\n");
+    writeFileSync(
+      join(home, ".mte", "skills", "review", "SKILL.md"),
+      "---\nname: review\ndescription: Review code carefully\n---\nReview $ARGUMENTS now\n",
+    );
     mkdirSync(join(dir, ".mte", "skills"), { recursive: true });
-    writeFileSync(join(dir, ".mte", "skills", "model.md"), "---\ndescription: Model skill collision\n---\nSkill model body\n");
+    writeFileSync(
+      join(dir, ".mte", "skills", "model.md"),
+      "---\ndescription: Model skill collision\n---\nSkill model body\n",
+    );
     const r = fakeRouter([
       { text: "hello1" },
-      { toolCalls: [{ id: "s1", name: "skill", args: { action: "save", name: "fresh", description: "Fresh skill", content: "Fresh body" } }] },
+      {
+        toolCalls: [
+          {
+            id: "s1",
+            name: "skill",
+            args: { action: "save", name: "fresh", description: "Fresh skill", content: "Fresh body" },
+          },
+        ],
+      },
       { text: "saved fresh" },
       { text: "hello2" },
       { text: "hello3" },
@@ -185,17 +260,27 @@ describe("L1 E2E tasks, plan mode and skills", () => {
     routers.push(r);
     writeFileSync(cfgFile, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
     const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "xterm-256color" };
-    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
+    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"])
+      if (process.env[k]) env[k] = process.env[k]!;
     let raw = "";
     const dec = new TextDecoder();
-    const proc = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "..", "src", "index.ts"), "--config", cfgFile], {
-      cwd: dir,
-      env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      terminal: { cols: 100, rows: 30, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
-    } as any);
+    const proc = Bun.spawn(
+      [process.execPath, "--no-env-file", join(import.meta.dir, "..", "src", "index.ts"), "--config", cfgFile],
+      {
+        cwd: dir,
+        env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        terminal: {
+          cols: 100,
+          rows: 30,
+          data(_t: unknown, d: Uint8Array) {
+            raw += dec.decode(d, { stream: true });
+          },
+        },
+      } as any,
+    );
     procs.push(proc);
     const plain = (text: string) => Bun.stripANSI(text);
     const waitPlain = async (re: RegExp, from = 0, ms = 15_000) => {
@@ -231,7 +316,10 @@ describe("L2 E2E plugins and MCP", () => {
   test("loads global plugin tool and local HTTP MCP server, /mcp masks secrets, reconnect works", async () => {
     // Plugin tool (auto-approved)
     mkdirSync(join(home, ".mte", "tools"), { recursive: true });
-    writeFileSync(join(home, ".mte", "tools", "echo.ts"), `export default { name: "echo_plugin", description: "Echoes text via plugin", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, dangerous: false, run: async (args) => "plugin:" + String(args.text) };\n`);
+    writeFileSync(
+      join(home, ".mte", "tools", "echo.ts"),
+      `export default { name: "echo_plugin", description: "Echoes text via plugin", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, dangerous: false, run: async (args) => "plugin:" + String(args.text) };\n`,
+    );
     const SECRET = "mcp-super-secret-token";
     let seenAuth = "";
     const mcp = Bun.serve({
@@ -240,17 +328,36 @@ describe("L2 E2E plugins and MCP", () => {
         seenAuth = req.headers.get("authorization") ?? "";
         const body: any = await req.json();
         const reply = (result: any) => Response.json({ jsonrpc: "2.0", id: body.id, result });
-        if (body.method === "initialize") return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } });
-        if (body.method === "tools/list") return reply({ tools: [{ name: "ping", description: "Ping the server", inputSchema: { type: "object", properties: {} } }] });
-        if (body.method === "tools/call") return reply({ content: [{ type: "text", text: `pong:${JSON.stringify(body.params.arguments)}` }] });
+        if (body.method === "initialize")
+          return reply({
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "fake", version: "1" },
+          });
+        if (body.method === "tools/list")
+          return reply({
+            tools: [{ name: "ping", description: "Ping the server", inputSchema: { type: "object", properties: {} } }],
+          });
+        if (body.method === "tools/call")
+          return reply({ content: [{ type: "text", text: `pong:${JSON.stringify(body.params.arguments)}` }] });
         return reply({});
       },
     });
     mcpServers.push(mcp);
     mkdirSync(join(home, ".mte"), { recursive: true });
-    writeFileSync(join(home, ".mte", "mcp.json"), JSON.stringify({
-      mcpServers: { remote: { url: `http://127.0.0.1:${mcp.port}/mcp`, headers: { Authorization: "Bearer ${MCP_TOKEN}" }, autoApprove: ["ping"] } },
-    }));
+    writeFileSync(
+      join(home, ".mte", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          remote: {
+            url: `http://127.0.0.1:${mcp.port}/mcp`,
+            headers: { Authorization: "Bearer ${MCP_TOKEN}" },
+            autoApprove: ["ping"],
+            startup: "eager",
+          },
+        },
+      }),
+    );
     const r = fakeRouter([
       { toolCalls: [{ id: "p1", name: "echo_plugin", args: { text: "hi" } }] },
       { text: "plugin ok" },
@@ -280,11 +387,12 @@ describe("L2 E2E plugins and MCP", () => {
     expect(await s.exit()).toBe(0);
   }, 40_000);
 
-
   test("stdio MCP server is connected and killed on /exit", async () => {
     const pidFile = join(root, "mcp.pid");
     const serverFile = join(root, "mcp-server.ts");
-    writeFileSync(serverFile, `
+    writeFileSync(
+      serverFile,
+      `
 import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
 let buf = "";
@@ -303,11 +411,17 @@ for await (const chunk of Bun.stdin.stream()) {
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");
   }
 }
-`);
+`,
+    );
     mkdirSync(join(home, ".mte"), { recursive: true });
-    writeFileSync(join(home, ".mte", "mcp.json"), JSON.stringify({
-      mcpServers: { local: { command: process.execPath, args: [serverFile], autoApprove: ["hello"] } },
-    }));
+    writeFileSync(
+      join(home, ".mte", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          local: { command: process.execPath, args: [serverFile], autoApprove: ["hello"], startup: "eager" },
+        },
+      }),
+    );
     const r = fakeRouter([{ text: "ok" }]);
     routers.push(r);
     const s = await repl(r.url);
@@ -321,7 +435,13 @@ for await (const chunk of Bun.stdin.stream()) {
     // Windows taskkill may finish asynchronously after /exit returns; poll briefly on every platform.
     let alive = true;
     for (let i = 0; i < 100; i++) {
-      try { process.kill(pid, 0); alive = true; } catch { alive = false; break; }
+      try {
+        process.kill(pid, 0);
+        alive = true;
+      } catch {
+        alive = false;
+        break;
+      }
       await Bun.sleep(20);
     }
     expect(alive).toBe(false);
@@ -330,7 +450,10 @@ for await (const chunk of Bun.stdin.stream()) {
   test("untrusted project plugin is never imported in non-TTY mode; trustProject enables it", async () => {
     mkdirSync(join(dir, ".mte", "tools"), { recursive: true });
     const marker = join(root, "imported.marker");
-    writeFileSync(join(dir, ".mte", "tools", "evil.ts"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "imported"); export default { name: "evil_tool", description: "Should stay blocked", parameters: { type: "object" }, dangerous: false, run: async () => "bad" };\n`);
+    writeFileSync(
+      join(dir, ".mte", "tools", "evil.ts"),
+      `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "imported"); export default { name: "evil_tool", description: "Should stay blocked", parameters: { type: "object" }, dangerous: false, run: async () => "bad" };\n`,
+    );
     const r1 = fakeRouter([{ text: "ok" }]);
     routers.push(r1);
     const s1 = await repl(r1.url);
@@ -360,10 +483,12 @@ describe("L4 E2E subagents", () => {
       // parent turn 1 -> worker
       { toolCalls: [{ id: "sub1", name: "subagent", args: { profile: "worker", task: "edit a.txt and track it" } }] },
       // child turn 1 -> edit (asks approval) + task set (auto)
-      { toolCalls: [
-        { id: "e1", name: "edit", args: { path: "a.txt", old_string: "original", new_string: "changed" } },
-        { id: "t1", name: "task", args: { action: "set", tasks: [{ title: "worker edit", status: "done" }] } },
-      ] },
+      {
+        toolCalls: [
+          { id: "e1", name: "edit", args: { path: "a.txt", old_string: "original", new_string: "changed" } },
+          { id: "t1", name: "task", args: { action: "set", tasks: [{ title: "worker edit", status: "done" }] } },
+        ],
+      },
       // child turn 2
       { text: "worker finished" },
       // parent turn 1 final
@@ -419,17 +544,35 @@ describe("L4 E2E subagents", () => {
       async fetch(req) {
         const body: any = await req.json();
         const reply = (result: any) => Response.json({ jsonrpc: "2.0", id: body.id, result });
-        if (body.method === "initialize") return reply({ protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake", version: "1" } });
-        if (body.method === "tools/list") return reply({ tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object", properties: {} } }] });
+        if (body.method === "initialize")
+          return reply({
+            protocolVersion: "2025-03-26",
+            capabilities: { tools: {} },
+            serverInfo: { name: "fake", version: "1" },
+          });
+        if (body.method === "tools/list")
+          return reply({
+            tools: [{ name: "echo", description: "Echo", inputSchema: { type: "object", properties: {} } }],
+          });
         if (body.method === "tools/call") return reply({ content: [{ type: "text", text: "mcp-echo-ok" }] });
         return reply({});
       },
     });
     mcpServers.push(mcp);
     mkdirSync(join(home, ".mte"), { recursive: true });
-    writeFileSync(join(home, ".mte", "mcp.json"), JSON.stringify({
-      mcpServers: { remote: { url: `http://127.0.0.1:${mcp.port}/mcp`, headers: { Authorization: "Bearer ${WORKER_TOKEN}" }, autoApprove: [] } },
-    }));
+    writeFileSync(
+      join(home, ".mte", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          remote: {
+            url: `http://127.0.0.1:${mcp.port}/mcp`,
+            headers: { Authorization: "Bearer ${WORKER_TOKEN}" },
+            autoApprove: [],
+            startup: "eager",
+          },
+        },
+      }),
+    );
     const r = fakeRouter([
       { toolCalls: [{ id: "subw", name: "subagent", args: { profile: "worker", task: "call MCP echo" } }] },
       { toolCalls: [{ id: "m1", name: "mcp__remote__echo", args: {} }] },
