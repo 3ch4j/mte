@@ -21,7 +21,15 @@ bun install
 bun start
 ```
 
-On the first run, `mte` launches an interactive setup wizard and writes its own `.env` (next to `src/`, never reading the target project's `.env`). See [`.env.example`](.env.example) for all optional environment variables (`CONTEXT_WINDOW`, `TAVILY_API_KEY`, `REASONING_FORMAT`, `REASONING_EFFORT`, timeouts).
+Check the version without loading configuration or contacting a provider:
+
+```sh
+mte --version
+mte -v
+mte --help
+```
+
+On the first run, `mte` launches an interactive setup wizard and writes its own `.env` (next to `src/`, never reading the target project's `.env`). See [`.env.example`](.env.example) for all optional environment variables (`CONTEXT_WINDOW`, `TAVILY_API_KEY`, `REASONING_FORMAT`, `REASONING_EFFORT`, timeouts). See [`CHANGELOG.md`](CHANGELOG.md) for the shipped release summary.
 
 You can also manage named provider profiles from the CLI:
 
