@@ -11,13 +11,20 @@ const LEVELS = ["L1", "L2", "L3", "L4"] as const;
 const SHA = "a".repeat(40);
 const OTHER_SHA = "b".repeat(40);
 
-const TITLE_A = 'L1 contract basics > alpha & <beta> "quoted" \'single\' ✓';
+const TITLE_A = "L1 contract basics > alpha & <beta> \"quoted\" 'single' ✓";
 const TITLE_B = "L1 contract basics > nested > unicode ✓";
 const TITLE_L2 = "L2 format > fixture parse";
 const TITLE_L3 = "L3 errors > native linux fixture";
 
 type ManifestEntry = { file: string; title: string; os: string[]; reason?: string };
-type ReportCase = { file: string; title: string; result?: "passed" | "failed" | "skipped"; time?: number; failureText?: string; statusAttr?: string };
+type ReportCase = {
+  file: string;
+  title: string;
+  result?: "passed" | "failed" | "skipped";
+  time?: number;
+  failureText?: string;
+  statusAttr?: string;
+};
 type MetaOverride = { os?: string; level?: string; sha?: string };
 type FixtureOptions = {
   manifest?: ManifestEntry[];
@@ -62,7 +69,9 @@ function standardCases(): Record<string, ReportCase[]> {
 const roots: string[] = [];
 afterEach(() => {
   for (const root of roots.splice(0)) {
-    try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); } catch {}
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+    } catch {}
   }
 });
 function newRoot(): string {
@@ -100,7 +109,9 @@ function simpleReportXml(cases: ReportCase[], opts: FixtureOptions): string {
       lines.push(`  <testsuite name="${escAttr(shown)}" file="${escAttr(shown)}" tests="${items.length}"${suiteAttr}>`);
       if (opts.commitProperty !== undefined) {
         const propName = escAttr(opts.commitPropertyName ?? "commit");
-        lines.push(`    <properties><property name="${propName}" value="${escAttr(opts.commitProperty)}" /></properties>`);
+        lines.push(
+          `    <properties><property name="${propName}" value="${escAttr(opts.commitProperty)}" /></properties>`,
+        );
       }
       for (const item of items) {
         const name = escAttr(item.title, Boolean(opts.numericEntities));
@@ -109,7 +120,9 @@ function simpleReportXml(cases: ReportCase[], opts: FixtureOptions): string {
         if (result === "skipped") {
           lines.push(`    <testcase name="${name}" classname="L1"${status} time="0"><skipped /></testcase>`);
         } else if (result === "failed") {
-          lines.push(`    <testcase name="${name}" classname="L1"${status} time="0"><failure message="boom">${escAttr(item.failureText ?? "boom")}</failure></testcase>`);
+          lines.push(
+            `    <testcase name="${name}" classname="L1"${status} time="0"><failure message="boom">${escAttr(item.failureText ?? "boom")}</failure></testcase>`,
+          );
         } else {
           lines.push(`    <testcase name="${name}" classname="L1"${status} time="${item.time ?? 0.01}" />`);
         }
@@ -149,18 +162,19 @@ function runCli(args: string[]): { code: number; stdout: string; stderr: string;
   const p = Bun.spawnSync([process.execPath, "--no-env-file", SCRIPT, ...args], { stdout: "pipe", stderr: "pipe" });
   const stdout = new TextDecoder().decode(p.stdout);
   const stderr = new TextDecoder().decode(p.stderr);
-  return { code: p.exitCode, stdout, stderr, output: stdout + stderr };
+  return { code: p.exitCode ?? 1, stdout, stderr, output: stdout + stderr };
 }
 
 function check(fixture: Fixture, opts: { sha?: string } = {}) {
-  return runCli([
-    "--manifest", fixture.manifest,
-    "--sha", opts.sha ?? SHA,
-    "--reports", fixture.reports,
-  ]);
+  return runCli(["--manifest", fixture.manifest, "--sha", opts.sha ?? SHA, "--reports", fixture.reports]);
 }
 
-function expectFailure(fixture: Fixture, reason: string, context: string, extra?: (result: ReturnType<typeof check>) => void) {
+function expectFailure(
+  fixture: Fixture,
+  reason: string,
+  context: string,
+  extra?: (result: ReturnType<typeof check>) => void,
+) {
   const result = check(fixture);
   expect(result.code).toBe(1);
   expect(result.output).toContain(`coverage: ${reason} [${context}]`);
@@ -311,7 +325,9 @@ describe("L3 coverage checker errors", () => {
 
   test("failed testcase fails verification without leaking failure payloads", () => {
     const cases = standardCases();
-    cases["linux-L2"] = [{ file: "test/a.test.ts", title: TITLE_L2, result: "failed", failureText: "secret-env-payload-123" }];
+    cases["linux-L2"] = [
+      { file: "test/a.test.ts", title: TITLE_L2, result: "failed", failureText: "secret-env-payload-123" },
+    ];
     const fixture = makeFixture({ cases });
     expectFailure(fixture, "failed test", "linux/L2", (result) => {
       expect(result.output).toContain("test/a.test.ts");
@@ -330,7 +346,9 @@ describe("L3 coverage checker errors", () => {
 
   test("failure or error children override skipped/disabled/pending statuses on-level and off-level", () => {
     const onLevel = standardCases();
-    onLevel["linux-L2"] = [{ file: "test/a.test.ts", title: TITLE_L2, result: "failed", statusAttr: "skipped", failureText: "boom" }];
+    onLevel["linux-L2"] = [
+      { file: "test/a.test.ts", title: TITLE_L2, result: "failed", statusAttr: "skipped", failureText: "boom" },
+    ];
     const onLevelResult = check(makeFixture({ cases: onLevel }));
     expect(onLevelResult.code).toBe(1);
     expect(onLevelResult.output).toContain("coverage: failed test [linux/L2]");
@@ -363,7 +381,9 @@ describe("L3 coverage checker errors", () => {
   });
 
   test("malformed XML report fails verification", () => {
-    const fixture = makeFixture({ rawXml: { "linux-L3": '<testsuites><testsuite name="test/a.test.ts" file="test/a.test.ts">' } });
+    const fixture = makeFixture({
+      rawXml: { "linux-L3": '<testsuites><testsuite name="test/a.test.ts" file="test/a.test.ts">' },
+    });
     expectFailure(fixture, "malformed report", "linux/L3", (result) => {
       expect(result.output).toContain("linux-L3.xml");
     });
@@ -556,9 +576,12 @@ describe("L3 coverage checker errors", () => {
     expect(missing.code).toBe(2);
     expect(missing.output).toContain("coverage: invalid arguments");
     const badSha = runCli([
-      "--manifest", join(newRoot(), "manifest.json"),
-      "--sha", "short",
-      "--reports", join(newRoot(), "reports"),
+      "--manifest",
+      join(newRoot(), "manifest.json"),
+      "--sha",
+      "short",
+      "--reports",
+      join(newRoot(), "reports"),
     ]);
     expect(badSha.code).toBe(2);
     expect(badSha.output).toContain("coverage: invalid arguments");
