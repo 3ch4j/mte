@@ -1,11 +1,20 @@
 // Focused CLI fixtures for the first release (issue #74): version flags, help, and unchanged routing.
 // Strictly offline: temp HOME/cwd, a local fake router, no real configuration and no provider calls.
-// Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
+// Levels (docs/review-workflow.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { USAGE, formatUsage, packageVersion, parseCliFlags } from "../src/print.ts";
+import { formatUsage, packageVersion, parseCliFlags, USAGE } from "../src/print.ts";
 
 const ENTRY = join(import.meta.dir, "..", "src", "index.ts");
 const PKG = join(import.meta.dir, "..", "package.json");
@@ -30,8 +39,16 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const p of procs.splice(0)) { try { p.kill(); } catch {} }
-  for (const s of servers.splice(0)) { try { s.stop(true); } catch {} }
+  for (const p of procs.splice(0)) {
+    try {
+      p.kill();
+    } catch {}
+  }
+  for (const s of servers.splice(0)) {
+    try {
+      s.stop(true);
+    } catch {}
+  }
   if (root) rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 

@@ -2,24 +2,50 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
-import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
+import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
 import type { Config } from "./config.ts";
 import { createContextTracker } from "./context.ts";
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
-import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
+import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
 import { buildSystem } from "./prompt.ts";
-import { collectSecretPatterns, createProvider, headerSecretsOf, redactSecret, sanitizedSegmentsOf, scanRedactPieces, TOKEN_CHAR, type Message, type RedactPiece, type SanitizedSegment, type ToolCall, type Usage } from "./provider.ts";
 import {
-  buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner,
-  mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
+  collectSecretPatterns,
+  createProvider,
+  headerSecretsOf,
+  type Message,
+  type RedactPiece,
+  redactSecret,
+  type SanitizedSegment,
+  sanitizedSegmentsOf,
+  scanRedactPieces,
+  TOKEN_CHAR,
+  type ToolCall,
+  type Usage,
+} from "./provider.ts";
+import {
+  buildProtectedPaths,
+  computeToolsHash,
+  createLiveArtifacts,
+  createSessionRuntime,
+  createSubagentRunner,
+  mergeActiveTools,
+  type PendingCheckpoint,
+  scrubProcessSecrets,
+  sha256Hex,
 } from "./runtime.ts";
 import {
-  buildSessionContext, captureGitSnapshot, createSession, loadSession, resolveSessionTarget, sessionDir, type SessionStore,
+  buildSessionContext,
+  captureGitSnapshot,
+  createSession,
+  loadSession,
+  resolveSessionTarget,
+  type SessionStore,
+  sessionDir,
 } from "./session.ts";
 import { discoverSkills, hasProjectSkills, type SkillEntry, type SkillWarning } from "./skills.ts";
-import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
-import { tools } from "./tools/index.ts";
+import { type TaskBridge, type TaskItem, writeTasksMirror } from "./tasks.ts";
 import { isInside, type Tool } from "./tools/guard.ts";
+import { tools } from "./tools/index.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
 import { isProjectTrusted, projectNonSkillTrustHash, trustProject } from "./trust.ts";
 import { clean } from "./ui.ts";
@@ -147,8 +173,10 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
   if (values.resume !== undefined && !values.resume.trim()) throw new Error("Option '--resume' needs a session id");
   if (values.model !== undefined && !values.model.trim()) throw new Error("Option '--model' needs a model name");
   if (values.continue && values.resume !== undefined) throw new Error("--continue cannot be combined with --resume");
-  if ((values.continue || values.resume !== undefined) && values.setup) throw new Error("--continue/--resume cannot be combined with --setup");
-  if ((values.continue || values.resume !== undefined) && values["no-session"]) throw new Error("--continue/--resume cannot be combined with --no-session");
+  if ((values.continue || values.resume !== undefined) && values.setup)
+    throw new Error("--continue/--resume cannot be combined with --setup");
+  if ((values.continue || values.resume !== undefined) && values["no-session"])
+    throw new Error("--continue/--resume cannot be combined with --no-session");
 
   let maxTurns: number | undefined;
   if (values["max-turns"] !== undefined) {
@@ -219,7 +247,9 @@ export async function resolvePrintPrompt(
   throw new Error("--print requires a prompt argument or piped stdin");
 }
 
-export function createPrintApprove(yes: boolean): (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval> {
+export function createPrintApprove(
+  yes: boolean,
+): (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval> {
   return async () => (yes ? "yes" : "no");
 }
 
@@ -261,10 +291,7 @@ function redactSegmentsForPrint(segments: readonly SanitizedSegment[], secrets: 
   return out;
 }
 
-function createPieceStream(
-  getSecrets: () => readonly string[],
-  onPiece: (piece: RedactPiece) => void,
-) {
+function createPieceStream(getSecrets: () => readonly string[], onPiece: (piece: RedactPiece) => void) {
   let buf = "";
   let leftIsTokenChar = false;
   const emit = (final: boolean, rightIsTokenChar?: boolean) => {
@@ -357,7 +384,8 @@ export function createAnsiDecoder(onVisible: (text: string) => void) {
   type MaskedSpan = { visible: boolean; firstChar?: string; lastChar?: string };
   let state: State = "ground";
   let stringIsOsc = false;
-  const isC1String = (code: number) => code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f;
+  const isC1String = (code: number) =>
+    code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f;
   const isCancel = (code: number) => code === 0x18 || code === 0x1a;
   const startString = (ch: string, code: number) => {
     state = "string";
@@ -508,8 +536,16 @@ export async function runPrintMode(o: {
   stderr?: (s: string) => void;
 }): Promise<0 | 1> {
   const { flags, prompt, cwd, home } = o;
-  const writeStdout = o.stdout ?? ((s: string) => { void process.stdout.write(s); });
-  const writeStderr = o.stderr ?? ((s: string) => { void process.stderr.write(s); });
+  const writeStdout =
+    o.stdout ??
+    ((s: string) => {
+      void process.stdout.write(s);
+    });
+  const writeStderr =
+    o.stderr ??
+    ((s: string) => {
+      void process.stderr.write(s);
+    });
 
   let secrets: string[] = [];
   let processSecrets: string[] = [];
@@ -628,12 +664,17 @@ export async function runPrintMode(o: {
       plainLastChar = "\n";
     }
     if (flags.json) {
-      writeStdout(formatNdjsonEvent({
-        type: "result",
-        ok: code === 0,
-        text: clean(redactedText),
-        exitCode: code,
-      }, []));
+      writeStdout(
+        formatNdjsonEvent(
+          {
+            type: "result",
+            ok: code === 0,
+            text: clean(redactedText),
+            exitCode: code,
+          },
+          [],
+        ),
+      );
     }
   };
 
@@ -643,7 +684,9 @@ export async function runPrintMode(o: {
   try {
     const resolved = await o.resolveConfig(
       { config: flags.config, setup: false },
-      async () => { throw new Error("interactive prompt is disabled in --print mode"); },
+      async () => {
+        throw new Error("interactive prompt is disabled in --print mode");
+      },
       { nonInteractive: true, print: true, onWarning: (msg) => configWarnings.push(msg) },
     );
     cfg = resolved.cfg;
@@ -688,12 +731,14 @@ export async function runPrintMode(o: {
 
   scrubProcessSecrets(processSecrets);
 
-  const envFileStat = await Bun.file(envFile).stat().catch((e: any) => {
-    if (e?.code === "ENOENT") return undefined;
-    throw e;
-  });
-  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o077)) {
-    const kind = (envFileStat.mode & 0o044) ? "readable" : (envFileStat.mode & 0o022) ? "writable" : "accessible";
+  const envFileStat = await Bun.file(envFile)
+    .stat()
+    .catch((e: any) => {
+      if (e?.code === "ENOENT") return undefined;
+      throw e;
+    });
+  if (envFileStat && process.platform !== "win32" && envFileStat.mode & 0o077) {
+    const kind = envFileStat.mode & 0o044 ? "readable" : envFileStat.mode & 0o022 ? "writable" : "accessible";
     warn(`config file is ${kind} by other users; chmod 600 ${envFile}`);
   }
 
@@ -734,9 +779,7 @@ export async function runPrintMode(o: {
   let skillWarnings: SkillWarning[] = [];
   const checkProjectTrust = async (): Promise<boolean> => {
     projectTrusted = await isProjectTrusted(cwd, { home }).catch(() => false);
-    trustedNonSkillHash = projectTrusted
-      ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
-      : undefined;
+    trustedNonSkillHash = projectTrusted ? await projectNonSkillTrustHash(cwd).catch(() => undefined) : undefined;
     return projectTrusted;
   };
   const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }) => {
@@ -747,7 +790,10 @@ export async function runPrintMode(o: {
       }
     }
     await checkProjectTrust();
-    const r = await discoverSkills(cwd, { home, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
+    const r = await discoverSkills(cwd, { home, allowProject: projectTrusted }).catch(() => ({
+      skills: [] as SkillEntry[],
+      warnings: [] as SkillWarning[],
+    }));
     skillList = r.skills;
     skillWarnings = r.warnings;
   };
@@ -763,7 +809,7 @@ export async function runPrintMode(o: {
   }
   const systemHash = sha256Hex(system);
 
-  let pluginState: PluginLoadResult = await loadPluginTools({
+  const pluginState: PluginLoadResult = await loadPluginTools({
     cwd,
     home,
     env: { ...mcpConfigEnv, HOME: home, USERPROFILE: home },
@@ -842,7 +888,7 @@ export async function runPrintMode(o: {
 
     let session: SessionStore | undefined;
     let sessionWarned = false;
-    let entryId = new WeakMap<Message, string>();
+    const entryId = new WeakMap<Message, string>();
     let previousSummary: string | undefined;
     let pendingCheckpoint: PendingCheckpoint | undefined;
     let lastRollbackReason: string | undefined;
@@ -917,11 +963,17 @@ export async function runPrintMode(o: {
       getTranscriptWriter: () => transcriptWriter,
       getEntryId: () => entryId,
       getPreviousSummary: () => previousSummary,
-      setPreviousSummary: (s) => { previousSummary = s; },
+      setPreviousSummary: (s) => {
+        previousSummary = s;
+      },
       getPendingCheckpoint: () => pendingCheckpoint,
-      clearPendingCheckpoint: () => { pendingCheckpoint = undefined; },
+      clearPendingCheckpoint: () => {
+        pendingCheckpoint = undefined;
+      },
       getLastRollbackReason: () => lastRollbackReason,
-      setLastRollbackReason: (r) => { lastRollbackReason = r; },
+      setLastRollbackReason: (r) => {
+        lastRollbackReason = r;
+      },
       getPlanMode: () => Boolean(flags.plan),
       allowMemoryDistill: () => !flags.noSession,
       getCurrentTasks: () => currentTasks,

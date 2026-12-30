@@ -12104,6 +12104,123 @@
     ]
   },
   {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > package.json is the version source and is bumped to 0.1.0",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > mte --version and mte -v print exactly the package version plus a newline",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > parseCliFlags recognises both version aliases without touching other flags",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L1 version contract > a version flag run leaves no config, session, or HOME side effects",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L2 help format > mte --help and mte -h show the version and document both aliases",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L2 help format > formatUsage and USAGE carry the version first and stay byte-stable",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L2 help format > providers help is unchanged and never shows the root usage",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L3 version works without configuration > --version succeeds with a missing --config path and does not create it",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L3 version works without configuration > --version succeeds when the config file is invalid",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L3 version works without configuration > --version never starts onboarding on an empty HOME with no config",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L4 normal CLI routing is unchanged > print mode still streams through the configured router",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L4 normal CLI routing is unchanged > -p --help prints the root help and never contacts the router",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/release-version.test.ts",
+    "title": "L4 normal CLI routing is unchanged > existing usage errors keep exit code 2 and naming",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/security-boundaries.test.ts",
     "title": "L1 security contracts (A1–A4 basics) > commitCompaction skips memory distillation in /plan and when allowMemoryDistill is false",
     "os": [

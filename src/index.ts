@@ -6,54 +6,116 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
-import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
-import { runSlashCommand, selectManualModel, type CommandCtx } from "./commands.ts";
+import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
+import { type CommandCtx, runSlashCommand, selectManualModel } from "./commands.ts";
 import {
-  checkGit, findCachedModel, findExactCachedModel, loadConfig, loadProfileConfig, realOrResolve, resolveConfig, saveModelToEnv,
-  type Ask, type Config, type ContextSource, type Env,
+  type Ask,
+  type Config,
+  type ContextSource,
+  checkGit,
+  type Env,
+  findCachedModel,
+  findExactCachedModel,
+  loadConfig,
+  loadProfileConfig,
+  realOrResolve,
+  resolveConfig,
+  saveModelToEnv,
 } from "./config.ts";
 import {
-  DEFAULT_CONTEXT_WINDOW, createContextTracker, fmtTokens, type ContextTracker, type UsageFingerprint,
+  type ContextTracker,
+  createContextTracker,
+  DEFAULT_CONTEXT_WINDOW,
+  fmtTokens,
+  type UsageFingerprint,
 } from "./context.ts";
 import { connectMcpServers, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { createMarkdownStream } from "./md.ts";
-import { createModelCatalog, type CatalogConnection, type CatalogSnapshot } from "./model-catalog.ts";
+import { type CatalogConnection, type CatalogSnapshot, createModelCatalog } from "./model-catalog.ts";
 import { formatModelDetails, formatModelHeading, nextEffortFor, validateManualModelId } from "./model-info.ts";
-import { loadPluginTools, pluginFiles, type PluginLoadResult } from "./plugins.ts";
-import { USAGE, packageVersion, parseCliFlags, resolvePrintPrompt, runPrintMode } from "./print.ts";
+import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
+import { packageVersion, parseCliFlags, resolvePrintPrompt, runPrintMode, USAGE } from "./print.ts";
 import { buildSystem } from "./prompt.ts";
 import {
-  createProvider, listModels, makeDiscoveryError,
-  type Message, type ModelInfo, type ToolCall, type Usage,
+  createProvider,
+  listModels,
+  type Message,
+  type ModelInfo,
+  makeDiscoveryError,
+  type ToolCall,
+  type Usage,
 } from "./provider.ts";
 import {
-  DEFAULT_PROTOCOL, PROVIDER_CHANGED_MESSAGE, emptyStore, getActiveProvider, hostOf, loadProviders, protocolOf,
-  providersPath, sameProviderIdentity, saveProviders, setProviderModel, type ProviderProfile, type ProvidersStore,
+  DEFAULT_PROTOCOL,
+  emptyStore,
+  getActiveProvider,
+  hostOf,
+  loadProviders,
+  PROVIDER_CHANGED_MESSAGE,
+  type ProviderProfile,
+  type ProvidersStore,
+  protocolOf,
+  providersPath,
+  sameProviderIdentity,
+  saveProviders,
+  setProviderModel,
 } from "./providers.ts";
 import { providersCli } from "./providers-cli.ts";
 import {
-  buildProtectedPaths, computeToolsHash, createLiveArtifacts, createSessionRuntime, createSubagentRunner, extraProtectedPaths,
-  mergeActiveTools, scrubProcessSecrets, sha256Hex, type PendingCheckpoint,
+  buildProtectedPaths,
+  computeToolsHash,
+  createLiveArtifacts,
+  createSessionRuntime,
+  createSubagentRunner,
+  extraProtectedPaths,
+  mergeActiveTools,
+  type PendingCheckpoint,
+  scrubProcessSecrets,
+  sha256Hex,
 } from "./runtime.ts";
 import {
-  buildSessionContext, captureGitSnapshot, createSession, loadSession, resolveSessionTarget, sessionDir,
-  type SessionEntry, type SessionStore,
+  buildSessionContext,
+  captureGitSnapshot,
+  createSession,
+  loadSession,
+  resolveSessionTarget,
+  type SessionEntry,
+  type SessionStore,
+  sessionDir,
 } from "./session.ts";
-import { discoverSkills, expandSkillPrompt, hasProjectSkills, readSkill, type SkillEntry, type SkillWarning } from "./skills.ts";
-import { writeTasksMirror, type TaskBridge, type TaskItem } from "./tasks.ts";
+import {
+  discoverSkills,
+  expandSkillPrompt,
+  hasProjectSkills,
+  readSkill,
+  type SkillEntry,
+  type SkillWarning,
+} from "./skills.ts";
+import { type TaskBridge, type TaskItem, writeTasksMirror } from "./tasks.ts";
 import { createTerm, isTui, type Submission, type Term } from "./term.ts";
 import * as theme from "./theme.ts";
-import { tools } from "./tools/index.ts";
 import { isInside, type Tool } from "./tools/guard.ts";
+import { tools } from "./tools/index.ts";
 import { createTranscriptSync, createTranscriptWriter, type TranscriptSync } from "./transcript.ts";
 import { describeProjectTrust, isProjectTrusted, projectNonSkillTrustHash, trustProject } from "./trust.ts";
 import {
-  clean, completeSlashCommand, createReasoningStream, formatApprovalDetails, formatAsk, formatAssistantHeader,
-  formatHeader, formatToolActivity, formatToolGroup, formatUserCard, parseApproval, routeBlock,
-  type ReasoningStream, type ToolRecord,
+  clean,
+  completeSlashCommand,
+  createReasoningStream,
+  formatApprovalDetails,
+  formatAsk,
+  formatAssistantHeader,
+  formatHeader,
+  formatToolActivity,
+  formatToolGroup,
+  formatUserCard,
+  parseApproval,
+  type ReasoningStream,
+  routeBlock,
+  type ToolRecord,
 } from "./ui.ts";
 
-export { checkGit, findCachedModel, loadConfig, loadProfileConfig, resolveConfig, saveModelToEnv, type Config };
+export { type Config, checkGit, findCachedModel, loadConfig, loadProfileConfig, resolveConfig, saveModelToEnv };
 
 let plainCol = 0;
 let out: (s: string) => void = (s) => {
@@ -115,7 +177,12 @@ async function main() {
     return r.value.trim();
   };
 
-  const { cfg: loaded, envFile, providers, mode: resolvedMode } = await resolveConfig(flags, ask, { write: (s) => out(s) });
+  const {
+    cfg: loaded,
+    envFile,
+    providers,
+    mode: resolvedMode,
+  } = await resolveConfig(flags, ask, { write: (s) => out(s) });
   let mode: "profile" | "env" = resolvedMode;
   const cfg: Config = loaded;
   if (ended) {
@@ -124,11 +191,18 @@ async function main() {
   }
 
   if (!cfg.tavilyApiKey) {
-    out("web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.\n");
+    out(
+      "web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.\n",
+    );
   }
-  const envFileStat = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
-  if (envFileStat && process.platform !== "win32" && (envFileStat.mode & 0o077)) {
-    const kind = (envFileStat.mode & 0o044) ? "readable" : (envFileStat.mode & 0o022) ? "writable" : "accessible";
+  const envFileStat = await Bun.file(envFile)
+    .stat()
+    .catch((e) => {
+      if (e?.code === "ENOENT") return undefined;
+      throw e;
+    });
+  if (envFileStat && process.platform !== "win32" && envFileStat.mode & 0o077) {
+    const kind = envFileStat.mode & 0o044 ? "readable" : envFileStat.mode & 0o022 ? "writable" : "accessible";
     out(`config file is ${kind} by other users; chmod 600 ${envFile}\n`);
   }
   scrubProcessSecrets([cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})]);
@@ -230,17 +304,20 @@ async function main() {
       if (session) await session.appendTasks(next).catch(warnSession);
       const root = liveRoot();
       if (root) await writeTasksMirror(root, next);
-      try { agent?.emit({ type: "tasks", tasks: next }); } catch {}
+      try {
+        agent?.emit({ type: "tasks", tasks: next });
+      } catch {}
     },
   };
   const checkProjectTrust = async (): Promise<boolean> => {
     projectTrusted = await isProjectTrusted(cwd, { home: configHome }).catch(() => false);
-    trustedNonSkillHash = projectTrusted
-      ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
-      : undefined;
+    trustedNonSkillHash = projectTrusted ? await projectNonSkillTrustHash(cwd).catch(() => undefined) : undefined;
     return projectTrusted;
   };
-  const refreshLiveSkills = async (change?: { action: "save" | "delete"; scope: "project" | "global" }): Promise<void> => {
+  const refreshLiveSkills = async (change?: {
+    action: "save" | "delete";
+    scope: "project" | "global";
+  }): Promise<void> => {
     // Only auto-refresh trust hash when the project was ALREADY trusted before a user-approved project skill edit
     // AND non-skill artifacts (.mte/mcp.json, .mte/tools/**) have not changed since trust was last confirmed.
     if (change?.scope === "project" && projectTrusted && trustedNonSkillHash !== undefined) {
@@ -250,7 +327,10 @@ async function main() {
       }
     }
     await checkProjectTrust();
-    const r = await discoverSkills(cwd, { home: configHome, allowProject: projectTrusted }).catch(() => ({ skills: [] as SkillEntry[], warnings: [] as SkillWarning[] }));
+    const r = await discoverSkills(cwd, { home: configHome, allowProject: projectTrusted }).catch(() => ({
+      skills: [] as SkillEntry[],
+      warnings: [] as SkillWarning[],
+    }));
     skillList = r.skills;
     skillWarnings = r.warnings;
   };
@@ -264,11 +344,17 @@ async function main() {
       askAlways = tool.alwaysable !== false;
       askText = formatAsk(call, askAlways, cwd);
       term?.setActivity("Asking");
-      const always = !term && askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
+      const always =
+        !term && askAlways ? `\n[a]lways = every ${call.function.name} call, for the rest of the session` : "";
       section(`${formatApprovalDetails(call, cwd, color)}${always}`);
       if (term) {
-        term.askChoice({ question: askText, tool: call.function.name, alwaysable: askAlways }, signal)
-          .then((a) => { term?.setActivity("Thinking"); resolve(a); }, () => resolve("no"));
+        term.askChoice({ question: askText, tool: call.function.name, alwaysable: askAlways }, signal).then(
+          (a) => {
+            term?.setActivity("Thinking");
+            resolve(a);
+          },
+          () => resolve("no"),
+        );
         return;
       }
       print(`${askText} `);
@@ -305,7 +391,10 @@ async function main() {
         break;
       }
       case "reasoning": {
-        if (retryShown) { term?.setActivity("Thinking"); retryShown = false; }
+        if (retryShown) {
+          term?.setActivity("Thinking");
+          retryShown = false;
+        }
         if (!showReasoning || !e.delta) break;
         flushTools();
         flushText();
@@ -319,7 +408,10 @@ async function main() {
         break;
       }
       case "text": {
-        if (retryShown) { term?.setActivity("Thinking"); retryShown = false; }
+        if (retryShown) {
+          term?.setActivity("Thinking");
+          retryShown = false;
+        }
         if (!e.delta) break;
         flushTools();
         flushReasoning();
@@ -361,7 +453,12 @@ async function main() {
         flushReasoning();
         flushTools();
         const taskLine = clean(e.task).replace(/\s+/g, " ").trim();
-        section(theme.dim(`↳ subagent ${e.profile} (${clean(e.model)}): ${taskLine.length > 120 ? taskLine.slice(0, 119) + "…" : taskLine}`, color));
+        section(
+          theme.dim(
+            `↳ subagent ${e.profile} (${clean(e.model)}): ${taskLine.length > 120 ? taskLine.slice(0, 119) + "…" : taskLine}`,
+            color,
+          ),
+        );
         break;
       }
       case "subagent_tool": {
@@ -377,7 +474,9 @@ async function main() {
         flushReasoning();
         flushTools();
         const end = e.error ? ` — ${clean(e.error)}` : "";
-        print(`  ${theme.dim(`↳ subagent ${e.profile} ${e.error ? "failed" : "done"} (${e.turns} turn${e.turns === 1 ? "" : "s"})${end}`, color)}\n`);
+        print(
+          `  ${theme.dim(`↳ subagent ${e.profile} ${e.error ? "failed" : "done"} (${e.turns} turn${e.turns === 1 ? "" : "s"})${end}`, color)}\n`,
+        );
         break;
       }
       case "context": {
@@ -389,14 +488,21 @@ async function main() {
           break;
         }
         if (e.action === "transcript_rollback") {
-          section(theme.warn(`⚠ ${clean(e.warning ?? "invalid transcript.json; rolled back to last good state")}`, color));
+          section(
+            theme.warn(`⚠ ${clean(e.warning ?? "invalid transcript.json; rolled back to last good state")}`, color),
+          );
           break;
         }
-        const kind = e.action === "prune" ? "pruned context"
-          : e.action === "compact" ? "compacted context"
-          : e.action === "overflow_retry" ? "context overflow: compacted and retried"
-          : e.action === "reasoning_strip" ? "reasoning data rejected: stripped and retried"
-          : "context fallback";
+        const kind =
+          e.action === "prune"
+            ? "pruned context"
+            : e.action === "compact"
+              ? "compacted context"
+              : e.action === "overflow_retry"
+                ? "context overflow: compacted and retried"
+                : e.action === "reasoning_strip"
+                  ? "reasoning data rejected: stripped and retried"
+                  : "context fallback";
         const chunks = e.chunks && e.chunks > 1 ? ` (${e.chunks} chunks)` : "";
         const warning = e.warning ? ` — ${clean(e.warning)}` : "";
         section(theme.dim(`${kind}: ${e.before} → ${e.after} tokens${chunks}${warning}`, color));
@@ -481,9 +587,7 @@ async function main() {
     }
   };
   const getCapabilityModel = (): ModelInfo | undefined =>
-    modelCatalog.isOptedIn()
-      ? modelCatalog.getModel(cfg.model)
-      : findExactCachedModel(modelCache, cfg.model);
+    modelCatalog.isOptedIn() ? modelCatalog.getModel(cfg.model) : findExactCachedModel(modelCache, cfg.model);
   const autoMode = () => contextSource === "default" || contextSource === "router";
   const applyContext = (limit: number, source: ContextSource) => {
     cfg.contextWindow = limit;
@@ -502,7 +606,8 @@ async function main() {
   };
   const warnIfModelListRefused = (e: unknown, router: number) => {
     const status = /^HTTP (401|403)\b/.exec(errText(e))?.[1];
-    if (status && router === routerGen) print(`⚠ model list refused (HTTP ${status}): check this provider's key and auth header\n`);
+    if (status && router === routerGen)
+      print(`⚠ model list refused (HTTP ${status}): check this provider's key and auth header\n`);
   };
   const loadContextInBackground = (startModel: string) => {
     const gen = contextGen;
@@ -510,7 +615,8 @@ async function main() {
     if (modelCatalog.isOptedIn()) {
       const catGen = modelCatalog.getGeneration();
       void modelCatalog.refresh({ manual: false }).then((res) => {
-        if (bg.signal.aborted || !res.ok || res.generation !== catGen || modelCatalog.getGeneration() !== catGen) return;
+        if (bg.signal.aborted || !res.ok || res.generation !== catGen || modelCatalog.getGeneration() !== catGen)
+          return;
         if (router !== routerGen || gen !== contextGen || !autoMode() || cfg.model !== startModel) return;
         const next = autoContextFor(cfg.model);
         applyContext(next.limit, next.source);
@@ -541,7 +647,8 @@ async function main() {
     try {
       if (modelCatalog.isOptedIn()) {
         const res = await modelCatalog.refresh({ manual: true, signal: AbortSignal.any([bg.signal, ctl.signal]) });
-        if (ctl.signal.aborted || bg.signal.aborted || router !== routerGen || modelCatalog.getGeneration() !== catGen) return;
+        if (ctl.signal.aborted || bg.signal.aborted || router !== routerGen || modelCatalog.getGeneration() !== catGen)
+          return;
         if (res.ok && res.generation === catGen) {
           if (gen === contextGen && autoMode() && cfg.model === startModel) resolveModelContext();
         } else if (!res.ok && res.error.authFailure) {
@@ -625,8 +732,10 @@ async function main() {
     const snap = await captureGitSnapshot(cwd).catch(() => undefined);
     pendingCheckpoint = { turn, ...(snap && { git: snap }) };
   };
-  const refuseBusy = (cmd: string) => print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
-  const gitLabel = (g: { head: string; branch?: string }) => `${g.branch ?? "detached"}@${g.head ? g.head.slice(0, 7) : "unborn"}`;
+  const refuseBusy = (cmd: string) =>
+    print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
+  const gitLabel = (g: { head: string; branch?: string }) =>
+    `${g.branch ?? "detached"}@${g.head ? g.head.slice(0, 7) : "unborn"}`;
   const NO_MODEL = "No model selected. Run /model to choose one, or /model <name> to set manually.";
 
   const storePath = providers?.path ?? providersPath(configHome);
@@ -679,7 +788,11 @@ async function main() {
   };
   const savedModel = async (): Promise<string> => {
     if (mode === "profile") return activeProvider?.model ?? "";
-    try { return parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? ""; } catch { return cfg.model; }
+    try {
+      return parseEnv(await Bun.file(envFile).text()).MODEL?.trim() ?? "";
+    } catch {
+      return cfg.model;
+    }
   };
   const noticeForCatalog = (snap: CatalogSnapshot): string | undefined => {
     const parts: string[] = [];
@@ -690,7 +803,10 @@ async function main() {
     return parts.length ? parts.join(" · ") : undefined;
   };
   const chooseModel = async (startup = false) => {
-    if (busy) { refuseBusy("model"); return; }
+    if (busy) {
+      refuseBusy("model");
+      return;
+    }
     if (modelCatalog.isOptedIn()) {
       const ctl = new AbortController();
       cmdAbort = ctl;
@@ -713,7 +829,10 @@ async function main() {
           }
         }
       }
-      if (ctl.signal.aborted) { print("model list cancelled\n"); return; }
+      if (ctl.signal.aborted) {
+        print("model list cancelled\n");
+        return;
+      }
       const snap = res.snapshot;
       if (!res.ok) {
         // F04: distinguish stale empty snapshot from no snapshot (never claim delisted before a complete response).
@@ -721,9 +840,13 @@ async function main() {
           if (snap.hasComplete && snap.stale && snap.models.length === 0) {
             const notice = noticeForCatalog(snap);
             if (notice) print(`⚠ ${clean(notice)}\n`);
-            print(`${clean(res.error.message)}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`);
+            print(
+              `${clean(res.error.message)}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`,
+            );
           } else {
-            print(`${clean(res.error.message)}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`);
+            print(
+              `${clean(res.error.message)}${cfg.model ? ` (current: ${clean(cfg.model)})` : ""}\nuse /model <name> to set one manually\n`,
+            );
           }
           return;
         }
@@ -737,7 +860,9 @@ async function main() {
       if (!term) {
         print(`model: ${cfg.model ? clean(cfg.model) : "(none)"}\n`);
         if (notice) print(`⚠ ${clean(notice)}\n`);
-        print(`${snap.models.map((m, i) => `${i + 1}. ${clean(formatModelDetails(m))}`).join("\n")}\nuse /model <name> to select\n`);
+        print(
+          `${snap.models.map((m, i) => `${i + 1}. ${clean(formatModelDetails(m))}`).join("\n")}\nuse /model <name> to select\n`,
+        );
         return;
       }
       const pickerGen = snap.generation;
@@ -755,20 +880,24 @@ async function main() {
       const picked = await term.pick({
         title: "Select model",
         items: buildItems(snap.models),
-        selected: Math.max(0, snap.models.findIndex((m) => m.id === cfg.model)),
+        selected: Math.max(
+          0,
+          snap.models.findIndex((m) => m.id === cfg.model),
+        ),
         searchable: true,
         saved,
         notice,
         status: !res.ok && res.error.code === "retry_later" ? res.error.message : undefined,
         hint: "↑/↓ move · Enter select · Ctrl+S save default · Esc cancel",
-        subscribe: (update) => modelCatalog.subscribe((nextSnap) => {
-          if (nextSnap.generation !== pickerGen) return;
-          update({
-            items: buildItems(nextSnap.models),
-            notice: noticeForCatalog(nextSnap),
-            ...(nextSnap.error && !nextSnap.loading ? { status: nextSnap.error.message } : {}),
-          });
-        }),
+        subscribe: (update) =>
+          modelCatalog.subscribe((nextSnap) => {
+            if (nextSnap.generation !== pickerGen) return;
+            update({
+              items: buildItems(nextSnap.models),
+              notice: noticeForCatalog(nextSnap),
+              ...(nextSnap.error && !nextSnap.loading ? { status: nextSnap.error.message } : {}),
+            });
+          }),
         canConfirm: (v) => {
           if (v === MANUAL_SENTINEL) return true;
           return modelCatalog.getGeneration() === pickerGen && modelCatalog.getSnapshot().byId.has(v);
@@ -797,22 +926,29 @@ async function main() {
             return;
           }
           const checked = validateManualModelId(raw);
-          if (checked.id) { manualId = checked.id; break; }
+          if (checked.id) {
+            manualId = checked.id;
+            break;
+          }
           print(`${checked.error ?? "model ID is required"}\n`);
         }
-        await selectManualModel({
-          cfg,
-          term,
-          modelCache,
-          print,
-          autoMode,
-          getContextSource: () => contextSource,
-          bumpContextGen: () => ++contextGen,
-          resolveModelContext,
-          loadContextInBackground,
-          saveModel,
-          isCatalogOptedIn: () => modelCatalog.isOptedIn(),
-        }, manualId, { expectedProfile: pickerProfile, requireValidId: true });
+        await selectManualModel(
+          {
+            cfg,
+            term,
+            modelCache,
+            print,
+            autoMode,
+            getContextSource: () => contextSource,
+            bumpContextGen: () => ++contextGen,
+            resolveModelContext,
+            loadContextInBackground,
+            saveModel,
+            isCatalogOptedIn: () => modelCatalog.isOptedIn(),
+          },
+          manualId,
+          { expectedProfile: pickerProfile, requireValidId: true },
+        );
         return;
       }
       let applied = false;
@@ -835,13 +971,21 @@ async function main() {
       return;
     }
     const models = await loadModels();
-    if (!models) { print("use /model <name> to set one manually\n"); return; }
+    if (!models) {
+      print("use /model <name> to set one manually\n");
+      return;
+    }
     modelCache.clear();
     for (const m of models) modelCache.set(m.id, m);
-    if (!models.length) { print("model list is empty\nuse /model <name> to set one manually\n"); return; }
+    if (!models.length) {
+      print("model list is empty\nuse /model <name> to set one manually\n");
+      return;
+    }
     if (!term) {
       print(`model: ${cfg.model ? clean(cfg.model) : "(none)"}\n`);
-      print(`${models.map((m, i) => `${i + 1}. ${clean(m.id).replace(/\s+/g, " ").trim()}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}`).join("\n")}\nuse /model <name> to select\n`);
+      print(
+        `${models.map((m, i) => `${i + 1}. ${clean(m.id).replace(/\s+/g, " ").trim()}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}`).join("\n")}\nuse /model <name> to select\n`,
+      );
       return;
     }
     const saved = await savedModel();
@@ -852,7 +996,10 @@ async function main() {
         label: `${clean(m.id)}${m.contextWindow !== undefined ? ` (${fmtTokens(m.contextWindow)})` : ""}`,
         detail: formatModelDetails(m),
       })),
-      selected: Math.max(0, models.findIndex((m) => m.id === cfg.model)),
+      selected: Math.max(
+        0,
+        models.findIndex((m) => m.id === cfg.model),
+      ),
       searchable: true,
       saved,
       hint: "↑/↓ move · Enter select · Ctrl+S save default · Esc cancel",
@@ -876,7 +1023,9 @@ async function main() {
   };
 
   let sessionUsage = { prompt: 0, completion: 0, cached: 0, calls: 0 };
-  const resetSessionUsage = () => { sessionUsage = { prompt: 0, completion: 0, cached: 0, calls: 0 }; };
+  const resetSessionUsage = () => {
+    sessionUsage = { prompt: 0, completion: 0, cached: 0, calls: 0 };
+  };
   const addSessionUsage = (u: Usage) => {
     sessionUsage.prompt += u.prompt_tokens;
     sessionUsage.completion += u.completion_tokens;
@@ -907,37 +1056,54 @@ async function main() {
     getTranscriptWriter: () => transcriptWriter,
     getEntryId: () => entryId,
     getPreviousSummary: () => previousSummary,
-    setPreviousSummary: (s) => { previousSummary = s; },
+    setPreviousSummary: (s) => {
+      previousSummary = s;
+    },
     getPendingCheckpoint: () => pendingCheckpoint,
-    clearPendingCheckpoint: () => { pendingCheckpoint = undefined; },
+    clearPendingCheckpoint: () => {
+      pendingCheckpoint = undefined;
+    },
     getLastRollbackReason: () => lastRollbackReason,
-    setLastRollbackReason: (r) => { lastRollbackReason = r; },
+    setLastRollbackReason: (r) => {
+      lastRollbackReason = r;
+    },
     getPlanMode: () => planMode,
     getCurrentTasks: () => currentTasks,
     archiveMessages,
     warnSession,
-    onMessagePersisted: () => { persistedThisTurn = true; },
+    onMessagePersisted: () => {
+      persistedThisTurn = true;
+    },
     onDistilled: (distilled) => {
       const counts = [
         distilled.notesAdded > 0 ? `+${distilled.notesAdded} added` : "",
         distilled.notesUpdated > 0 ? `~${distilled.notesUpdated} updated` : "",
-      ].filter(Boolean).join(", ");
+      ]
+        .filter(Boolean)
+        .join(", ");
       const topics = distilled.updatedTopics.length ? ` (${distilled.updatedTopics.join(", ")})` : "";
       print(`memory: ${counts}${topics}\n`);
     },
     emitContext: (ev) => agent.emit(ev),
     emitCompactionSkipped: (res) => {
       if (res.warning) {
-        agent.emit({ type: "context", action: "compact", before: res.tokensBefore, after: res.tokensAfter, warning: res.warning });
+        agent.emit({
+          type: "context",
+          action: "compact",
+          before: res.tokensBefore,
+          after: res.tokensAfter,
+          warning: res.warning,
+        });
       }
     },
   });
 
   try {
-    mcpConfigEnv = filterMcpConfigEnv(
-      parseEnv(await Bun.file(envFile).text()),
-      [cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})],
-    );
+    mcpConfigEnv = filterMcpConfigEnv(parseEnv(await Bun.file(envFile).text()), [
+      cfg.apiKey,
+      cfg.tavilyApiKey,
+      ...Object.values(cfg.extraHeaders ?? {}),
+    ]);
   } catch {
     mcpConfigEnv = {};
   }
@@ -972,7 +1138,8 @@ async function main() {
       for (const f of desc.pluginFiles) summaryLines.push(`  plugin ${clean(f)}`);
       for (const f of desc.skillFiles) summaryLines.push(`  skill ${clean(f)}`);
       for (const w of desc.warnings) summaryLines.push(`  ⚠ ${clean(w)}`);
-      if (summaryLines.length) out(`Project .mte artifacts (hash ${desc.hash.slice(0, 12)}):\n${summaryLines.join("\n")}\n`);
+      if (summaryLines.length)
+        out(`Project .mte artifacts (hash ${desc.hash.slice(0, 12)}):\n${summaryLines.join("\n")}\n`);
       let ans = "no";
       try {
         ans = (await ask("trust project .mte config/plugins/skills? [y/N] ", "no")).trim().toLowerCase();
@@ -1031,7 +1198,11 @@ async function main() {
   if (flags.continue || flags.resume !== undefined) {
     let loadedSession: SessionStore;
     try {
-      const target = await resolveSessionTarget(cwd, { continue: flags.continue, resume: flags.resume }, { home: configHome });
+      const target = await resolveSessionTarget(
+        cwd,
+        { continue: flags.continue, resume: flags.resume },
+        { home: configHome },
+      );
       loadedSession = await loadSession(target.path);
     } catch (e) {
       die(e);
@@ -1165,7 +1336,12 @@ async function main() {
         cfg.reasoningEffort = next;
         term?.setEffort(next);
       },
-      complete: (text, cursor) => completeSlashCommand(text, cursor, skillList.map((s) => `/${s.name}`)),
+      complete: (text, cursor) =>
+        completeSlashCommand(
+          text,
+          cursor,
+          skillList.map((s) => `/${s.name}`),
+        ),
     }));
     out = (s) => t.write(s);
     process.stdin.resume();
@@ -1182,21 +1358,32 @@ async function main() {
     term.setEffort(cfg.reasoningEffort);
     setMeter();
   }
-  out(`${formatHeader(cfg.model, cwd, { home: configHome, branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`);
+  out(
+    `${formatHeader(cfg.model, cwd, { home: configHome, branch, color, width: process.stdout.isTTY ? Math.max(1, process.stdout.columns || 80) : undefined })}\n`,
+  );
   if (activeProvider) out(`provider: ${clean(activeProvider.name)} (${clean(hostOf(cfg.baseUrl))})\n`);
   if (git && !git.ok) out(`${theme.warn(git.message, color)}\n`);
   for (const w of startupWarnings) out(`${theme.warn(`⚠ ${clean(w)}`, color)}\n`);
   if (startupResumed) {
     if (startupResumedMessages?.length) agent.replaceMessages(startupResumedMessages);
-    term?.setTasks(currentTasks.length ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length } : undefined);
+    term?.setTasks(
+      currentTasks.length
+        ? { done: currentTasks.filter((t) => t.status === "done").length, total: currentTasks.length }
+        : undefined,
+    );
     setMeter();
     await refreshTranscriptSync();
-    { const root = liveRoot(); if (root) await writeTasksMirror(root, currentTasks); }
+    {
+      const root = liveRoot();
+      if (root) await writeTasksMirror(root, currentTasks);
+    }
     if (startupResumed.headerGit) {
       const now = await captureGitSnapshot(cwd).catch(() => undefined);
       if (!now || now.head !== startupResumed.headerGit.head || now.branch !== startupResumed.headerGit.branch) {
         const cur = now ? clean(gitLabel(now)) : "not a git repository";
-        out(`${theme.warn(`⚠ Repo state changed since session was saved (saved: ${clean(gitLabel(startupResumed.headerGit))}, now: ${cur}). /undo will not overwrite newer commits.`, color)}\n`);
+        out(
+          `${theme.warn(`⚠ Repo state changed since session was saved (saved: ${clean(gitLabel(startupResumed.headerGit))}, now: ${cur}). /undo will not overwrite newer commits.`, color)}\n`,
+        );
       }
     }
     out(`resumed session ${startupResumed.id.slice(0, 8)} (${startupResumed.messageCount} messages)\n`);
@@ -1212,12 +1399,24 @@ async function main() {
   let pendingRead: Promise<void> | undefined;
   const pump = () => {
     if (pendingRead || nextLine !== undefined || nextDone) return;
-    pendingRead = reader().next().then((r) => {
-      if (r.done) nextDone = true;
-      else nextLine = { text: r.value, answer: pending !== undefined };
-    }, () => { nextDone = true; }).finally(() => { pendingRead = undefined; });
+    pendingRead = reader()
+      .next()
+      .then(
+        (r) => {
+          if (r.done) nextDone = true;
+          else nextLine = { text: r.value, answer: pending !== undefined };
+        },
+        () => {
+          nextDone = true;
+        },
+      )
+      .finally(() => {
+        pendingRead = undefined;
+      });
   };
-  const resetCol = () => { if (process.stdin.isTTY && process.stdout.isTTY) plainCol = 0; };
+  const resetCol = () => {
+    if (process.stdin.isTTY && process.stdout.isTTY) plainCol = 0;
+  };
   const take = async (): Promise<IteratorResult<Submission>> => {
     if (nextLine !== undefined) {
       const value = nextLine;
@@ -1296,50 +1495,87 @@ async function main() {
     protectedPaths: agentOpts.protectedPaths,
     noModelMessage: NO_MODEL,
     getBusy: () => busy,
-    setBusy: (b) => { busy = b; },
+    setBusy: (b) => {
+      busy = b;
+    },
     getCmdAbort: () => cmdAbort,
-    setCmdAbort: (ctl) => { cmdAbort = ctl; },
+    setCmdAbort: (ctl) => {
+      cmdAbort = ctl;
+    },
     getSession: () => session,
-    setSession: (s) => { session = s; },
+    setSession: (s) => {
+      session = s;
+    },
     getMode: () => mode,
-    setMode: (m) => { mode = m; },
+    setMode: (m) => {
+      mode = m;
+    },
     getStore: () => store,
-    setStore: (s) => { store = s; },
+    setStore: (s) => {
+      store = s;
+    },
     getActiveProvider: () => activeProvider,
-    setActiveProvider: (p) => { activeProvider = p; },
+    setActiveProvider: (p) => {
+      activeProvider = p;
+    },
     getContextSource: () => contextSource,
     getContextGen: () => contextGen,
     bumpContextGen: () => ++contextGen,
     getRouterGen: () => routerGen,
     bumpRouterGen: () => ++routerGen,
     getSoftCap: () => softCap,
-    setSoftCap: (cap) => { softCap = cap; },
+    setSoftCap: (cap) => {
+      softCap = cap;
+    },
     getSystem: () => system,
-    setSystem: (sys, hash) => { system = sys; systemHash = hash; },
-    recomputeToolsHash: () => { toolsHash = computeToolsHash(activeTools()); },
+    setSystem: (sys, hash) => {
+      system = sys;
+      systemHash = hash;
+    },
+    recomputeToolsHash: () => {
+      toolsHash = computeToolsHash(activeTools());
+    },
     getFingerprint: fingerprint,
     getPreviousSummary: () => previousSummary,
-    setPreviousSummary: (s) => { previousSummary = s; },
-    setTurn: (t) => { turn = t; },
+    setPreviousSummary: (s) => {
+      previousSummary = s;
+    },
+    setTurn: (t) => {
+      turn = t;
+    },
     getRetracted: () => retracted,
-    setRetracted: (r) => { retracted = r; },
-    clearPendingCheckpoint: () => { pendingCheckpoint = undefined; },
+    setRetracted: (r) => {
+      retracted = r;
+    },
+    clearPendingCheckpoint: () => {
+      pendingCheckpoint = undefined;
+    },
     getPlanMode: () => planMode,
-    setPlanMode: (p) => { planMode = p; },
+    setPlanMode: (p) => {
+      planMode = p;
+    },
     getShowReasoning: () => showReasoning,
-    setShowReasoning: (s) => { showReasoning = s; },
+    setShowReasoning: (s) => {
+      showReasoning = s;
+    },
     getCurrentTasks: () => currentTasks,
-    setCurrentTasks: (t) => { currentTasks = t; },
+    setCurrentTasks: (t) => {
+      currentTasks = t;
+    },
     getSkillList: () => skillList,
     getSkillWarnings: () => skillWarnings,
     refreshLiveSkills,
     checkProjectTrust,
     getPluginState: () => pluginState,
-    setPluginState: (p) => { pluginState = p; },
+    setPluginState: (p) => {
+      pluginState = p;
+    },
     getSessionUsage: () => sessionUsage,
     resetSessionUsage,
     hydrateSessionUsage,
-    resetEntryId: () => { entryId = new WeakMap(); },
+    resetEntryId: () => {
+      entryId = new WeakMap();
+    },
     print,
     flushText,
     flushReasoning,
@@ -1399,7 +1635,10 @@ async function main() {
       block = g.block;
     }
     const m = routeBlock(block, busy);
-    if (!m) { if (!busy && !term) print("› "); continue; }
+    if (!m) {
+      if (!busy && !term) print("› ");
+      continue;
+    }
     if (m.kind === "prompt") {
       let promptText = m.text;
       let cardText: string | undefined;
