@@ -1,0 +1,9 @@
+# Issue #71 — Refresh the architecture guide from current source
+
+Coordinator sign-off: approved for drafting. The owner has authorized Neon Lead to approve and merge this architecture sync once the document accurately matches `src/` at current `main`.
+
+## Scope and acceptance
+Edit `docs/architecture.md` only apart from this plan. Correct the directory map and tool table against `src/tools/index.ts`: all eleven names and their approvals; v2 memory actions/scopes; skill read/list versus mutating actions; POSIX Bash and Windows Bun Shell fallback. Add sections for print mode, editable transcript and `/tree`; describe CLI usage, output and lifecycle boundaries accurately. Summarize existing security guarantees and link the implementation plan; avoid claims stronger than current behavior. Sync everything landed on `main` since `47690d0`: the shared provider credential redaction from PR #81 (`print.ts` + `provider.ts` split-invariant redaction/ANSI decoder, now on `main`), `providers-cli.ts`, `model-catalog.ts`, `config.ts`, `providers.ts` (custom provider discovery wizard, strict `discoverModels` vs legacy `listModels`, opted-in live catalog snapshots by connection generation, exact model ID capability lookup vs legacy context fallback), `src/adapters/`, the split module map (`commands.ts`, `providers-cli.ts`, `runtime.ts`, `model-info.ts`, `retry.ts`, `reasoning.ts`), and `scripts/` (repo policy, platform coverage, CI smoke, hooks). Keep `docs/roadmap.md` and production code unchanged.
+
+## Verification
+Cross-check every new claim against the active contracts and code. Check new links and review only docs changes. Do not change production code, the roadmap or merge policy. Owner has authorized Neon Lead to approve and merge once accurate and the ordinary CI/evidence gate passes.
