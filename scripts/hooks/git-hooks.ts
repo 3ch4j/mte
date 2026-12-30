@@ -22,7 +22,7 @@ function norm(p: string): string {
 function runCmd(cmd: string[], cwd: string): { exitCode: number; stdout: string; stderr: string } {
   const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
   return {
-    exitCode: proc.exitCode,
+    exitCode: proc.exitCode ?? 1,
     stdout: new TextDecoder().decode(proc.stdout),
     stderr: new TextDecoder().decode(proc.stderr),
   };
