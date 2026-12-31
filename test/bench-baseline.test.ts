@@ -499,18 +499,21 @@ describe("L4 real-world edges", () => {
     const decoyHome = join(tmpRoot, "decoy-home");
     const decoyCwd = join(tmpRoot, "decoy-project");
     mkdirSync(join(decoyHome, ".mte"), { recursive: true });
+    mkdirSync(join(decoyHome, ".xlr"), { recursive: true });
     mkdirSync(decoyCwd, { recursive: true });
     const homeSecret = "sk-home-decoy-secret-never-read";
     const projectSecret = "sk-project-decoy-secret-never-read";
-    writeFileSync(
-      join(decoyHome, ".mte", "providers.json"),
-      JSON.stringify({
-        active: "decoy",
-        providers: [{ name: "decoy", baseUrl: "http://127.0.0.1:1/v1", apiKey: homeSecret, model: "decoy" }],
-      }),
-      "utf8",
-    );
-    writeFileSync(join(decoyHome, ".mte", "AGENTS.md"), "decoy home instructions", "utf8");
+    for (const dotDir of [".mte", ".xlr"]) {
+      writeFileSync(
+        join(decoyHome, dotDir, "providers.json"),
+        JSON.stringify({
+          active: "decoy",
+          providers: [{ name: "decoy", baseUrl: "http://127.0.0.1:1/v1", apiKey: homeSecret, model: "decoy" }],
+        }),
+        "utf8",
+      );
+      writeFileSync(join(decoyHome, dotDir, "AGENTS.md"), "decoy home instructions", "utf8");
+    }
     writeFileSync(
       join(decoyCwd, ".env"),
       `OPENAI_BASE_URL=http://127.0.0.1:1/v1\nOPENAI_API_KEY=${projectSecret}\nMODEL=decoy-model\n`,
