@@ -1,7 +1,8 @@
 // Shared cross-tool safeguards policy engine (docs/plan-safeguards.md §2.1).
 // One leaf module: no tool imports, no cycles. Host isolation probe, call classification,
 // scoped approval keys, fail-closed evaluator, and redacted audit logging live here.
-import { appendFile, chmod, lstat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { redactSecret } from "./provider.ts";
 import {
@@ -9,10 +10,8 @@ import {
   exactRealPath,
   foldPath,
   getToolDenyReason,
-  ISOLATION_LEVELS,
   type IsolationLevel,
   isToolDangerous,
-  POLICY_CAPABILITIES,
   type PolicyCapability,
   realTargetIn,
   type Tool,
@@ -380,14 +379,14 @@ export function classifyToolCall(
       const alwaysable = tool.alwaysable !== false;
       const deviceHit = findDeviceCommand(command);
       if (deviceHit) {
-        if (!hardDeny) hardDeny = { code: "shell_device_guard", reason: deviceHit };
+        const effectiveDeny = hardDeny ?? { code: "shell_device_guard" as const, reason: deviceHit };
         return {
           capability: "physical_effect",
           operation: "exec",
           target,
           alwaysable: false,
           requiredIsolation: requiredIsolationFor(["physical_effect"], undefined, platform),
-          ...(hardDeny ? { hardDeny } : {}),
+          hardDeny: effectiveDeny,
         };
       }
       return {
@@ -738,24 +737,29 @@ export function createPolicyAuditLogger(opts?: {
     try {
       const parent = dirname(filePath);
       await ensurePrivateDir(parent);
-      const parentSt = await lstat(parent);
-      if (parentSt.isSymbolicLink() || !parentSt.isDirectory()) return;
+      const flags =
+        constants.O_WRONLY |
+        constants.O_CREAT |
+        constants.O_APPEND |
+        (typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0);
+      const fh = await open(filePath, flags, 0o600);
       try {
-        const st = await lstat(filePath);
-        if (st.isSymbolicLink() || !st.isFile()) return; // refuse symlinked or non-regular audit files
-      } catch (e: any) {
-        if (e?.code !== "ENOENT") return;
-      }
-      await appendFile(filePath, line, { mode: 0o600 });
-      if (process.platform !== "win32") {
-        try {
-          await chmod(filePath, 0o600);
-        } catch {
-          // best effort on filesystems without POSIX modes
+        const st = await fh.stat();
+        if (!st.isFile()) return;
+        if (process.platform !== "win32") {
+          try {
+            await fh.chmod(0o600);
+          } catch {
+            // best effort on filesystems without POSIX modes
+          }
         }
+        await fh.write(line, undefined, "utf8");
+      } finally {
+        await fh.close().catch(() => {});
       }
     } catch {
-      // Audit disk failures must never crash the agent; the in-memory record is already kept.
+      // Audit disk failures (including ELOOP on symlinked audit files) must never crash the agent;
+      // the in-memory record is already kept.
     }
   };
 
