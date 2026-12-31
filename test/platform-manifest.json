@@ -4364,6 +4364,204 @@
     "reason": "POSIX mode bits; Windows ACLs are not asserted here"
   },
   {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L1 contract basics > --include-agents-md opts in AGENTS.md without enabling providers.json",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L1 contract basics > --include-providers opts in providers.json without enabling AGENTS.md",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L1 contract basics > apply migrates default allowlist into .xlr with a scoped private backup",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L1 contract basics > dry-run is the default and leaves source and home untouched",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L2 format and framing > apply never prints providers.json secret values and still copies them when opted in",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L2 format and framing > copied files match source SHA-256 and POSIX modes are private",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L2 format and framing > dry-run report includes source, target, selected, excluded, skipped and backup plan",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L2 format and framing > hard-excluded and unknown items are never copied and are reported with reasons",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > backup-dir inside source .mte, including a ..backup name, is refused",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > corrupt or schema-invalid privacy.json is rejected without writes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > existing custom backup directory is rejected before publish",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > existing target is refused without overwriting or writing a backup",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > invalid CLI arguments exit 2 without touching home",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > race-created regular file at .xlr during publish is refused with contents preserved",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > symlinked backup ancestor into source .mte is refused and source stays untouched",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > symlinked source, target, backup target or source entries are rejected",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L3 errors and recovery > target appearing mid-run is refused without clobbering and staging is cleaned",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L4 real-world edges > HOME/USERPROFILE are used when --home is omitted",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L4 real-world edges > apply is one-time: a second apply refuses and preserves the first target",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L4 real-world edges > custom --backup-dir is used and stays private",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L4 real-world edges > minimal source with missing optional allowlist entries migrates cleanly",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/migrate-mte-to-xlr.test.ts",
+    "title": "L4 real-world edges > nested session trees and empty directories are preserved",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/model-catalog.test.ts",
     "title": "L1 contract basics (live model catalog) > acceptance: model added to key A appears on next 60s tick without restart",
     "os": [
