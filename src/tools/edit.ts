@@ -1,4 +1,14 @@
-import { exactRealPath, foldPath, isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
+import {
+  assertNotDeviceNode,
+  exactRealPath,
+  foldPath,
+  isInside,
+  realTarget,
+  realTargetIn,
+  replaceFile,
+  str,
+  type Tool,
+} from "./guard.ts";
 
 export const edit: Tool<string> = {
   name: "edit",
@@ -38,6 +48,7 @@ export const edit: Tool<string> = {
     // Read and write the one real target that was judged (links already followed, config refused); not the lexical path,
     // which the OS would resolve through links again.
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
+    await assertNotDeviceNode(real, path, { includeIpc: false });
     const isPrivate =
       !isInside(realTarget(cwd), real) ||
       (allowedWritePaths ?? []).some((a) => foldPath(exactRealPath(a)) === foldPath(real));

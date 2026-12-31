@@ -34,6 +34,7 @@ import { createMarkdownStream } from "./md.ts";
 import { type CatalogConnection, type CatalogSnapshot, createModelCatalog } from "./model-catalog.ts";
 import { formatModelDetails, formatModelHeading, nextEffortFor, validateManualModelId } from "./model-info.ts";
 import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
+import { createPolicyAuditLogger } from "./policy.ts";
 import { packageVersion, parseCliFlags, resolvePrintPrompt, runPrintMode, USAGE } from "./print.ts";
 import { buildSystem } from "./prompt.ts";
 import {
@@ -44,6 +45,7 @@ import {
   makeDiscoveryError,
   type ToolCall,
   type Usage,
+  urlSecretsOf,
 } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL,
@@ -71,6 +73,7 @@ import {
   mergeActiveTools,
   type PendingCheckpoint,
   scrubProcessSecrets,
+  sessionAuditPath,
   sha256Hex,
 } from "./runtime.ts";
 import {
@@ -284,6 +287,14 @@ async function main() {
   let retracted = false;
   let cmdAbort: AbortController | undefined;
   let retryShown = false;
+
+  const policyAudit = createPolicyAuditLogger({
+    filePath: () => (session ? sessionAuditPath(session.path) : undefined),
+    getSecrets: () =>
+      [cfg.apiKey, cfg.tavilyApiKey, ...urlSecretsOf(cfg.baseUrl), ...Object.values(cfg.extraHeaders ?? {})].filter(
+        (s): s is string => typeof s === "string" && s.length > 0,
+      ),
+  });
 
   const warnSession = (e: unknown) => {
     if (sessionWarned) return;
@@ -1185,6 +1196,7 @@ async function main() {
     allowProject: projectTrusted,
     isProjectAllowed: () => isProjectTrusted(cwd, { home: configHome }),
     protectedPaths: startupProtectedPaths,
+    audit: policyAudit,
     defaultStartup: "on-demand",
     onChange: () => {
       toolsHash = computeToolsHash(activeTools());
@@ -1268,6 +1280,7 @@ async function main() {
     spillOutput,
     onMessage: runtime.onMessage,
     readOnlyMode: () => planMode,
+    audit: policyAudit,
     tasks: taskBridge,
     onSkillsChanged: refreshLiveSkills,
     allowProjectSkills: checkProjectTrust,
@@ -1282,6 +1295,7 @@ async function main() {
       onSkillsChanged: refreshLiveSkills,
       readOnlyMode: () => planMode,
       allowProjectSkills: checkProjectTrust,
+      audit: policyAudit,
       approve,
       onEvent: (ev) => agent.emit(ev),
     }),
@@ -1289,6 +1303,7 @@ async function main() {
     onEvent,
   };
   agentOpts.protectedPaths.push(...extraProtectedPaths(cwd, configHome));
+  if (session) agentOpts.protectedPaths.push(realOrResolve(sessionAuditPath(session.path)));
   agent = createAgent(agentOpts);
   runtimeReady = true;
   cfg.onRetry = (info) => agent.emit({ type: "retry", ...info });
@@ -1313,6 +1328,7 @@ async function main() {
       agent.abort();
       await Promise.race([last, Bun.sleep(2_000)]);
       if (mcpManager) await Promise.race([mcpManager.close().catch(() => {}), Bun.sleep(1_000)]);
+      await policyAudit.flush().catch(() => {});
       process.exit(exitCode);
     })());
   };
@@ -1531,6 +1547,10 @@ async function main() {
     getSession: () => session,
     setSession: (s) => {
       session = s;
+      if (s) {
+        const auditPath = realOrResolve(sessionAuditPath(s.path));
+        if (!agentOpts.protectedPaths.includes(auditPath)) agentOpts.protectedPaths.push(auditPath);
+      }
     },
     getMode: () => mode,
     setMode: (m) => {

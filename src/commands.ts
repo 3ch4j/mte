@@ -1740,6 +1740,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         return;
       }
       ctx.setPlanMode(next);
+      if (next) ctx.agent.clearApprovals();
       term?.setPlan(next);
       print(next ? "plan mode: on (read-only)\n" : "plan mode: off\n");
       return;
@@ -1940,6 +1941,9 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           lines.push(
             `  capabilities: ${info.capabilities?.length ? info.capabilities.map(clean).join(", ") : "(undeclared)"}`,
           );
+          if (info.requireIsolation?.length) {
+            lines.push(`  requireIsolation: ${info.requireIsolation.map(clean).join(", ")}`);
+          }
           if (info.sensitiveData === true) lines.push("  sensitiveData: true");
           if (info.allowInsecureLoopback === true) lines.push("  allowInsecureLoopback: true");
           lines.push(

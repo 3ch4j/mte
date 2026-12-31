@@ -1,15 +1,19 @@
 // Agent loop. See docs/architecture.md §2–3. Never prints: everything goes through onEvent.
 
 import type { ContextStatus } from "./context.ts";
+import {
+  evaluateToolPolicy,
+  type HostIsolationProbe,
+  type PolicyAuditSink,
+  type PolicyDecisionCode,
+} from "./policy.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { TaskBridge, TaskItem } from "./tasks.ts";
 import {
   exactRealPath,
   foldPath,
   formatToolOutputForModel,
-  getToolDenyReason,
   isStructuredToolResult,
-  isToolDangerous,
   realTargetIn,
   type Tool,
   type ToolCtx,
@@ -112,6 +116,9 @@ export function createAgent(o: {
   onUsage?: (usage: Usage, messageCount: number) => ContextStatus | undefined;
   onMessage?: (message: Message, usage?: Usage) => void | Promise<void>; // persistence hook (session JSONL)
   readOnlyMode?: () => boolean; // step 6a: /plan fail-closed gate checked before approve() and every bypass
+  isolationProbe?: HostIsolationProbe;
+  nonInteractive?: boolean;
+  audit?: PolicyAuditSink;
   tasks?: TaskBridge; // step 6a: shared by the task tool and the session
   onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // step 6b: live skill registry refreshed after save/delete
   allowProjectSkills?: () => boolean | Promise<boolean>; // trusted project skills allowed for skill list/read
@@ -124,16 +131,22 @@ export function createAgent(o: {
   const now = o.now ?? Date.now;
   let byName = new Map<string, Tool>();
   let schemas: { type: "function"; function: { name: string; description: string; parameters: object } }[] = [];
-  const always = new Map<string, Tool["fingerprint"]>(); // snapshot the capability at approval, even for a mutable tool
+  // Scoped session approvals: keyed by (tool, capability, operation, normalized target, fingerprint).
+  const scopedApprovals = new Map<string, { toolName: string; toolRef: Tool; fingerprint: Tool["fingerprint"] }>();
   // Dynamic registry (step 6c): /mcp reconnect and /plugins reload replace active tools without recreating the agent.
-  // A removed or replaced tool (same name, new implementation) loses its session-wide "always" approval: reloading a
+  // A removed or replaced tool (same name, new implementation) loses its session-wide "always" approvals: reloading a
   // trusted plugin/MCP server must not carry an old approval over to new code.
   const refreshTools = () => {
     const list = typeof o.tools === "function" ? o.tools() : o.tools;
     const next = new Map(list.map((t) => [t.name, t]));
-    for (const [name, fingerprint] of always) {
-      const nextTool = next.get(name);
-      if (!nextTool || nextTool !== byName.get(name) || nextTool.fingerprint !== fingerprint) always.delete(name);
+    for (const [scopeKey, entry] of scopedApprovals) {
+      if (
+        !next.get(entry.toolName) ||
+        next.get(entry.toolName) !== byName.get(entry.toolName) ||
+        next.get(entry.toolName)!.fingerprint !== entry.fingerprint
+      ) {
+        scopedApprovals.delete(scopeKey);
+      }
     }
     byName = next;
     schemas = list.map((t) => ({
@@ -251,45 +264,6 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args))
       return ["Error: arguments must be a JSON object", true];
-    // Policy hard-deny: checked before /plan, approve(), "always" and the transcript bypass. A denied tool never prompts,
-    // never runs under --yes, and can never be downgraded to an approval prompt.
-    const denied = getToolDenyReason(tool, args);
-    if (denied !== undefined) {
-      return [`Error: denied by policy: ${denied}`, true];
-    }
-    // /plan is fail-closed: a dangerous tool (per call, via conditional dangerous) is blocked before approve(), "always"
-    // and the transcript auto-approve bypass. The tool_call still gets its paired role:"tool" result below.
-    const dangerous = isToolDangerous(tool, args);
-    if (o.readOnlyMode?.()) {
-      const ro = tool.readOnlyAllowed;
-      const allowedInPlan =
-        typeof ro === "function"
-          ? (() => {
-              try {
-                return Boolean(ro(args));
-              } catch {
-                return false;
-              }
-            })()
-          : ro;
-      if (dangerous || allowedInPlan === false) {
-        return [
-          `Error: tool "${tool.name}" is blocked in plan (read-only) mode. Tell the user when ready to exit /plan mode.`,
-          true,
-        ];
-      }
-    }
-    const needsApproval =
-      tool.requiresApproval === undefined
-        ? dangerous
-        : (() => {
-            if (typeof tool.requiresApproval !== "function") return Boolean(tool.requiresApproval);
-            try {
-              return Boolean(tool.requiresApproval(args));
-            } catch {
-              return true; // fail closed: a broken predicate asks the user instead of silently bypassing approval
-            }
-          })();
     // The live transcript is the only write that skips the prompt: only when the REAL target is exactly an auto-approve file.
     // Every failure (a bad path, a link pointing elsewhere) falls through to the normal approve(), so a broken check can only
     // ask one more question, never write more.
@@ -306,7 +280,61 @@ export function createAgent(o: {
             }
           })()
         : false;
-    if (needsApproval && !always.has(tool.name) && !bypass) {
+    const planModeNow = Boolean(o.readOnlyMode?.());
+    // Entering /plan mode invalidates any previously stored session scoped approvals immediately.
+    if (planModeNow && scopedApprovals.size > 0) scopedApprovals.clear();
+    const evalDecision = evaluateToolPolicy({
+      tool,
+      args: args as Record<string, unknown>,
+      cwd: o.cwd,
+      readOnlyMode: planModeNow,
+      nonInteractive: o.nonInteractive,
+      bypass,
+      isolationProbe: o.isolationProbe,
+      scopedApprovals: new Set(scopedApprovals.keys()),
+      protectedPaths: o.protectedPaths,
+      allowedWritePaths: o.allowedWritePaths?.(),
+    });
+    const recordAudit = (decision: "allow" | "deny", code: PolicyDecisionCode, reason: string) => {
+      o.audit?.record({
+        phase: "call",
+        tool: tool.name,
+        capability: evalDecision.capability,
+        operation: evalDecision.operation,
+        target: evalDecision.target,
+        decision,
+        code,
+        reason,
+        ...(evalDecision.scopeKey !== undefined ? { scopeKey: evalDecision.scopeKey } : {}),
+        ...(o.nonInteractive !== undefined ? { nonInteractive: o.nonInteractive } : {}),
+        ...(o.readOnlyMode?.() ? { planMode: true } : {}),
+      });
+    };
+    if (evalDecision.decision === "deny") {
+      recordAudit("deny", evalDecision.code, evalDecision.reason);
+      if (evalDecision.code === "plan_mode") {
+        return [
+          `Error: tool "${tool.name}" is blocked in plan (read-only) mode. Tell the user when ready to exit /plan mode.`,
+          true,
+        ];
+      }
+      if (evalDecision.code === "shell_delete_guard") {
+        return [
+          `Error: blocked: file deletion is forbidden in mte (${evalDecision.reason}). Ask the user to delete files manually.`,
+          true,
+        ];
+      }
+      if (evalDecision.code === "shell_device_guard") {
+        return [
+          `Error: blocked by policy: hardware/device/flashing access is disabled in mte (${evalDecision.reason}). Pending separate safety review.`,
+          true,
+        ];
+      }
+      return [`Error: denied by policy: ${evalDecision.reason}`, true];
+    }
+    if (evalDecision.decision === "allow") {
+      recordAudit("allow", evalDecision.code, evalDecision.reason);
+    } else {
       let answer: Approval;
       try {
         // Ctrl+C at the prompt: the UI gets the signal to tear it down, and the wait ends with the run even if it never answers.
@@ -316,11 +344,23 @@ export function createAgent(o: {
         return signal.aborted ? ["aborted", true] : [`Error: could not ask for approval: ${errText(e)}`, true]; // UI closed, stdin EOF...
       }
       if (signal.aborted) return ["aborted", true];
-      // Fail-closed: only "yes" runs the tool, and "always" runs it too (once, when the tool cannot be remembered). Anything
+      // Fail-closed: only "yes" runs the tool, and "always" runs it too once when the tool cannot be remembered. Anything
       // else (a UI bug returning undefined, an unknown answer) denies: a dangerous tool must never run on a broken approval.
-      if (answer === "always" && tool.alwaysable !== false) always.set(tool.name, tool.fingerprint);
-      else if (answer !== "yes" && answer !== "always")
+      if (answer === "always") {
+        if (evalDecision.alwaysable && evalDecision.scopeKey) {
+          scopedApprovals.set(evalDecision.scopeKey, {
+            toolName: tool.name,
+            toolRef: tool,
+            fingerprint: tool.fingerprint,
+          });
+        }
+        recordAudit("allow", "ok", evalDecision.alwaysable ? "approved (scoped always)" : "approved once");
+      } else if (answer === "yes") {
+        recordAudit("allow", "ok", "approved once");
+      } else {
+        recordAudit("deny", "user_denied", "the user declined to run this tool");
         return ["Error: denied: the user declined to run this tool", true];
+      }
     }
     let allowProjectSkills = false;
     if (tool.name === "skill" && o.allowProjectSkills) {
@@ -494,7 +534,7 @@ export function createAgent(o: {
       messages.splice(0, messages.length, ...next);
     },
     clearApprovals() {
-      always.clear();
+      scopedApprovals.clear();
     },
     async prompt(text: string) {
       if (running) throw new Error("agent is busy: a run is already in progress");

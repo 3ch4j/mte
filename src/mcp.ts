@@ -9,6 +9,16 @@ import http from "node:http";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
+import {
+  checkRequiredIsolation,
+  createDefaultHostIsolationProbe,
+  formatMissingIsolationReason,
+  type HostIsolationProbe,
+  ISOLATION_LEVELS,
+  type IsolationLevel,
+  type PolicyAuditSink,
+  requiredIsolationFor,
+} from "./policy.ts";
 import { urlSecretsOf } from "./provider.ts";
 import {
   clip,
@@ -68,6 +78,7 @@ export type McpServerConfig = {
   capabilities?: McpCapability[];
   toolCapabilities?: Record<string, McpCapability[]>;
   sensitiveData?: boolean;
+  requireIsolation?: IsolationLevel[];
 };
 
 export type McpTransportKind = "stdio" | "http";
@@ -161,6 +172,7 @@ export type McpServerInspect = {
   headerKeys: string[];
   autoApprove: string[];
   capabilities?: McpCapability[];
+  requireIsolation?: IsolationLevel[];
   sensitiveData?: boolean;
   allowInsecureLoopback?: boolean;
   timeoutMs?: number;
@@ -211,6 +223,8 @@ export type McpManagerOpts = {
   onChange?: () => void;
   onWarning?: (warning: string) => void;
   lookup?: (host: string) => Promise<string[]>;
+  isolationProbe?: HostIsolationProbe;
+  audit?: PolicyAuditSink;
 };
 
 export type McpRemoteTool = {
@@ -238,6 +252,8 @@ export type McpConnectOpts = {
   timeoutMs?: number;
   onWarning?: (warning: string) => void;
   lookup?: (host: string) => Promise<string[]>;
+  isolationProbe?: HostIsolationProbe;
+  audit?: PolicyAuditSink;
 };
 
 export type McpRequestOpts = { timeoutMs?: number; signal?: AbortSignal };
@@ -306,6 +322,8 @@ const STDIO_ENV_ALLOWLIST = [
 
 const MCP_CAPABILITY_SET = new Set<string>(MCP_CAPABILITIES);
 const isMcpCapability = (v: unknown): v is McpCapability => typeof v === "string" && MCP_CAPABILITY_SET.has(v);
+const ISOLATION_LEVEL_SET = new Set<string>(ISOLATION_LEVELS);
+const isIsolationLevel = (v: unknown): v is IsolationLevel => typeof v === "string" && ISOLATION_LEVEL_SET.has(v);
 
 export function buildStdioEnv(
   parentEnv: ConfigEnv,
@@ -592,6 +610,40 @@ const serverPolicyDenyMessage = (name: string): string =>
 
 const toolPolicyDenyMessage = (serverName: string, remoteName: string): string =>
   `MCP tool "${remoteName}" on server "${serverName}" denied by policy: physical_effect capability is disabled pending safety review`;
+
+const serverLaunchPolicyDeny = (
+  name: string,
+  config: McpServerConfig,
+  probe: HostIsolationProbe,
+): { code: "physical_effect" | "missing_isolation"; message: string } | undefined => {
+  if (serverHasPhysicalEffectCapability(config)) {
+    return { code: "physical_effect", message: serverPolicyDenyMessage(name) };
+  }
+  const req = requiredIsolationFor(config.capabilities, config.requireIsolation, probe.platform);
+  const iso = checkRequiredIsolation(req, probe);
+  if (!iso.ok) {
+    return {
+      code: "missing_isolation",
+      message: `MCP server "${name}" denied by policy: ${formatMissingIsolationReason(iso.missing)}`,
+    };
+  }
+  return undefined;
+};
+
+const serverAuditCapability = (config: McpServerConfig): McpCapability => {
+  const caps = config.capabilities ?? [];
+  for (const candidate of [
+    "physical_effect",
+    "device_read",
+    "third_party_app",
+    "network",
+    "workspace_write",
+    "offline_analysis",
+  ] as const) {
+    if (caps.includes(candidate)) return candidate;
+  }
+  return "offline_analysis";
+};
 
 const isAutoApproveStaticallyEligible = (config: McpServerConfig, remoteName: string): boolean => {
   if (serverHasPhysicalEffectCapability(config) || toolHasPhysicalEffectCapability(config, remoteName)) return false;
@@ -977,11 +1029,23 @@ function resolveServerConfig(
     }
     sensitiveData = raw.sensitiveData;
   }
+  let requireIsolation: IsolationLevel[] | undefined;
+  if (raw.requireIsolation !== undefined) {
+    if (!Array.isArray(raw.requireIsolation) || raw.requireIsolation.some((level) => !isIsolationLevel(level))) {
+      return {
+        warnings: [
+          `mcp server "${name}" skipped: requireIsolation must be an array of known isolation levels (${ISOLATION_LEVELS.join(", ")})`,
+        ],
+      };
+    }
+    requireIsolation = [...(raw.requireIsolation as IsolationLevel[])];
+  }
   const assignPolicyFields = (config: McpServerConfig): void => {
     if (allowInsecureLoopback !== undefined) config.allowInsecureLoopback = allowInsecureLoopback;
     if (capabilities !== undefined) config.capabilities = capabilities;
     if (toolCapabilities !== undefined) config.toolCapabilities = toolCapabilities;
     if (sensitiveData !== undefined) config.sensitiveData = sensitiveData;
+    if (requireIsolation !== undefined) config.requireIsolation = requireIsolation;
   };
   const effectiveIdleTimeoutMs = idleTimeoutMs ?? (startup === "on-demand" ? DEFAULT_IDLE_TIMEOUT_MS : 0);
   const effectiveMaxConcurrent = maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
@@ -2529,6 +2593,7 @@ type BuiltToolMeta = {
 type BuildServerToolsOpts = {
   beginCall?: () => () => void;
   autoApproveFor?: (remote: McpRemoteTool) => boolean;
+  isolationProbe?: HostIsolationProbe;
 };
 
 function buildServerTools(
@@ -2538,8 +2603,10 @@ function buildServerTools(
 ): { tools: Tool[]; meta: BuiltToolMeta[] } {
   const serverName = conn.server.name;
   const severitySecrets = conn.server.secrets;
+  const serverConfig = conn.server.config;
+  const probe = opts.isolationProbe ?? createDefaultHostIsolationProbe();
   const autoApproveFor =
-    opts.autoApproveFor ?? ((remote: McpRemoteTool) => isAutoApproveEligible(conn.server.config, remote, false));
+    opts.autoApproveFor ?? ((remote: McpRemoteTool) => isAutoApproveEligible(serverConfig, remote, false));
   const tools: Tool[] = [];
   const meta: BuiltToolMeta[] = [];
   for (const remote of conn.rawTools) {
@@ -2554,9 +2621,22 @@ function buildServerTools(
         : `MCP tool "${remote.name}" from server "${serverName}"`;
     const parameters = isObj(remote.inputSchema) ? remote.inputSchema : { type: "object", properties: {} };
     const fingerprint = remote.fingerprint ?? toolFingerprint(remote);
-    const effectiveCapabilities = effectiveCapabilitiesFor(conn.server.config, remote.name);
-    const denied = toolHasPhysicalEffectCapability(conn.server.config, remote.name);
-    const deniedMessage = denied ? toolPolicyDenyMessage(serverName, remote.name) : undefined;
+    const effectiveCapabilities = effectiveCapabilitiesFor(serverConfig, remote.name);
+    const toolIsoRequired = requiredIsolationFor(effectiveCapabilities, serverConfig.requireIsolation, probe.platform);
+    const iso = checkRequiredIsolation(toolIsoRequired, probe);
+    const physicalDenied = toolHasPhysicalEffectCapability(serverConfig, remote.name);
+    const isoDeniedMessage =
+      !physicalDenied && !iso.ok
+        ? `MCP tool "${remote.name}" on server "${serverName}" denied by policy: ${formatMissingIsolationReason(iso.missing)}`
+        : undefined;
+    const denied = physicalDenied || isoDeniedMessage !== undefined;
+    const deniedMessage = physicalDenied ? toolPolicyDenyMessage(serverName, remote.name) : isoDeniedMessage;
+    const isSensitiveOrRestricted =
+      denied ||
+      serverConfig.sensitiveData === true ||
+      effectiveCapabilities?.includes("device_read") === true ||
+      effectiveCapabilities?.includes("third_party_app") === true ||
+      effectiveCapabilities?.includes("physical_effect") === true;
     const autoApproved = !denied && autoApproveFor(remote);
     const requiresApproval = denied ? true : !autoApproved;
     const tool: Tool = {
@@ -2567,8 +2647,17 @@ function buildServerTools(
       dangerous: true,
       readOnlyAllowed: false, // autoApprove skips the prompt only; /plan mode still blocks MCP tools
       requiresApproval,
-      ...(denied && { alwaysable: false }),
+      ...(isSensitiveOrRestricted && { alwaysable: false }),
       ...(deniedMessage !== undefined && { denyReason: deniedMessage }),
+      policy: {
+        ...(effectiveCapabilities !== undefined && { capabilities: [...effectiveCapabilities] }),
+        ...(serverConfig.requireIsolation !== undefined && {
+          requireIsolation: [...serverConfig.requireIsolation],
+        }),
+        ...(serverConfig.sensitiveData !== undefined && { sensitiveData: serverConfig.sensitiveData }),
+        serverName,
+        remoteName: remote.name,
+      },
       async run(args: any, ctx: ToolCtx): Promise<ToolOutput> {
         if (deniedMessage !== undefined) throw new Error(deniedMessage);
         if (ctx?.signal?.aborted)
@@ -2644,9 +2733,32 @@ export async function connectMcpServer(
     throw new Error(resolved.warnings.join("; ") || `MCP server "${name}" is not valid`);
   }
   if (resolved.server.disabled) throw new Error(`MCP server "${name}" is disabled`);
-  if (serverHasPhysicalEffectCapability(resolved.server.config)) {
-    throw new Error(serverPolicyDenyMessage(name));
+  const probe = opts.isolationProbe ?? createDefaultHostIsolationProbe();
+  const deny = serverLaunchPolicyDeny(name, resolved.server.config, probe);
+  if (deny) {
+    const message = maskSecrets(deny.message, resolved.server.secrets);
+    opts.audit?.record({
+      phase: "launch",
+      tool: `mcp:${name}`,
+      capability: deny.code === "physical_effect" ? "physical_effect" : serverAuditCapability(resolved.server.config),
+      operation: "launch",
+      target: name,
+      decision: "deny",
+      code: deny.code,
+      reason: message,
+    });
+    throw new Error(message);
   }
+  opts.audit?.record({
+    phase: "launch",
+    tool: `mcp:${name}`,
+    capability: serverAuditCapability(resolved.server.config),
+    operation: "launch",
+    target: name,
+    decision: "allow",
+    code: "ok",
+    reason: "launch policy and isolation checks passed",
+  });
   const conn = await openConnection(resolved.server, {
     cwd,
     protectedPaths: opts.protectedPaths,
@@ -2657,7 +2769,7 @@ export async function connectMcpServer(
   const used = new Set<string>(BUILTIN_TOOL_NAMES);
   let built: { tools: Tool[]; meta: BuiltToolMeta[] };
   try {
-    built = buildServerTools(conn, used);
+    built = buildServerTools(conn, used, { isolationProbe: probe });
   } catch (e) {
     await conn.close().catch(() => {});
     throw e;
@@ -2752,6 +2864,7 @@ const checkCommandExecutable = async (
 
 export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager> {
   const cwd = opts.cwd;
+  const isolationProbe = opts.isolationProbe ?? createDefaultHostIsolationProbe();
   const defaultStartup: McpServerStartup = opts.defaultStartup === "eager" ? "eager" : "on-demand";
   const listChangedDebounceMs = Math.max(0, opts.listChangedDebounceMs ?? DEFAULT_LIST_CHANGED_DEBOUNCE_MS);
   const warnings: string[] = [];
@@ -2929,6 +3042,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   ): { tools: Tool[]; meta: BuiltToolMeta[] } => {
     const conn = state.conn!;
     return buildServerTools(conn, used, {
+      isolationProbe,
       autoApproveFor: (remote) =>
         isAutoApproveEligible(state.loaded.config, remote, state.driftedTools.has(remote.name)),
       beginCall: () => {
@@ -3001,11 +3115,22 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   };
 
   const denyServerByPolicy = async (state: ManagerServerState): Promise<ConnectOutcome | undefined> => {
-    if (!serverHasPhysicalEffectCapability(state.loaded.config)) return undefined;
+    const deny = serverLaunchPolicyDeny(state.name, state.loaded.config, isolationProbe);
+    if (!deny) return undefined;
     await closeState(state);
-    const message = maskAll(serverPolicyDenyMessage(state.name));
+    const message = maskAll(deny.message);
     state.status = "error";
     state.error = message;
+    opts.audit?.record({
+      phase: "launch",
+      tool: `mcp:${state.name}`,
+      capability: deny.code === "physical_effect" ? "physical_effect" : serverAuditCapability(state.loaded.config),
+      operation: "launch",
+      target: state.name,
+      decision: "deny",
+      code: deny.code,
+      reason: message,
+    });
     notifyChange();
     warn(`MCP server "${state.name}": ${message}`);
     return { ok: false, message };
@@ -3143,6 +3268,16 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     const signal = connOpts.signal ? AbortSignal.any([controller.signal, connOpts.signal]) : controller.signal;
     let conn: InternalConnection | undefined;
     try {
+      opts.audit?.record({
+        phase: "launch",
+        tool: `mcp:${state.name}`,
+        capability: serverAuditCapability(state.loaded.config),
+        operation: "launch",
+        target: state.name,
+        decision: "allow",
+        code: "ok",
+        reason: "launch policy and isolation checks passed",
+      });
       conn = await openConnection(state.loaded, {
         cwd,
         protectedPaths: opts.protectedPaths,
@@ -3426,9 +3561,40 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
       if (typeof server !== "string") return undefined;
       const state = states.find((s) => s.name === server);
       if (!state) return undefined;
-      return serverHasPhysicalEffectCapability(state.loaded.config)
-        ? maskAll(serverPolicyDenyMessage(server))
-        : undefined;
+      const deny = serverLaunchPolicyDeny(state.name, state.loaded.config, isolationProbe);
+      return deny ? maskAll(deny.message) : undefined;
+    },
+    policy: {
+      resolveDynamic(args: any) {
+        if (args?.action === "list") {
+          return {
+            capabilities: ["offline_analysis"],
+            operation: "list",
+            target: "catalog",
+            alwaysable: true,
+          };
+        }
+        if (args?.action === "activate") {
+          const server = args?.server;
+          const state = typeof server === "string" ? states.find((s) => s.name === server) : undefined;
+          if (state) {
+            const config = state.loaded.config;
+            return {
+              ...(config.capabilities !== undefined && { capabilities: [...config.capabilities] }),
+              ...(config.requireIsolation !== undefined && { requireIsolation: [...config.requireIsolation] }),
+              ...(config.sensitiveData !== undefined && { sensitiveData: config.sensitiveData }),
+              operation: "activate",
+              target: state.name,
+              alwaysable: false,
+            };
+          }
+        }
+        return {
+          operation: String(args?.action ?? "unknown"),
+          target: typeof args?.server === "string" ? args.server : "mcp",
+          alwaysable: false,
+        };
+      },
     },
     async run(args: any, ctx: ToolCtx): Promise<ToolOutput> {
       const action = args?.action;
@@ -3458,9 +3624,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         }
         const state = states.find((s) => s.name === server);
         if (!state) throw new Error(maskAll(`unknown MCP server "${server}"`));
-        if (serverHasPhysicalEffectCapability(state.loaded.config)) {
-          throw new Error(maskAll(serverPolicyDenyMessage(server)));
-        }
+        const deny = serverLaunchPolicyDeny(state.name, state.loaded.config, isolationProbe);
+        if (deny) throw new Error(maskAll(deny.message));
         if (state.loaded.disabled) {
           throw new Error(maskAll(`MCP server "${server}" is disabled in mcp.json; edit mcp.json to enable it`));
         }
@@ -3550,6 +3715,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         headerKeys: Object.keys(config.headers ?? {}),
         autoApprove,
         ...(config.capabilities !== undefined && { capabilities: [...config.capabilities] }),
+        ...(config.requireIsolation !== undefined && { requireIsolation: [...config.requireIsolation] }),
         ...(config.sensitiveData !== undefined && { sensitiveData: config.sensitiveData }),
         ...(config.allowInsecureLoopback !== undefined && { allowInsecureLoopback: config.allowInsecureLoopback }),
         ...(timeoutMs !== undefined && { timeoutMs }),
@@ -3884,24 +4050,41 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
               : "project scope: project trust is missing or revoked",
           });
         }
-        if (serverHasPhysicalEffectCapability(loaded.config)) {
+        const serverPolicyDeny = serverLaunchPolicyDeny(loaded.name, loaded.config, isolationProbe);
+        if (serverPolicyDeny) {
           checks.push({
             server: sname,
             check: "policy",
             ok: false,
-            message: dmask(serverPolicyDenyMessage(loaded.name)),
+            message: dmask(serverPolicyDeny.message),
           });
-        } else {
-          const deniedTools = physicalEffectToolNames(loaded.config);
-          if (deniedTools.length > 0) {
-            checks.push({
-              server: sname,
-              check: "policy",
-              ok: false,
-              message: dmask(
-                `MCP server "${loaded.name}" declares physical_effect tool(s) (${deniedTools.join(", ")}) which are hard-denied pending safety review`,
-              ),
-            });
+        }
+        const deniedTools = physicalEffectToolNames(loaded.config);
+        if (deniedTools.length > 0) {
+          checks.push({
+            server: sname,
+            check: "policy",
+            ok: false,
+            message: dmask(
+              `MCP server "${loaded.name}" declares physical_effect tool(s) (${deniedTools.join(", ")}) which are hard-denied pending safety review`,
+            ),
+          });
+        }
+        if (loaded.config.toolCapabilities) {
+          for (const [toolName, caps] of Object.entries(loaded.config.toolCapabilities)) {
+            if (!Array.isArray(caps) || caps.includes("physical_effect")) continue;
+            const toolIsoRequired = requiredIsolationFor(caps, loaded.config.requireIsolation, isolationProbe.platform);
+            const toolIso = checkRequiredIsolation(toolIsoRequired, isolationProbe);
+            if (!toolIso.ok) {
+              checks.push({
+                server: sname,
+                check: "policy",
+                ok: false,
+                message: dmask(
+                  `MCP tool "${toolName}" on server "${loaded.name}" denied by policy: ${formatMissingIsolationReason(toolIso.missing)}`,
+                ),
+              });
+            }
           }
         }
         if (loaded.disabled) {

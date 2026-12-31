@@ -12761,6 +12761,141 @@
     ]
   },
   {
+    "file": "test/safeguards.test.ts",
+    "title": "L1 Safeguards contract basics > createDefaultHostIsolationProbe reports env_only enforced and all OS sandbox and Windows COM levels unavailable",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L1 Safeguards contract basics > evaluateToolPolicy enforces capability classification and cross-path parity across built-ins, shell, MCP, and plugins",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L1 Safeguards contract basics > scoped approvals allow repeated low-risk shell or MCP calls on the same target and re-prompt on different targets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L1 Safeguards contract basics > redacted audit logger records launch and call decisions in session 0o600 JSONL and keeps file-less mode disk-free",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L2 Safeguards format and framing > findDeviceCommand blocks flashing, serial, motion, and block-write commands across wrappers while allowing read-only enumeration",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L2 Safeguards format and framing > buildApprovalScopeKey is deterministic and requireIsolation validates and updates configFingerprint",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L3 Safeguards errors, security and recovery > missing host isolation denies device_read, third_party_app, and explicit requireIsolation before launch with zero spawns and no unsandboxed fallback",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L3 Safeguards errors, security and recovery > physical_effect remains hard-denied even when a fake isolation probe reports every sandbox level enforced",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L3 Safeguards errors, security and recovery > stale scoped approvals are invalidated on fingerprint change, clearApprovals, and /plan mode",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L3 Safeguards errors, security and recovery > non-interactive -p --yes denies device_read and third_party_app fail-closed even when fake isolation probe is satisfied",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L3 Safeguards errors, security and recovery > built-in read, edit, and write reject special FIFO nodes without opening or overwriting them",
+    "os": [
+      "linux",
+      "darwin"
+    ],
+    "reason": "mkfifo has no Windows equivalent"
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L3 Safeguards errors, security and recovery > audit logger refuses symlinked audit files and redacts secrets across records",
+    "os": [
+      "linux",
+      "darwin"
+    ],
+    "reason": "file symlink creation/behavior; Windows file symlinks may need privilege"
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L4 Safeguards real-world edges > end-to-end -p --yes --json --no-session CLI denies shell flashing and missing-isolation MCP launch, emits redacted policy_decision NDJSON, and creates zero files in cwd",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L4 Safeguards real-world edges > worker subagent inherits isolationProbe, nonInteractive, and audit sink and enforces cross-path parity",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/safeguards.test.ts",
+    "title": "L4 Safeguards real-world edges > loadPluginTools forwards and validates policy metadata, hard-denies physical_effect/missing isolation, and defaults alwaysable to false",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/security-boundaries.test.ts",
     "title": "L1 security contracts (A1–A4 basics) > commitCompaction skips memory distillation in /plan and when allowMemoryDistill is false",
     "os": [
