@@ -3,17 +3,13 @@ title = "xlr secret scanning configuration"
 [extend]
 useDefault = true
 
-[[allowlists]]
-description = "Allow synthetic redaction and provider fixtures in test files and templates"
-paths = [
-  '''^test/.*\.test\.ts$''',
-  '''^\.env\.example$''',
-  '''^docs/.*\.md$''',
-]
+[allowlist]
+description = "Allow synthetic redaction and provider fixtures in tests and templates (Gitleaks v8.24 syntax; no blanket path bypass)"
 regexTarget = "match"
 regexes = [
   '''(?i)sk-(?:test|secret|live-secret|provider|body|profile|header|network|topsecret|pasted|flag|openai|leak|trimmed|primary|never|proj-a{20,})[A-Za-z0-9_-]*''',
   '''(?i)tvly-test-[A-Za-z0-9_-]*''',
+  '''(?i)test-key-12345678''',
   '''decoy-target-project-secret-must-not-leak''',
   '''smoke-test-key-local-only''',
 ]
