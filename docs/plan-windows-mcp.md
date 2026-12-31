@@ -79,12 +79,13 @@ export function launchWindowsSupervisedStdio(opts: WindowsSupervisedSpawnOpts): 
     - Verifies `GetExitCodeProcess(hProc)` returns `STILL_ACTIVE` (`259`) and `opts?.isStillAlive?.() !== false` after `OpenProcess` (preventing PID-reuse assignment).
     - Calls `AssignProcessToJobObject(job, hProc)` and verifies `IsProcessInJob(hProc, job, &inJob)` returns `true` with `inJob !== 0`.
     - Always closes `hProc` in `finally` so only the Job handle remains open.
-  - `queryActiveProcesses(job)`: calls `QueryInformationJobObject(job, JobObjectBasicAccountingInformation = 1, ...)` and reads `ActiveProcesses`.
+  - `queryActiveProcesses(job)`: calls `QueryInformationJobObject(job, JobObjectBasicAccountingInformation = 1, ...)` and reads `ActiveProcesses` (DWORD at x64 offset 40).
   - `terminateJob(job, exitCode)`: calls `TerminateJobObject(job, exitCode)`.
   - `closeHandle(handle)`: calls `CloseHandle(handle)`.
+  - Win32 ABI types: use `FFIType.u64` for all `HANDLE` arguments/returns and `FFIType.i32` for all Win32 `BOOL` arguments/returns (`!== 0`).
 - **Trusted Shim (`src/win-job-shim.ts`)**:
   - Resolved strictly from MTE's own directory (`fileURLToPath(new URL("./win-job-shim.ts", import.meta.url))`), never relative to workspace `cwd`.
-  - Spawned via `process.execPath` with `--no-env-file`, neutral `cwd` (MTE's shim dir, not workspace `cwd`), neutralized `bunfig.toml`/preload discovery (verified in Windows CI spike), and minimal `buildShimEnv(process.env)` (strips `BUN_OPTIONS` and all secrets; never passes `config.env` or target args on the shim command line).
+  - Spawned via `spawnExactEnv` (`src/tools/guard.ts`) using `process.execPath` with `--no-env-file`, `--config=<empty-temp-bunfig>` (using `=` form because space-separated `--config <path>` skips the entrypoint on Bun 1.4.x; temp dir cleaned immediately after `READY`), neutral `cwd` (MTE's shim dir, not workspace `cwd`), and minimal `buildShimEnv(process.env)` (strips `BUN_OPTIONS` and all secrets; never passes `config.env` or target args on the shim command line).
   - Uses a control channel completely separate from `stdin`/`stdout`/`stderr` (`Bun.spawn({ ipc })` on Bun 1.4.4, or named-pipe fallback if Windows CI spike uncovers an IPC quirk).
   - Protocol:
     1. Shim starts, performs no spawning, sends `{ type: "ready", pid: process.pid }`.
@@ -130,6 +131,7 @@ export function launchWindowsSupervisedStdio(opts: WindowsSupervisedSpawnOpts): 
 - **Slice B (`opencode` / DeepSeek)**:
   - `src/mcp.ts`
 - **Coordinator-owned**:
+  - `src/tools/guard.ts` (`spawnExactEnv` helper preserving centralized spawn invariant)
   - `docs/plan-windows-mcp.md` (this file)
   - `test/windows-mcp-cleanup.test.ts` (public L1–L4 tests)
   - `test/platform-manifest.json` (register new tests)

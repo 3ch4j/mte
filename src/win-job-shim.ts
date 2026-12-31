@@ -1,5 +1,7 @@
 // Trusted MTE-owned Bun trampoline entrypoint for Windows Job Object supervision (#100).
 // It never spawns anything until the parent assigns this process to a Job Object and sends GO.
+import { spawnExactEnv } from "./tools/guard.ts";
+
 type GoMessage = {
   type: "go";
   command: string;
@@ -56,9 +58,9 @@ const parseGo = (raw: unknown): GoMessage => {
 };
 
 const run = async (go: GoMessage): Promise<void> => {
-  let child: ReturnType<typeof Bun.spawn>;
+  let child: ReturnType<typeof spawnExactEnv<"inherit", "inherit", "inherit">>;
   try {
-    child = Bun.spawn([go.command, ...go.args], {
+    child = spawnExactEnv<"inherit", "inherit", "inherit">([go.command, ...go.args], {
       cwd: go.cwd,
       env: go.env,
       stdin: "inherit",

@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { spawnExactEnv } from "./tools/guard.ts";
 
 export type WindowsJobHandle = {
   activeProcesses(): number;
@@ -63,24 +64,22 @@ const SECURITY_ATTRIBUTES_INHERIT_OFFSET = 16;
 
 // ---------- kernel32 FFI backend ----------
 
-type FfiPointer = bigint | number | null;
-
 type Kernel32Symbols = {
-  CreateJobObjectW(sa: Uint8Array, name: null): FfiPointer;
-  SetInformationJobObject(job: bigint, infoClass: number, info: Uint8Array, length: number): boolean;
-  OpenProcess(access: number, inherit: boolean, pid: number): FfiPointer;
-  GetExitCodeProcess(processHandle: bigint, exitCode: Uint8Array): boolean;
-  AssignProcessToJobObject(job: bigint, processHandle: bigint): boolean;
-  IsProcessInJob(processHandle: bigint, job: bigint, inJob: Uint8Array): boolean;
+  CreateJobObjectW(sa: Uint8Array, name: null): bigint;
+  SetInformationJobObject(job: bigint, infoClass: number, info: Uint8Array, length: number): number;
+  OpenProcess(access: number, inherit: number, pid: number): bigint;
+  GetExitCodeProcess(processHandle: bigint, exitCode: Uint8Array): number;
+  AssignProcessToJobObject(job: bigint, processHandle: bigint): number;
+  IsProcessInJob(processHandle: bigint, job: bigint, inJob: Uint8Array): number;
   QueryInformationJobObject(
     job: bigint,
     infoClass: number,
     info: Uint8Array,
     length: number,
     returnLength: null,
-  ): boolean;
-  TerminateJobObject(job: bigint, exitCode: number): boolean;
-  CloseHandle(handle: bigint): boolean;
+  ): number;
+  TerminateJobObject(job: bigint, exitCode: number): number;
+  CloseHandle(handle: bigint): number;
   GetLastError(): number;
 };
 
@@ -92,21 +91,21 @@ function getKernel32Symbols(): Kernel32Symbols {
   }
   if (kernel32Symbols) return kernel32Symbols;
   const lib = dlopen("kernel32.dll", {
-    CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.ptr },
+    CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u64 },
     SetInformationJobObject: {
-      args: [FFIType.ptr, FFIType.i32, FFIType.buffer, FFIType.u32],
-      returns: FFIType.bool,
+      args: [FFIType.u64, FFIType.i32, FFIType.buffer, FFIType.u32],
+      returns: FFIType.i32,
     },
-    OpenProcess: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.ptr },
-    GetExitCodeProcess: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
-    AssignProcessToJobObject: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
-    IsProcessInJob: { args: [FFIType.ptr, FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+    OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.u64 },
+    GetExitCodeProcess: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+    AssignProcessToJobObject: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+    IsProcessInJob: { args: [FFIType.u64, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
     QueryInformationJobObject: {
-      args: [FFIType.ptr, FFIType.i32, FFIType.buffer, FFIType.u32, FFIType.ptr],
-      returns: FFIType.bool,
+      args: [FFIType.u64, FFIType.i32, FFIType.buffer, FFIType.u32, FFIType.ptr],
+      returns: FFIType.i32,
     },
-    TerminateJobObject: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.bool },
-    CloseHandle: { args: [FFIType.ptr], returns: FFIType.bool },
+    TerminateJobObject: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
+    CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
     GetLastError: { args: [], returns: FFIType.u32 },
   });
   const symbols = lib.symbols as unknown as Kernel32Symbols;
@@ -114,7 +113,7 @@ function getKernel32Symbols(): Kernel32Symbols {
   return symbols;
 }
 
-function toHandle(value: FfiPointer): bigint {
+function toHandle(value: bigint | number | null): bigint {
   if (value === null) return 0n;
   if (typeof value === "bigint") return value;
   return BigInt(value);
@@ -130,7 +129,7 @@ function win32Failure(api: string, code: number): Error {
 
 function closeHandleRaw(symbols: Kernel32Symbols, handle: bigint): boolean {
   if (handle === 0n) return true;
-  return symbols.CloseHandle(handle);
+  return symbols.CloseHandle(handle) !== 0;
 }
 
 export function createKernel32JobBackend(): WindowsJobBackend {
@@ -153,7 +152,8 @@ export function createKernel32JobBackend(): WindowsJobBackend {
     const info = new Uint8Array(EXTENDED_LIMIT_INFO_SIZE);
     const infoView = new DataView(info.buffer);
     infoView.setUint32(LIMIT_FLAGS_OFFSET, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true);
-    const ok = symbols.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, info, info.byteLength);
+    const ok =
+      symbols.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS, info, info.byteLength) !== 0;
     if (!ok) {
       const code = lastError(symbols);
       closeHandleRaw(symbols, job);
@@ -170,13 +170,13 @@ export function createKernel32JobBackend(): WindowsJobBackend {
       throw new Error(`OpenProcess failed: invalid pid ${pid}`);
     }
     const desiredAccess = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
-    const hProc = toHandle(symbols.OpenProcess(desiredAccess, false, pid));
+    const hProc = toHandle(symbols.OpenProcess(desiredAccess, 0, pid));
     if (hProc === 0n) {
       throw win32Failure(`OpenProcess(pid ${pid})`, lastError(symbols));
     }
     try {
       const exitCodeBuf = new Uint8Array(4);
-      if (!symbols.GetExitCodeProcess(hProc, exitCodeBuf)) {
+      if (symbols.GetExitCodeProcess(hProc, exitCodeBuf) === 0) {
         throw win32Failure(`GetExitCodeProcess(pid ${pid})`, lastError(symbols));
       }
       const exitCode = new DataView(exitCodeBuf.buffer).getUint32(0, true);
@@ -186,11 +186,11 @@ export function createKernel32JobBackend(): WindowsJobBackend {
       if (typeof opts?.isStillAlive === "function" && opts.isStillAlive() === false) {
         throw new Error(`process ${pid} exited before job assignment`);
       }
-      if (!symbols.AssignProcessToJobObject(job, hProc)) {
+      if (symbols.AssignProcessToJobObject(job, hProc) === 0) {
         throw win32Failure(`AssignProcessToJobObject(pid ${pid})`, lastError(symbols));
       }
       const inJobBuf = new Uint8Array(4);
-      if (!symbols.IsProcessInJob(hProc, job, inJobBuf)) {
+      if (symbols.IsProcessInJob(hProc, job, inJobBuf) === 0) {
         throw win32Failure(`IsProcessInJob(pid ${pid})`, lastError(symbols));
       }
       const inJob = new DataView(inJobBuf.buffer).getUint32(0, true);
@@ -207,13 +207,14 @@ export function createKernel32JobBackend(): WindowsJobBackend {
 
   const queryActiveProcesses = (job: bigint): number => {
     const info = new Uint8Array(BASIC_ACCOUNTING_INFO_SIZE);
-    const ok = symbols.QueryInformationJobObject(
-      job,
-      JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
-      info,
-      info.byteLength,
-      null,
-    );
+    const ok =
+      symbols.QueryInformationJobObject(
+        job,
+        JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+        info,
+        info.byteLength,
+        null,
+      ) !== 0;
     if (!ok) {
       throw win32Failure("QueryInformationJobObject", lastError(symbols));
     }
@@ -221,14 +222,14 @@ export function createKernel32JobBackend(): WindowsJobBackend {
   };
 
   const terminateJob = (job: bigint, exitCode: number): void => {
-    if (!symbols.TerminateJobObject(job, exitCode >>> 0)) {
+    if (symbols.TerminateJobObject(job, exitCode >>> 0) === 0) {
       throw win32Failure("TerminateJobObject", lastError(symbols));
     }
   };
 
   const closeHandle = (handle: bigint): void => {
     if (handle === 0n) return;
-    if (!symbols.CloseHandle(handle)) {
+    if (symbols.CloseHandle(handle) === 0) {
       throw win32Failure("CloseHandle", lastError(symbols));
     }
   };
@@ -402,7 +403,7 @@ export async function launchWindowsSupervisedStdio(
     // the `--config=<path>` form neutralizes bunfig discovery reliably.
     const argv = [bunPath, "--no-env-file", `--config=${emptyConfig.path}`, shimPath];
 
-    proc = Bun.spawn(argv, {
+    proc = spawnExactEnv<"pipe", "pipe", "pipe">(argv, {
       cwd: shimCwd,
       env: shimEnv,
       stdin: "pipe",
@@ -448,6 +449,7 @@ export async function launchWindowsSupervisedStdio(
 
     // 1. READY
     const readyRaw = await race(nextMessage());
+    cleanupConfig(); // Bun has already loaded --config before entering the shim; clean temp dir early
     if (!isShimMessage(readyRaw) || readyRaw.type !== "ready") {
       throw new Error("expected shim ready message");
     }
