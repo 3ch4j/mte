@@ -19986,5 +19986,104 @@
       "win32"
     ],
     "reason": "Requires real Win32 kernel32.dll FFI ABI load"
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L1 contract basics > parseBenchArgs applies defaults, parses overrides, and rejects invalid flags",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L1 contract basics > CLI --runs 3 --json emits a structured offline report with metadata, metrics, and fixtures",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L2 format and framing > fixtures are deterministic and cover long prose, UTF-8 splits, fences, reasoning, tools, EOF, and cancellation",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L2 format and framing > protocol byte breakdown separates static system, dynamic context/indexes, tool schemas, and tool results as bytes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L2 format and framing > --out writes the JSON report and human output never includes fixture text or credentials",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L3 errors and recovery > CLI invalid arguments exit 2 with usage and no stdout",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L3 errors and recovery > cancellation fixture aborts a hung stream and leaves a clean report",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L3 errors and recovery > metric statistics use null for missing samples and reject runtime failures cleanly",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L4 real-world edges > temporary HOME/USERPROFILE and project .env decoys are never read or leaked",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L4 real-world edges > unknown usage stays null and boundary timings stay ordered with bytes explicitly labelled",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L4 real-world edges > --entry targets a separate checkout and derives gitSha from that repository",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   }
 ]
