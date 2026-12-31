@@ -39,8 +39,6 @@ import { loadPluginTools, type PluginLoadResult, pluginsSummary } from "./plugin
 import {
   computeDestinationFingerprint,
   type DestinationFingerprint,
-  formatSafeErrorForModel,
-  isPrivacySafeError,
   type PrivacyController,
   type PrivacyGrantKind,
 } from "./privacy.ts";
