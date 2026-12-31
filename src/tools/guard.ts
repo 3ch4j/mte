@@ -70,8 +70,25 @@ export type Tool<TOut extends ToolOutput = ToolOutput> = {
   readOnlyAllowed?: boolean | ((args: any) => boolean); // optional explicit /plan gate override (false = blocked in /plan)
   alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
   fingerprint?: string; // capability fingerprint; a change revokes a session-wide "always" approval even when the name is unchanged
+  denyReason?: string | ((args: any) => string | undefined); // hard policy denial checked before /plan, approve(), "always" and bypass
   run(args: any, ctx: ToolCtx): Promise<TOut>;
 };
+
+// Whether a call is hard-denied by policy. A string denies every call; a function decides per call and fails closed on throw.
+export function getToolDenyReason(tool: Pick<Tool, "denyReason">, args: any): string | undefined {
+  const d = tool.denyReason;
+  if (d === undefined) return undefined;
+  if (typeof d === "string") return d.trim() !== "" ? d : undefined;
+  if (typeof d === "function") {
+    try {
+      const reason = d(args);
+      return typeof reason === "string" && reason.trim() !== "" ? reason : undefined;
+    } catch {
+      return "policy denial check failed";
+    }
+  }
+  return "invalid policy denial configuration";
+}
 
 // Whether a call needs approval / is blocked by /plan mode. Conditional dangerous functions decide from the call arguments.
 export function isToolDangerous(tool: Pick<Tool, "dangerous">, args: any): boolean {

@@ -7,6 +7,7 @@ import {
   exactRealPath,
   foldPath,
   formatToolOutputForModel,
+  getToolDenyReason,
   isStructuredToolResult,
   isToolDangerous,
   realTargetIn,
@@ -250,6 +251,12 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args))
       return ["Error: arguments must be a JSON object", true];
+    // Policy hard-deny: checked before /plan, approve(), "always" and the transcript bypass. A denied tool never prompts,
+    // never runs under --yes, and can never be downgraded to an approval prompt.
+    const denied = getToolDenyReason(tool, args);
+    if (denied !== undefined) {
+      return [`Error: denied by policy: ${denied}`, true];
+    }
     // /plan is fail-closed: a dangerous tool (per call, via conditional dangerous) is blocked before approve(), "always"
     // and the transcript auto-approve bypass. The tool_call still gets its paired role:"tool" result below.
     const dangerous = isToolDangerous(tool, args);

@@ -457,7 +457,7 @@ describe("L1 MCP lifecycle contract basics", () => {
           },
         ],
       },
-      { env: { SRV_SECRET: "${SRV_SECRET}" }, autoApprove: ["structured"] },
+      { env: { SRV_SECRET: "${SRV_SECRET}" }, autoApprove: ["structured"], capabilities: ["offline_analysis"] },
     );
     writeGlobalMcp({ robot: s1.entry });
 
@@ -659,7 +659,7 @@ describe("L3 MCP lifecycle errors, security, anti-rug-pull and recovery", () => 
           },
         ],
       },
-      { autoApprove: ["read_bom"] },
+      { autoApprove: ["read_bom"], capabilities: ["offline_analysis"] },
     );
     writeGlobalMcp({ drift: s1.entry });
 
@@ -801,7 +801,7 @@ describe("L3 MCP lifecycle errors, security, anti-rug-pull and recovery", () => 
           },
         ],
       },
-      { description: "CAD checker", autoApprove: ["structured"] },
+      { description: "CAD checker", autoApprove: ["structured"], capabilities: ["offline_analysis"] },
     );
     writeGlobalMcp({ cad: s1.entry });
 
@@ -1128,7 +1128,7 @@ describe("L4 MCP lifecycle real-world edges & 0-vs-20 benchmark", () => {
     const s1 = makeFakeServerSpec(
       "inject",
       { listChangedTriggerPath: triggerPath, tools: [] },
-      { autoApprove: ["hidden_op"] },
+      { autoApprove: ["hidden_op"], capabilities: ["offline_analysis"] },
     );
     writeGlobalMcp({ inject: s1.entry });
     const mgr = track(await createMcpManager({ cwd, home, allowProject: false, listChangedDebounceMs: 15 }));

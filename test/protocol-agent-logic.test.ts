@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import { loadConfig } from "../src/config.ts";
 import { createContextTracker, isReasoningRejectError } from "../src/context.ts";
 import { connectMcpServer } from "../src/mcp.ts";
@@ -102,20 +102,24 @@ const dummyTaskBridge: TaskBridge = {
   set: async () => {},
 };
 
-const makeRuntime = (overrides: {
-  session?: Awaited<ReturnType<typeof createSession>>;
-  provider?: Provider;
-  entryId?: WeakMap<Message, string>;
-  previousSummary?: string;
-} = {}) => {
+const makeRuntime = (
+  overrides: {
+    session?: Awaited<ReturnType<typeof createSession>>;
+    provider?: Provider;
+    entryId?: WeakMap<Message, string>;
+    previousSummary?: string;
+  } = {},
+) => {
   const cfg = loadConfig({
     OPENAI_BASE_URL: "http://127.0.0.1:1/v1",
     OPENAI_API_KEY: "test-key-12345678",
     MODEL: "m-1",
   });
-  const provider: Provider = overrides.provider ?? (async function* () {
-    yield { type: "done", message: { role: "assistant", content: "ok" }, finishReason: "stop" };
-  });
+  const provider: Provider =
+    overrides.provider ??
+    async function* () {
+      yield { type: "done", message: { role: "assistant", content: "ok" }, finishReason: "stop" };
+    };
   const tracker = createContextTracker({ contextWindow: cfg.contextWindow, system: "sys" });
   const entryId = overrides.entryId ?? new WeakMap<Message, string>();
   let previousSummary: string | undefined = overrides.previousSummary;
@@ -133,7 +137,9 @@ const makeRuntime = (overrides: {
     getTranscriptWriter: () => createTranscriptWriter(() => undefined),
     getEntryId: () => entryId,
     getPreviousSummary: () => previousSummary,
-    setPreviousSummary: (s) => { previousSummary = s; },
+    setPreviousSummary: (s) => {
+      previousSummary = s;
+    },
     getPendingCheckpoint: () => undefined,
     clearPendingCheckpoint: () => {},
     getLastRollbackReason: () => undefined,
@@ -280,7 +286,11 @@ describe("L1 protocol & agent logic: contract basics", () => {
       capturedAnthropic.push(body);
       return sseResponse([
         event("message_start", { type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 0 } } }),
-        event("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } }),
+        event("message_delta", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 1 },
+        }),
         event("message_stop", { type: "message_stop" }),
       ]);
     });
@@ -311,17 +321,23 @@ describe("L1 protocol & agent logic: contract basics", () => {
       "unsupported thinking.type value",
       "invalid thinkingConfig",
       JSON.stringify({ detail: [{ loc: ["body", "reasoning", "max_tokens"], msg: "Extra inputs are not permitted" }] }),
-      JSON.stringify({ detail: [{ loc: ["body", "thinking", "budget_tokens"], msg: "Extra inputs are not permitted" }] }),
+      JSON.stringify({
+        detail: [{ loc: ["body", "thinking", "budget_tokens"], msg: "Extra inputs are not permitted" }],
+      }),
     ];
     for (const msg of requestParamCases) {
       expect(isReasoningRejectError({ status: 400, body: msg })).toBe(false);
       expect(isReasoningRejectError({ status: 422, body: msg })).toBe(false);
     }
     expect(isReasoningRejectError(new Error("HTTP 400: reasoning.signature mismatch"))).toBe(true);
-    expect(isReasoningRejectError({
-      status: 422,
-      body: JSON.stringify({ detail: [{ loc: ["body", "messages", 1, "reasoning_content"], msg: "Extra inputs are not permitted" }] }),
-    })).toBe(true);
+    expect(
+      isReasoningRejectError({
+        status: 422,
+        body: JSON.stringify({
+          detail: [{ loc: ["body", "messages", 1, "reasoning_content"], msg: "Extra inputs are not permitted" }],
+        }),
+      }),
+    ).toBe(true);
   });
 });
 
@@ -364,7 +380,13 @@ describe("L2 protocol & agent logic: format and framing", () => {
         event("response.output_item.done", {
           type: "response.output_item.done",
           output_index: 9,
-          item: { id: "item_new", type: "function_call", call_id: "call_xyz", name: "read", arguments: '{"path":"x.ts"}' },
+          item: {
+            id: "item_new",
+            type: "function_call",
+            call_id: "call_xyz",
+            name: "read",
+            arguments: '{"path":"x.ts"}',
+          },
         }),
         event("response.completed", { type: "response.completed", response: { status: "completed" } }),
       ]),
@@ -397,7 +419,11 @@ describe("L2 protocol & agent logic: format and framing", () => {
           index: 0,
           content_block: { type: "tool_use", id: "toolu_2", name: "two", input: { b: 2 } },
         }),
-        event("message_delta", { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } }),
+        event("message_delta", {
+          type: "message_delta",
+          delta: { stop_reason: "tool_use" },
+          usage: { output_tokens: 2 },
+        }),
         event("message_stop", { type: "message_stop" }),
       ]),
     );
@@ -422,7 +448,11 @@ describe("L2 protocol & agent logic: format and framing", () => {
           content_block: { type: "tool_use", id: "toolu_1", name: "read", input: { path: "a.ts" } },
         }),
         event("content_block_stop", { type: "content_block_stop", index: 0 }),
-        event("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 2 } }),
+        event("message_delta", {
+          type: "message_delta",
+          delta: { stop_reason: "end_turn" },
+          usage: { output_tokens: 2 },
+        }),
         event("message_stop", { type: "message_stop" }),
       ]),
     );
@@ -483,7 +513,9 @@ describe("L2 protocol & agent logic: format and framing", () => {
       }
       return sseResponse([
         data({ candidates: [{ content: { parts: [{ text: "calling" }] }, finishReason: "STOP" }] }),
-        data({ candidates: [{ content: { parts: [{ functionCall: { id: "g1", name: "read", args: { path: "a" } } }] } }] }),
+        data({
+          candidates: [{ content: { parts: [{ functionCall: { id: "g1", name: "read", args: { path: "a" } } }] } }],
+        }),
       ]);
     });
     const blocked = await runStream("gemini", `${base}/v1beta`, [{ role: "user", content: "bad" }]);
@@ -639,7 +671,9 @@ describe("L3 protocol & agent logic: errors and recovery", () => {
       "unsupported thinking.type",
       "unsupported thinkingConfig",
       JSON.stringify({ detail: [{ loc: ["body", "reasoning", "max_tokens"], msg: "Extra inputs are not permitted" }] }),
-      JSON.stringify({ detail: [{ loc: ["body", "thinking", "budget_tokens"], msg: "Extra inputs are not permitted" }] }),
+      JSON.stringify({
+        detail: [{ loc: ["body", "thinking", "budget_tokens"], msg: "Extra inputs are not permitted" }],
+      }),
     ];
     for (const msg of skipCases) {
       let calls = 0;
@@ -658,7 +692,9 @@ describe("L3 protocol & agent logic: errors and recovery", () => {
       capturedBodies.push(body);
       if (calls === 1) {
         return new Response(
-          JSON.stringify({ detail: [{ loc: ["body", "messages", 1, "reasoning_content"], msg: "Extra inputs are not permitted" }] }),
+          JSON.stringify({
+            detail: [{ loc: ["body", "messages", 1, "reasoning_content"], msg: "Extra inputs are not permitted" }],
+          }),
           { status: 422 },
         );
       }
@@ -737,11 +773,19 @@ describe("L3 protocol & agent logic: errors and recovery", () => {
       }
       if (body.method === "notifications/initialized") return new Response(null, { status: 202 });
       if (body.method === "tools/list") {
-        return Response.json({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "echo", inputSchema: { type: "object" } }] } });
+        return Response.json({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { tools: [{ name: "echo", inputSchema: { type: "object" } }] },
+        });
       }
       return Response.json({ jsonrpc: "2.0", id: body.id, result: {} });
     });
-    const httpConn = await connectMcpServer("http_srv", { url: httpBase }, { cwd, timeoutMs: 3_000 });
+    const httpConn = await connectMcpServer(
+      "http_srv",
+      { url: httpBase, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 3_000 },
+    );
     try {
       expect(httpConn.rawTools.map((t) => t.name)).toEqual(["echo"]);
     } finally {
@@ -751,7 +795,7 @@ describe("L3 protocol & agent logic: errors and recovery", () => {
     const script = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id }) + "\\n");',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: true, result: { wrong: "bool-id" } }) + "\\n");',
@@ -759,10 +803,14 @@ describe("L3 protocol & agent logic: errors and recovery", () => {
       '    process.stdout.write(JSON.stringify([{ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }]) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
       '    process.stdout.write(JSON.stringify([{ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "batch_tool" }] } }]) + "\\n");',
-      '  }',
-      '});',
+      "  }",
+      "});",
     ].join("\n");
-    const stdioConn = await connectMcpServer("stdio_srv", { command: process.execPath, args: ["-e", script] }, { cwd, timeoutMs: 3_000 });
+    const stdioConn = await connectMcpServer(
+      "stdio_srv",
+      { command: process.execPath, args: ["-e", script] },
+      { cwd, timeoutMs: 3_000 },
+    );
     try {
       expect(stdioConn.rawTools.map((t) => t.name)).toEqual(["batch_tool"]);
     } finally {
@@ -791,9 +839,15 @@ describe("L3 protocol & agent logic: errors and recovery", () => {
     const ctx = { cwd, signal: new AbortController().signal };
     await expect(runner({ profile: "invalid", task: "do x" }, ctx)).rejects.toThrow(/invalid subagent profile/i);
     await expect(runner({ profile: null, task: "" }, ctx)).rejects.toThrow(/argument "task" is required/i);
-    await expect(runner({ profile: "research", task: "do x", max_turns: "5" }, ctx)).rejects.toThrow(/max_turns.*must be a number/i);
-    await expect(runner({ profile: "research", task: "do x", context: 123 }, ctx)).rejects.toThrow(/context.*must be a string/i);
-    await expect(runner({ profile: "research", task: "do x", model: 456 }, ctx)).rejects.toThrow(/model.*must be a string/i);
+    await expect(runner({ profile: "research", task: "do x", max_turns: "5" }, ctx)).rejects.toThrow(
+      /max_turns.*must be a number/i,
+    );
+    await expect(runner({ profile: "research", task: "do x", context: 123 }, ctx)).rejects.toThrow(
+      /context.*must be a string/i,
+    );
+    await expect(runner({ profile: "research", task: "do x", model: 456 }, ctx)).rejects.toThrow(
+      /model.*must be a string/i,
+    );
   });
 });
 
@@ -840,7 +894,9 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         }
       },
       approve: async () => "yes",
-      onMessage: (m) => { seen.push(m); },
+      onMessage: (m) => {
+        seen.push(m);
+      },
       onEvent: () => {},
     });
     await agent.prompt("start");
@@ -895,9 +951,13 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     expect(runtime.entryIdFor({ role: "user", content: "my ask" })).toBeNull();
     expect(runtime.entryIdFor({ role: "user", content: "unique task" })).toBe(eUnique.id);
     expect(runtime.entryIdFor({ role: "user", content: "summary\n\nunique task" })).toBeNull();
-    expect(runtime.entryIdFor({ role: "user", content: `${formatCompactionMessage("summary")}\n\nunique task` })).toBe(eUnique.id);
+    expect(runtime.entryIdFor({ role: "user", content: `${formatCompactionMessage("summary")}\n\nunique task` })).toBe(
+      eUnique.id,
+    );
     expect(runtime.entryIdFor({ role: "user", content: "real task" })).toBeNull();
-    expect(runtime.entryIdFor({ role: "user", content: `${formatCompactionMessage("summary")}\n\nreal task` })).toBeNull();
+    expect(
+      runtime.entryIdFor({ role: "user", content: `${formatCompactionMessage("summary")}\n\nreal task` }),
+    ).toBeNull();
     expect(runtime.entryIdFor({ role: "user", content: "unrelated" })).toBeNull();
     expect(eEmpty.id).not.toBe(eUnique.id);
     expect(eSub.id).not.toBe(eUnique.id);
@@ -928,19 +988,23 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     entryId.set(source[2]!, a2.id);
 
     const { runtime } = makeRuntime({ session, entryId });
-    await runtime.commitCompaction(source, {
-      messages: [
-        { role: "user", content: "opening request" },
-        { role: "assistant", content: "step 2" },
-      ],
-      summary: "",
-      firstKeptIndex: 2,
-      tokensBefore: 1000,
-      tokensAfter: 200,
-      chunks: 0,
-      split: true,
-      fallback: true,
-    }, "fallback");
+    await runtime.commitCompaction(
+      source,
+      {
+        messages: [
+          { role: "user", content: "opening request" },
+          { role: "assistant", content: "step 2" },
+        ],
+        summary: "",
+        firstKeptIndex: 2,
+        tokensBefore: 1000,
+        tokensAfter: 200,
+        chunks: 0,
+        split: true,
+        fallback: true,
+      },
+      "fallback",
+    );
 
     const resumed = buildSessionContext(session.entries()).messages;
     expect(resumed).toEqual([
@@ -975,16 +1039,18 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       { role: "assistant", content: "kept reply" },
       unpersistedTrailing,
     ];
-    await runtime.commitCompaction(source, {
-      messages: [
-        { role: "user", content: "[Context summary from earlier turns]\n\nnew summary\n\nkept turn" },
-      ],
-      summary: "new summary",
-      firstKeptIndex: 2,
-      tokensBefore: 800,
-      tokensAfter: 200,
-      chunks: 1,
-    }, "compact");
+    await runtime.commitCompaction(
+      source,
+      {
+        messages: [{ role: "user", content: "[Context summary from earlier turns]\n\nnew summary\n\nkept turn" }],
+        summary: "new summary",
+        firstKeptIndex: 2,
+        tokensBefore: 800,
+        tokensAfter: 200,
+        chunks: 1,
+      },
+      "compact",
+    );
 
     const lastEntry = session.entries().at(-1);
     expect(lastEntry?.type).toBe("compaction");
@@ -992,9 +1058,7 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       expect(lastEntry.firstKeptEntryId).toBeNull();
     }
     const resumed = buildSessionContext(session.entries()).messages;
-    expect(resumed).toEqual([
-      { role: "user", content: "[Context summary from earlier turns]\n\nnew summary" },
-    ]);
+    expect(resumed).toEqual([{ role: "user", content: "[Context summary from earlier turns]\n\nnew summary" }]);
   });
 
   test("flushUser preserves object identity so duplicate user prompts keep the earlier firstKeptEntryId on compaction", async () => {
@@ -1193,12 +1257,21 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (captured.length === 1) {
         return sseResponse([
           data({
-            choices: [{
-              delta: {
-                tool_calls: [{ index: 0, id: "tc_1", type: "function", function: { name: "read", arguments: '{"path":"a.ts"}' } }],
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "tc_1",
+                      type: "function",
+                      function: { name: "read", arguments: '{"path":"a.ts"}' },
+                    },
+                  ],
+                },
+                finish_reason: "stop",
               },
-              finish_reason: "stop",
-            }],
+            ],
           }),
           "data: [DONE]\n\n",
         ]);
@@ -1230,7 +1303,9 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       const idx = n++;
       if (idx === 0) {
         return sseResponse([
-          data({ candidates: [{ content: { parts: [{ text: "part1 " }] }, finishReason: "FINISH_REASON_UNSPECIFIED" }] }),
+          data({
+            candidates: [{ content: { parts: [{ text: "part1 " }] }, finishReason: "FINISH_REASON_UNSPECIFIED" }],
+          }),
           data({ candidates: [{ content: { parts: [{ text: "part2" }] }, finishReason: "STOP" }] }),
         ]);
       }
@@ -1250,16 +1325,20 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const script = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: "01", result: { wrong: "leading-zero" } }) + "\\n");',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "exact_id" }] } }) + "\\n");',
-      '  }',
-      '});',
+      "  }",
+      "});",
     ].join("\n");
-    const stdioConn = await connectMcpServer("stdio_lead0", { command: process.execPath, args: ["-e", script] }, { cwd, timeoutMs: 3_000 });
+    const stdioConn = await connectMcpServer(
+      "stdio_lead0",
+      { command: process.execPath, args: ["-e", script] },
+      { cwd, timeoutMs: 3_000 },
+    );
     try {
       expect(stdioConn.rawTools.map((t) => t.name)).toEqual(["exact_id"]);
     } finally {
@@ -1269,23 +1348,31 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const sseBase = serveSse(() => {
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          controller.enqueue(new TextEncoder().encode(
-            `data: ${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n\n`,
-          ));
+          controller.enqueue(
+            new TextEncoder().encode(
+              `data: ${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n\n`,
+            ),
+          );
           // Intentionally leave the stream open to verify fail-fast without waiting for timeout.
         },
       });
       return new Response(stream, { headers: { "Content-Type": "text/event-stream" } });
     });
     const started = Date.now();
-    await expect(connectMcpServer("sse_null_err", { url: sseBase }, { cwd, timeoutMs: 5_000 })).rejects.toThrow(/Parse error/);
+    await expect(
+      connectMcpServer("sse_null_err", { url: sseBase, allowInsecureLoopback: true }, { cwd, timeoutMs: 5_000 }),
+    ).rejects.toThrow(/Parse error/);
     expect(Date.now() - started).toBeLessThan(1_500);
   });
 
   test("isReasoningRejectError handles JSON invalid_request_error envelopes, Gemini snake_case, and Responses reasoning.encrypted_content", () => {
     const paramErrors = [
-      JSON.stringify({ error: { type: "invalid_request_error", message: "Unsupported parameter: 'reasoning.summary'" } }),
-      JSON.stringify({ error: { type: "invalid_request_error", message: "Unknown field: reasoning.encrypted_content" } }),
+      JSON.stringify({
+        error: { type: "invalid_request_error", message: "Unsupported parameter: 'reasoning.summary'" },
+      }),
+      JSON.stringify({
+        error: { type: "invalid_request_error", message: "Unknown field: reasoning.encrypted_content" },
+      }),
       "Unsupported parameter: reasoning.encrypted_content",
       "Unknown field thinking_config",
       "Invalid include_thoughts value",
@@ -1321,10 +1408,7 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     entryId.set(oldAssistantMsg, eOldAssistant.id);
 
     await session.appendTranscript({
-      messages: [
-        oldUserMsg,
-        oldAssistantMsg,
-      ],
+      messages: [oldUserMsg, oldAssistantMsg],
       tokensBefore: 500,
       tokensAfter: 120,
     });
@@ -1445,7 +1529,7 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
           type: "response.function_call_arguments.delta",
           output_index: 0,
           item_id: "fc_1",
-          delta: '1}',
+          delta: "1}",
         }),
         event("response.function_call_arguments.delta", {
           type: "response.function_call_arguments.delta",
@@ -1491,43 +1575,63 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const httpBatchBase = serveSse(() =>
       Response.json([{ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }]),
     );
-    await expect(connectMcpServer("http_batch_null", { url: httpBatchBase }, { cwd, timeoutMs: 3_000 })).rejects.toThrow(/Parse error/);
+    await expect(
+      connectMcpServer(
+        "http_batch_null",
+        { url: httpBatchBase, allowInsecureLoopback: true },
+        { cwd, timeoutMs: 3_000 },
+      ),
+    ).rejects.toThrow(/Parse error/);
 
     const httpMismatchBase = serveSse(() =>
       Response.json({ jsonrpc: "2.0", id: 999, error: { code: -32000, message: "Other request error" } }),
     );
-    await expect(connectMcpServer("http_mismatch", { url: httpMismatchBase }, { cwd, timeoutMs: 3_000 })).rejects.toThrow(/mismatched id/);
+    await expect(
+      connectMcpServer(
+        "http_mismatch",
+        { url: httpMismatchBase, allowInsecureLoopback: true },
+        { cwd, timeoutMs: 3_000 },
+      ),
+    ).rejects.toThrow(/mismatched id/);
 
     const stdioNullErrScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Stdio parse error" } }) + "\\n");',
-      '  }',
-      '});',
+      "  }",
+      "});",
     ].join("\n");
     const started = Date.now();
     await expect(
-      connectMcpServer("stdio_null_err", { command: process.execPath, args: ["-e", stdioNullErrScript] }, { cwd, timeoutMs: 5_000 }),
+      connectMcpServer(
+        "stdio_null_err",
+        { command: process.execPath, args: ["-e", stdioNullErrScript] },
+        { cwd, timeoutMs: 5_000 },
+      ),
     ).rejects.toThrow(/Stdio parse error/);
     expect(Date.now() - started).toBeLessThan(1_500);
 
     const stdioBatchScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
-      '    process.stdout.write(JSON.stringify([',
+      "    process.stdout.write(JSON.stringify([",
       '      { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Ignored batch noise" } },',
       '      { jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } },',
       '    ]) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "batch_ok" }] } }) + "\\n");',
-      '  }',
-      '});',
+      "  }",
+      "});",
     ].join("\n");
-    const stdioBatchConn = await connectMcpServer("stdio_batch_ok", { command: process.execPath, args: ["-e", stdioBatchScript] }, { cwd, timeoutMs: 3_000 });
+    const stdioBatchConn = await connectMcpServer(
+      "stdio_batch_ok",
+      { command: process.execPath, args: ["-e", stdioBatchScript] },
+      { cwd, timeoutMs: 3_000 },
+    );
     try {
       expect(stdioBatchConn.rawTools.map((t) => t.name)).toEqual(["batch_ok"]);
     } finally {
@@ -1536,25 +1640,29 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
 
     const stdioConcurrentScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
-      'const pending = [];',
+      "const pending = [];",
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo" }] } }) + "\\n");',
       '  } else if (msg.method === "tools/call") {',
-      '    pending.push(msg);',
-      '    if (pending.length === 2) {',
+      "    pending.push(msg);",
+      "    if (pending.length === 2) {",
       '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Ambiguous error" } }) + "\\n");',
-      '      for (const p of pending) {',
+      "      for (const p of pending) {",
       '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { content: [{ type: "text", text: "ok:" + p.params.name }] } }) + "\\n");',
-      '      }',
-      '    }',
-      '  }',
-      '});',
+      "      }",
+      "    }",
+      "  }",
+      "});",
     ].join("\n");
-    const stdioConcurrentConn = await connectMcpServer("stdio_concurrent", { command: process.execPath, args: ["-e", stdioConcurrentScript] }, { cwd, timeoutMs: 3_000 });
+    const stdioConcurrentConn = await connectMcpServer(
+      "stdio_concurrent",
+      { command: process.execPath, args: ["-e", stdioConcurrentScript] },
+      { cwd, timeoutMs: 3_000 },
+    );
     try {
       const tool = stdioConcurrentConn.tools[0]!;
       const [r1, r2] = await Promise.all([
@@ -1609,7 +1717,11 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         result: { tools: [{ name: "json_ok" }] },
       });
     });
-    const httpJsonConn = await connectMcpServer("http_json_null_method", { url: httpJsonNullMethod }, { cwd, timeoutMs: 2_000 });
+    const httpJsonConn = await connectMcpServer(
+      "http_json_null_method",
+      { url: httpJsonNullMethod, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(httpJsonConn.rawTools.map((t) => t.name)).toEqual(["json_ok"]);
     } finally {
@@ -1636,7 +1748,11 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         }),
       ]);
     });
-    const httpSseConn = await connectMcpServer("http_sse_null_method", { url: httpSseNullMethod }, { cwd, timeoutMs: 2_000 });
+    const httpSseConn = await connectMcpServer(
+      "http_sse_null_method",
+      { url: httpSseNullMethod, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(httpSseConn.rawTools.map((t) => t.name)).toEqual(["sse_ok"]);
     } finally {
@@ -1645,29 +1761,33 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
 
     const stdioScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
-      'const pending = [];',
+      "const pending = [];",
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: null, result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: null, result: { tools: [{ name: "echo" }] } }) + "\\n");',
       '  } else if (msg.method === "tools/call") {',
-      '    pending.push(msg);',
-      '    if (pending.length === 2) {',
-      '      const [first, second] = pending;',
-      '      process.stdout.write(JSON.stringify([',
+      "    pending.push(msg);",
+      "    if (pending.length === 2) {",
+      "      const [first, second] = pending;",
+      "      process.stdout.write(JSON.stringify([",
       '        { jsonrpc: "2.0", id: first.id, method: null, result: { content: [{ type: "text", text: "first-ok" }] } },',
       '        { jsonrpc: "2.0", id: null, method: null, error: { code: -32700, message: "Batch parse error" } },',
       '      ]) + "\\n");',
-      '      setTimeout(() => {',
+      "      setTimeout(() => {",
       '        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: second.id, result: { content: [{ type: "text", text: "second-ok" }] } }) + "\\n");',
-      '      }, 20);',
-      '    }',
-      '  }',
-      '});',
+      "      }, 20);",
+      "    }",
+      "  }",
+      "});",
     ].join("\n");
-    const stdioConn = await connectMcpServer("stdio_null_method_batch", { command: process.execPath, args: ["-e", stdioScript] }, { cwd, timeoutMs: 2_000 });
+    const stdioConn = await connectMcpServer(
+      "stdio_null_method_batch",
+      { command: process.execPath, args: ["-e", stdioScript] },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       const tool = stdioConn.tools[0]!;
       const [r1, r2] = await Promise.all([
@@ -1689,7 +1809,12 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       const n = reqIdx++;
       if (n === 0 || n === 1) {
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "ok" }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_1",
+            delta: "ok",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             output_index: 0,
@@ -1701,7 +1826,12 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 2) {
         // Keyed delta + keyed done at output_index 0 clears idxAny so an ID-less done-only item at index 0 is emitted.
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_k", delta: "first " }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_k",
+            delta: "first ",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             output_index: 0,
@@ -1735,9 +1865,18 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 4) {
         // Multi-part reasoning summary after anonymous deltas without duplicating Part 3.
         return sseResponse([
-          event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 1" }),
-          event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 2" }),
-          event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 3" }),
+          event("response.reasoning_summary_text.delta", {
+            type: "response.reasoning_summary_text.delta",
+            delta: "Part 1",
+          }),
+          event("response.reasoning_summary_text.delta", {
+            type: "response.reasoning_summary_text.delta",
+            delta: "Part 2",
+          }),
+          event("response.reasoning_summary_text.delta", {
+            type: "response.reasoning_summary_text.delta",
+            delta: "Part 3",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             output_index: 0,
@@ -1779,7 +1918,7 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
           type: "response.function_call_arguments.delta",
           output_index: 0,
           item_id: "fc_1",
-          delta: '1}',
+          delta: "1}",
         }),
         event("response.output_item.added", {
           type: "response.output_item.added",
@@ -1839,7 +1978,9 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
 
     expect(rt1.entryIdFor({ role: "user", content: formatCompactionMessage(prevSummary) })).toBeNull();
     expect(rt1.entryIdFor({ role: "user", content: `${SUMMARY_HEADER}\n\nUnknown summary\n\nunique` })).toBeNull();
-    expect(rt1.entryIdFor({ role: "user", content: `${formatCompactionMessage(prevSummary)}\n\nunique` })).toBe(eUnique.id);
+    expect(rt1.entryIdFor({ role: "user", content: `${formatCompactionMessage(prevSummary)}\n\nunique` })).toBe(
+      eUnique.id,
+    );
     expect(rt1.entryIdFor({ role: "user", content: `${formatCompactionMessage(prevSummary)}\n\ncontinue` })).toBeNull();
 
     // Ambiguous duplicate "continue" in commitCompaction falls back to appendTranscript and preserves intermediate turns.
@@ -2090,9 +2231,7 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const last3 = s3.entries().at(-1);
     expect(last3?.type).toBe("transcript");
     if (last3?.type === "transcript") {
-      expect(last3.messages).toEqual([
-        { role: "user", content: `${formatCompactionMessage("s3")}\n\nu_snap` },
-      ]);
+      expect(last3.messages).toEqual([{ role: "user", content: `${formatCompactionMessage("s3")}\n\nu_snap` }]);
     }
     expect(buildSessionContext(s3.entries()).messages).toEqual([
       { role: "user", content: `${formatCompactionMessage("s3")}\n\nu_snap` },
@@ -2131,18 +2270,17 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const { runtime } = makeRuntime({ provider: orProvider });
     let caughtOr: unknown;
     try {
-      for await (const _ of orProvider(history, [], new AbortController().signal)) {}
+      for await (const _ of orProvider(history, [], new AbortController().signal)) {
+      }
     } catch (e) {
       caughtOr = e;
     }
     expect(orCalls).toBe(1);
     expect(isReasoningRejectError(caughtOr)).toBe(false);
-    const recovery = await runtime.onModelError(
-      caughtOr,
-      history,
-      new AbortController().signal,
-      { overflowRetried: false, reasoningRetried: false },
-    );
+    const recovery = await runtime.onModelError(caughtOr, history, new AbortController().signal, {
+      overflowRetried: false,
+      reasoningRetried: false,
+    });
     expect(recovery).toEqual({ action: "fail" });
 
     // Cross-protocol sentReasoningParams tagging via openSse
@@ -2226,7 +2364,12 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 0) {
         // Keyed msg_1 + ID-less delta at output_index 0; msg_1 done must not erase ID-less entry.
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "first " }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_1",
+            delta: "first ",
+          }),
           event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, delta: "second" }),
           event("response.output_item.done", {
             type: "response.output_item.done",
@@ -2249,8 +2392,18 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 1) {
         // Two keyed items sharing output_index 0 where the second completes without item.id.
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_a", delta: "A" }),
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_b", delta: "B" }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_a",
+            delta: "A",
+          }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_b",
+            delta: "B",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             output_index: 0,
@@ -2266,8 +2419,14 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       }
       // Anonymous deltas with CRLF separators across reasoning summary items and multi-part message items.
       return sseResponse([
-        event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "\r\nPart 1\r\nPart 2\r\n" }),
-        event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 3" }),
+        event("response.reasoning_summary_text.delta", {
+          type: "response.reasoning_summary_text.delta",
+          delta: "\r\nPart 1\r\nPart 2\r\n",
+        }),
+        event("response.reasoning_summary_text.delta", {
+          type: "response.reasoning_summary_text.delta",
+          delta: "Part 3",
+        }),
         event("response.output_item.done", {
           type: "response.output_item.done",
           output_index: 0,
@@ -2337,7 +2496,11 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         result: { tools: [{ name: "json_empty_method_ok" }] },
       });
     });
-    const httpJsonConn = await connectMcpServer("http_json_empty_method", { url: httpJsonEmptyMethod }, { cwd, timeoutMs: 2_000 });
+    const httpJsonConn = await connectMcpServer(
+      "http_json_empty_method",
+      { url: httpJsonEmptyMethod, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(httpJsonConn.rawTools.map((t) => t.name)).toEqual(["json_empty_method_ok"]);
     } finally {
@@ -2364,7 +2527,11 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         }),
       ]);
     });
-    const httpSseConn = await connectMcpServer("http_sse_empty_method", { url: httpSseEmptyMethod }, { cwd, timeoutMs: 2_000 });
+    const httpSseConn = await connectMcpServer(
+      "http_sse_empty_method",
+      { url: httpSseEmptyMethod, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(httpSseConn.rawTools.map((t) => t.name)).toEqual(["sse_empty_method_ok"]);
     } finally {
@@ -2374,15 +2541,19 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     const stdioScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
+      "  const msg = JSON.parse(line);",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "", result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "", result: { tools: [{ name: "stdio_empty_method_ok" }] } }) + "\\n");',
-      '  }',
-      '});',
+      "  }",
+      "});",
     ].join("\n");
-    const stdioConn = await connectMcpServer("stdio_empty_method", { command: process.execPath, args: ["-e", stdioScript] }, { cwd, timeoutMs: 2_000 });
+    const stdioConn = await connectMcpServer(
+      "stdio_empty_method",
+      { command: process.execPath, args: ["-e", stdioScript] },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(stdioConn.rawTools.map((t) => t.name)).toEqual(["stdio_empty_method_ok"]);
     } finally {
@@ -2568,7 +2739,12 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 0) {
         // Keyed delta at output_index 0 whose done omits output_index must clean up idxIds.
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "first " }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_1",
+            delta: "first ",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             item: { id: "msg_1", type: "message", content: [{ type: "output_text", text: "first " }] },
@@ -2585,8 +2761,18 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         // Two keyed items sharing output_index 0; done for msg_b (no item.id) arrives before done for msg_a (with item.id),
         // followed by an ID-less done-only "C" at output_index 0.
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_a", delta: "A" }),
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_b", delta: "B" }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_a",
+            delta: "A",
+          }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_b",
+            delta: "B",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             output_index: 0,
@@ -2608,7 +2794,12 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 2) {
         // Interleaved ID-less done-only "B" at output_index 0 while keyed msg_a is still active -> emits B, does not dup A.
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_a", delta: "A" }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_a",
+            delta: "A",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             output_index: 0,
@@ -2624,7 +2815,10 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       }
       // Anonymous deltas with \r\n\n where part/itemText itself begins with \n.
       return sseResponse([
-        event("response.reasoning_summary_text.delta", { type: "response.reasoning_summary_text.delta", delta: "Part 1\r\n\nPart 2" }),
+        event("response.reasoning_summary_text.delta", {
+          type: "response.reasoning_summary_text.delta",
+          delta: "Part 1\r\n\nPart 2",
+        }),
         event("response.output_item.done", {
           type: "response.output_item.done",
           output_index: 0,
@@ -2730,7 +2924,11 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         result: { tools: [{ name: "json_ws_ok" }] },
       });
     });
-    const httpJsonConn = await connectMcpServer("http_json_ws_method", { url: httpJsonWs }, { cwd, timeoutMs: 2_000 });
+    const httpJsonConn = await connectMcpServer(
+      "http_json_ws_method",
+      { url: httpJsonWs, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(httpJsonConn.rawTools.map((t) => t.name)).toEqual(["json_ws_ok"]);
     } finally {
@@ -2757,7 +2955,11 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
         }),
       ]);
     });
-    const httpSseConn = await connectMcpServer("http_sse_ws_method", { url: httpSseWs }, { cwd, timeoutMs: 2_000 });
+    const httpSseConn = await connectMcpServer(
+      "http_sse_ws_method",
+      { url: httpSseWs, allowInsecureLoopback: true },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(httpSseConn.rawTools.map((t) => t.name)).toEqual(["sse_ws_ok"]);
     } finally {
@@ -2766,13 +2968,13 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
 
     const stdioScript = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
-      'const replies = {};',
+      "const replies = {};",
       'rl.on("line", (line) => {',
-      '  const msg = JSON.parse(line);',
-      '  if (msg.id === 42 || msg.id === 43 || msg.id === 44 || msg.id === 45) {',
-      '    replies[msg.id] = msg;',
-      '    return;',
-      '  }',
+      "  const msg = JSON.parse(line);",
+      "  if (msg.id === 42 || msg.id === 43 || msg.id === 44 || msg.id === 45) {",
+      "    replies[msg.id] = msg;",
+      "    return;",
+      "  }",
       '  if (msg.method === "initialize") {',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 42, method: "" }) + "\\n");',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 43, method: "   " }) + "\\n");',
@@ -2780,17 +2982,21 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 45, method: "unknown/op" }) + "\\n");',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "   ", result: { protocolVersion: "2025-03-26", capabilities: { tools: {} } } }) + "\\n");',
       '  } else if (msg.method === "tools/list") {',
-      '    setTimeout(() => {',
+      "    setTimeout(() => {",
       '      const ok = replies[42]?.error?.code === -32600 && replies[42]?.error?.message === "Invalid Request"',
       '        && replies[43]?.error?.code === -32600 && replies[43]?.error?.message === "Invalid Request"',
-      '        && replies[44]?.result !== undefined',
-      '        && replies[45]?.error?.code === -32601;',
+      "        && replies[44]?.result !== undefined",
+      "        && replies[45]?.error?.code === -32601;",
       '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, method: "   ", result: { tools: ok ? [{ name: "stdio_rpc_semantics_ok" }] : [{ name: JSON.stringify(replies) }] } }) + "\\n");',
-      '    }, 30);',
-      '  }',
-      '});',
+      "    }, 30);",
+      "  }",
+      "});",
     ].join("\n");
-    const stdioConn = await connectMcpServer("stdio_rpc_semantics", { command: process.execPath, args: ["-e", stdioScript] }, { cwd, timeoutMs: 2_000 });
+    const stdioConn = await connectMcpServer(
+      "stdio_rpc_semantics",
+      { command: process.execPath, args: ["-e", stdioScript] },
+      { cwd, timeoutMs: 2_000 },
+    );
     try {
       expect(stdioConn.rawTools.map((t) => t.name)).toEqual(["stdio_rpc_semantics_ok"]);
     } finally {
@@ -2868,7 +3074,9 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       { hasUnpersistedTrailingUser: false },
     );
     expect(s2.entries().at(-1)?.type).toBe("transcript");
-    expect(buildSessionContext(s2.entries()).messages.some((m) => m.role === "assistant" && m.content === "r1")).toBe(true);
+    expect(buildSessionContext(s2.entries()).messages.some((m) => m.role === "assistant" && m.content === "r1")).toBe(
+      true,
+    );
 
     // 3. Unique contiguous persisted user entries return the earliest entry id in the block.
     const s3 = await createSession({ cwd, model: "m-1", home });
@@ -2915,7 +3123,9 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       { hasUnpersistedTrailingUser: false },
     );
     expect(s4.entries().at(-1)?.type).toBe("transcript");
-    expect(buildSessionContext(s4.entries()).messages.some((m) => m.role === "assistant" && m.content === "r1")).toBe(true);
+    expect(buildSessionContext(s4.entries()).messages.some((m) => m.role === "assistant" && m.content === "r1")).toBe(
+      true,
+    );
 
     // 5. adjacentUnmergedUser ignores intervening system messages between persisted tail user and unpersisted trailing user.
     const s5 = await createSession({ cwd, model: "m-1", home });
@@ -3013,7 +3223,12 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
       if (n === 4) {
         // Keyed delta with output_index 0 and item_id "msg_1" followed by two completely unkeyed done items "Hello".
         return sseResponse([
-          event("response.output_text.delta", { type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "Hello" }),
+          event("response.output_text.delta", {
+            type: "response.output_text.delta",
+            output_index: 0,
+            item_id: "msg_1",
+            delta: "Hello",
+          }),
           event("response.output_item.done", {
             type: "response.output_item.done",
             item: { type: "message", content: [{ type: "output_text", text: "Hello" }] },
@@ -3069,7 +3284,9 @@ describe("L4 protocol & agent logic: agent loop and session state edges", () => 
     ).toBe(true);
     expect(
       isReasoningRejectError(
-        httpError(400, "Invalid field 'thoughtSignature' in contents[1].parts[0] when thinking is enabled", "", ["thinkingConfig"]),
+        httpError(400, "Invalid field 'thoughtSignature' in contents[1].parts[0] when thinking is enabled", "", [
+          "thinkingConfig",
+        ]),
       ),
     ).toBe(true);
     expect(
