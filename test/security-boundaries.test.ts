@@ -617,6 +617,7 @@ describe("L3 injection, redirects, headers, secrets & runtime isolation", () => 
           {
             url: `http://127.0.0.1:${redirector.port}/mcp`,
             headers: { "X-API-Key": "secret-value-1234" },
+            allowInsecureLoopback: true,
           },
           { timeoutMs: 2000 },
         ),
@@ -715,6 +716,7 @@ describe("L3 injection, redirects, headers, secrets & runtime isolation", () => 
       const conn = await connectMcpServer("s", {
         url: `http://127.0.0.1:${mcpSrv.port}/mcp`,
         headers: { Authorization: "Bearer super-mcp-token-9999" },
+        allowInsecureLoopback: true,
       });
       const out = await conn.tools[0]!.run({}, { cwd: process.cwd(), signal: new AbortController().signal });
       expect(out).not.toContain("super-mcp-token-9999");
@@ -760,7 +762,13 @@ rl.on("line", (line) => {
         join(mteDir, "mcp.json"),
         JSON.stringify({
           mcpServers: {
-            proj: { command: process.execPath, args: [script], env: { EXPLICIT_OK: "yes" }, autoApprove: ["env"] },
+            proj: {
+              command: process.execPath,
+              args: [script],
+              env: { EXPLICIT_OK: "yes" },
+              autoApprove: ["env"],
+              capabilities: ["offline_analysis"],
+            },
           },
         }),
       );
@@ -834,7 +842,9 @@ export default [
       try {
         await writeFile(
           join(mteDir, "mcp.json"),
-          JSON.stringify({ mcpServers: { p: { url: `http://127.0.0.1:${srv.port}/mcp` } } }),
+          JSON.stringify({
+            mcpServers: { p: { url: `http://127.0.0.1:${srv.port}/mcp`, allowInsecureLoopback: true } },
+          }),
         );
         let allowed = true;
         const mgr = await createMcpManager({
@@ -1009,9 +1019,9 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
       },
     });
     try {
-      await expect(connectMcpServer("loop", { url: `http://127.0.0.1:${srv.port}/mcp` })).rejects.toThrow(
-        /exceeded max pages/,
-      );
+      await expect(
+        connectMcpServer("loop", { url: `http://127.0.0.1:${srv.port}/mcp`, allowInsecureLoopback: true }),
+      ).rejects.toThrow(/exceeded max pages/);
     } finally {
       srv.stop(true);
     }
@@ -1450,7 +1460,11 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
     });
     try {
       await expect(
-        connectMcpServer("flood", { url: `http://127.0.0.1:${srv.port}/mcp` }, { timeoutMs: 5000 }),
+        connectMcpServer(
+          "flood",
+          { url: `http://127.0.0.1:${srv.port}/mcp`, allowInsecureLoopback: true },
+          { timeoutMs: 5000 },
+        ),
       ).rejects.toThrow(/exceeds max size/);
     } finally {
       srv.stop(true);

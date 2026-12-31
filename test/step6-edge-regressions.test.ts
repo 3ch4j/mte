@@ -232,7 +232,9 @@ describe("L3 step 6 edge regressions", () => {
       writeFileSync(
         join(home, ".mte", "mcp.json"),
         JSON.stringify({
-          mcpServers: { bad: { url: `http://127.0.0.1:${server.port}/mcp`, timeoutMs: 1000 } },
+          mcpServers: {
+            bad: { url: `http://127.0.0.1:${server.port}/mcp`, timeoutMs: 1000, allowInsecureLoopback: true },
+          },
         }),
       );
       const manager: McpManager = await createMcpManager({

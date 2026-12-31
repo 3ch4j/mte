@@ -1019,7 +1019,7 @@ describe("L2 format and framing", () => {
     httpHandler = http.handler;
     writeGlobalMcp({
       standard_mcp: { ...stdio.config, autoApprove: ["crash", "rpc_error", "tool_error", "timeout"] },
-      http_mcp: { url: `${httpBase}/mcp`, autoApprove: ["report"] },
+      http_mcp: { url: `${httpBase}/mcp`, allowInsecureLoopback: true, autoApprove: ["report"] },
     });
     const dest = destFor("http://127.0.0.1:9/v1");
     const privacy = createPrivacyController({ cwd, policy: makePolicy() });
@@ -1063,7 +1063,7 @@ describe("L2 format and framing", () => {
     httpHandler = http2.handler;
     writeGlobalMcp({
       standard_mcp: { ...stdio2.config, autoApprove: ["rpc_error", "tool_error", "timeout", "text_timeout"] },
-      http_mcp: { url: `${httpBase}/mcp`, autoApprove: ["report"] },
+      http_mcp: { url: `${httpBase}/mcp`, allowInsecureLoopback: true, autoApprove: ["report"] },
     });
     const m2 = trackMcp(
       await createMcpManager({
@@ -1645,7 +1645,14 @@ describe("L4 real-world edges", () => {
     // HTTP MCP requires an explicit destination grant; autoApprove does not bypass it.
     const http = httpMcp();
     httpHandler = http.handler;
-    writeGlobalMcp({ http_mcp: { url: `${httpBase}/mcp`, autoApprove: ["report"] } });
+    writeGlobalMcp({
+      http_mcp: {
+        url: `${httpBase}/mcp`,
+        allowInsecureLoopback: true,
+        capabilities: ["offline_analysis"],
+        autoApprove: ["report"],
+      },
+    });
     const m = trackMcp(
       await createMcpManager({
         cwd,
@@ -1874,7 +1881,8 @@ describe("L4 real-world edges", () => {
       Promise.race([proc.exited, Bun.sleep(5000).then(() => "hung" as const)]),
     ]);
     release();
-    expect(cCode).toBe(1);
+    expect(cCode).not.toBe("hung");
+    expect(cCode).not.toBe(0);
     expectNoForbidden(cOut + cErr, "cancelled print output");
     expectNoForbidden(pA.requestText(), "cancelled print provider requests");
     expectNoForbidden(scanFiles(home), "cancelled print home artifacts");

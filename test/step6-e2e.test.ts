@@ -353,6 +353,8 @@ describe("L2 E2E plugins and MCP", () => {
             url: `http://127.0.0.1:${mcp.port}/mcp`,
             headers: { Authorization: "Bearer ${MCP_TOKEN}" },
             autoApprove: ["ping"],
+            allowInsecureLoopback: true,
+            capabilities: ["offline_analysis"],
             startup: "eager",
           },
         },
@@ -418,7 +420,13 @@ for await (const chunk of Bun.stdin.stream()) {
       join(home, ".mte", "mcp.json"),
       JSON.stringify({
         mcpServers: {
-          local: { command: process.execPath, args: [serverFile], autoApprove: ["hello"], startup: "eager" },
+          local: {
+            command: process.execPath,
+            args: [serverFile],
+            autoApprove: ["hello"],
+            capabilities: ["offline_analysis"],
+            startup: "eager",
+          },
         },
       }),
     );
@@ -568,6 +576,7 @@ describe("L4 E2E subagents", () => {
             url: `http://127.0.0.1:${mcp.port}/mcp`,
             headers: { Authorization: "Bearer ${WORKER_TOKEN}" },
             autoApprove: [],
+            allowInsecureLoopback: true,
             startup: "eager",
           },
         },

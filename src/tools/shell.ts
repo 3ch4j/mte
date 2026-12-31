@@ -808,9 +808,21 @@ function readBacktick(s: string, start: number): [string, number] {
   return [inner, s.length];
 }
 
-// The deletion commands in a shell line, as written (e.g. "rm", "git rm", "find -delete"), or undefined.
-// Segments split on unquoted `; && || | & \n ( ) { }`; quotes hide words, but `$(...)` and backticks still run.
-export function findDeleteCommand(command: string): string | undefined {
+type SegmentJudge = (
+  seg: SegTok[],
+  cleanTokens: string[],
+  hereStrings: string[],
+  prevPipeTokens?: string[],
+) => string | undefined;
+
+// Shared shell tokenizer: splits segments on unquoted `; && || | & \n ( ) { }`, keeps quotes/escapes, redirections,
+// `$(...)`, backticks, `<(...)`/`>(...)` process substitutions and here-strings, and recurses through `scan`.
+function scanShellLine(
+  command: string,
+  scan: (command: string) => string | undefined,
+  judge: SegmentJudge,
+  subPlaceholder: (inner: string, kind: "$()" | "``" | "<()" | ">()") => string = (_inner, kind) => kind,
+): string | undefined {
   let tokens: SegTok[] = [];
   let prevPipeTokens: string[] | undefined;
   let word = "";
@@ -830,7 +842,7 @@ export function findDeleteCommand(command: string): string | undefined {
     const seg = tokens;
     tokens = [];
     const { tokens: cleanTokens, hereStrings } = stripRedirs(seg);
-    const hit = judgeSegment(cleanTokens, hereStrings, prevPipeTokens);
+    const hit = judge(seg, cleanTokens, hereStrings, prevPipeTokens);
     prevPipeTokens = isSinglePipe ? cleanTokens : undefined;
     return hit;
   };
@@ -896,17 +908,17 @@ export function findDeleteCommand(command: string): string | undefined {
         }
         if (d === "$" && command[i + 1] === "(") {
           const [inner, next] = readDollarParen(command, i);
-          const hit = findDeleteCommand(inner); // a substitution runs even inside double quotes
+          const hit = scan(inner); // a substitution runs even inside double quotes
           if (hit) return hit;
-          word += "$()"; // unknown until run; only the subcommand itself is judged
+          word += subPlaceholder(inner, "$()");
           i = next;
           continue;
         }
         if (d === "`") {
           const [inner, next] = readBacktick(command, i);
-          const hit = findDeleteCommand(inner);
+          const hit = scan(inner);
           if (hit) return hit;
-          word += "``";
+          word += subPlaceholder(inner, "``");
           i = next;
           continue;
         }
@@ -923,16 +935,23 @@ export function findDeleteCommand(command: string): string | undefined {
       i += 2;
     } else if (c === "$" && command[i + 1] === "(") {
       const [inner, next] = readDollarParen(command, i);
-      const hit = findDeleteCommand(inner);
+      const hit = scan(inner);
       if (hit) return hit;
-      word += "$()";
+      word += subPlaceholder(inner, "$()");
       hasWord = true;
       i = next;
     } else if (c === "`") {
       const [inner, next] = readBacktick(command, i);
-      const hit = findDeleteCommand(inner);
+      const hit = scan(inner);
       if (hit) return hit;
-      word += "``";
+      word += subPlaceholder(inner, "``");
+      hasWord = true;
+      i = next;
+    } else if ((c === "<" || c === ">") && command[i + 1] === "(") {
+      const [inner, next] = readDollarParen(command, i);
+      const hit = scan(inner);
+      if (hit) return hit;
+      word += subPlaceholder(inner, c === "<" ? "<()" : ">()");
       hasWord = true;
       i = next;
     } else if (c === " " || c === "\t" || c === "\r") {
@@ -974,7 +993,14 @@ export function findDeleteCommand(command: string): string | undefined {
       const hit = endSegment(!isOr);
       if (hit) return hit;
       i += isOr || isPipeErr ? 2 : 1;
-    } else if (c === ";" || c === "&" || c === "\n" || c === "(" || c === ")" || c === "{" || c === "}") {
+    } else if (
+      c === ";" ||
+      c === "&" ||
+      c === "\n" ||
+      c === "(" ||
+      c === ")" ||
+      ((c === "{" || c === "}") && !hasWord && (i + 1 >= command.length || /[\s;|&()\n]/.test(command[i + 1]!)))
+    ) {
       const hit = endSegment(false);
       if (hit) return hit;
       i++;
@@ -985,6 +1011,13 @@ export function findDeleteCommand(command: string): string | undefined {
     }
   }
   return endSegment(false);
+}
+
+// The deletion commands in a shell line, as written (e.g. "rm", "git rm", "find -delete"), or undefined.
+export function findDeleteCommand(command: string): string | undefined {
+  return scanShellLine(command, findDeleteCommand, (_seg, cleanTokens, hereStrings, prevPipeTokens) =>
+    judgeSegment(cleanTokens, hereStrings, prevPipeTokens),
+  );
 }
 
 // Accumulates a pipe as text; `text` holds whatever arrived so far, so a stuck pipe can still be reported.
@@ -1019,6 +1052,524 @@ function collect(stream: ReadableStream<Uint8Array>, budget: { chars: number }, 
   };
 }
 
+// ---- static device/flashing/serial/motion guard (docs/plan-safeguards.md §2.2) ----
+// Refused before spawn: hardware flashing, serial/terminal/bus access, block-device writes, and device-node
+// references/redirections are never allowed, regardless of shell approval mode.
+const FLASHING_TOOLS: Readonly<Record<string, true>> = {
+  avrdude: true,
+  esptool: true,
+  "esptool.py": true,
+  openocd: true,
+  "st-flash": true,
+  stm32flash: true,
+  "dfu-util": true,
+  bossac: true,
+  nrfjprog: true,
+  pyocd: true,
+  "probe-rs": true,
+  jlink: true,
+  jlinkexe: true,
+  flashrom: true,
+  picotool: true,
+  teensy_loader_cli: true,
+};
+const SERIAL_DEVICE_TOOLS: Readonly<Record<string, true>> = {
+  picocom: true,
+  minicom: true,
+  stty: true,
+  cu: true,
+  tio: true,
+};
+const BUS_ACTUATOR_TOOLS: Readonly<Record<string, true>> = {
+  cansend: true,
+  cangen: true,
+  canplayer: true,
+  gpioset: true,
+  i2cset: true,
+};
+const SAFE_ENUMERATION_COMMANDS: Readonly<Record<string, true>> = {
+  ls: true,
+  stat: true,
+  file: true,
+  lsusb: true,
+  lspci: true,
+  udevadm: true,
+  readlink: true,
+  realpath: true,
+  echo: true,
+  printf: true,
+};
+const DD_SAFE_OF: Readonly<Record<string, true>> = {
+  "/dev/null": true,
+  "/dev/zero": true,
+  "/dev/stdout": true,
+  "/dev/stderr": true,
+};
+// POSIX hardware/serial/block device nodes. The leading boundary rejects in-repo lookalikes such as
+// `docs/dev/ttyUSB0.md`, while still matching paths after `=`, quotes, spaces, or parentheses.
+const POSIX_DEVICE_PATH_RE =
+  /(?:^|[^A-Za-z0-9_.-])(\/dev\/(?:ttyUSB|ttyACM|ttyS|ttyAMA|cu\.|hidraw|spidev|i2c-|gpiochip|sd(?:[a-z]|[*?[])|nvme|disk|rdisk|mmcblk)[^\s"'`;|&<>]*)/i;
+// Windows `\\.\COM3` / `\\.\PhysicalDrive0` device namespace and standalone `COM1`–`COM99` (including `COM12:`).
+const WINDOWS_DEVICE_PATH_RE = /\\\\\.\\(?:COM|PhysicalDrive)\d*/i;
+const WINDOWS_COM_RE = /(?:^|[^A-Za-z0-9_./-])COM(?:[1-9]|[1-9]\d)(?![A-Za-z0-9_.])/i;
+
+function matchDevicePath(raw: string): string | undefined {
+  for (const token of raw === stripBackslash(raw) ? [raw] : [raw, stripBackslash(raw)]) {
+    const posix = POSIX_DEVICE_PATH_RE.exec(token);
+    if (posix) return posix[1];
+    const winNs = WINDOWS_DEVICE_PATH_RE.exec(token);
+    if (winNs) return winNs[0];
+    const com = WINDOWS_COM_RE.exec(token);
+    if (com) {
+      const start = com[0].toUpperCase().indexOf("COM");
+      return com[0].slice(start).replace(/[^A-Za-z0-9].*$/, "");
+    }
+  }
+  return undefined;
+}
+
+function scanDevicePaths(tokens: string[], hereStrings: string[] = []): string | undefined {
+  for (const token of tokens) {
+    const hit = matchDevicePath(token);
+    if (hit) return `serial/hardware device access (${hit})`;
+  }
+  for (const hs of hereStrings) {
+    const hit = matchDevicePath(hs);
+    if (hit) return `serial/hardware device access (${hit})`;
+  }
+  return undefined;
+}
+
+// A redirection target pointing at a hardware device node is always blocked, even for `ls`, `echo`, or an empty
+// executable (`> /dev/ttyUSB0`). Here-docs/here-strings are not file redirections and are checked with their command.
+function deviceRedirectionHit(seg: SegTok[]): string | undefined {
+  for (let j = 0; j < seg.length; j++) {
+    const tok = seg[j]!;
+    if (!tok.redir) continue;
+    if (REDIR_SELF.test(tok.text)) continue;
+    if (/^\d*<<(?:<|-)?$/.test(tok.text)) continue;
+    const target = j + 1 < seg.length && !seg[j + 1]!.redir ? seg[j + 1]!.text : undefined;
+    if (!target) continue;
+    const hit = matchDevicePath(target);
+    if (hit) return `serial/hardware device access (${hit})`;
+  }
+  return undefined;
+}
+
+function hasTokenSeq(tokens: string[], seq: string[]): boolean {
+  for (let i = 0; i + seq.length <= tokens.length; i++) {
+    let ok = true;
+    for (let k = 0; k < seq.length; k++) {
+      if (tokens[i + k] !== seq[k]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+function judgeDeviceEnv(
+  tokens: string[],
+  depth = 0,
+  hereStrings: string[] = [],
+  prevPipeTokens?: string[],
+): string | undefined {
+  if (depth > 4) return undefined;
+  let i = 0;
+  while (i < tokens.length) {
+    const raw = tokens[i]!;
+    const t = stripBackslash(raw);
+    if (t === "--") {
+      i++;
+      break;
+    }
+    if (t === "-") {
+      i++;
+      continue;
+    }
+    if (t === "-S" || t === "--split-string") {
+      if (i + 1 < tokens.length) {
+        const payload = tokens[i + 1]!;
+        const direct = findDeviceCommand(payload);
+        if (direct) return direct;
+        const words = splitEnvString(payload);
+        return judgeDeviceEnv([...words, ...tokens.slice(i + 2)], depth + 1, hereStrings, prevPipeTokens);
+      }
+      i += 2;
+      continue;
+    }
+    if (t.startsWith("--split-string=")) {
+      const eq = raw.indexOf("=");
+      const at = raw.indexOf("--split-string=");
+      const payload = at >= 0 ? raw.slice(at + "--split-string=".length) : eq >= 0 ? raw.slice(eq + 1) : t.slice(15);
+      const direct = findDeviceCommand(payload);
+      if (direct) return direct;
+      const words = splitEnvString(payload);
+      return judgeDeviceEnv([...words, ...tokens.slice(i + 1)], depth + 1, hereStrings, prevPipeTokens);
+    }
+    if (t === "-u" || t === "--unset" || t === "-C" || t === "--chdir" || t === "-a" || t === "--argv0") {
+      i += 2;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      i++;
+      continue;
+    }
+    if (!t.startsWith("-")) break;
+    if (t.length > 1) {
+      let step = 1;
+      for (let k = 1; k < t.length; k++) {
+        const ch = t[k]!;
+        if (ch === "S") {
+          const sIdx = raw.indexOf("S");
+          const payload = k < t.length - 1 ? (sIdx >= 0 ? raw.slice(sIdx + 1) : t.slice(k + 1)) : tokens[i + 1];
+          const nextIdx = k < t.length - 1 ? i + 1 : i + 2;
+          if (payload !== undefined) {
+            const direct = findDeviceCommand(payload);
+            if (direct) return direct;
+            const words = splitEnvString(payload);
+            return judgeDeviceEnv([...words, ...tokens.slice(nextIdx)], depth + 1, hereStrings, prevPipeTokens);
+          }
+          step = nextIdx - i;
+          break;
+        }
+        if (ch === "u" || ch === "C" || ch === "a") {
+          step = k < t.length - 1 ? 1 : 2;
+          break;
+        }
+      }
+      i += step;
+      continue;
+    }
+    i++;
+  }
+  while (i < tokens.length && ASSIGNMENT.test(tokens[i]!)) i++;
+  return i < tokens.length ? judgeDeviceTokens(tokens.slice(i), hereStrings, prevPipeTokens) : undefined;
+}
+
+function judgeDeviceXargs(tokens: string[], hereStrings: string[] = [], prevPipeTokens?: string[]): string | undefined {
+  const i = skipFlags(tokens, 0, XARGS_VALUE_FLAGS);
+  if (i >= tokens.length) return undefined; // bare `xargs` defaults to `echo`
+  const sub = tokens.slice(i);
+  const hit = judgeDeviceTokens(sub, hereStrings, prevPipeTokens);
+  if (hit) return hit;
+  // Piped device paths (e.g. `echo /dev/ttyUSB0 | xargs cat`, `find /dev -name ttyUSB0 | xargs cat`)
+  // are opened by the xargs target unless it is safe enumeration.
+  if (prevPipeTokens?.length) {
+    const cands = executableCandidates(sub[0]!);
+    if (!cands.some((c) => SAFE_ENUMERATION_COMMANDS[c] === true)) {
+      const pipedHit = scanDevicePaths(prevPipeTokens.slice(1));
+      if (pipedHit) return `xargs ${pipedHit}`;
+      const pipeExeCands = executableCandidates(prevPipeTokens[0]!);
+      if (pipeExeCands.includes("find")) {
+        for (const raw of prevPipeTokens.slice(1)) {
+          const t = stripBackslash(raw);
+          if (t === "/dev" || (t.startsWith("/dev/") && !DD_SAFE_OF[t] && t !== "/dev/urandom" && t !== "/dev/stdin")) {
+            return `xargs serial/hardware device access (${t})`;
+          }
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function judgeDeviceDd(tokens: string[]): string | undefined {
+  for (const raw of tokens) {
+    const t = stripBackslash(raw);
+    const of = /^of=(.*)$/i.exec(t);
+    if (of) {
+      const target = of[1] ?? "";
+      if (target.startsWith("/dev/") && DD_SAFE_OF[target] !== true) return `disk/device write (dd of=${target})`;
+    }
+    const ifMatch = /^if=(.*)$/i.exec(t);
+    if (ifMatch) {
+      const target = ifMatch[1] ?? "";
+      const hit = matchDevicePath(target);
+      if (hit) return `serial/hardware device access (${hit})`;
+    }
+  }
+  return undefined;
+}
+
+function judgeDeviceFind(tokens: string[]): string | undefined {
+  let hasExec = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = stripBackslash(tokens[i]!);
+    if (FIND_EXEC_FLAGS[t] === true) {
+      hasExec = true;
+      const sub: string[] = [];
+      let j = i + 1;
+      for (; j < tokens.length; j++) {
+        const arg = tokens[j]!;
+        if (arg === "\\;" || arg === ";" || arg === "+") break;
+        sub.push(arg);
+      }
+      if (sub.length) {
+        const hit = judgeDeviceTokens(sub);
+        if (hit) return `find -exec ${hit}`;
+      }
+      i = j;
+    }
+  }
+  if (!hasExec) return undefined; // read-only enumeration without -exec
+  const direct = scanDevicePaths(tokens);
+  if (direct) return direct;
+  for (const raw of tokens) {
+    const t = stripBackslash(raw);
+    if (t === "/dev" || (t.startsWith("/dev/") && !DD_SAFE_OF[t])) {
+      if (t === "/dev/urandom" || t === "/dev/stdin") continue;
+      return `serial/hardware device access (${t})`;
+    }
+  }
+  return undefined;
+}
+
+function judgeDevicePosixShell(
+  tokens: string[],
+  hereStrings: string[] = [],
+  prevPipeTokens?: string[],
+): string | undefined {
+  let sawC = false;
+  let readStdin = false;
+  let operandIdx = tokens.length;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = stripBackslash(tokens[i]!);
+    if (t === "--" || t === "-") {
+      operandIdx = i + 1;
+      break;
+    }
+    if (POSIX_SHELL_VALUE_FLAGS[t] === true) {
+      i++;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      continue;
+    }
+    if (/^[-+][a-zA-Z]+$/.test(t)) {
+      if (t.startsWith("-") && t.includes("s")) readStdin = true;
+      if (t.startsWith("-") && t.includes("c")) sawC = true;
+      let valArgs = 0;
+      for (let k = 1; k < t.length; k++) {
+        if (t[k] === "o" || t[k] === "O") valArgs++;
+      }
+      i += valArgs;
+      continue;
+    }
+    operandIdx = i;
+    break;
+  }
+  if (sawC) {
+    return operandIdx < tokens.length ? findDeviceCommand(tokens[operandIdx]!) : undefined;
+  }
+  const sawScript = !readStdin && operandIdx < tokens.length;
+  for (const hs of hereStrings) {
+    const hit = findDeviceCommand(hs);
+    if (hit) return hit;
+  }
+  if ((readStdin || !sawScript) && prevPipeTokens && prevPipeTokens.length >= 2) {
+    const pipeExe = executable(prevPipeTokens[0]!);
+    if (pipeExe === "echo") {
+      const start = skipFlags(prevPipeTokens, 1, NO_VALUE_FLAGS);
+      const payload = prevPipeTokens.slice(start).join(" ");
+      if (payload) {
+        const hit = findDeviceCommand(payload);
+        if (hit) return hit;
+      }
+    } else if (pipeExe === "printf") {
+      const start = skipFlags(prevPipeTokens, 1, { "-v": true });
+      const args = prevPipeTokens.slice(start);
+      if (args.length >= 1) {
+        const fmt = args[0]!;
+        const rest = args.slice(1);
+        const rendered = renderPrintf(fmt, rest);
+        const hitRendered = findDeviceCommand(rendered);
+        if (hitRendered) return hitRendered;
+        const hitFmt = findDeviceCommand(unescapePrintf(fmt));
+        if (hitFmt) return hitFmt;
+        if (rest.length >= 1) {
+          const hitJoined = findDeviceCommand(rest.join(" "));
+          if (hitJoined) return hitJoined;
+          for (const a of rest) {
+            const hit = findDeviceCommand(a);
+            if (hit) return hit;
+          }
+        }
+      }
+    }
+  }
+  return scanDevicePaths(tokens);
+}
+
+function judgeDeviceCmd(tokens: string[]): string | undefined {
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    const lower = t.toLowerCase();
+    if (lower === "/c" || lower === "/k") {
+      const rest = tokens.slice(i + 1).join(" ");
+      return rest ? findDeviceCommand(rest) : undefined;
+    }
+    if ((lower.startsWith("/c") || lower.startsWith("/k")) && t.length > 2) {
+      const rest = [t.slice(2), ...tokens.slice(i + 1)].join(" ");
+      return rest ? findDeviceCommand(rest) : undefined;
+    }
+  }
+  return scanDevicePaths(tokens);
+}
+
+function judgeDevicePowerShell(tokens: string[]): string | undefined {
+  let cmdParts: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const raw = tokens[i]!;
+    const lower = stripBackslash(raw).toLowerCase();
+    if (lower === "-command" || lower === "-c") {
+      cmdParts = tokens.slice(i + 1);
+      break;
+    }
+    if (lower.startsWith("-command:") || lower.startsWith("-c:")) {
+      const colon = raw.indexOf(":");
+      cmdParts = [colon >= 0 ? raw.slice(colon + 1) : "", ...tokens.slice(i + 1)];
+      break;
+    }
+    if (lower === "-noprofile" || lower === "-noninteractive" || lower === "-nologo") continue;
+    if (lower === "-executionpolicy" || lower === "-ep" || lower === "-windowstyle" || lower === "-outputformat") {
+      i++;
+      continue;
+    }
+    if (!lower.startsWith("-")) {
+      cmdParts = tokens.slice(i);
+      break;
+    }
+  }
+  const rest = cmdParts.join(" ");
+  if (!rest) return scanDevicePaths(tokens);
+  const hit = findDeviceCommand(rest);
+  if (hit) return hit;
+  return undefined;
+}
+
+function judgeDeviceTokens(
+  tokens: string[],
+  hereStrings: string[] = [],
+  prevPipeTokens?: string[],
+): string | undefined {
+  let i = 0;
+  const skipPrefixes = () => {
+    while (i < tokens.length) {
+      const norm = stripBackslash(tokens[i]!);
+      if (ASSIGNMENT.test(norm)) {
+        i++;
+        continue;
+      }
+      if (RESERVED_KEYWORDS[norm] === true) {
+        i++;
+        continue;
+      }
+      break;
+    }
+  };
+  skipPrefixes();
+  while (i < tokens.length) {
+    const cands = executableCandidates(tokens[i]!);
+    if (cands.includes("xargs")) return judgeDeviceXargs(tokens.slice(i + 1), hereStrings, prevPipeTokens);
+    if (cands.includes("env")) return judgeDeviceEnv(tokens.slice(i + 1), 0, hereStrings, prevPipeTokens);
+    const wrapper = matchExe(tokens[i]!, WRAPPERS);
+    if (!wrapper) break;
+    i++;
+    i = skipFlags(tokens, i, WRAPPER_VALUE_FLAGS[wrapper] ?? NO_VALUE_FLAGS);
+    if (wrapper === "timeout" && i < tokens.length) i++; // skip timeout duration token
+    skipPrefixes();
+  }
+  if (i >= tokens.length) return undefined;
+  const exeTok = tokens[i]!;
+  const cleanRest = tokens.slice(i + 1);
+  const cands = executableCandidates(exeTok);
+
+  const flash = matchExe(exeTok, FLASHING_TOOLS);
+  if (flash) return `firmware flashing tool (${flash})`;
+  if (cands.includes("arduino-cli")) {
+    for (const raw of cleanRest) {
+      const t = stripBackslash(raw).toLowerCase();
+      if (t === "upload" || t === "burn-bootloader") return `firmware flashing tool (arduino-cli ${t})`;
+    }
+  }
+  if (cands.includes("pio") || cands.includes("platformio")) {
+    const name = cands.includes("platformio") ? "platformio" : "pio";
+    const words = cleanRest.map((t) => stripBackslash(t));
+    for (let k = 0; k < words.length; k++) {
+      const t = words[k]!;
+      if ((t === "-t" || t === "--target") && words[k + 1] === "upload")
+        return `firmware flashing tool (${name} ${t} upload)`;
+      if (t === "--target=upload" || t === "-t=upload" || t === "-tupload")
+        return `firmware flashing tool (${name} ${t})`;
+    }
+  }
+
+  const serial = matchExe(exeTok, SERIAL_DEVICE_TOOLS);
+  if (serial) return `serial/hardware device tool (${serial})`;
+  const bus = matchExe(exeTok, BUS_ACTUATOR_TOOLS);
+  if (bus) return `hardware bus/actuator tool (${bus})`;
+
+  const normRest = cleanRest.map((t) => stripBackslash(t));
+  if (cands.includes("ros2")) {
+    for (const seq of [
+      ["topic", "pub"],
+      ["action", "send_goal"],
+      ["service", "call"],
+    ]) {
+      if (hasTokenSeq(normRest, seq)) return `hardware motion/bus command (ros2 ${seq.join(" ")})`;
+    }
+  }
+  if (cands.includes("rostopic") && normRest.includes("pub")) return "hardware motion/bus command (rostopic pub)";
+  if (cands.includes("rosservice") && normRest.includes("call")) return "hardware motion/bus command (rosservice call)";
+
+  if (cands.includes("dd")) {
+    const dd = judgeDeviceDd(cleanRest);
+    if (dd) return dd;
+    return scanDevicePaths(cleanRest, hereStrings);
+  }
+  if (cands.includes("eval")) {
+    const start = cleanRest[0] && stripBackslash(cleanRest[0]) === "--" ? 1 : 0;
+    const body = cleanRest.slice(start).join(" ");
+    return body ? findDeviceCommand(body) : undefined;
+  }
+  if (cands.includes("find")) return judgeDeviceFind(cleanRest);
+  if (cands.some((c) => POSIX_SHELLS[c] === true)) return judgeDevicePosixShell(cleanRest, hereStrings, prevPipeTokens);
+  if (cands.includes("cmd")) return judgeDeviceCmd(cleanRest);
+  if (cands.some((c) => POWERSHELLS[c] === true)) return judgeDevicePowerShell(cleanRest);
+
+  if (cands.some((c) => SAFE_ENUMERATION_COMMANDS[c] === true)) return undefined;
+
+  const direct = scanDevicePaths(cleanRest, hereStrings);
+  if (direct) return direct;
+  return scanDevicePaths([exeTok]);
+}
+
+function judgeDeviceSegment(
+  seg: SegTok[],
+  cleanTokens: string[],
+  hereStrings: string[],
+  prevPipeTokens?: string[],
+): string | undefined {
+  const redir = deviceRedirectionHit(seg);
+  if (redir) return redir;
+  return judgeDeviceTokens(cleanTokens, hereStrings, prevPipeTokens);
+}
+
+// Hardware/flashing/serial/motion/block-device commands, as a concise reason string, or undefined.
+export function findDeviceCommand(command: string): string | undefined {
+  return scanShellLine(command, findDeviceCommand, judgeDeviceSegment, (inner, kind) => {
+    const dev = matchDevicePath(inner);
+    if (!dev) return kind;
+    if (kind === "$()") return `$(${dev})`;
+    if (kind === "``") return `\`${dev}\``;
+    if (kind === "<()") return `<(${dev})`;
+    return `>(${dev})`;
+  });
+}
+
 export const shell: Tool<string> = {
   name: "shell",
   description: POSIX_BASH
@@ -1044,6 +1595,11 @@ export const shell: Tool<string> = {
     const hit = findDeleteCommand(command);
     if (hit)
       throw new Error(`blocked: file deletion is forbidden in mte (${hit}). Ask the user to delete files manually.`);
+    const deviceHit = findDeviceCommand(command);
+    if (deviceHit)
+      throw new Error(
+        `blocked by policy: hardware/device/flashing access is disabled in mte (${deviceHit}). Pending separate safety review.`,
+      );
     // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
     const secs = typeof args.timeout === "number" && args.timeout > 0 ? Math.min(args.timeout, MAX_SECS) : 120;
     signal.throwIfAborted(); // a pre-aborted signal must never start the command

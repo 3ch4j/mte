@@ -6,7 +6,17 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isPrivacySafeError, PrivacySafeError } from "./privacy.ts";
-import { clip, isInside, type Tool, type ToolCtx } from "./tools/guard.ts";
+import {
+  clip,
+  ISOLATION_LEVELS,
+  type IsolationLevel,
+  isInside,
+  POLICY_CAPABILITIES,
+  type PolicyCapability,
+  type Tool,
+  type ToolCtx,
+  type ToolPolicyMeta,
+} from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES as TOOL_NAMES } from "./tools/index.ts";
 import { isProjectTrusted, type TrustStore } from "./trust.ts";
 
@@ -122,6 +132,45 @@ export async function discoverPluginFiles(cwd: string, home?: string): Promise<P
 
 let reloadSeq = 0;
 
+const PLUGIN_CAPABILITY_SET = new Set<string>(POLICY_CAPABILITIES);
+const PLUGIN_ISOLATION_SET = new Set<string>(ISOLATION_LEVELS);
+
+function parsePluginPolicy(rawPolicy: unknown): { policy?: ToolPolicyMeta; invalidReason?: string } {
+  if (rawPolicy === undefined) return {};
+  if (typeof rawPolicy !== "object" || rawPolicy === null || Array.isArray(rawPolicy)) {
+    return { invalidReason: "invalid plugin policy metadata" };
+  }
+  const src = rawPolicy as Record<string, unknown>;
+  const policy: ToolPolicyMeta = {};
+  if (src.capabilities !== undefined) {
+    if (
+      !Array.isArray(src.capabilities) ||
+      src.capabilities.some((c) => typeof c !== "string" || !PLUGIN_CAPABILITY_SET.has(c))
+    ) {
+      return { invalidReason: "invalid plugin policy capabilities" };
+    }
+    policy.capabilities = [...(src.capabilities as PolicyCapability[])];
+  }
+  if (src.requireIsolation !== undefined) {
+    if (
+      !Array.isArray(src.requireIsolation) ||
+      src.requireIsolation.some((l) => typeof l !== "string" || !PLUGIN_ISOLATION_SET.has(l))
+    ) {
+      return { invalidReason: "invalid plugin policy requireIsolation" };
+    }
+    policy.requireIsolation = [...(src.requireIsolation as IsolationLevel[])];
+  }
+  if (src.sensitiveData !== undefined) {
+    if (typeof src.sensitiveData !== "boolean") return { invalidReason: "invalid plugin policy sensitiveData" };
+    policy.sensitiveData = src.sensitiveData;
+  }
+  if (src.resolveDynamic !== undefined) {
+    if (typeof src.resolveDynamic !== "function") return { invalidReason: "invalid plugin policy resolveDynamic" };
+    policy.resolveDynamic = src.resolveDynamic as ToolPolicyMeta["resolveDynamic"];
+  }
+  return { policy };
+}
+
 function wrapTool(raw: any): Tool<string> {
   const run = async (args: any, ctx: ToolCtx): Promise<string> => {
     if (ctx.privacy) {
@@ -141,9 +190,14 @@ function wrapTool(raw: any): Tool<string> {
     description: raw.description,
     parameters: raw.parameters,
     dangerous: raw.dangerous === undefined ? true : raw.dangerous,
+    // Fail-closed default for plugins: never rememberable unless the plugin explicitly declares `alwaysable: true`
+    // (and even then, PolicyEvaluator forces `alwaysable: false` for restricted/sensitive/physical capabilities).
+    alwaysable: typeof raw.alwaysable === "boolean" ? raw.alwaysable : false,
     run,
   };
-  if (raw.alwaysable !== undefined) tool.alwaysable = typeof raw.alwaysable === "boolean" ? raw.alwaysable : false;
+  if (typeof raw.fingerprint === "string" && raw.fingerprint.trim() !== "") {
+    tool.fingerprint = raw.fingerprint;
+  }
   if (raw.requiresApproval !== undefined) {
     tool.requiresApproval =
       typeof raw.requiresApproval === "boolean" || typeof raw.requiresApproval === "function"
@@ -155,6 +209,19 @@ function wrapTool(raw: any): Tool<string> {
       typeof raw.readOnlyAllowed === "boolean" || typeof raw.readOnlyAllowed === "function"
         ? raw.readOnlyAllowed
         : false; // fail closed
+  }
+  const parsedPolicy = parsePluginPolicy(raw.policy);
+  if (parsedPolicy.invalidReason !== undefined) {
+    tool.denyReason = parsedPolicy.invalidReason;
+    tool.alwaysable = false;
+  } else if (parsedPolicy.policy !== undefined) {
+    tool.policy = parsedPolicy.policy;
+  }
+  if (raw.denyReason !== undefined && tool.denyReason === undefined) {
+    tool.denyReason =
+      typeof raw.denyReason === "string" || typeof raw.denyReason === "function"
+        ? raw.denyReason
+        : "invalid plugin denyReason";
   }
   return tool;
 }

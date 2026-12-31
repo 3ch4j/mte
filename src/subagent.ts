@@ -3,6 +3,7 @@
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
+import type { HostIsolationProbe, PolicyAuditSink } from "./policy.ts";
 import {
   type DestinationFingerprint,
   formatSafeErrorForModel,
@@ -66,6 +67,9 @@ export type SubagentOpts = {
   onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // parent's live skill registry refresh hook
   readOnlyMode?: () => boolean; // parent's live /plan toggle, enforced on workers too
   allowProjectSkills?: () => boolean | Promise<boolean>;
+  isolationProbe?: HostIsolationProbe;
+  nonInteractive?: boolean;
+  audit?: PolicyAuditSink;
   signal?: AbortSignal;
   approve?: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent?: (e: AgentEvent) => void;
@@ -232,6 +236,9 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
       ...(opts.allowProjectSkills !== undefined && { allowProjectSkills: opts.allowProjectSkills }),
       ...(opts.privacy !== undefined && { privacy: opts.privacy }),
       ...(opts.getDestinationForModel !== undefined && { getDestination: () => childDest }),
+      ...(opts.isolationProbe !== undefined && { isolationProbe: opts.isolationProbe }),
+      ...(opts.nonInteractive !== undefined && { nonInteractive: opts.nonInteractive }),
+      ...(opts.audit !== undefined && { audit: opts.audit }),
       readOnlyMode: profile === "research" ? () => true : () => Boolean(opts.readOnlyMode?.()),
       approve:
         profile === "research"

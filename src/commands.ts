@@ -1974,6 +1974,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         return;
       }
       ctx.setPlanMode(next);
+      if (next) ctx.agent.clearApprovals();
       term?.setPlan(next);
       print(next ? "plan mode: on (read-only)\n" : "plan mode: off\n");
       return;
@@ -2172,6 +2173,14 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           lines.push(`  envKeys: ${info.envKeys.length ? info.envKeys.map(clean).join(", ") : "(none)"}`);
           lines.push(`  headerKeys: ${info.headerKeys.length ? info.headerKeys.map(clean).join(", ") : "(none)"}`);
           lines.push(
+            `  capabilities: ${info.capabilities?.length ? info.capabilities.map(clean).join(", ") : "(undeclared)"}`,
+          );
+          if (info.requireIsolation?.length) {
+            lines.push(`  requireIsolation: ${info.requireIsolation.map(clean).join(", ")}`);
+          }
+          if (info.sensitiveData === true) lines.push("  sensitiveData: true");
+          if (info.allowInsecureLoopback === true) lines.push("  allowInsecureLoopback: true");
+          lines.push(
             `  bounds: idleTimeoutMs=${info.bounds.idleTimeoutMs} · maxConcurrent=${info.bounds.maxConcurrent} · timeoutMs=${info.bounds.timeoutMs ?? "default"} · maxResultBytes=${info.bounds.maxResultBytes}`,
           );
           lines.push(`  autoApprove: ${info.autoApprove.length ? info.autoApprove.map(clean).join(", ") : "(none)"}`);
@@ -2181,9 +2190,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           if (info.tools.length) {
             lines.push(`  tools (${info.tools.length}):`);
             for (const t of info.tools) {
-              lines.push(
-                `    - ${clean(t.name)} (requiresApproval: ${t.requiresApproval}, autoApprove: ${t.autoApprove})`,
-              );
+              const bits = [`requiresApproval: ${t.requiresApproval}`, `autoApprove: ${t.autoApprove}`];
+              if (t.denied) bits.push("denied: true");
+              if (t.capabilities?.length) bits.push(`capabilities: ${t.capabilities.map(clean).join(", ")}`);
+              lines.push(`    - ${clean(t.name)} (${bits.join(", ")})`);
             }
           } else {
             lines.push("  tools: (none)");

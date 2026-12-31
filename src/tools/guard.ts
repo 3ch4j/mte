@@ -1,7 +1,7 @@
 // Leaf module (imports no tool): the Tool type, the path guard (resolveIn / realTargetIn / replaceFile), arg checks, output clip
 // (clip / cutAt) and childEnv, the env every spawned tool process gets. See docs/architecture.md §3.
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { access, chmod, constants, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, chmod, constants, lstat, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { PrivacyController } from "../privacy.ts";
 import type { TaskBridge } from "../tasks.ts";
@@ -63,6 +63,37 @@ export function formatToolOutputForModel(out: ToolOutput): string {
   return out.text;
 }
 
+export const POLICY_CAPABILITIES = [
+  "offline_analysis",
+  "workspace_write",
+  "network",
+  "third_party_app",
+  "device_read",
+  "physical_effect",
+] as const;
+export type PolicyCapability = (typeof POLICY_CAPABILITIES)[number];
+
+export const ISOLATION_LEVELS = ["env_only", "fs_sandbox", "net_sandbox", "device_sandbox", "com_confined"] as const;
+export type IsolationLevel = (typeof ISOLATION_LEVELS)[number];
+
+export type ToolPolicyDynamicResolution = {
+  capabilities?: readonly PolicyCapability[];
+  requireIsolation?: readonly IsolationLevel[];
+  sensitiveData?: boolean;
+  operation?: string;
+  target?: string;
+  alwaysable?: boolean;
+};
+
+export type ToolPolicyMeta = {
+  capabilities?: readonly PolicyCapability[];
+  requireIsolation?: readonly IsolationLevel[];
+  sensitiveData?: boolean;
+  serverName?: string;
+  remoteName?: string;
+  resolveDynamic?: (args: any) => ToolPolicyDynamicResolution | undefined;
+};
+
 export type Tool<TOut extends ToolOutput = ToolOutput> = {
   name: string;
   description: string;
@@ -72,8 +103,57 @@ export type Tool<TOut extends ToolOutput = ToolOutput> = {
   readOnlyAllowed?: boolean | ((args: any) => boolean); // optional explicit /plan gate override (false = blocked in /plan)
   alwaysable?: boolean; // false: every call is asked; "always" is neither offered nor remembered (a link can hide where a write lands)
   fingerprint?: string; // capability fingerprint; a change revokes a session-wide "always" approval even when the name is unchanged
+  denyReason?: string | ((args: any) => string | undefined); // hard policy denial checked before /plan, approve(), "always" and bypass
+  policy?: ToolPolicyMeta; // structured capability/isolation metadata consumed by the shared policy evaluator
   run(args: any, ctx: ToolCtx): Promise<TOut>;
 };
+
+// Reject special device and IPC nodes (character/block devices, and optionally FIFOs/sockets) before reading or writing.
+// Non-existent paths (ENOENT) are allowed so `write` can create new regular files.
+export async function assertNotDeviceNode(
+  realPath: string,
+  displayPath: string,
+  opts: { includeIpc?: boolean } = {},
+): Promise<void> {
+  const includeIpc = opts.includeIpc !== false;
+  const isBlocked = (st: {
+    isCharacterDevice(): boolean;
+    isBlockDevice(): boolean;
+    isFIFO(): boolean;
+    isSocket(): boolean;
+  }): boolean => st.isCharacterDevice() || st.isBlockDevice() || (includeIpc && (st.isFIFO() || st.isSocket()));
+  try {
+    const lst = await lstat(realPath);
+    if (isBlocked(lst)) {
+      throw new Error(`blocked by policy: cannot access special device or IPC node (${displayPath})`);
+    }
+    if (lst.isSymbolicLink()) {
+      const st = await stat(realPath);
+      if (isBlocked(st)) {
+        throw new Error(`blocked by policy: cannot access special device or IPC node (${displayPath})`);
+      }
+    }
+  } catch (e: any) {
+    if (e?.code === "ENOENT" || e?.code === "ENOTDIR") return;
+    throw e;
+  }
+}
+
+// Whether a call is hard-denied by policy. A string denies every call; a function decides per call and fails closed on throw.
+export function getToolDenyReason(tool: Pick<Tool, "denyReason">, args: any): string | undefined {
+  const d = tool.denyReason;
+  if (d === undefined) return undefined;
+  if (typeof d === "string") return d.trim() !== "" ? d : undefined;
+  if (typeof d === "function") {
+    try {
+      const reason = d(args);
+      return typeof reason === "string" && reason.trim() !== "" ? reason : undefined;
+    } catch {
+      return "policy denial check failed";
+    }
+  }
+  return "invalid policy denial configuration";
+}
 
 // Whether a call needs approval / is blocked by /plan mode. Conditional dangerous functions decide from the call arguments.
 export function isToolDangerous(tool: Pick<Tool, "dangerous">, args: any): boolean {

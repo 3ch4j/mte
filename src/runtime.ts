@@ -2,7 +2,7 @@
 // Eliminates duplicated wiring for protected paths, secret scrubbing, tool merging, live artifacts, compaction,
 // reactive model recovery, transcript sync, in-context meter, and subagent execution.
 import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import type { AgentEvent, Approval } from "./agent.ts";
 import { type Config, realOrResolve } from "./config.ts";
 import {
@@ -18,6 +18,7 @@ import {
   type UsageFingerprint,
 } from "./context.ts";
 import { distillMemoryFromSummary, type MemoryDistillResult } from "./memory.ts";
+import type { HostIsolationProbe, PolicyAuditSink } from "./policy.ts";
 import {
   type DestinationFingerprint,
   type PrivacyController,
@@ -39,6 +40,12 @@ import { formatTasksForContext, type TaskBridge, type TaskItem } from "./tasks.t
 import { assertSafeLiveDir, ensurePrivateDir, type Tool, type ToolCtx, writePrivateFile } from "./tools/guard.ts";
 import type { SyncInResult, TranscriptSync, TranscriptWriter } from "./transcript.ts";
 import { trustedPath } from "./trust.ts";
+
+export function sessionAuditPath(sessionFilePath: string): string {
+  const name = basename(sessionFilePath);
+  const stem = name.toLowerCase().endsWith(".jsonl") ? name.slice(0, -".jsonl".length) : name;
+  return join(dirname(sessionFilePath), "audit", `${stem}.jsonl`);
+}
 
 export function extraProtectedPaths(cwd: string, home: string): string[] {
   return [
@@ -612,6 +619,9 @@ export function createSubagentRunner(o: {
   onSkillsChanged: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>;
   readOnlyMode?: () => boolean;
   allowProjectSkills?: () => boolean | Promise<boolean>;
+  isolationProbe?: HostIsolationProbe;
+  nonInteractive?: boolean;
+  audit?: PolicyAuditSink;
   approve: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent: (ev: AgentEvent) => void;
   privacy?: PrivacyController;
@@ -672,6 +682,9 @@ export function createSubagentRunner(o: {
       onSkillsChanged: o.onSkillsChanged,
       ...(o.readOnlyMode && { readOnlyMode: o.readOnlyMode }),
       ...(o.allowProjectSkills && { allowProjectSkills: o.allowProjectSkills }),
+      ...(o.isolationProbe !== undefined && { isolationProbe: o.isolationProbe }),
+      ...(o.nonInteractive !== undefined && { nonInteractive: o.nonInteractive }),
+      ...(o.audit !== undefined && { audit: o.audit }),
       signal: ctx.signal,
       approve: o.approve,
       onEvent: o.onEvent,

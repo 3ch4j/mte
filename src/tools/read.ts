@@ -1,5 +1,5 @@
 import { PrivacySafeError } from "../privacy.ts";
-import { cutAt, int, MAX_RESULT, realTargetIn, str, type Tool } from "./guard.ts";
+import { assertNotDeviceNode, cutAt, int, MAX_RESULT, realTargetIn, str, type Tool } from "./guard.ts";
 
 const MAX_LINES = 2000;
 const TRAILER = 120; // room for "\n[showing lines A-B of N. Use offset=B+1 to read more.]"
@@ -77,6 +77,7 @@ export const read: Tool<string> = {
     }
 
     const real = realTargetIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the mte config before reading it
+    await assertNotDeviceNode(real, path, { includeIpc: false });
     const file = Bun.file(real);
     const st = await file.stat().catch((e: any) => {
       if (e?.code === "ENOENT" || e?.code === "ENOTDIR") throw new Error(`file not found: ${path}`);

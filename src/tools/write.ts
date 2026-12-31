@@ -1,5 +1,15 @@
 import { PrivacySafeError } from "../privacy.ts";
-import { exactRealPath, foldPath, isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
+import {
+  assertNotDeviceNode,
+  exactRealPath,
+  foldPath,
+  isInside,
+  realTarget,
+  realTargetIn,
+  replaceFile,
+  str,
+  type Tool,
+} from "./guard.ts";
 
 export const write: Tool<string> = {
   name: "write",
@@ -48,6 +58,7 @@ export const write: Tool<string> = {
     }
 
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
+    await assertNotDeviceNode(real, path);
     const isPrivate =
       !isInside(realTarget(cwd), real) ||
       (allowedWritePaths ?? []).some((a) => foldPath(exactRealPath(a)) === foldPath(real));

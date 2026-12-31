@@ -3,10 +3,11 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
 import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
-import type { Config } from "./config.ts";
+import { type Config, realOrResolve } from "./config.ts";
 import { createContextTracker } from "./context.ts";
 import { createMcpManager, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
+import { createPolicyAuditLogger } from "./policy.ts";
 import {
   computeDestinationFingerprint,
   createPrivacyController,
@@ -41,6 +42,7 @@ import {
   mergeActiveTools,
   type PendingCheckpoint,
   scrubProcessSecrets,
+  sessionAuditPath,
   sha256Hex,
 } from "./runtime.ts";
 import {
@@ -146,6 +148,17 @@ export type PrintNdjsonEvent =
   | { type: "tool_end"; call: ToolCall; result: string; error: boolean; structured?: unknown }
   | { type: "usage"; usage: Usage }
   | { type: "error"; message: string }
+  | {
+      type: "policy_decision";
+      phase: "launch" | "call";
+      tool: string;
+      capability: string;
+      operation: string;
+      target: string;
+      decision: "allow" | "prompt" | "deny";
+      code: string;
+      reason: string;
+    }
   | { type: "result"; ok: boolean; text: string; exitCode: 0 | 1 };
 
 export type ResolveConfigFn = (
@@ -1039,6 +1052,32 @@ export async function runPrintMode(o: {
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
   for (const sig of signals) process.on(sig, onSignal);
 
+  let session: SessionStore | undefined;
+  const policyAudit = createPolicyAuditLogger({
+    filePath: () => (!flags.noSession && session ? sessionAuditPath(session.path) : undefined),
+    getSecrets: () => secrets,
+    onEntry: (entry) => {
+      if (flags.json) {
+        writeStdout(
+          formatNdjsonEvent(
+            {
+              type: "policy_decision",
+              phase: entry.phase,
+              tool: entry.tool,
+              capability: entry.capability,
+              operation: entry.operation,
+              target: entry.target,
+              decision: entry.decision,
+              code: entry.code,
+              reason: entry.reason,
+            },
+            secrets,
+          ),
+        );
+      }
+    },
+  });
+
   const protectedPaths = buildProtectedPaths(envFile, cwd, home);
   const effectiveBuiltIns: Tool[] = flags.noSession
     ? tools.map((t) => {
@@ -1083,6 +1122,7 @@ export async function runPrintMode(o: {
       allowProject: projectTrusted,
       isProjectAllowed: () => isProjectTrusted(cwd, { home }),
       protectedPaths,
+      audit: policyAudit,
       defaultStartup: "on-demand",
       onChange: () => {
         toolsHash = computeToolsHash(activeTools());
@@ -1150,7 +1190,6 @@ export async function runPrintMode(o: {
       },
     });
 
-    let session: SessionStore | undefined;
     let sessionWarned = false;
     const entryId = new WeakMap<Message, string>();
     let previousSummary: string | undefined;
@@ -1213,6 +1252,10 @@ export async function runPrintMode(o: {
       } catch (e) {
         warnSession(e);
       }
+    }
+    if (!flags.noSession && session) {
+      const auditPath = realOrResolve(sessionAuditPath(session.path));
+      if (!protectedPaths.includes(auditPath)) protectedPaths.push(auditPath);
     }
 
     const rootDir = liveRoot();
@@ -1343,6 +1386,8 @@ export async function runPrintMode(o: {
       spillOutput,
       onMessage: flags.noSession ? undefined : runtime.onMessage,
       readOnlyMode: () => Boolean(flags.plan), // --plan always takes precedence over --yes
+      nonInteractive: true,
+      audit: policyAudit,
       tasks: taskBridge,
       onSkillsChanged: refreshLiveSkills,
       allowProjectSkills: checkProjectTrust,
@@ -1357,6 +1402,8 @@ export async function runPrintMode(o: {
         onSkillsChanged: refreshLiveSkills,
         readOnlyMode: () => Boolean(flags.plan),
         allowProjectSkills: checkProjectTrust,
+        nonInteractive: true,
+        audit: policyAudit,
         approve,
         onEvent: (ev) => currentAgent.emit(ev),
         privacy,
@@ -1400,5 +1447,6 @@ export async function runPrintMode(o: {
     return 1;
   } finally {
     for (const sig of signals) process.removeListener(sig, onSignal);
+    await policyAudit.flush().catch(() => {});
   }
 }
