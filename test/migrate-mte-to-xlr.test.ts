@@ -183,9 +183,9 @@ function snapshot(root: string): TreeSnapshot {
 }
 
 function homeEntries(home: string): string[] {
-  // Bun 1.4.4 may create $HOME/.bun inside a fresh temp HOME on first spawn.
+  // Bun 1.4.4 / macOS runtime may create $HOME/.bun or $HOME/Library in a fresh temp HOME on spawn.
   return readdirSync(home)
-    .filter((name) => name !== ".bun")
+    .filter((name) => name !== ".bun" && name !== "Library")
     .sort();
 }
 
