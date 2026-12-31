@@ -7,7 +7,13 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
-import { type CommandCtx, runSlashCommand, selectManualModel } from "./commands.ts";
+import {
+  type CommandCtx,
+  confirmDestinationSwitch,
+  runPrivacyCommand,
+  runSlashCommand,
+  selectManualModel,
+} from "./commands.ts";
 import {
   type Ask,
   type Config,
@@ -36,6 +42,16 @@ import { formatModelDetails, formatModelHeading, nextEffortFor, validateManualMo
 import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
 import { createPolicyAuditLogger } from "./policy.ts";
 import { packageVersion, parseCliFlags, resolvePrintPrompt, runPrintMode, USAGE } from "./print.ts";
+import {
+  computeDestinationFingerprint,
+  createPrivacyController,
+  type DestinationFingerprint,
+  formatSafeErrorForModel,
+  isPrivacySafeError,
+  loadPrivacyPolicy,
+  type PrivacyController,
+  PrivacySafeError,
+} from "./privacy.ts";
 import { buildSystem } from "./prompt.ts";
 import {
   createProvider,
@@ -210,10 +226,35 @@ async function main() {
   }
   scrubProcessSecrets([cfg.apiKey, cfg.tavilyApiKey, ...Object.values(cfg.extraHeaders ?? {})]);
 
-  const provider = createProvider(cfg);
+  // Local privacy policy is loaded before any provider/MCP/agent is created and fails closed when malformed.
+  let privacy: PrivacyController;
+  const encryptionWarnings: string[] = [];
+  try {
+    const loadedPolicy = await loadPrivacyPolicy(cwd, { home: configHome, forcePrivacyMode: flags.privacy });
+    privacy = createPrivacyController({ cwd, policy: loadedPolicy.policy });
+    encryptionWarnings.push(...loadedPolicy.warnings);
+  } catch {
+    privacy = createPrivacyController({
+      cwd,
+      policy: {
+        version: 1,
+        privacyMode: true,
+        restrictedPaths: [],
+        restrictedMcpServers: [],
+        standardMcpServers: [],
+        requireMcpClassification: true,
+        summary: { deniedFields: [], maxRows: 0, maxBytes: 0, maxFieldLength: 0 },
+      },
+    });
+    encryptionWarnings.push("privacy policy could not be loaded; privacy mode forced on");
+  }
+  const scrub = (s: string): string => (privacy.isGuarded() ? privacy.scrubText(s) : s);
+
+  let provider!: ReturnType<typeof createProvider>;
   let busy = false;
   let crashed = false;
   let term: Term | undefined;
+  let askLine: (q: string) => Promise<string | undefined> = async () => undefined;
   let md: ReturnType<typeof createMarkdownStream> | undefined;
   let showReasoning = cfg.showReasoning;
   let reasoningStream: ReasoningStream | undefined;
@@ -222,8 +263,8 @@ async function main() {
   const lead = () => (term && !crashed ? "\n" : plainCol > 0 ? "\n\n" : "\n");
   const writeStream = (s: string) => {
     if (!s) return;
-    if (term && !crashed) term.write(s);
-    else out(s);
+    if (term && !crashed) term.write(scrub(s));
+    else out(scrub(s));
   };
   const flushReasoning = () => {
     if (!reasoningStream?.active()) return;
@@ -235,13 +276,13 @@ async function main() {
     if (!md) return;
     const s = md.flush();
     md = undefined;
-    if (s) out(s);
+    if (s) out(scrub(s));
   };
   const print = (s: string) => {
     flushText();
     flushReasoning();
-    if (term && !crashed) term.write(s);
-    else out(s);
+    if (term && !crashed) term.write(scrub(s));
+    else out(scrub(s));
   };
   const section = (s: string) => {
     flushText();
@@ -301,6 +342,18 @@ async function main() {
     sessionWarned = true;
     print(`⚠ session unavailable: ${clean(errText(e))}\n`);
   };
+  const gitSnapshot = async () =>
+    captureGitSnapshot(cwd, {
+      shouldSkip: () => privacy.canCaptureGitSnapshot(cwd),
+      onWarning: (msg) => print(`⚠ ${clean(msg)}\n`),
+    }).catch(() => undefined);
+  const clearForCleanSession = async (): Promise<void> => {
+    agent.clearApprovals();
+    agent.replaceMessages([]);
+    entryId = new WeakMap();
+    previousSummary = undefined;
+    privacy.resetForCleanSession();
+  };
   let projectTrusted = false;
   let trustedNonSkillHash: string | undefined;
   const liveRoot = () => {
@@ -313,9 +366,9 @@ async function main() {
     get: () => currentTasks,
     async set(next) {
       currentTasks = next;
-      if (session) await session.appendTasks(next).catch(warnSession);
+      if (session && privacy.canPersist("tasks")) await session.appendTasks(next).catch(warnSession);
       const root = liveRoot();
-      if (root) await writeTasksMirror(root, next);
+      if (root && privacy.canPersist("tasks")) await writeTasksMirror(root, next);
       try {
         agent?.emit({ type: "tasks", tasks: next });
       } catch {}
@@ -386,11 +439,15 @@ async function main() {
 
   let transcriptSync: TranscriptSync | undefined;
   let lastRollbackReason: string | undefined;
-  const transcriptWriter = createTranscriptWriter(() => transcriptSync);
+  const transcriptWriter = createTranscriptWriter(() => transcriptSync, {
+    canWrite: () => privacy.canPersist("transcript"),
+  });
   const transcriptOut = transcriptWriter.out;
   const refreshTranscriptSync = (): Promise<void> => {
     const root = liveRoot();
-    transcriptSync = root ? createTranscriptSync(root) : undefined;
+    transcriptSync = root
+      ? createTranscriptSync(root, { canWrite: () => privacy.canPersist("transcript") })
+      : undefined;
     lastRollbackReason = undefined;
     return transcriptOut(agent.messages);
   };
@@ -527,7 +584,12 @@ async function main() {
         flushText();
         flushReasoning();
         flushTools();
-        const msg = theme.error(`Error: ${clean(errText(e.error).replace(/\s+/g, " "))}`, color);
+        const raw = isPrivacySafeError(e.error)
+          ? formatSafeErrorForModel(e.error)
+          : privacy.isGuarded()
+            ? privacy.scrubText(errText(e.error))
+            : errText(e.error);
+        const msg = theme.error(`Error: ${clean(raw.replace(/\s+/g, " "))}`, color);
         if (term && !crashed) section(msg);
         else {
           if (plainCol > 0) out("\n");
@@ -724,11 +786,14 @@ async function main() {
   };
   const startSession = async (): Promise<SessionStore | undefined> => {
     try {
-      const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+      const snap = await gitSnapshot();
+      const meta = privacy.safePersistenceMetadata();
       const s = await createSession({
         cwd,
         model: cfg.model,
         home: configHome,
+        ...(meta && { privacy: meta }),
+        canWrite: () => privacy.canPersist("session"),
         ...(snap && { git: { head: snap.head, ...(snap.branch && { branch: snap.branch }) } }),
       });
       entryId = new WeakMap();
@@ -744,8 +809,12 @@ async function main() {
     pendingCheckpoint = undefined;
     if (!session) return;
     turn++;
-    const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+    const snap = await gitSnapshot();
     pendingCheckpoint = { turn, ...(snap && { git: snap }) };
+    if (privacy.canPersist("session") && session) {
+      const meta = privacy.safePersistenceMetadata();
+      if (meta) await session.appendPrivacy(meta).catch(() => {});
+    }
   };
   const refuseBusy = (cmd: string) =>
     print(`cannot run /${cmd} while a turn is in progress (press Ctrl+C to stop first)\n`);
@@ -758,6 +827,37 @@ async function main() {
   let activeProvider: ProviderProfile | undefined = resolvedMode === "profile" ? getActiveProvider(store) : undefined;
   const configOnly = Boolean(flags.config !== undefined);
   const providerFileReal = () => realOrResolve(storePath);
+  const destinationForActive = (): DestinationFingerprint | undefined =>
+    computeDestinationFingerprint(cfg, {
+      mode: mode === "profile" ? "profile" : "env",
+      ...(mode === "profile" && activeProvider?.name ? { profileName: activeProvider.name } : {}),
+    });
+  const destinationFor = (profile: ProviderProfile | undefined, model?: string): DestinationFingerprint | undefined => {
+    const nextModel = model?.trim() || (profile ? (profile.model?.trim() ?? "") : cfg.model);
+    const useProfile = mode === "profile";
+    if (useProfile) {
+      if (!profile) {
+        return computeDestinationFingerprint(
+          { baseUrl: cfg.baseUrl, protocol: cfg.protocol ?? DEFAULT_PROTOCOL, model: nextModel },
+          { mode: "profile", ...(activeProvider?.name ? { profileName: activeProvider.name } : {}) },
+        );
+      }
+      return computeDestinationFingerprint(
+        { baseUrl: profile.baseUrl, protocol: protocolOf(profile), model: nextModel },
+        { mode: "profile", profileName: profile.name },
+      );
+    }
+    return computeDestinationFingerprint(
+      { baseUrl: cfg.baseUrl, protocol: cfg.protocol ?? DEFAULT_PROTOCOL, model: nextModel },
+      { mode: "env" },
+    );
+  };
+  provider = createProvider(cfg, {
+    beforeSend: (purpose) => {
+      const gate = privacy.checkBeforeSend(destinationForActive(), { purpose });
+      if (!gate.allowed) throw new PrivacySafeError(gate.code, gate.message);
+    },
+  });
 
   const saveModel = async (
     model: string,
@@ -919,6 +1019,13 @@ async function main() {
         },
         onSave: async (v: string) => {
           if (v === MANUAL_SENTINEL) throw new Error("select a model to save as default");
+          if (
+            !(await confirmDestinationSwitch(
+              { privacy, term, askLine, print, agent, clearForCleanSession, getActiveProvider: () => activeProvider },
+              destinationFor(pickerProfile, v),
+            ))
+          )
+            throw new Error("cancelled: destination switch requires a clean session");
           const warning = await saveModel(v, {
             expectedProfile: pickerProfile,
             expectedCatalogGen: pickerGen,
@@ -960,12 +1067,26 @@ async function main() {
             loadContextInBackground,
             saveModel,
             isCatalogOptedIn: () => modelCatalog.isOptedIn(),
+            privacy,
+            getDestination: () => destinationForActive(),
+            getDestinationFor: destinationFor,
+            getActiveProvider: () => activeProvider,
+            clearForCleanSession,
+            agent,
+            askLine,
           },
           manualId,
           { expectedProfile: pickerProfile, requireValidId: true },
         );
         return;
       }
+      if (
+        !(await confirmDestinationSwitch(
+          { privacy, term, askLine, print, agent, clearForCleanSession, getActiveProvider: () => activeProvider },
+          destinationFor(pickerProfile, picked),
+        ))
+      )
+        return;
       let applied = false;
       const warning = await saveModel(picked, {
         expectedProfile: pickerProfile,
@@ -1019,6 +1140,13 @@ async function main() {
       saved,
       hint: "↑/↓ move · Enter select · Ctrl+S save default · Esc cancel",
       onSave: async (v: string) => {
+        if (
+          !(await confirmDestinationSwitch(
+            { privacy, term, askLine, print, agent, clearForCleanSession, getActiveProvider: () => activeProvider },
+            destinationFor(activeProvider, v),
+          ))
+        )
+          throw new Error("cancelled: destination switch requires a clean session");
         const warning = await saveModel(v);
         if (warning) throw new Error(warning);
         return "saved as default";
@@ -1028,6 +1156,13 @@ async function main() {
       if (startup && !cfg.model) print(`${NO_MODEL}\n`);
       return;
     }
+    if (
+      !(await confirmDestinationSwitch(
+        { privacy, term, askLine, print, agent, clearForCleanSession, getActiveProvider: () => activeProvider },
+        destinationFor(activeProvider, picked),
+      ))
+    )
+      return;
     cfg.model = picked;
     term.setModel(picked);
     contextGen++;
@@ -1057,7 +1192,9 @@ async function main() {
     return tracker.status(agent.messages, fingerprint());
   };
 
-  const { archiveMessages, spillOutput } = createLiveArtifacts(liveRoot);
+  const { archiveMessages, spillOutput } = createLiveArtifacts(liveRoot, {
+    canPersist: (kind) => privacy.canPersist(kind),
+  });
   const runtime = createSessionRuntime({
     cwd,
     home: configHome,
@@ -1086,6 +1223,8 @@ async function main() {
     getCurrentTasks: () => currentTasks,
     archiveMessages,
     warnSession,
+    privacy,
+    getDestination: () => destinationForActive(),
     onMessagePersisted: () => {
       persistedThisTurn = true;
     },
@@ -1203,15 +1342,35 @@ async function main() {
       if (runtimeReady && term) setMeter();
     },
     onWarning: (w) => startupWarnings.push(w),
+    privacy,
+    getDestination: () => destinationForActive(),
   }).catch((e) => {
     startupWarnings.push(`MCP startup failed: ${errText(e)}`);
     return undefined;
   });
   for (const w of skillWarnings) startupWarnings.push(`skill ${w.path}: ${w.reason}`);
-  startupWarnings = [...new Set(startupWarnings)];
+  startupWarnings = [...new Set(startupWarnings), ...encryptionWarnings];
+  const privacyPromptOpts = () =>
+    privacy.isGuarded()
+      ? {
+          privacy: {
+            active: true,
+            allowedMcpNames: new Set(
+              (mcpManager?.catalog() ?? [])
+                .map((entry) => entry.name)
+                .filter((name) => privacy.classifyMcpServer(name) === "standard"),
+            ),
+          },
+        }
+      : {};
   let system = "";
   try {
-    system = await buildSystem(cwd, { home: configHome, skills: skillList, mcpCatalog: mcpManager?.catalog() });
+    system = await buildSystem(cwd, {
+      home: configHome,
+      skills: skillList,
+      mcpCatalog: mcpManager?.catalog(),
+      ...privacyPromptOpts(),
+    });
   } catch (e) {
     if (mcpManager) await mcpManager.close().catch(() => {});
     die(e, " (system prompt)");
@@ -1221,7 +1380,12 @@ async function main() {
   tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
   const refreshSystemPrompt = async (): Promise<void> => {
     try {
-      const next = await buildSystem(cwd, { home: configHome, skills: skillList, mcpCatalog: mcpManager?.catalog() });
+      const next = await buildSystem(cwd, {
+        home: configHome,
+        skills: skillList,
+        mcpCatalog: mcpManager?.catalog(),
+        ...privacyPromptOpts(),
+      });
       system = next;
       systemHash = sha256Hex(next);
       tracker.setSystem(next);
@@ -1240,11 +1404,17 @@ async function main() {
         { continue: flags.continue, resume: flags.resume },
         { home: configHome },
       );
-      loadedSession = await loadSession(target.path);
+      loadedSession = await loadSession(target.path, { canWrite: () => privacy.canPersist("session") });
     } catch (e) {
       die(e);
     }
     const ctx = buildSessionContext(loadedSession!.entries());
+    if (ctx.privacy?.restricted) {
+      privacy.markResumedRestricted(ctx.privacy);
+      startupWarnings.push(
+        "resumed session carries restricted metadata: destination re-verification and fresh grants are required before sending",
+      );
+    }
     session = loadedSession!;
     startupResumedMessages = ctx.messages;
     previousSummary = ctx.latestSummary;
@@ -1298,9 +1468,13 @@ async function main() {
       audit: policyAudit,
       approve,
       onEvent: (ev) => agent.emit(ev),
+      privacy,
+      getDestinationForModel: (model) => destinationFor(activeProvider, model),
     }),
     approve,
     onEvent,
+    privacy,
+    getDestination: () => destinationForActive(),
   };
   agentOpts.protectedPaths.push(...extraProtectedPaths(cwd, configHome));
   if (session) agentOpts.protectedPaths.push(realOrResolve(sessionAuditPath(session.path)));
@@ -1348,7 +1522,8 @@ async function main() {
   });
   for (const s of ["SIGTERM", "SIGHUP"] as const) process.on(s, () => void stop(s));
   const crash = (e: unknown) => {
-    const msg = clean(e instanceof Error ? (e.stack ?? e.message) : String(e));
+    const raw = e instanceof Error ? (e.stack ?? e.message) : String(e);
+    const msg = clean(privacy.isGuarded() ? privacy.scrubText(raw) : raw);
     term?.close();
     out = (s) => void process.stdout.write(s);
     crashed = true;
@@ -1478,7 +1653,7 @@ async function main() {
     }
     return take();
   };
-  const askLine = async (q: string): Promise<string | undefined> => {
+  askLine = async (q: string): Promise<string | undefined> => {
     if (term) return undefined;
     print(q);
     const r = await take();
@@ -1536,6 +1711,10 @@ async function main() {
     taskBridge,
     protectedPaths: agentOpts.protectedPaths,
     noModelMessage: NO_MODEL,
+    privacy,
+    getDestination: () => destinationForActive(),
+    getDestinationFor: destinationFor,
+    clearForCleanSession,
     getBusy: () => busy,
     setBusy: (b) => {
       busy = b;
@@ -1680,6 +1859,17 @@ async function main() {
       const g = await gather(r.value.text);
       eof = Boolean(g.eof);
       block = g.block;
+    }
+    // ui.ts does not define a /privacy route; intercept the whole-line command here before routeBlock.
+    if (block.length === 1 && /^\/privacy(?:\s|$)/.test(block[0]!.trim())) {
+      const args = block[0]!
+        .trim()
+        .replace(/^\/privacy/, "")
+        .trim();
+      if (busy) refuseBusy("privacy");
+      else await runPrivacyCommand(args, cmdCtx);
+      if (!busy && !term) print("› ");
+      continue;
     }
     const m = routeBlock(block, busy);
     if (!m) {

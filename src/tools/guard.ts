@@ -3,6 +3,7 @@
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
 import { access, chmod, constants, lstat, mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { PrivacyController } from "../privacy.ts";
 import type { TaskBridge } from "../tasks.ts";
 
 export type ToolCtx = {
@@ -12,6 +13,7 @@ export type ToolCtx = {
   protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
   allowedReadDirs?: string[]; // real directories outside cwd that read() may read (the session's .live/)
   allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (the live transcript.json)
+  privacy?: PrivacyController; // privacy engine; absent in normal sessions
   tasks?: TaskBridge; // step 6a: the live task list bridge (task tool)
   onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // step 6b: called after skill save/delete so the live registry refreshes
   allowProjectSkills?: boolean; // trusted project skills allowed for skill list/read
@@ -427,9 +429,16 @@ export function realTargetIn(
 ): string {
   const abs = resolve(cwd, p);
   let real: string | undefined;
-  if (isInside(cwd, abs)) {
+  const realCwd = (() => {
+    try {
+      return realpathSync.native(cwd);
+    } catch {
+      return resolve(cwd);
+    }
+  })();
+  if (isInside(cwd, abs) || isInside(realCwd, abs)) {
     const target = realTarget(abs); // the real path is only looked up for a lexically inside path
-    if (isInside(realpathSync.native(cwd), target)) real = target;
+    if (isInside(realCwd, target)) real = target;
   }
   if (real === undefined && opts?.allowedDirs?.length) {
     // A read-only pane outside cwd (the session's .live/): reject a symlinked allowed dir, and require the real target

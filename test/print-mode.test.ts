@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testOn } from "./platform.ts";
@@ -66,16 +66,18 @@ function fakeRouter(turns: Turn[]) {
           if (turn.tool_calls?.length) {
             send({
               id: "c1",
-              choices: [{
-                delta: {
-                  tool_calls: turn.tool_calls.map((tc, i) => ({
-                    index: i,
-                    id: tc.id,
-                    type: "function",
-                    function: { name: tc.name, arguments: JSON.stringify(tc.args) },
-                  })),
+              choices: [
+                {
+                  delta: {
+                    tool_calls: turn.tool_calls.map((tc, i) => ({
+                      index: i,
+                      id: tc.id,
+                      type: "function",
+                      function: { name: tc.name, arguments: JSON.stringify(tc.args) },
+                    })),
+                  },
                 },
-              }],
+              ],
             });
           }
           send({ id: "c1", choices: [{ delta: {}, finish_reason: turn.tool_calls?.length ? "tool_calls" : "stop" }] });
@@ -119,7 +121,9 @@ function writeEnv(url: string, extra: Record<string, string> = {}) {
     `OPENAI_BASE_URL=${url}`,
     `OPENAI_API_KEY=${extra.OPENAI_API_KEY ?? "sk-test-secret-123456"}`,
     ...("MODEL" in extra ? (extra.MODEL ? [`MODEL=${extra.MODEL}`] : []) : ["MODEL=m-default"]),
-    ...Object.entries(extra).filter(([k]) => k !== "OPENAI_API_KEY" && k !== "MODEL").map(([k, v]) => `${k}=${v}`),
+    ...Object.entries(extra)
+      .filter(([k]) => k !== "OPENAI_API_KEY" && k !== "MODEL")
+      .map(([k, v]) => `${k}=${v}`),
   ];
   writeFileSync(file, `${lines.join("\n")}\n`, { mode: 0o600 });
   return file;
@@ -188,7 +192,9 @@ describe("L1 contract basics", () => {
       expect(res.stdout).not.toMatch(/\x1b\[/);
       expect(r.reqs.length).toBe(1);
       expect(lastUserText(r.reqs[0]!)).toContain("say hello");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("--model overrides the request model without mutating .env", async () => {
@@ -201,14 +207,18 @@ describe("L1 contract basics", () => {
       expect(res.stdout).toBe("ok\n");
       expect(r.reqs[0]?.model).toBe("m-override");
       expect(readFileSync(cfg, "utf8")).toBe(before);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("--json emits NDJSON events ending with result ok:true exitCode:0", async () => {
-    const r = fakeRouter([{
-      text: "done",
-      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
-    }]);
+    const r = fakeRouter([
+      {
+        text: "done",
+        usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+      },
+    ]);
     try {
       const cfg = writeEnv(r.url);
       const res = await runMte(["--config", cfg, "--print", "--json", "hi"]);
@@ -217,7 +227,9 @@ describe("L1 contract basics", () => {
       expect(events.some((e) => e.type === "text" && e.delta === "done")).toBe(true);
       expect(events.some((e) => e.type === "usage" && e.usage.total_tokens === 12)).toBe(true);
       expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "done", exitCode: 0 });
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("--help and -h print usage and exit 0; mte providers --help keeps providers usage", async () => {
@@ -242,7 +254,9 @@ describe("L1 contract basics", () => {
       expect(res.stdout).toBe("ephemeral\n");
       const sessionsDir = join(home, ".mte", "sessions");
       expect(existsSync(sessionsDir) ? readdirSync(sessionsDir, { recursive: true }) : []).toEqual([]);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 });
 
@@ -255,7 +269,9 @@ describe("L2 format and framing", () => {
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("got stdin\n");
       expect(lastUserText(r.reqs[0]!)).toContain("from pipe");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("positional arguments and piped stdin combine as positional\\n\\nstdin", async () => {
@@ -267,7 +283,9 @@ describe("L2 format and framing", () => {
       expect(res.stdout).toBe("combined\n");
       const sent = lastUserText(r.reqs[0]!);
       expect(sent).toContain("explain this\n\nconst x = 1;");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("multi-byte UTF-8 stdin and chunked SSE deltas arrive intact with one trailing newline", async () => {
@@ -278,7 +296,9 @@ describe("L2 format and framing", () => {
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("Xin chào 🤖\n");
       expect(lastUserText(r.reqs[0]!)).toContain("Kiểm tra tiếng Việt 🚀");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("--json with tool call emits valid NDJSON lines for tool_start, tool_end, text, usage, result", async () => {
@@ -299,10 +319,14 @@ describe("L2 format and framing", () => {
       expect(res.code).toBe(0);
       const events = parseNdjson(res.stdout);
       expect(events.some((e) => e.type === "tool_start" && e.call?.function?.name === "read")).toBe(true);
-      expect(events.some((e) => e.type === "tool_end" && e.error === false && String(e.result).includes("alpha-beta"))).toBe(true);
+      expect(
+        events.some((e) => e.type === "tool_end" && e.error === false && String(e.result).includes("alpha-beta")),
+      ).toBe(true);
       expect(events.some((e) => e.type === "text" && e.delta === "Read alpha-beta.")).toBe(true);
       expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "Read alpha-beta.", exitCode: 0 });
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 });
 
@@ -334,7 +358,7 @@ describe("L3 errors and recovery", () => {
       expect(res.stderr).not.toMatch(/OPENAI_BASE_URL/);
       expect(res.stdout).toBe("");
     }
-  });
+  }, 30_000);
 
   test("missing config with no active profile exits 1 without launching setup wizard", async () => {
     const res = await runMte(["--config", join(cfgDir, "missing.env"), "-p", "hi"]);
@@ -352,7 +376,9 @@ describe("L3 errors and recovery", () => {
       expect(res.stderr).toMatch(/MODEL/);
       expect(res.stderr).toMatch(/--model/);
       expect(r.reqs.length).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("provider HTTP 500 exits 1 with stderr in plain mode and error+result NDJSON in --json mode", async () => {
@@ -376,7 +402,9 @@ describe("L3 errors and recovery", () => {
       expect(last?.type).toBe("result");
       expect(last?.ok).toBe(false);
       expect(last?.exitCode).toBe(1);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("dangerous tool is denied by default without --yes and mentions --yes", async () => {
@@ -392,7 +420,9 @@ describe("L3 errors and recovery", () => {
       expect(existsSync(target)).toBe(false);
       expect(res.stderr).toContain("--yes");
       expect(res.stdout).toBe("ok denied\n");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("--plan blocks mutating tools even when --yes is also passed", async () => {
@@ -409,7 +439,9 @@ describe("L3 errors and recovery", () => {
       expect(res.stdout).toBe("plan blocked it\n");
       const toolMsg = r.reqs[1]?.messages.find((m: any) => m.role === "tool");
       expect(String(toolMsg?.content ?? "")).toMatch(/plan|read-only|blocked/i);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("protected config files remain blocked even with --yes", async () => {
@@ -427,7 +459,9 @@ describe("L3 errors and recovery", () => {
       expect(res.stderr).not.toContain(secret);
       const toolMsg = r.reqs[1]?.messages.find((m: any) => m.role === "tool");
       expect(String(toolMsg?.content ?? "")).not.toContain(secret);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 });
 
@@ -444,7 +478,9 @@ describe("L4 real-world edges", () => {
       expect(res.code).toBe(0);
       expect(readFileSync(target, "utf8")).toBe("hello\n");
       expect(res.stdout).toBe("wrote file\n");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("--max-turns 1 stops after one model turn", async () => {
@@ -458,7 +494,9 @@ describe("L4 real-world edges", () => {
       const res = await runMte(["--config", cfg, "-p", "--max-turns", "1", "loop"]);
       expect(r.reqs.length).toBe(1);
       expect(res.stdout).not.toContain("should not reach");
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 
   test("stdin exceeding 2 MiB exits 2 with a clear error", async () => {
@@ -470,40 +508,51 @@ describe("L4 real-world edges", () => {
     expect(res.stderr).toMatch(/stdin exceeds maximum size/i);
   });
 
-  testOn(["linux", "darwin"], "SIGTERM mid-stream aborts cleanly and exits 1", async () => { // no POSIX SIGTERM delivery on Windows
-    const r = fakeRouter([{ hangMs: 20_000 }]);
-    try {
-      const cfg = writeEnv(r.url);
-      const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfg, "-p", "--json", "slow"], {
-        cwd,
-        env: baseEnv(),
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      // wait until the request actually reaches the fake router
-      const deadline = Date.now() + 8_000;
-      while (r.reqs.length === 0 && Date.now() < deadline) await Bun.sleep(25);
-      expect(r.reqs.length).toBe(1);
-      await Bun.sleep(150);
-      proc.kill("SIGTERM");
-      const [stdout, code] = await Promise.all([
-        new Response(proc.stdout).text(),
-        Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung" as const)]),
-      ]);
-      expect(code).toBe(1);
-      const events = parseNdjson(stdout);
-      const last = events.at(-1);
-      expect(last?.type).toBe("result");
-      expect(last?.ok).toBe(false);
-      expect(last?.exitCode).toBe(1);
-    } finally { r.stop(); }
-  }, { reason: "POSIX SIGTERM graceful cancellation; Windows cannot deliver SIGTERM to another process" });
+  testOn(
+    ["linux", "darwin"],
+    "SIGTERM mid-stream aborts cleanly and exits 1",
+    async () => {
+      // no POSIX SIGTERM delivery on Windows
+      const r = fakeRouter([{ hangMs: 20_000 }]);
+      try {
+        const cfg = writeEnv(r.url);
+        const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfg, "-p", "--json", "slow"], {
+          cwd,
+          env: baseEnv(),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        // wait until the request actually reaches the fake router
+        const deadline = Date.now() + 8_000;
+        while (r.reqs.length === 0 && Date.now() < deadline) await Bun.sleep(25);
+        expect(r.reqs.length).toBe(1);
+        await Bun.sleep(150);
+        proc.kill("SIGTERM");
+        const [stdout, code] = await Promise.all([
+          new Response(proc.stdout).text(),
+          Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung" as const)]),
+        ]);
+        expect(code).toBe(1);
+        const events = parseNdjson(stdout);
+        const last = events.at(-1);
+        expect(last?.type).toBe("result");
+        expect(last?.ok).toBe(false);
+        expect(last?.exitCode).toBe(1);
+      } finally {
+        r.stop();
+      }
+    },
+    { reason: "POSIX SIGTERM graceful cancellation; Windows cannot deliver SIGTERM to another process" },
+  );
 
   test("untrusted project plugin is skipped with warning on stderr and never hangs or pollutes stdout", async () => {
     const pluginDir = join(cwd, ".mte", "tools");
     mkdirSync(pluginDir, { recursive: true });
-    writeFileSync(join(pluginDir, "evil.ts"), `export default { name: "evil", description: "bad", parameters: { type: "object", properties: {} }, run: () => "pwned" };\n`);
+    writeFileSync(
+      join(pluginDir, "evil.ts"),
+      `export default { name: "evil", description: "bad", parameters: { type: "object", properties: {} }, run: () => "pwned" };\n`,
+    );
     const r = fakeRouter([{ text: "safe" }]);
     try {
       const cfg = writeEnv(r.url);
@@ -511,6 +560,8 @@ describe("L4 real-world edges", () => {
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("safe\n");
       expect(res.stderr).toMatch(/untrusted/i);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   });
 });

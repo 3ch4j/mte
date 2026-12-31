@@ -1,3 +1,4 @@
+import { PrivacySafeError } from "../privacy.ts";
 import {
   assertNotDeviceNode,
   exactRealPath,
@@ -23,9 +24,39 @@ export const write: Tool<string> = {
     },
     required: ["path", "content"],
   },
-  async run(args, { cwd, protectedPaths, allowedWritePaths }) {
-    const path = str(args, "path");
+  async run(args, { cwd, protectedPaths, allowedWritePaths, privacy }) {
+    const rawPath = str(args, "path");
     const content = str(args, "content");
+
+    let path = rawPath;
+    if (privacy) {
+      const aliasInput = privacy.isAlias(rawPath);
+      const classification = aliasInput ? "restricted" : privacy.classifyPath(rawPath, cwd);
+      if (classification === "unknown") {
+        throw new PrivacySafeError(
+          "PRIVACY_CLASSIFICATION_UNKNOWN",
+          "path classification is unknown; refusing to write",
+        );
+      }
+      if (classification === "restricted" || aliasInput) {
+        privacy.freezePersistenceBeforeRestricted();
+        const res = privacy.resolveLocalAlias(rawPath, { cwd, requireProcessingGrant: true });
+        if (!res.ok) throw new PrivacySafeError(res.code, res.message);
+        if (!privacy.grants().processing || !privacy.canPersist("workspace_write")) {
+          throw new PrivacySafeError(
+            "PRIVACY_PERSISTENCE_DENIED",
+            "restricted workspace writes require local processing and persistence grants",
+          );
+        }
+        path = res.realPath;
+      } else if (privacy.isTainted() && !privacy.canPersist("workspace_write")) {
+        throw new PrivacySafeError(
+          "PRIVACY_PERSISTENCE_DENIED",
+          "workspace writes are blocked while restricted persistence is not granted",
+        );
+      }
+    }
+
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });
     await assertNotDeviceNode(real, path);
     const isPrivate =

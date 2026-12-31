@@ -4,25 +4,69 @@ import { streamAnthropic } from "./adapters/anthropic.ts";
 import { streamGemini } from "./adapters/gemini.ts";
 import { streamResponses } from "./adapters/responses.ts";
 import {
-  isSafeModelId, parseModelMetadata, stripTerminalControls, validateDiscoveryUrl,
-  type DiscoveryErrorCode, type DiscoveryErrorInfo, type ModelInfo,
+  type DiscoveryErrorCode,
+  type DiscoveryErrorInfo,
+  isSafeModelId,
+  type ModelInfo,
+  parseModelMetadata,
+  stripTerminalControls,
+  validateDiscoveryUrl,
 } from "./model-info.ts";
+
 export type { ModelInfo };
+
 import {
-  DEFAULT_PROTOCOL, FORBIDDEN_HEADERS, HEADER_NAME, OWNED_BODY, TRANSMITTABLE,
-  buildAuthHeaders, ownedBodyFor, shownName, validateExtraBody, type Protocol,
+  buildAuthHeaders,
+  DEFAULT_PROTOCOL,
+  FORBIDDEN_HEADERS,
+  HEADER_NAME,
+  OWNED_BODY,
+  ownedBodyFor,
+  type Protocol,
+  shownName,
+  TRANSMITTABLE,
+  validateExtraBody,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, EFFORTS, bodyFor, insertsPlaceholder, isObj, isRequestReasoningParamError, mergeExtraContent, mergeReasoningDetails, outboundMessages, renumberDetails, sentReasoningParamsOf, stripReasoningStrings, type Detail, type Effort, type Format } from "./reasoning.ts";
 import {
-  DEFAULT_MAX_RETRIES, abortError, computeRetryDelay, isRetryableNetworkError, isRetryableStatus, parseRetryAfter, sleepAbortable,
-  type RetryConfig, type RetryInfo,
+  bodyFor,
+  DEFAULT_FORMAT,
+  type Detail,
+  EFFORTS,
+  type Effort,
+  type Format,
+  insertsPlaceholder,
+  isObj,
+  isRequestReasoningParamError,
+  mergeExtraContent,
+  mergeReasoningDetails,
+  outboundMessages,
+  renumberDetails,
+  sentReasoningParamsOf,
+  stripReasoningStrings,
+} from "./reasoning.ts";
+import {
+  abortError,
+  computeRetryDelay,
+  DEFAULT_MAX_RETRIES,
+  isRetryableNetworkError,
+  isRetryableStatus,
+  parseRetryAfter,
+  type RetryConfig,
+  type RetryInfo,
+  sleepAbortable,
 } from "./retry.ts";
+
 // `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody` live in `providers.ts` (the profile validator shares them), so the
 // dependency stays one-way. They are re-exported here, unchanged, for every existing import of this module.
 export { OWNED_BODY, ownedBodyFor, validateExtraBody };
 
 // `extra_content` is a vendor passthrough (Gemini 3+ puts its thought signature there): it is kept and echoed verbatim, never parsed.
-export type ToolCall = { id: string; type: "function"; function: { name: string; arguments: string }; extra_content?: object };
+export type ToolCall = {
+  id: string;
+  type: "function";
+  function: { name: string; arguments: string };
+  extra_content?: object;
+};
 
 export const emptyCall = (): ToolCall => ({ id: "", type: "function", function: { name: "", arguments: "" } });
 
@@ -71,11 +115,7 @@ export type ProviderEvent =
   | { type: "reasoning"; delta: string }
   | { type: "done"; message: AssistantMessage; finishReason: string | null; usage?: Usage };
 
-export type Provider = (
-  messages: Message[],
-  tools: ToolSchema[],
-  signal: AbortSignal,
-) => AsyncGenerator<ProviderEvent>;
+export type Provider = (messages: Message[], tools: ToolSchema[], signal: AbortSignal) => AsyncGenerator<ProviderEvent>;
 
 // The live config every adapter reads on each request. `protocol`, the auth fields and the effort are read there, so a
 // `/providers use` or `/thinking` takes effect on the next request without rebuilding the provider.
@@ -99,11 +139,14 @@ export type ProviderConfig = {
   retrySleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   retryRandom?: () => number;
   retryNow?: () => number;
+  beforeSend?: (purpose: "turn" | "retry") => void;
 };
 
 // Read the retry settings from the live config at request time: a /providers switch or a test mutation takes effect on
 // the next request without rebuilding the provider.
-export function retryOf(cfg: ProviderConfig): RetryConfig & { onRetry?: (info: RetryInfo) => void } {
+export function retryOf(
+  cfg: ProviderConfig,
+): RetryConfig & { onRetry?: (info: RetryInfo) => void; beforeSend?: (purpose: "turn" | "retry") => void } {
   return {
     maxRetries: cfg.maxRetries,
     baseDelayMs: cfg.retryBaseDelayMs,
@@ -112,6 +155,7 @@ export function retryOf(cfg: ProviderConfig): RetryConfig & { onRetry?: (info: R
     sleep: cfg.retrySleep,
     now: cfg.retryNow,
     onRetry: cfg.onRetry,
+    beforeSend: cfg.beforeSend,
   };
 }
 
@@ -141,9 +185,10 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
   if (placeholder) {
     return ` (the reasoning_content placeholder may be the cause: sent format ${format} with the placeholder on tool-call turns; ${levels}. Try /thinking none to stop the placeholder)`;
   }
-  const drop = format === "deepseek" && hasTools
-    ? "/thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns"
-    : "/thinking default to send no field";
+  const drop =
+    format === "deepseek" && hasTools
+      ? "/thinking default to drop the level field; the reasoning_content placeholder is then sent on tool-call turns"
+      : "/thinking default to send no field";
   return ` (the reasoning level may be the cause: sent format ${format}, level ${level}; ${levels}. Try ${drop})`;
 }
 
@@ -436,10 +481,18 @@ export function scanRedact(
   opts?: { leftIsTokenChar?: boolean; final?: boolean; rightIsTokenChar?: boolean },
 ): { output: string; remainder: string; leftIsTokenChar: boolean } {
   const res = scanRedactPieces(text, patterns, marker, opts);
-  return { output: res.pieces.map((p) => p.text).join(""), remainder: res.remainder, leftIsTokenChar: res.leftIsTokenChar };
+  return {
+    output: res.pieces.map((p) => p.text).join(""),
+    remainder: res.remainder,
+    leftIsTokenChar: res.leftIsTokenChar,
+  };
 }
 
-export const redactSecret = (text: string, secret?: string | readonly (string | undefined)[], marker = "[redacted]"): string => {
+export const redactSecret = (
+  text: string,
+  secret?: string | readonly (string | undefined)[],
+  marker = "[redacted]",
+): string => {
   if (!text || !secret) return text;
   const patterns = collectSecretPatterns(secret);
   if (!patterns.length) return text;
@@ -449,11 +502,15 @@ export const redactSecret = (text: string, secret?: string | readonly (string | 
 // One piece of a sanitized string plus whether mte/provider redaction generated it. Generated replacement spans are
 // carried alongside an error message so a later redaction pass can match the original literal text without matching
 // across a generated span (and without exposing the unsanitized input).
-export type SanitizedSegment = { text: string; generated: boolean; firstIsTokenChar?: boolean; lastIsTokenChar?: boolean };
+export type SanitizedSegment = {
+  text: string;
+  generated: boolean;
+  firstIsTokenChar?: boolean;
+  lastIsTokenChar?: boolean;
+};
 const SEGMENTS_KEY = Symbol.for("mte.sanitizedSegments");
 
-export const segmentsText = (segments: readonly SanitizedSegment[]): string =>
-  segments.map((s) => s.text).join("");
+export const segmentsText = (segments: readonly SanitizedSegment[]): string => segments.map((s) => s.text).join("");
 
 export function redactSegments(
   text: string,
@@ -524,9 +581,15 @@ async function fetchSameOrigin(
     if (!location) throw new Error("redirect without a Location header");
     if (redirects >= 5) throw new Error("too many redirects (max 5)");
     let next: URL;
-    try { next = new URL(location, current); } catch { throw new Error("redirect URL is invalid"); }
-    if (next.protocol !== "http:" && next.protocol !== "https:") throw new Error("redirect URL must be http:// or https://");
-    if (current.protocol === "https:" && next.protocol === "http:") throw new Error("redirect from https to http is not allowed");
+    try {
+      next = new URL(location, current);
+    } catch {
+      throw new Error("redirect URL is invalid");
+    }
+    if (next.protocol !== "http:" && next.protocol !== "https:")
+      throw new Error("redirect URL must be http:// or https://");
+    if (current.protocol === "https:" && next.protocol === "http:")
+      throw new Error("redirect from https to http is not allowed");
     if (next.origin !== current.origin) throw new Error(`cross-origin redirect refused (${next.origin})`);
     if (method === "POST" && !opts.allowPostRedirect) throw new Error(`HTTP ${res.status} redirect on POST refused`);
     if (method === "POST" && res.status !== 307 && res.status !== 308) {
@@ -542,10 +605,14 @@ function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = 
   const body = typeof e.body === "string" ? e.body : "";
   const sentParams = Array.isArray(e.sentReasoningParams)
     ? e.sentReasoningParams.filter((x): x is string => typeof x === "string")
-    : (sentTopLevelReasoning ? ["reasoning"] : undefined);
+    : sentTopLevelReasoning
+      ? ["reasoning"]
+      : undefined;
   if (isRequestReasoningParamError(body, sentParams)) return false;
-  return /(?:^|[^a-z0-9_])reasoning(?:_content)?(?=$|[^a-z0-9_])(?!\.[a-z0-9_])/i.test(body)
-    && /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body);
+  return (
+    /(?:^|[^a-z0-9_])reasoning(?:_content)?(?=$|[^a-z0-9_])(?!\.[a-z0-9_])/i.test(body) &&
+    /unsupported|unknown|unexpected|unrecognized|not allowed|extra|additional/i.test(body)
+  );
 }
 
 // An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
@@ -558,7 +625,11 @@ export const httpError = (
   sentReasoningParams?: readonly string[],
   bodySegments?: readonly SanitizedSegment[],
 ): Error => {
-  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & { status: number; body: string; sentReasoningParams?: readonly string[] };
+  const err = new Error(`HTTP ${status}: ${clip(body)}${hint}`) as Error & {
+    status: number;
+    body: string;
+    sentReasoningParams?: readonly string[];
+  };
   err.status = status;
   err.body = clip(body, 4_000);
   if (sentReasoningParams?.length) err.sentReasoningParams = sentReasoningParams;
@@ -576,7 +647,10 @@ export function nativeReasoningHint(protocol: NativeProtocol, level: Effort | un
   if (!level || level === "default") return "";
   const drop = "try /thinking default to send no field";
   if (protocol === "anthropic") {
-    const sent = level === "none" ? "thinking: { type: disabled }" : `thinking: { type: adaptive } + output_config.effort "${level}"`;
+    const sent =
+      level === "none"
+        ? "thinking: { type: disabled }"
+        : `thinking: { type: adaptive } + output_config.effort "${level}"`;
     return ` (the thinking config may be the cause: sent ${sent}; ${drop})`;
   }
   if (protocol === "responses") {
@@ -643,13 +717,26 @@ export function parseExtraHeaders(
     // `__proto__` is a valid token but an own-property assignment would silently set the prototype instead of the header.
     // The name goes through JSON.stringify so a control character can never turn the one-line error into two.
     const shown = JSON.stringify(k);
-    if (k === "__proto__" || !HEADER_NAME.test(k)) throw new Error(safe ? `${label} has an invalid HTTP header name` : `${label} name ${shown} is not a valid HTTP header name`);
-    if (FORBIDDEN_HEADERS.has(k.toLowerCase())) throw new Error(safe ? `${label} cannot set a header the HTTP client sets` : `${label} cannot set ${shown}: the HTTP client sets it`);
+    if (k === "__proto__" || !HEADER_NAME.test(k))
+      throw new Error(
+        safe ? `${label} has an invalid HTTP header name` : `${label} name ${shown} is not a valid HTTP header name`,
+      );
+    if (FORBIDDEN_HEADERS.has(k.toLowerCase()))
+      throw new Error(
+        safe
+          ? `${label} cannot set a header the HTTP client sets`
+          : `${label} cannot set ${shown}: the HTTP client sets it`,
+      );
     const lower = k.toLowerCase();
-    if (seen.has(lower)) throw new Error(safe ? `${label} sets a header more than once` : `${label} sets ${shown} more than once`);
+    if (seen.has(lower))
+      throw new Error(safe ? `${label} sets a header more than once` : `${label} sets ${shown} more than once`);
     seen.add(lower);
-    if (typeof v !== "string") throw new Error(safe ? `${label} values must be strings` : `${label} value for ${shown} must be a string`);
-    if (!TRANSMITTABLE.test(v)) throw new Error(safe ? `${label} values must be plain ASCII text` : `${label} value for ${shown} must be plain ASCII text`);
+    if (typeof v !== "string")
+      throw new Error(safe ? `${label} values must be strings` : `${label} value for ${shown} must be a string`);
+    if (!TRANSMITTABLE.test(v))
+      throw new Error(
+        safe ? `${label} values must be plain ASCII text` : `${label} value for ${shown} must be plain ASCII text`,
+      );
     out[k] = v;
   }
   return out;
@@ -664,7 +751,8 @@ export function applyExtraBody(
 ): void {
   for (const [k, v] of Object.entries(extraBody ?? {})) {
     if (k === "" || k === "__proto__" || owned.has(k)) continue;
-    if (v === null) delete body[k]; else body[k] = v;
+    if (v === null) delete body[k];
+    else body[k] = v;
   }
 }
 
@@ -675,7 +763,9 @@ export function extraSettingsHint(
   extraHeaders: Record<string, string> | undefined,
   owned: { has(key: string): boolean } = OWNED_BODY,
 ): string {
-  const bodyKeys = Object.keys(extraBody ?? {}).filter((k) => k !== "" && k !== "__proto__" && !owned.has(k)).map(shownName);
+  const bodyKeys = Object.keys(extraBody ?? {})
+    .filter((k) => k !== "" && k !== "__proto__" && !owned.has(k))
+    .map(shownName);
   const headerNames = Object.keys(extraHeaders ?? {}).map(shownName);
   if (!bodyKeys.length && !headerNames.length) return "";
   const parts = [
@@ -686,22 +776,30 @@ export function extraSettingsHint(
 }
 const MAX_TIMER = 2 ** 31 - 1;
 // <= 0 or non-finite means no timer; above setTimeout's limit it would fire at once, so clamp.
-const arm = (ms: number, f: () => void) => (ms > 0 && Number.isFinite(ms) ? setTimeout(f, Math.min(ms, MAX_TIMER)) : undefined);
+const arm = (ms: number, f: () => void) =>
+  ms > 0 && Number.isFinite(ms) ? setTimeout(f, Math.min(ms, MAX_TIMER)) : undefined;
 
 // Yields complete lines across network chunks; flushes the unterminated tail at EOF.
 // `nextTimer` arms the stall watchdog before each read (it runs only while waiting on the network); when it fires,
 // `stalled` is aborted and the stream just ends. The caller decides whether the cut-off tail is usable.
-export async function* lines(body: ReadableStream<Uint8Array>, nextTimer: () => Timer | undefined, stalled: AbortSignal) {
+export async function* lines(
+  body: ReadableStream<Uint8Array>,
+  nextTimer: () => Timer | undefined,
+  stalled: AbortSignal,
+) {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
   try {
     for (;;) {
       const t = nextTimer();
-      const r = await reader.read().catch((e) => {
-        if (stalled.aborted) return { done: true as const, value: undefined };
-        throw e;
-      }).finally(() => clearTimeout(t));
+      const r = await reader
+        .read()
+        .catch((e) => {
+          if (stalled.aborted) return { done: true as const, value: undefined };
+          throw e;
+        })
+        .finally(() => clearTimeout(t));
       if (r.done) break;
       buf += decoder.decode(r.value, { stream: true });
       const parts = buf.split(/\r?\n/);
@@ -736,13 +834,16 @@ export async function openSse(opts: {
   transport: Transport;
   apiKey?: string; // redacted from `err.message`/`err.body`; a router that echoes it must not leak it
   hint?: string;
-  retry?: RetryConfig & { onRetry?: (info: RetryInfo) => void };
+  retry?: RetryConfig & { onRetry?: (info: RetryInfo) => void; beforeSend?: (purpose: "turn" | "retry") => void };
 }): Promise<SseConnection> {
   const { idleMs, connectMs, drainMs } = opts.transport;
   const rawMax = opts.retry?.maxRetries;
-  const maxRetries = rawMax === undefined
-    ? DEFAULT_MAX_RETRIES
-    : typeof rawMax === "number" && Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : 0;
+  const maxRetries =
+    rawMax === undefined
+      ? DEFAULT_MAX_RETRIES
+      : typeof rawMax === "number" && Number.isFinite(rawMax)
+        ? Math.max(0, Math.floor(rawMax))
+        : 0;
   const baseDelayMs = opts.retry?.baseDelayMs;
   const maxDelayMs = opts.retry?.maxDelayMs;
   const random = opts.retry?.random;
@@ -757,6 +858,7 @@ export async function openSse(opts: {
   const secrets = headerSecretsOf(opts.headers, opts.apiKey, opts.url);
   for (let attempt = 0; ; attempt++) {
     if (opts.signal.aborted) throw opts.signal.reason ?? abortError();
+    opts.retry?.beforeSend?.(attempt === 0 ? "turn" : "retry");
     // Stalled network: abort our own fetch. A user abort still comes through `signal`. Fresh per attempt: a retry
     // after a stalled error body must not inherit an already-aborted controller.
     const idle = new AbortController();
@@ -765,12 +867,16 @@ export async function openSse(opts: {
     const connect = watch(connectMs);
     let res: Response;
     try {
-      res = await fetchSameOrigin(opts.url, {
-        method: "POST",
-        headers: opts.headers,
-        body: JSON.stringify(opts.body),
-        signal: AbortSignal.any([opts.signal, idle.signal]),
-      }, { allowPostRedirect: true });
+      res = await fetchSameOrigin(
+        opts.url,
+        {
+          method: "POST",
+          headers: opts.headers,
+          body: JSON.stringify(opts.body),
+          signal: AbortSignal.any([opts.signal, idle.signal]),
+        },
+        { allowPostRedirect: true },
+      );
     } catch (e) {
       clearTimeout(connect);
       if (idle.signal.aborted) throw idleError(connectMs);
@@ -793,15 +899,24 @@ export async function openSse(opts: {
     clearTimeout(connect);
     if (!res.ok) {
       const t = watch(idleMs); // an error body that never ends must not hang the run either
-      const raw = await res.text().catch((e) => {
-        if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
-        throw e;
-      }).finally(() => clearTimeout(t));
+      const raw = await res
+        .text()
+        .catch((e) => {
+          if (idle.signal.aborted) return "(error body stalled or unreadable)"; // only our own stall is mapped; a user abort must surface as one
+          throw e;
+        })
+        .finally(() => clearTimeout(t));
       if (opts.signal.aborted) throw opts.signal.reason ?? abortError(); // user abort: never retried
       const textSegments = redactSegments(raw, secrets); // before the hint and `httpError`: neither may carry the key
       const text = segmentsText(textSegments);
       const sentReasoningParams = isObj(opts.body) ? sentReasoningParamsOf(opts.body) : undefined;
-      const err = httpError(res.status, text, (res.status === 400 || res.status === 422) ? (opts.hint ?? "") : "", sentReasoningParams, textSegments);
+      const err = httpError(
+        res.status,
+        text,
+        res.status === 400 || res.status === 422 ? (opts.hint ?? "") : "",
+        sentReasoningParams,
+        textSegments,
+      );
       if (attempt < maxRetries && isRetryableStatus(res.status)) {
         const retryAfterMs = parseRetryAfter(res.headers.get("retry-after"), now);
         const delayMs = computeRetryDelay(attempt + 1, { retryAfterMs, baseDelayMs, maxDelayMs, random });
@@ -813,10 +928,14 @@ export async function openSse(opts: {
     }
     if (!res.body) throw new Error("Stream closed with no data");
     return {
-      body: res.body, idle, idleError, watch,
+      body: res.body,
+      idle,
+      idleError,
+      watch,
       redact: (text) => redactSecret(text, secrets),
       redactSegments: (text) => redactSegments(text, secrets),
-      idleMs, drainMs,
+      idleMs,
+      drainMs,
     };
   }
 }
@@ -851,7 +970,6 @@ export function modelsUrl(baseUrl: string): string {
   u.pathname = path.startsWith("/") ? path : `/${path}`;
   return u.toString();
 }
-
 
 // The chat endpoint that goes with one base URL. Like modelsUrl: trim trailing `/`, drop ONE trailing `/chat/completions`, append
 // `/chat/completions`, and keep the query string (`?api-version=...`), so a base URL that already names an endpoint or a path
@@ -954,8 +1072,12 @@ export function supportsProtocolEndpoint(item: unknown, protocol: Protocol = DEF
     if (protocol === "chat-completions") return clean.endsWith("/chat/completions");
     if (protocol === "responses") return clean.endsWith("/responses");
     if (protocol === "anthropic") return clean.endsWith("/messages");
-    return clean.endsWith("/generatecontent") || clean.endsWith("/streamgeneratecontent")
-      || clean.endsWith(":generatecontent") || clean.endsWith(":streamgeneratecontent");
+    return (
+      clean.endsWith("/generatecontent") ||
+      clean.endsWith("/streamgeneratecontent") ||
+      clean.endsWith(":generatecontent") ||
+      clean.endsWith(":streamgeneratecontent")
+    );
   };
   return paths.some(match);
 }
@@ -974,11 +1096,15 @@ const CURSOR_PARAMS: Record<string, string[]> = {
   next_cursor: ["next_cursor", "cursor"],
   next_page: ["next_page", "page"],
 };
-const urlLike = (v: string) => /^(?:https?:)?\/\//i.test(v) || v.startsWith("/") || v.startsWith("./") || v.startsWith("../") || v.startsWith("?");
+const urlLike = (v: string) =>
+  /^(?:https?:)?\/\//i.test(v) || v.startsWith("/") || v.startsWith("./") || v.startsWith("../") || v.startsWith("?");
 
 const isDiscoveryErrorInfo = (v: unknown): v is DiscoveryErrorInfo =>
-  isObj(v) && typeof v.code === "string" && typeof v.message === "string"
-  && typeof v.transient === "boolean" && typeof v.authFailure === "boolean";
+  isObj(v) &&
+  typeof v.code === "string" &&
+  typeof v.message === "string" &&
+  typeof v.transient === "boolean" &&
+  typeof v.authFailure === "boolean";
 
 export type DiscoveryError = Error & {
   discovery: DiscoveryErrorInfo;
@@ -1118,14 +1244,23 @@ function nextPaginationUrl(
 }
 
 // One page of the list endpoint. The timeout covers the headers and the body; a user abort always wins over the timer.
-async function modelsPage(url: string, headers: Record<string, string>, signal: AbortSignal | undefined, timeoutMs: number): Promise<any> {
+async function modelsPage(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<any> {
   if (signal?.aborted) throw new Error("aborted");
   const timer = new AbortController();
-  const t = timeoutMs > 0 && Number.isFinite(timeoutMs)
-    ? setTimeout(() => timer.abort(), Math.min(timeoutMs, MAX_PAGE_TIMER))
-    : undefined;
+  const t =
+    timeoutMs > 0 && Number.isFinite(timeoutMs)
+      ? setTimeout(() => timer.abort(), Math.min(timeoutMs, MAX_PAGE_TIMER))
+      : undefined;
   try {
-    const res = await fetchSameOrigin(url, { headers, signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal });
+    const res = await fetchSameOrigin(url, {
+      headers,
+      signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal,
+    });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
       throw new Error(`HTTP ${res.status}: ${clip(body || res.statusText || "(no body)")}`);
@@ -1156,8 +1291,11 @@ function modelListFromPage(page: any, protocol: Protocol): any[] | undefined {
 function isGeminiCompatible(item: any, protocol: Protocol): boolean {
   if (protocol !== "gemini") return true;
   if (!Array.isArray(item?.supportedGenerationMethods) || !item.supportedGenerationMethods.length) return true;
-  if (item.supportedGenerationMethods.every((m: unknown) => typeof m === "string")
-    && !item.supportedGenerationMethods.includes("generateContent")) return false;
+  if (
+    item.supportedGenerationMethods.every((m: unknown) => typeof m === "string") &&
+    !item.supportedGenerationMethods.includes("generateContent")
+  )
+    return false;
   return true;
 }
 
@@ -1168,15 +1306,23 @@ function isGeminiCompatible(item: any, protocol: Protocol): boolean {
 // repeated URL/cursor is an error instead of a loop. Duplicates across pages keep their first place.
 export async function listModels(
   cfg: {
-    baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number;
-    authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string>;
+    baseUrl: string;
+    apiKey?: string;
+    connectTimeoutMs?: number;
+    idleTimeoutMs?: number;
+    authHeader?: string;
+    authScheme?: string;
+    extraHeaders?: Record<string, string>;
   },
   signal?: AbortSignal,
   protocol: Protocol = DEFAULT_PROTOCOL,
 ): Promise<ModelInfo[]> {
   const timeoutMs = cfg.connectTimeoutMs ?? cfg.idleTimeoutMs ?? 30_000;
   // Anthropic's /v1/models requires its version header; a profile header of the same name still wins.
-  const defaults: Record<string, string> = { Accept: "application/json", ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}) };
+  const defaults: Record<string, string> = {
+    Accept: "application/json",
+    ...(protocol === "anthropic" ? { "anthropic-version": "2023-06-01" } : {}),
+  };
   const headers: Record<string, string> = buildAuthHeaders(cfg, defaults);
   const startUrl = modelsUrl(cfg.baseUrl);
   const redact = (s: string) => redactSecret(s, headerSecretsOf(headers, cfg.apiKey, startUrl)); // whatever header/URL carried it
@@ -1202,12 +1348,19 @@ export async function listModels(
       const page = await modelsPage(url, headers, signal, timeoutMs);
       const data = modelListFromPage(page, protocol);
       if (!data) {
-        throw new Error(protocol === "gemini"
-          ? "response has no model list (expected { models: [...] }, { data: [...] } or an array)"
-          : "response has no model list (expected { data: [...] } or an array)");
+        throw new Error(
+          protocol === "gemini"
+            ? "response has no model list (expected { models: [...] }, { data: [...] } or an array)"
+            : "response has no model list (expected { data: [...] } or an array)",
+        );
       }
       for (const item of data) {
-        const rawId = protocol === "gemini" && typeof item?.name === "string" ? item.name : typeof item?.id === "string" ? item.id : "";
+        const rawId =
+          protocol === "gemini" && typeof item?.name === "string"
+            ? item.name
+            : typeof item?.id === "string"
+              ? item.id
+              : "";
         const id = protocol === "gemini" ? rawId.trim().replace(/^models\//, "") : rawId.trim();
         if (!id || seenIds.has(id)) continue;
         // Filtered BEFORE the id is marked seen: an endpoint-only entry never hides a usable model of the same id later.
@@ -1243,8 +1396,13 @@ export type DiscoverModelsOptions = {
 // - Never includes raw headers, keys, queries, or response bodies in error messages
 export async function discoverModels(
   cfg: {
-    baseUrl: string; apiKey?: string; connectTimeoutMs?: number; idleTimeoutMs?: number;
-    authHeader?: string; authScheme?: string; extraHeaders?: Record<string, string>;
+    baseUrl: string;
+    apiKey?: string;
+    connectTimeoutMs?: number;
+    idleTimeoutMs?: number;
+    authHeader?: string;
+    authScheme?: string;
+    extraHeaders?: Record<string, string>;
   },
   opts: DiscoverModelsOptions = {},
 ): Promise<ModelInfo[]> {
@@ -1271,15 +1429,20 @@ export async function discoverModels(
   const basePrefix = startUrlObj.pathname.slice(0, startUrlObj.pathname.lastIndexOf("/") + 1);
 
   const totalCtl = new AbortController();
-  const totalTimer = totalTimeoutMs > 0 && Number.isFinite(totalTimeoutMs)
-    ? setTimeout(() => totalCtl.abort(), Math.min(totalTimeoutMs, MAX_PAGE_TIMER))
-    : undefined;
+  const totalTimer =
+    totalTimeoutMs > 0 && Number.isFinite(totalTimeoutMs)
+      ? setTimeout(() => totalCtl.abort(), Math.min(totalTimeoutMs, MAX_PAGE_TIMER))
+      : undefined;
   const refreshSignal = signal ? AbortSignal.any([signal, totalCtl.signal]) : totalCtl.signal;
 
   const assertSameBase = (nextUrl: URL) => {
-    if ((nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:")
-      || nextUrl.origin !== baseOrigin
-      || nextUrl.username || nextUrl.password || nextUrl.hash) {
+    if (
+      (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") ||
+      nextUrl.origin !== baseOrigin ||
+      nextUrl.username ||
+      nextUrl.password ||
+      nextUrl.hash
+    ) {
       throw makeDiscoveryError("unsafe_destination");
     }
     if (nextUrl.pathname !== startUrlObj.pathname && !nextUrl.pathname.startsWith(basePrefix)) {
@@ -1299,9 +1462,10 @@ export async function discoverModels(
       seenUrls.add(url);
 
       const pageCtl = new AbortController();
-      const pageTimer = pageTimeoutMs > 0 && Number.isFinite(pageTimeoutMs)
-        ? setTimeout(() => pageCtl.abort(), Math.min(pageTimeoutMs, MAX_PAGE_TIMER))
-        : undefined;
+      const pageTimer =
+        pageTimeoutMs > 0 && Number.isFinite(pageTimeoutMs)
+          ? setTimeout(() => pageCtl.abort(), Math.min(pageTimeoutMs, MAX_PAGE_TIMER))
+          : undefined;
       let page: any;
       try {
         const res = await fetchImpl(url, {
@@ -1317,7 +1481,10 @@ export async function discoverModels(
         if (!res.ok) {
           const retryAfterMs = res.status === 429 ? parseRetryAfter(res.headers.get("retry-after"), now) : undefined;
           res.body?.cancel().catch(() => {});
-          throw makeDiscoveryError("http", { status: res.status, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) });
+          throw makeDiscoveryError("http", {
+            status: res.status,
+            ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          });
         }
         if (res.status === 204) {
           res.body?.cancel().catch(() => {});
@@ -1344,11 +1511,12 @@ export async function discoverModels(
       let sawValidRow = false;
       for (const item of data) {
         if (!isObj(item)) continue;
-        const rawId = protocol === "gemini" && typeof item.name === "string"
-          ? item.name
-          : typeof item.id === "string"
-            ? item.id
-            : "";
+        const rawId =
+          protocol === "gemini" && typeof item.name === "string"
+            ? item.name
+            : typeof item.id === "string"
+              ? item.id
+              : "";
         const id = protocol === "gemini" ? rawId.trim().replace(/^models\//, "") : rawId.trim();
         if (!id || !isSafeModelId(id)) continue;
         // A05: never display or persist a model ID that echoes a configured credential.
@@ -1405,15 +1573,29 @@ export function finalizeToolCalls(calls: ToolCall[]): ToolCall[] {
   return tool_calls;
 }
 
-export function createProvider(cfg: ProviderConfig): Provider {
+export function createProvider(
+  cfg: ProviderConfig,
+  opts?: { beforeSend?: (purpose: "turn" | "retry") => void },
+): Provider {
+  if (opts?.beforeSend) cfg.beforeSend = opts.beforeSend;
   return async function* (messages, tools, signal) {
     // A session may start without a model: it is chosen with /model, and a request before that must say so, not send "".
     if (!cfg.model.trim()) throw new Error("No model selected. Run /model to choose one.");
     // Read on EVERY request: /providers switches the protocol, the key, its header and the extra headers on the live cfg.
     const protocol = cfg.protocol ?? DEFAULT_PROTOCOL;
-    if (protocol === "anthropic") { yield* streamAnthropic(cfg, messages, tools, signal); return; }
-    if (protocol === "responses") { yield* streamResponses(cfg, messages, tools, signal); return; }
-    if (protocol === "gemini") { yield* streamGemini(cfg, messages, tools, signal); return; }
+    cfg.beforeSend?.("turn");
+    if (protocol === "anthropic") {
+      yield* streamAnthropic(cfg, messages, tools, signal);
+      return;
+    }
+    if (protocol === "responses") {
+      yield* streamResponses(cfg, messages, tools, signal);
+      return;
+    }
+    if (protocol === "gemini") {
+      yield* streamGemini(cfg, messages, tools, signal);
+      return;
+    }
     yield* streamChatCompletions(cfg, messages, tools, signal);
   };
 }
@@ -1448,9 +1630,13 @@ async function* streamChatCompletions(
   if (thinking) {
     const merged: Record<string, unknown> = { ...thinking };
     if (level !== "none" && isObj(merged.reasoning) && isObj(body.reasoning)) {
-      const baseReasoning = format === "openrouter" && "effort" in merged.reasoning
-        ? (() => { const { max_tokens: _dropMax, enabled: _dropEnabled, ...rest } = body.reasoning; return rest; })()
-        : body.reasoning;
+      const baseReasoning =
+        format === "openrouter" && "effort" in merged.reasoning
+          ? (() => {
+              const { max_tokens: _dropMax, enabled: _dropEnabled, ...rest } = body.reasoning;
+              return rest;
+            })()
+          : body.reasoning;
       merged.reasoning = { ...baseReasoning, ...merged.reasoning };
     }
     Object.assign(body, merged);
@@ -1480,6 +1666,7 @@ async function* streamChatCompletions(
     if (!isUnsupportedReasoningFieldError(err, body.reasoning !== undefined)) throw err;
     const stripped = stripReasoningStrings(body.messages as Message[]);
     if (!stripped.stripped) throw err;
+    cfg.beforeSend?.("retry");
     conn = await openSse({ ...sseOpts, body: { ...body, messages: stripped.messages } });
   }
   const { idle, idleError, watch, idleMs, drainMs } = conn;
@@ -1516,9 +1703,16 @@ async function* streamChatCompletions(
       chunk = JSON.parse(data);
     } catch {
       if (idle.signal.aborted) break; // the stall cut this last line short: not a router bug
-      throw segmentedError([{ text: "Bad JSON in stream: ", generated: false }, ...clipSegments(conn.redactSegments(data), 200)]);
+      throw segmentedError([
+        { text: "Bad JSON in stream: ", generated: false },
+        ...clipSegments(conn.redactSegments(data), 200),
+      ]);
     }
-    if (chunk?.error) throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(chunk.error)))]);
+    if (chunk?.error)
+      throw segmentedError([
+        { text: "Provider error: ", generated: false },
+        ...clipSegments(conn.redactSegments(JSON.stringify(chunk.error))),
+      ]);
 
     // Usage arrives on its own chunk (choices: [], or no choices at all) AFTER finish_reason, so it is read before
     // the delta is looked at. Only finite non-negative numbers count; a bad field invalidates the whole chunk.
@@ -1531,7 +1725,9 @@ async function* streamChatCompletions(
         const total = finite(u.total_tokens) ? u.total_tokens : undefined;
         const cached = finite(u.prompt_tokens_details?.cached_tokens)
           ? u.prompt_tokens_details.cached_tokens
-          : finite(u.cache_read_input_tokens) ? u.cache_read_input_tokens : undefined;
+          : finite(u.cache_read_input_tokens)
+            ? u.cache_read_input_tokens
+            : undefined;
         usage = {
           prompt_tokens: prompt,
           completion_tokens: completion,
@@ -1580,7 +1776,8 @@ async function* streamChatCompletions(
       const name = typeof fn?.name === "string" ? fn.name : "";
       if (!id && !name && typeof fn?.arguments !== "string" && !isObj(t.extra_content)) continue;
       const rawIndex = typeof t.index === "string" && /^\d+$/.test(t.index) ? Number(t.index) : t.index;
-      const indexed = typeof rawIndex === "number" && Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < 0xffffffff;
+      const indexed =
+        typeof rawIndex === "number" && Number.isInteger(rawIndex) && rawIndex >= 0 && rawIndex < 0xffffffff;
       let key = indexed ? rawIndex : latest;
       let slot = slots.get(key);
       // Without a usable index, extend the latest call unless the fragment starts a new one.
@@ -1603,7 +1800,10 @@ async function* streamChatCompletions(
       if (typeof fn?.arguments === "string") call.function.arguments += fn.arguments;
       // recursive at every depth: a value already set is never replaced, a missing one is taken from a later fragment;
       // arrays are leaves, and neither input is mutated
-      if (isObj(t.extra_content)) call.extra_content = isObj(call.extra_content) ? mergeExtraContent(call.extra_content, t.extra_content) : { ...t.extra_content };
+      if (isObj(t.extra_content))
+        call.extra_content = isObj(call.extra_content)
+          ? mergeExtraContent(call.extra_content, t.extra_content)
+          : { ...t.extra_content };
     }
   }
 

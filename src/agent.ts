@@ -7,6 +7,13 @@ import {
   type PolicyAuditSink,
   type PolicyDecisionCode,
 } from "./policy.ts";
+import {
+  type DestinationFingerprint,
+  formatSafeErrorForModel,
+  isPrivacySafeError,
+  type PrivacyController,
+  PrivacySafeError,
+} from "./privacy.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { TaskBridge, TaskItem } from "./tasks.ts";
 import {
@@ -18,7 +25,7 @@ import {
   type Tool,
   type ToolCtx,
 } from "./tools/guard.ts";
-import { clip, MAX_RESULT } from "./tools/index.ts";
+import { BUILTIN_TOOL_NAMES, clip, MAX_RESULT } from "./tools/index.ts";
 
 export type AgentEvent =
   | { type: "text"; delta: string }
@@ -123,6 +130,8 @@ export function createAgent(o: {
   onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // step 6b: live skill registry refreshed after save/delete
   allowProjectSkills?: () => boolean | Promise<boolean>; // trusted project skills allowed for skill list/read
   runSubagent?: (args: any, ctx: ToolCtx) => Promise<string>; // step 6d: synchronous subagent runner
+  privacy?: PrivacyController;
+  getDestination?: () => DestinationFingerprint | undefined;
   approve(call: ToolCall, tool: Tool, signal: AbortSignal): Promise<Approval>;
   onEvent(e: AgentEvent): void;
 }): Agent {
@@ -136,6 +145,25 @@ export function createAgent(o: {
   // Dynamic registry (step 6c): /mcp reconnect and /plugins reload replace active tools without recreating the agent.
   // A removed or replaced tool (same name, new implementation) loses its session-wide "always" approvals: reloading a
   // trusted plugin/MCP server must not carry an old approval over to new code.
+  const builtinNames = new Set(BUILTIN_TOOL_NAMES);
+  const mcpServerOf = (name: string): string | undefined => {
+    if (!name.startsWith("mcp__")) return undefined;
+    const rest = name.slice("mcp__".length);
+    const at = rest.indexOf("__");
+    return at > 0 ? rest.slice(0, at) : undefined;
+  };
+  const schemaBlocked = (name: string): boolean => {
+    const p = o.privacy;
+    if (!p) return false;
+    if (name === "shell") return !p.canUseShell().allowed;
+    if (name === "web") return !p.canUseWeb().allowed;
+    if (name === "mcp") return false;
+    const server = mcpServerOf(name);
+    if (server !== undefined) return !p.canExposeMcpServer(server, o.getDestination?.());
+    if (name.startsWith("mcp__")) return true;
+    if (builtinNames.has(name)) return false;
+    return !p.canUsePlugin(name).allowed;
+  };
   const refreshTools = () => {
     const list = typeof o.tools === "function" ? o.tools() : o.tools;
     const next = new Map(list.map((t) => [t.name, t]));
@@ -149,10 +177,12 @@ export function createAgent(o: {
       }
     }
     byName = next;
-    schemas = list.map((t) => ({
-      type: "function" as const,
-      function: { name: t.name, description: t.description, parameters: t.parameters },
-    }));
+    schemas = list
+      .filter((t) => !schemaBlocked(t.name))
+      .map((t) => ({
+        type: "function" as const,
+        function: { name: t.name, description: t.description, parameters: t.parameters },
+      }));
   };
   refreshTools();
   const steers: string[] = [];
@@ -222,7 +252,15 @@ export function createAgent(o: {
       notify(tail?.role === "user" && tail.content === text ? tail : { role: "user", content: text });
     }
   };
-  const addUser = (text: string, via: "prompt" | "steer" | "follow_up") => {
+  const sanitizeUserText = (text: string): string => {
+    if (!o.privacy) return text;
+    const res = o.privacy.sanitizeUserPrompt(text, o.cwd);
+    if (!res.ok) throw new PrivacySafeError(res.code, res.message);
+    if (res.touchedRestricted) o.privacy.freezePersistenceBeforeRestricted();
+    return res.text;
+  };
+  const addUser = (rawText: string, via: "prompt" | "steer" | "follow_up") => {
+    const text = sanitizeUserText(rawText);
     const last = messages.at(-1);
     // replace, never mutate: arrays already handed to the provider alias the old object
     const message: { role: "user"; content: string } =
@@ -264,6 +302,17 @@ export function createAgent(o: {
     }
     if (typeof args !== "object" || args === null || Array.isArray(args))
       return ["Error: arguments must be a JSON object", true];
+    // Privacy tool gates run before policy/approval/execution (never bypassed by `always` or auto-approve).
+    if (o.privacy) {
+      let gate: { allowed: true } | { allowed: false; code: any; message: string } = { allowed: true };
+      if (tool.name === "shell") gate = o.privacy.canUseShell();
+      else if (tool.name === "web") gate = o.privacy.canUseWeb();
+      else if (!builtinNames.has(tool.name) && tool.name !== "mcp" && !tool.name.startsWith("mcp__"))
+        gate = o.privacy.canUsePlugin(tool.name);
+      if (!gate.allowed) {
+        return [formatSafeErrorForModel(new PrivacySafeError(gate.code, gate.message)), true];
+      }
+    }
     // The live transcript is the only write that skips the prompt: only when the REAL target is exactly an auto-approve file.
     // Every failure (a bad path, a link pointing elsewhere) falls through to the normal approve(), so a broken check can only
     // ask one more question, never write more.
@@ -384,12 +433,17 @@ export function createAgent(o: {
           onSkillsChanged: o.onSkillsChanged,
           allowProjectSkills,
           runSubagent: o.runSubagent,
+          ...(o.privacy !== undefined && { privacy: o.privacy }),
         }),
       );
       const out = await orAbort<unknown, typeof ABORTED>(signal, pending, ABORTED);
       if (out !== ABORTED) {
-        if (isStructuredToolResult(out)) return [formatToolOutputForModel(out), false, out.structured];
-        return [String(out ?? ""), false]; // tolerate legacy non-string results without breaking clip()
+        const scrub = (s: string) => (o.privacy?.isGuarded() ? o.privacy.scrubText(s) : s);
+        if (isStructuredToolResult(out)) {
+          const formatted = scrub(formatToolOutputForModel(out));
+          return [formatted, false, out.structured];
+        }
+        return [scrub(String(out ?? "")), false]; // tolerate legacy non-string results without breaking clip()
       }
       // Aborted: give the tool a moment to finish its own cleanup (e.g. killing a process tree) so the next run cannot overlap it.
       let t: Timer | undefined;
@@ -397,7 +451,15 @@ export function createAgent(o: {
       clearTimeout(t);
       return ["aborted", true];
     } catch (e) {
-      return [signal.aborted ? "aborted" : `Error: ${errText(e)}`, true];
+      if (signal.aborted) return ["aborted", true];
+      const safe =
+        isPrivacySafeError(e) ||
+        o.privacy?.isGuarded() ||
+        c.function.name.startsWith("mcp__") ||
+        c.function.name === "mcp";
+      const text = safe ? formatSafeErrorForModel(e) : `Error: ${errText(e)}`;
+      const scrubbed = o.privacy?.isGuarded() ? o.privacy.scrubText(text) : text;
+      return [scrubbed, true];
     }
   }
 
@@ -421,6 +483,7 @@ export function createAgent(o: {
       // reasoning block by stripping it, but each only once — a router that keeps refusing must fail the turn, never loop.
       let overflowRetried = false;
       let reasoningRetried = false;
+      let retrying = false;
       for (;;) {
         reply = undefined;
         finishReason = null;
@@ -438,6 +501,10 @@ export function createAgent(o: {
             }
           } catch {}
         }
+        if (o.privacy) {
+          const gate = o.privacy.checkBeforeSend(o.getDestination?.(), { purpose: retrying ? "retry" : "turn" });
+          if (!gate.allowed) throw new PrivacySafeError(gate.code, gate.message);
+        }
         try {
           for await (const ev of o.provider(sent, schemas, signal)) {
             if (ev.type === "text") emit(ev);
@@ -454,6 +521,7 @@ export function createAgent(o: {
           if (next.kind === "overflow" ? overflowRetried : reasoningRetried) throw e; // already recovered once
           if (next.kind === "overflow") overflowRetried = true;
           else reasoningRetried = true;
+          retrying = true;
           messages.splice(0, messages.length, ...next.messages);
         }
       }
@@ -494,7 +562,7 @@ export function createAgent(o: {
         } else [result, isError, structured] = await execute(c, signal);
         // A result over the clip limit is written out in full first, so the model can read the whole thing instead of a marker.
         let spillPath: string | undefined;
-        if (result.length > MAX_RESULT && o.spillOutput) {
+        if (result.length > MAX_RESULT && o.spillOutput && !(o.privacy && !o.privacy.canPersist("spill"))) {
           try {
             spillPath = await o.spillOutput(c.function.name, callIdx, turn, result);
           } catch {
@@ -568,10 +636,10 @@ export function createAgent(o: {
       }
     },
     steer(text: string) {
-      if (running) steers.push(text);
+      if (running) steers.push(sanitizeUserText(text));
     },
     followUp(text: string) {
-      if (running) followUps.push(text);
+      if (running) followUps.push(sanitizeUserText(text));
     },
     abort() {
       running?.abort(); // the run's finally drops the queued steers and follow-ups

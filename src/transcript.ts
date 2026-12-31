@@ -7,9 +7,7 @@ import type { Message } from "./provider.ts";
 import { isObj } from "./reasoning.ts";
 import { assertSafeLiveDir, writePrivateFile } from "./tools/guard.ts";
 
-export type TranscriptValidation =
-  | { ok: true; messages: Message[] }
-  | { ok: false; reason: string };
+export type TranscriptValidation = { ok: true; messages: Message[] } | { ok: false; reason: string };
 
 const invalid = (i: number, why: string): TranscriptValidation => ({ ok: false, reason: `message[${i}]: ${why}` });
 const nonEmptyString = (v: unknown): v is string => typeof v === "string" && v.length > 0;
@@ -26,8 +24,9 @@ export function isValidGeminiThoughtPart(block: unknown): block is Record<string
   if (block.thoughtSignature !== undefined && typeof block.thoughtSignature !== "string") return false;
   if (block.thought_signature !== undefined && typeof block.thought_signature !== "string") return false;
   const isThought = block.thought === true;
-  const hasSig = (typeof block.thoughtSignature === "string" && block.thoughtSignature.length > 0)
-    || (typeof block.thought_signature === "string" && block.thought_signature.length > 0);
+  const hasSig =
+    (typeof block.thoughtSignature === "string" && block.thoughtSignature.length > 0) ||
+    (typeof block.thought_signature === "string" && block.thought_signature.length > 0);
   if (!isThought && !hasSig) return false;
   if (!isThought && typeof block.text === "string" && block.text.length > 0) return false;
   return true;
@@ -42,7 +41,8 @@ export function isValidNativeReasoning(nr: unknown): boolean {
   for (const block of blocks) {
     if (!isObj(block)) return false;
     if (protocol === "anthropic") {
-      const ok = (block.type === "thinking" && typeof block.signature === "string") || block.type === "redacted_thinking";
+      const ok =
+        (block.type === "thinking" && typeof block.signature === "string") || block.type === "redacted_thinking";
       if (!ok) return false;
     } else if (protocol === "responses") {
       if (block.type !== "reasoning") return false;
@@ -57,7 +57,8 @@ export function isValidNativeReasoning(nr: unknown): boolean {
 // `system` message, never has an empty assistant turn, and every assistant `tool_calls` entry is answered exactly once, in order,
 // by a `tool` message with that id. Unknown fields (the opaque reasoning data) ride along untouched.
 export function validateTranscript(raw: unknown): TranscriptValidation {
-  if (!Array.isArray(raw) || raw.length === 0) return { ok: false, reason: "transcript must be a non-empty JSON array" };
+  if (!Array.isArray(raw) || raw.length === 0)
+    return { ok: false, reason: "transcript must be a non-empty JSON array" };
   const messages: Message[] = [];
   const pending = new Set<string>(); // tool_call ids of the last assistant message that still need a result
   let previousRole: string | undefined;
@@ -77,32 +78,38 @@ export function validateTranscript(raw: unknown): TranscriptValidation {
       if (o.native_reasoning !== undefined) return invalid(i, "native_reasoning is only allowed on assistant messages");
     } else if (role === "assistant") {
       if (pending.size > 0) return invalid(i, `expected tool result for pending tool_call_id "${[...pending][0]}"`);
-      if (o.content !== null && typeof o.content !== "string") return invalid(i, "assistant content must be a string or null");
+      if (o.content !== null && typeof o.content !== "string")
+        return invalid(i, "assistant content must be a string or null");
       if (o.native_reasoning !== undefined && !isValidNativeReasoning(o.native_reasoning)) {
         return invalid(i, "invalid native_reasoning payload");
       }
       const calls = o.tool_calls;
       if (calls !== undefined) {
-        if (!Array.isArray(calls) || calls.length === 0) return invalid(i, "assistant tool_calls must be a non-empty array");
+        if (!Array.isArray(calls) || calls.length === 0)
+          return invalid(i, "assistant tool_calls must be a non-empty array");
         const ids = new Set<string>();
         for (let j = 0; j < calls.length; j++) {
           const c: unknown = calls[j];
-          if (c === null || typeof c !== "object" || Array.isArray(c)) return invalid(i, `tool_calls[${j}] must be a JSON object`);
+          if (c === null || typeof c !== "object" || Array.isArray(c))
+            return invalid(i, `tool_calls[${j}] must be a JSON object`);
           const call = c as Record<string, unknown>;
           if (!nonEmptyString(call.id)) return invalid(i, `tool_calls[${j}] must have a non-empty string id`);
           if (ids.has(call.id)) return invalid(i, `duplicate tool_call id "${call.id}"`);
           ids.add(call.id);
           if (call.type !== "function") return invalid(i, `tool_calls[${j}] type must be "function"`);
           const fn: unknown = call.function;
-          if (fn === null || typeof fn !== "object" || Array.isArray(fn)) return invalid(i, `tool_calls[${j}] function must be a JSON object`);
+          if (fn === null || typeof fn !== "object" || Array.isArray(fn))
+            return invalid(i, `tool_calls[${j}] function must be a JSON object`);
           const f = fn as Record<string, unknown>;
           if (!nonEmptyString(f.name)) return invalid(i, `tool_calls[${j}] function name must be a non-empty string`);
-          if (typeof f.arguments !== "string") return invalid(i, `tool_calls[${j}] function arguments must be a string`);
+          if (typeof f.arguments !== "string")
+            return invalid(i, `tool_calls[${j}] function arguments must be a string`);
         }
         for (const id of ids) pending.add(id);
       }
       const text = typeof o.content === "string" ? o.content.trim() : "";
-      if (text.length === 0 && !(Array.isArray(calls) && calls.length > 0)) return invalid(i, "empty assistant message");
+      if (text.length === 0 && !(Array.isArray(calls) && calls.length > 0))
+        return invalid(i, "empty assistant message");
     } else {
       if (!nonEmptyString(o.tool_call_id)) return invalid(i, "tool message requires a non-empty string tool_call_id");
       if (typeof o.content !== "string") return invalid(i, "tool content must be a string");
@@ -114,14 +121,13 @@ export function validateTranscript(raw: unknown): TranscriptValidation {
     previousRole = role;
     messages.push(item as unknown as Message);
   }
-  if (pending.size > 0) return { ok: false, reason: `unanswered tool_call_id(s) at end of transcript: ${[...pending].join(", ")}` };
+  if (pending.size > 0)
+    return { ok: false, reason: `unanswered tool_call_id(s) at end of transcript: ${[...pending].join(", ")}` };
   return { ok: true, messages };
 }
 
 export type SyncInResult =
-  | { status: "unchanged" }
-  | { status: "updated"; messages: Message[] }
-  | { status: "rolled_back"; reason: string };
+  { status: "unchanged" } | { status: "updated"; messages: Message[] } | { status: "rolled_back"; reason: string };
 
 export type TranscriptSync = {
   readonly liveDir: string;
@@ -149,9 +155,16 @@ const assertNotSymlinkFile = (path: string, label: string): void => {
   }
 };
 
-export function createTranscriptSync(liveDir: string): TranscriptSync {
+export function createTranscriptSync(liveDir: string, opts: { canWrite?: () => boolean } = {}): TranscriptSync {
   const transcriptPath = join(liveDir, "transcript.json");
   const lastGoodPath = join(liveDir, "transcript.last_good.json");
+  const canWrite = (): boolean => {
+    try {
+      return opts.canWrite ? opts.canWrite() : true;
+    } catch {
+      return false;
+    }
+  };
   // The text last written (or adopted): a file whose hash still matches was not hand-edited, so there is nothing to validate.
   let lastSyncedHash: string | undefined;
   // How many live messages that text represented. Anything after it is the in-flight tail (a new prompt, or the tool call that
@@ -159,6 +172,8 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
   let lastSyncedCount = 0;
 
   const rollback = async (reason: string, currentMessages: readonly Message[]): Promise<SyncInResult> => {
+    // Persistence frozen: never write the live transcript or last-good snapshot to disk.
+    if (!canWrite()) return { status: "unchanged" };
     assertSafeLiveDir(liveDir);
     assertNotSymlinkFile(lastGoodPath, "transcript.last_good.json");
     assertNotSymlinkFile(transcriptPath, "transcript.json");
@@ -183,13 +198,16 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
     transcriptPath,
     lastGoodPath,
     async syncOut(messages) {
+      if (!canWrite()) return;
       assertSafeLiveDir(liveDir);
       assertNotSymlinkFile(lastGoodPath, "transcript.last_good.json");
       assertNotSymlinkFile(transcriptPath, "transcript.json");
       const text = serialize(messages);
       // last-good first: if the process dies between the two renames, the rollback target is at worst one sync ahead of the
       // visible transcript, never behind it.
+      if (!canWrite()) return;
       await writePrivate(lastGoodPath, text);
+      if (!canWrite()) return;
       await writePrivate(transcriptPath, text);
       lastSyncedHash = sha256(text);
       lastSyncedCount = messages.length;
@@ -229,6 +247,7 @@ export function createTranscriptSync(liveDir: string): TranscriptSync {
         merged = again.messages;
       }
       const mergedText = serialize(merged);
+      if (!canWrite()) return { status: "updated", messages: merged };
       await writePrivate(lastGoodPath, mergedText);
       lastSyncedHash = hash; // the text still on disk; the caller's next syncOut publishes the merged snapshot
       lastSyncedCount = merged.length;
@@ -248,14 +267,25 @@ export type TranscriptWriter = {
 // One write order for syncOut across session switches. The sync is resolved at call time too, so a write queued for the old
 // session still lands in that session's `.live/`, and the new session's first write lands after it. Best-effort: a read-only
 // HOME leaves the turn untouched, exactly like the direct call.
-export function createTranscriptWriter(current: () => TranscriptSync | undefined): TranscriptWriter {
+export function createTranscriptWriter(
+  current: () => TranscriptSync | undefined,
+  opts: { canWrite?: () => boolean } = {},
+): TranscriptWriter {
   let queue: Promise<void> = Promise.resolve();
+  const canWrite = (): boolean => {
+    try {
+      return opts.canWrite ? opts.canWrite() : true;
+    } catch {
+      return false;
+    }
+  };
   return {
     out(messages) {
+      if (!canWrite()) return Promise.resolve();
       const sync = current();
       if (!sync) return Promise.resolve();
       const snapshot = [...messages];
-      queue = queue.then(() => sync.syncOut(snapshot)).catch(() => {});
+      queue = queue.then(() => (canWrite() ? sync.syncOut(snapshot).catch(() => {}) : undefined));
       return queue;
     },
     settled: () => queue,

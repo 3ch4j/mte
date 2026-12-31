@@ -8,6 +8,16 @@ import { createContextTracker } from "./context.ts";
 import { createMcpManager, filterMcpConfigEnv, type McpManager } from "./mcp.ts";
 import { loadPluginTools, type PluginLoadResult, pluginFiles } from "./plugins.ts";
 import { createPolicyAuditLogger } from "./policy.ts";
+import {
+  computeDestinationFingerprint,
+  createPrivacyController,
+  type DestinationFingerprint,
+  formatSafeErrorForModel,
+  isPrivacySafeError,
+  loadPrivacyPolicy,
+  type PrivacyController,
+  PrivacySafeError,
+} from "./privacy.ts";
 import { buildSystem } from "./prompt.ts";
 import {
   collectSecretPatterns,
@@ -39,6 +49,7 @@ import {
   buildSessionContext,
   captureGitSnapshot,
   createSession,
+  type GitSnapshot,
   loadSession,
   resolveSessionTarget,
   type SessionStore,
@@ -93,6 +104,12 @@ export function formatUsage(version: string = packageVersion()): string {
     "  --json              Emit NDJSON events on stdout (requires --print)",
     "  --max-turns <n>     Positive integer turn limit (requires --print)",
     "  --no-session        Do not write session or .live files (requires --print)",
+    "  --privacy           Enable privacy mode for this invocation",
+    "  --allow-local-processing  Grant restricted-data processing (requires --print)",
+    "  --allow-disclosure <dest> Grant disclosure to the exact destination id or hash (requires --print)",
+    "  --allow-persistence Grant safe metadata persistence (requires --print)",
+    "  --allow-http-mcp <endpoint> Allow an HTTP MCP endpoint (repeatable; requires --print)",
+    "  --attach <path>     Attach a restricted local path under an alias (repeatable; requires --print)",
     "  -v, --version       Print the mte version and exit",
     "  -h, --help          Show this help text and exit",
   ].join("\n");
@@ -113,6 +130,12 @@ export type CliFlags = {
   json?: boolean;
   maxTurns?: number;
   noSession?: boolean;
+  privacy?: boolean;
+  allowLocalProcessing?: boolean;
+  allowDisclosure?: string;
+  allowPersistence?: boolean;
+  allowHttpMcp?: string[];
+  attach?: string[];
   version?: boolean;
   help?: boolean;
   positionals: string[];
@@ -162,6 +185,12 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
       json: { type: "boolean" },
       "max-turns": { type: "string" },
       "no-session": { type: "boolean" },
+      privacy: { type: "boolean" },
+      "allow-local-processing": { type: "boolean" },
+      "allow-disclosure": { type: "string" },
+      "allow-persistence": { type: "boolean" },
+      "allow-http-mcp": { type: "string", multiple: true },
+      attach: { type: "string", multiple: true },
       version: { type: "boolean", short: "v" },
       help: { type: "boolean", short: "h" },
     },
@@ -182,6 +211,12 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
       yes: values.yes,
       json: values.json,
       noSession: values["no-session"],
+      privacy: values.privacy,
+      allowLocalProcessing: values["allow-local-processing"],
+      allowDisclosure: values["allow-disclosure"],
+      allowPersistence: values["allow-persistence"],
+      allowHttpMcp: values["allow-http-mcp"],
+      attach: values.attach,
       positionals,
     };
   }
@@ -208,6 +243,13 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
 
   if (values.print && values.setup) throw new Error("--print cannot be combined with --setup");
 
+  const allowHttpMcp = values["allow-http-mcp"]?.map((ep) => ep.trim());
+  if (allowHttpMcp?.includes("")) throw new Error("Option '--allow-http-mcp' needs an endpoint");
+  const attach = values.attach?.map((p) => p.trim());
+  if (attach?.includes("")) throw new Error("Option '--attach' needs a path");
+  if (values["allow-disclosure"] !== undefined && !values["allow-disclosure"].trim())
+    throw new Error("Option '--allow-disclosure' needs a destination id or hash");
+
   if (!values.print) {
     if (values.json) throw new Error("Option '--json' requires --print");
     if (values.yes) throw new Error("Option '--yes' requires --print");
@@ -216,6 +258,11 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
     if (values.model !== undefined) throw new Error("Option '--model' requires --print");
     if (mcp) throw new Error("Option '--mcp' requires --print");
     if (values["max-turns"] !== undefined) throw new Error("Option '--max-turns' requires --print");
+    if (values["allow-local-processing"]) throw new Error("Option '--allow-local-processing' requires --print");
+    if (values["allow-disclosure"] !== undefined) throw new Error("Option '--allow-disclosure' requires --print");
+    if (values["allow-persistence"]) throw new Error("Option '--allow-persistence' requires --print");
+    if (allowHttpMcp) throw new Error("Option '--allow-http-mcp' requires --print");
+    if (attach) throw new Error("Option '--attach' requires --print");
     if (positionals.length > 0) throw new Error(`Unexpected argument '${positionals[0]}'`);
   }
 
@@ -232,6 +279,12 @@ export function parseCliFlags(args: string[] = process.argv.slice(2)): CliFlags 
     ...(values.json && { json: true }),
     ...(maxTurns !== undefined && { maxTurns }),
     ...(values["no-session"] && { noSession: true }),
+    ...(values.privacy && { privacy: true }),
+    ...(values["allow-local-processing"] && { allowLocalProcessing: true }),
+    ...(values["allow-disclosure"] !== undefined && { allowDisclosure: values["allow-disclosure"].trim() }),
+    ...(values["allow-persistence"] && { allowPersistence: true }),
+    ...(allowHttpMcp && { allowHttpMcp: [...new Set(allowHttpMcp)] }),
+    ...(attach && { attach: [...new Set(attach)] }),
     positionals,
   };
 }
@@ -598,12 +651,39 @@ export async function runPrintMode(o: {
   let redactedText = "";
   let plainEmitted = false;
   let plainLastChar = "";
+  let privacy: PrivacyController | undefined;
+  const scrub = (s: string): string => (privacy?.isGuarded() ? privacy.scrubText(s) : s);
+  const scrubValue = <T>(value: T): T => {
+    if (!privacy?.isGuarded()) return value;
+    if (typeof value === "string") return privacy.scrubText(value) as T;
+    if (Array.isArray(value)) return value.map((item) => scrubValue(item)) as T;
+    if (value !== null && typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value)) out[k] = scrubValue(v);
+      return out as T;
+    }
+    return value;
+  };
+  const formatEvent = (event: PrintNdjsonEvent, evSecrets: readonly string[]): string => {
+    let ev = event;
+    if (event.type === "tool_end") ev = { ...event, structured: scrubValue(event.structured) } as PrintNdjsonEvent;
+    if (privacy?.isGuarded()) {
+      const cleaned = sanitizeValue(ev, evSecrets);
+      return `${JSON.stringify(scrubValue(cleaned))}\n`;
+    }
+    if (ev === event) return formatNdjsonEvent(event, evSecrets);
+    if (event.type === "tool_end" && ev.type === "tool_end" && ev.structured !== undefined) {
+      const { structured, ...base } = ev;
+      return `${JSON.stringify({ ...sanitizeValue(base, evSecrets), structured: boundedStructured(structured, evSecrets) })}\n`;
+    }
+    return formatNdjsonEvent(ev, evSecrets);
+  };
 
   const emitPlain = (chunk: string) => {
     if (!chunk) return;
     plainEmitted = true;
     plainLastChar = chunk.at(-1) ?? plainLastChar;
-    writeStdout(chunk);
+    writeStdout(scrub(chunk));
   };
 
   const textStream = flags.json
@@ -612,7 +692,7 @@ export async function runPrintMode(o: {
         (chunk) => {
           if (!chunk) return;
           redactedText += chunk;
-          writeStdout(formatNdjsonEvent({ type: "text", delta: chunk }, []));
+          writeStdout(formatEvent({ type: "text", delta: chunk }, []));
         },
       )
     : (() => {
@@ -668,7 +748,7 @@ export async function runPrintMode(o: {
     () => secrets,
     (chunk) => {
       if (!chunk || !flags.json || !showReasoning) return;
-      writeStdout(formatNdjsonEvent({ type: "reasoning", delta: chunk }, []));
+      writeStdout(formatEvent({ type: "reasoning", delta: chunk }, []));
     },
   );
 
@@ -678,7 +758,7 @@ export async function runPrintMode(o: {
   };
 
   const warn = (msg: string) => {
-    writeStderr(`⚠ ${clean(redactSecrets(msg, secrets))}\n`);
+    writeStderr(`⚠ ${scrub(clean(redactSecrets(msg, secrets)))}\n`);
   };
 
   const emitError = (input: unknown) => {
@@ -687,11 +767,17 @@ export async function runPrintMode(o: {
     flushStreams();
     emittedError = true;
     const segments = sanitizedSegmentsOf(input);
-    const msg = typeof input === "string" ? input : errText(input);
-    const redacted = segments ? redactSegmentsForPrint(segments, secrets) : redactSecrets(msg, secrets);
-    const normalized = clean(redacted.replace(/\s+/g, " ").trim());
+    const raw = isPrivacySafeError(input)
+      ? formatSafeErrorForModel(input)
+      : privacy?.isGuarded() && (input instanceof Error || typeof input === "string")
+        ? privacy.scrubText(errText(input))
+        : typeof input === "string"
+          ? input
+          : errText(input);
+    const redacted = segments ? redactSegmentsForPrint(segments, secrets) : redactSecrets(raw, secrets);
+    const normalized = clean(scrub(redacted.replace(/\s+/g, " ").trim()));
     if (flags.json) {
-      writeStdout(formatNdjsonEvent({ type: "error", message: normalized }, []));
+      writeStdout(formatEvent({ type: "error", message: normalized }, []));
     } else {
       writeStderr(`Error: ${normalized}\n`);
     }
@@ -707,7 +793,7 @@ export async function runPrintMode(o: {
     }
     if (flags.json) {
       writeStdout(
-        formatNdjsonEvent(
+        formatEvent(
           {
             type: "result",
             ok: code === 0,
@@ -723,21 +809,71 @@ export async function runPrintMode(o: {
   const configWarnings: string[] = [];
   let cfg: Config;
   let envFile: string;
+  let resolvedMode: "profile" | "env" = flags.config ? "env" : "profile";
+  let activeProfileName: string | undefined;
   try {
-    const resolved = await o.resolveConfig(
+    const resolved = (await o.resolveConfig(
       { config: flags.config, setup: false },
       async () => {
         throw new Error("interactive prompt is disabled in --print mode");
       },
       { nonInteractive: true, print: true, onWarning: (msg) => configWarnings.push(msg) },
-    );
+    )) as {
+      cfg: Config;
+      envFile: string;
+      mode?: "profile" | "env";
+      providers?: { store?: { active?: string; providers?: Array<{ name: string }> } };
+    };
     cfg = resolved.cfg;
     envFile = resolved.envFile;
+    resolvedMode = flags.config ? "env" : resolved.mode === "profile" ? "profile" : "env";
+    if (resolvedMode === "profile") activeProfileName = resolved.providers?.store?.active?.trim() || undefined;
   } catch (e) {
     // No credential list exists before resolution; queued warnings could echo a rejected config value.
     emitError(e);
     finalize(1);
     return 1;
+  }
+
+  let privacyWarnings: string[] = [];
+  try {
+    const loadedPrivacy = await loadPrivacyPolicy(cwd, { home, forcePrivacyMode: flags.privacy });
+    privacyWarnings = loadedPrivacy.warnings;
+    privacy = createPrivacyController({ cwd, policy: loadedPrivacy.policy });
+  } catch {
+    privacy = createPrivacyController({
+      cwd,
+      policy: {
+        version: 1,
+        privacyMode: true,
+        restrictedPaths: [],
+        restrictedMcpServers: [],
+        standardMcpServers: [],
+        requireMcpClassification: true,
+        summary: { deniedFields: [], maxRows: 0, maxBytes: 0, maxFieldLength: 0 },
+      },
+    });
+  }
+  if (flags.allowLocalProcessing) privacy.grantProcessing();
+  if (flags.allowPersistence) privacy.grantPersistence();
+  for (const ep of flags.allowHttpMcp ?? []) {
+    if (!privacy.grantHttpMcpDestination(ep)) {
+      emitError(new PrivacySafeError("PRIVACY_DISCLOSURE_DENIED", "invalid HTTP MCP endpoint"));
+      finalize(1);
+      return 1;
+    }
+  }
+  if (flags.attach?.length) {
+    for (const p of flags.attach) {
+      const r = privacy.attachLocalPath(p, cwd);
+      if (!r.ok) {
+        emitError(new PrivacySafeError(r.code, r.message));
+        finalize(1);
+        return 1;
+      }
+      // Surface only the alias, never the raw restricted path.
+      void r.alias;
+    }
   }
 
   const uniqueSecrets = (values: readonly (string | undefined)[]): string[] => {
@@ -762,13 +898,46 @@ export async function runPrintMode(o: {
     ...headerSecretsOf(extraHeaders, undefined, cfg.baseUrl),
   ]);
   showReasoning = cfg.showReasoning;
+
+  // Replay config/privacy warnings only after secret sources are known so they are redacted like other output.
   for (const w of configWarnings) warn(w);
+  for (const w of privacyWarnings) warn(w);
 
   if (flags.model) cfg.model = flags.model;
   if (!cfg.model.trim()) {
     emitError("No model selected. Set MODEL in config or pass --model <name>.");
     finalize(1);
     return 1;
+  }
+
+  // Per-run destination fingerprint: --config is always "env" mode; profile mode uses the active profile name.
+  const computePrintDestination = (model = cfg.model): DestinationFingerprint | undefined => {
+    if (resolvedMode === "profile" && !flags.config) {
+      return computeDestinationFingerprint(
+        { baseUrl: cfg.baseUrl, protocol: cfg.protocol ?? "chat-completions", model },
+        { mode: "profile", ...(activeProfileName ? { profileName: activeProfileName } : {}) },
+      );
+    }
+    return computeDestinationFingerprint(
+      { baseUrl: cfg.baseUrl, protocol: cfg.protocol ?? "chat-completions", model },
+      { mode: "env" },
+    );
+  };
+  const actualDest = computePrintDestination();
+  const getDestination = (): DestinationFingerprint | undefined => computePrintDestination(cfg.model);
+  if (flags.allowDisclosure !== undefined) {
+    const requested = flags.allowDisclosure;
+    if (!actualDest || (requested !== actualDest.id && requested !== actualDest.hash)) {
+      emitError(
+        new PrivacySafeError(
+          "PRIVACY_DESTINATION_MISMATCH",
+          "disclosure destination does not match the actual outbound destination; refusing restricted disclosure",
+        ),
+      );
+      finalize(1);
+      return 1;
+    }
+    privacy.grantDisclosure(actualDest);
   }
 
   scrubProcessSecrets(processSecrets);
@@ -955,6 +1124,8 @@ export async function runPrintMode(o: {
         toolsHash = computeToolsHash(activeTools());
       },
       onWarning: (w) => startupWarnings.push(w),
+      privacy,
+      getDestination,
     }).catch((e) => {
       mcpInitError = e;
       startupWarnings.push(`MCP startup failed: ${errText(e)}`);
@@ -985,12 +1156,35 @@ export async function runPrintMode(o: {
       }
     }
     flushStartupWarnings();
-    system = await buildSystem(cwd, { home, skills: skillList, mcpCatalog: mcpManager?.catalog() });
+    const privacyPromptOpts = () =>
+      privacy?.isGuarded()
+        ? {
+            privacy: {
+              active: true,
+              allowedMcpNames: new Set(
+                (mcpManager?.catalog() ?? [])
+                  .map((entry) => entry.name)
+                  .filter((name) => privacy!.classifyMcpServer(name) === "standard"),
+              ),
+            },
+          }
+        : {};
+    system = await buildSystem(cwd, {
+      home,
+      skills: skillList,
+      mcpCatalog: mcpManager?.catalog(),
+      ...privacyPromptOpts(),
+    });
     systemHash = sha256Hex(system);
     toolsHash = computeToolsHash(activeTools());
     const fingerprint = () => ({ model: cfg.model, systemHash, toolsHash });
     const tracker = createContextTracker({ contextWindow: cfg.contextWindow, system });
-    const provider = createProvider(cfg);
+    const provider = createProvider(cfg, {
+      beforeSend: (purpose) => {
+        const gate = privacy!.checkBeforeSend(getDestination(), { purpose });
+        if (!gate.allowed) throw new PrivacySafeError(gate.code, gate.message);
+      },
+    });
 
     let sessionWarned = false;
     const entryId = new WeakMap<Message, string>();
@@ -1011,27 +1205,42 @@ export async function runPrintMode(o: {
       const dir = join(baseDir, `${session.id}.live`);
       return isInside(baseDir, dir) ? dir : undefined;
     };
-    const { archiveMessages, spillOutput: rawSpill } = createLiveArtifacts(liveRoot);
+    const { archiveMessages, spillOutput: rawSpill } = createLiveArtifacts(liveRoot, {
+      canPersist: (kind) => privacy!.canPersist(kind),
+    });
     const spillOutput = flags.noSession ? undefined : rawSpill;
+    const gitSnapshot = async (): Promise<GitSnapshot | undefined> =>
+      captureGitSnapshot(cwd, {
+        shouldSkip: () => privacy!.canCaptureGitSnapshot(cwd),
+        onWarning: (msg) => warn(msg),
+      }).catch(() => undefined);
 
     let resumedMessages: Message[] = [];
     if (flags.continue || flags.resume !== undefined) {
       const target = await resolveSessionTarget(cwd, { continue: flags.continue, resume: flags.resume }, { home });
-      session = await loadSession(target.path);
+      session = await loadSession(target.path, { canWrite: () => privacy!.canPersist("session") });
       const ctx = buildSessionContext(session.entries());
+      if (ctx.privacy?.restricted) {
+        privacy!.markResumedRestricted(ctx.privacy);
+        warn(
+          "resumed session carries restricted metadata: destination re-verification and fresh grants are required before sending",
+        );
+      }
       resumedMessages = ctx.messages;
       previousSummary = ctx.latestSummary;
       currentTasks = session.activeTasks();
       for (const e of session.entries()) if (e.type === "message") entryId.set(e.message, e.id);
-      const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+      const snap = await gitSnapshot();
       pendingCheckpoint = { turn: 1, ...(snap && { git: snap }) };
     } else if (!flags.noSession) {
       try {
-        const snap = await captureGitSnapshot(cwd).catch(() => undefined);
+        const snap = await gitSnapshot();
         session = await createSession({
           cwd,
           model: cfg.model,
           home,
+          ...(privacy!.safePersistenceMetadata() && { privacy: privacy!.safePersistenceMetadata() }),
+          canWrite: () => privacy!.canPersist("session"),
           ...(snap && { git: { head: snap.head, ...(snap.branch && { branch: snap.branch }) } }),
         });
         for (const e of session.entries()) if (e.type === "message") entryId.set(e.message, e.id);
@@ -1046,16 +1255,20 @@ export async function runPrintMode(o: {
     }
 
     const rootDir = liveRoot();
-    const transcriptSync: TranscriptSync | undefined = rootDir ? createTranscriptSync(rootDir) : undefined;
-    const transcriptWriter = createTranscriptWriter(() => transcriptSync);
+    const transcriptSync: TranscriptSync | undefined = rootDir
+      ? createTranscriptSync(rootDir, { canWrite: () => privacy!.canPersist("transcript") })
+      : undefined;
+    const transcriptWriter = createTranscriptWriter(() => transcriptSync, {
+      canWrite: () => privacy!.canPersist("transcript"),
+    });
 
     const taskBridge: TaskBridge = {
       get: () => currentTasks,
       async set(next) {
         currentTasks = next;
-        if (session) await session.appendTasks(next).catch(warnSession);
+        if (session && privacy!.canPersist("tasks")) await session.appendTasks(next).catch(warnSession);
         const root = liveRoot();
-        if (root) await writeTasksMirror(root, next);
+        if (root && privacy!.canPersist("tasks")) await writeTasksMirror(root, next);
       },
     };
 
@@ -1089,6 +1302,8 @@ export async function runPrintMode(o: {
       archiveMessages,
       archiveOnCompaction: !flags.noSession,
       warnSession,
+      privacy,
+      getDestination,
     });
 
     const baseApprove = createPrintApprove(Boolean(flags.yes));
@@ -1110,7 +1325,7 @@ export async function runPrintMode(o: {
           reasoningStream.push(e.delta);
           break;
         case "tool_start":
-          if (flags.json) writeStdout(formatNdjsonEvent({ type: "tool_start", call: e.call }, secrets));
+          if (flags.json) writeStdout(formatEvent({ type: "tool_start", call: e.call }, secrets));
           break;
         case "tool_end": {
           const wasDenied = deniedCalls.has(e.call);
@@ -1119,7 +1334,7 @@ export async function runPrintMode(o: {
           const isError = wasDenied ? true : e.error;
           if (flags.json) {
             writeStdout(
-              formatNdjsonEvent(
+              formatEvent(
                 {
                   type: "tool_end",
                   call: e.call,
@@ -1131,12 +1346,12 @@ export async function runPrintMode(o: {
               ),
             );
           } else if (wasDenied) {
-            writeStderr(`Error: ${clean(redactSecrets(`${e.call.function.name}: ${DENY_HINT}`, secrets))}\n`);
+            writeStderr(`Error: ${clean(scrub(redactSecrets(`${e.call.function.name}: ${DENY_HINT}`, secrets)))}\n`);
           }
           break;
         }
         case "usage":
-          if (flags.json) writeStdout(formatNdjsonEvent({ type: "usage", usage: e.usage }, secrets));
+          if (flags.json) writeStdout(formatEvent({ type: "usage", usage: e.usage }, secrets));
           break;
         case "error":
           emitError(e.error);
@@ -1187,13 +1402,17 @@ export async function runPrintMode(o: {
         audit: policyAudit,
         approve,
         onEvent: (ev) => currentAgent.emit(ev),
+        privacy,
+        getDestinationForModel: (model) => computePrintDestination(model),
       }),
       approve,
       onEvent,
+      privacy,
+      getDestination,
     });
     agent = currentAgent;
     if (resumedMessages.length) currentAgent.replaceMessages(resumedMessages);
-    if (flags.continue || flags.resume !== undefined) {
+    if ((flags.continue || flags.resume !== undefined) && privacy!.canPersist("tasks")) {
       const root = liveRoot();
       if (root) await writeTasksMirror(root, currentTasks);
     }

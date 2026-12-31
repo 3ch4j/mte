@@ -4,6 +4,7 @@ import { lookup as dnsLookup } from "node:dns/promises";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
+import { PrivacySafeError } from "../privacy.ts";
 import { clip, cutAt, MAX_RESULT, type Tool } from "./guard.ts";
 
 type PinnedAddress = { address: string; family: 4 | 6 };
@@ -1019,7 +1020,11 @@ export function createWeb(opts: WebOptions = {}): Tool<string> {
       },
       required: [],
     },
-    async run(args, { signal, env }) {
+    async run(args, { signal, env, privacy }) {
+      if (privacy) {
+        const g = privacy.canUseWeb();
+        if (!g.allowed) throw new PrivacySafeError(g.code, g.message);
+      }
       // Models send null for an omitted optional field: null is absent, the same as ui.ts formatToolHead reads it.
       const hasUrl = args?.url != null;
       const hasQuery = args?.query != null;

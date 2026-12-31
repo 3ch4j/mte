@@ -5,6 +5,7 @@ import { lstat, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isPrivacySafeError, PrivacySafeError } from "./privacy.ts";
 import {
   clip,
   ISOLATION_LEVELS,
@@ -172,10 +173,15 @@ function parsePluginPolicy(rawPolicy: unknown): { policy?: ToolPolicyMeta; inval
 
 function wrapTool(raw: any): Tool<string> {
   const run = async (args: any, ctx: ToolCtx): Promise<string> => {
+    if (ctx.privacy) {
+      const g = ctx.privacy.canUsePlugin(raw.name);
+      if (!g.allowed) throw new PrivacySafeError(g.code, g.message);
+    }
     try {
       const out = await raw.run(args, ctx);
       return clip(String(out ?? ""));
     } catch (e) {
+      if (isPrivacySafeError(e)) throw e;
       throw new Error(clip(errText(e)));
     }
   };

@@ -19,6 +19,7 @@ import {
   type PolicyAuditSink,
   requiredIsolationFor,
 } from "./policy.ts";
+import { type DestinationFingerprint, type PrivacyController, PrivacySafeError } from "./privacy.ts";
 import { urlSecretsOf } from "./provider.ts";
 import {
   clip,
@@ -222,6 +223,8 @@ export type McpManagerOpts = {
   listChangedDebounceMs?: number;
   onChange?: () => void;
   onWarning?: (warning: string) => void;
+  privacy?: PrivacyController;
+  getDestination?: () => DestinationFingerprint | undefined;
   lookup?: (host: string) => Promise<string[]>;
   isolationProbe?: HostIsolationProbe;
   audit?: PolicyAuditSink;
@@ -253,6 +256,8 @@ export type McpConnectOpts = {
   protectedPaths?: readonly string[];
   timeoutMs?: number;
   onWarning?: (warning: string) => void;
+  // Privacy-safe mode: never surface any child stderr, only safe codes/metadata.
+  safeErrors?: boolean;
   lookup?: (host: string) => Promise<string[]>;
   isolationProbe?: HostIsolationProbe;
   audit?: PolicyAuditSink;
@@ -280,7 +285,6 @@ const MAX_STRUCTURED_BYTES = 256 * 1024;
 const DEFAULT_LIST_CHANGED_DEBOUNCE_MS = 250;
 const LIST_CHANGED_RATE_LIMIT = 5;
 const LIST_CHANGED_WINDOW_MS = 60_000;
-const STDERR_MAX = 4_096;
 const MAX_STDOUT_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_HTTP_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_TOOLS_PAGES = 100;
@@ -1317,54 +1321,121 @@ export async function loadMcpConfig(opts: McpLoadOpts): Promise<LoadedMcpConfig>
 
 // ---------- JSON-RPC error + masking helpers ----------
 
-function makeRpcError(method: string, err: unknown, maskFn: (s: string) => string = (s) => s): Error {
+const safeRpcCode = (code: unknown): number | undefined =>
+  typeof code === "number" && Number.isFinite(code)
+    ? code
+    : typeof code === "string" && /^-?\d+$/.test(code.trim())
+      ? Number(code.trim())
+      : undefined;
+
+const safeErrorDetails = (
+  details: Record<string, string | number | boolean | undefined>,
+): Record<string, string | number | boolean> => {
+  const out: Record<string, string | number | boolean> = {};
+  for (const [k, v] of Object.entries(details)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+};
+
+function makeRpcError(
+  serverName: string,
+  method: string,
+  err: unknown,
+  maskFn: (s: string) => string = (s) => s,
+): PrivacySafeError {
   const obj = isObj(err) ? err : {};
-  const msgText =
-    typeof obj.message === "string" && obj.message !== ""
-      ? obj.message
-      : typeof err === "string"
-        ? err
-        : JSON.stringify(err);
-  const codeText = obj.code !== undefined ? ` (code ${String(obj.code)})` : "";
-  const e = new Error(maskFn(`MCP error in ${method}${codeText}: ${msgText ?? "unknown error"}`)) as TaggedMcpError;
-  e.name = "McpRpcError";
-  e.rpc = true;
-  if (obj.code !== undefined) e.code = obj.code;
-  if (obj.data !== undefined) e.data = obj.data;
+  const rpcCode = safeRpcCode(obj.code);
+  const rawMsg = typeof obj.message === "string" ? obj.message : typeof err === "string" ? err : "";
+  const suffix = rpcCode !== undefined ? ` (code ${rpcCode})` : "";
+  const maskedMsg = rawMsg !== "" ? maskFn(rawMsg) : "";
+  const e = new PrivacySafeError(
+    "MCP_RPC_ERROR",
+    `MCP error in ${method}${suffix}${maskedMsg !== "" ? `: ${maskedMsg}` : ""}`,
+    safeErrorDetails({ server: serverName, method, rpcCode }),
+  );
+  if (maskedMsg !== "") {
+    Object.defineProperty(e, "__mcpRpcClientMessage", {
+      value: maskedMsg,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  if (/protocol\s*version|unsupported.*version|version.*not.*support/i.test(rawMsg)) {
+    Object.defineProperty(e, "__mcpUnsupportedProtocol", {
+      value: true,
+      enumerable: false,
+      configurable: true,
+    });
+  }
   return e;
 }
 
-type TaggedMcpError = Error & {
-  rpc?: true;
-  code?: unknown;
-  data?: unknown;
-  mcpTimeout?: true;
-  mcpAbort?: true;
+const isUnsupportedProtocolError = (e: unknown): boolean =>
+  e instanceof Error && (e as unknown as { __mcpUnsupportedProtocol?: unknown }).__mcpUnsupportedProtocol === true;
+
+const rpcClientMessageOf = (e: unknown): string | undefined => {
+  if (!(e instanceof Error)) return undefined;
+  const msg = (e as unknown as { __mcpRpcClientMessage?: unknown }).__mcpRpcClientMessage;
+  return typeof msg === "string" ? msg : undefined;
+};
+
+// Rebuild an RPC error without the server-supplied client message for privacy-safe contexts.
+const safeRpcWithoutClientMessage = (e: PrivacySafeError, toolName: string): PrivacySafeError => {
+  const rpcCode = e.details.rpcCode;
+  const method = String(e.details.method ?? "tools/call");
+  return new PrivacySafeError(
+    "MCP_RPC_ERROR",
+    `MCP error in ${method}${rpcCode !== undefined ? ` (code ${rpcCode})` : ""}`,
+    { ...e.details, tool: toolName },
+  );
 };
 
 const markMcpTimeout = <T extends Error>(e: T): T => {
-  (e as T & { mcpTimeout?: true }).mcpTimeout = true;
+  Object.defineProperty(e, "__mcpTimeout", { value: true, enumerable: false, configurable: true });
   return e;
 };
 
 const markMcpAbort = <T extends Error>(e: T): T => {
-  (e as T & { mcpAbort?: true }).mcpAbort = true;
+  Object.defineProperty(e, "__mcpAbort", { value: true, enumerable: false, configurable: true });
   return e;
 };
 
-function maskError(e: unknown, maskFn: (s: string) => string): Error {
-  if (!(e instanceof Error)) return new Error(maskFn(String(e)));
-  const masked = maskFn(e.message);
-  if (masked === e.message) return e;
-  const source = e as TaggedMcpError;
-  const out = new Error(masked) as TaggedMcpError;
-  out.name = e.name;
-  if (source.rpc === true) out.rpc = true;
-  if (source.code !== undefined) out.code = source.code;
-  if (source.data !== undefined) out.data = source.data;
-  if (source.mcpTimeout === true) out.mcpTimeout = true;
-  if (source.mcpAbort === true) out.mcpAbort = true;
-  return out;
+const isMcpTimeout = (e: unknown): boolean =>
+  e instanceof PrivacySafeError
+    ? e.code === "MCP_TIMEOUT" || (e as unknown as { __mcpTimeout?: unknown }).__mcpTimeout === true
+    : e instanceof Error && (e as unknown as { __mcpTimeout?: unknown }).__mcpTimeout === true;
+const isMcpAbort = (e: unknown): boolean =>
+  e instanceof PrivacySafeError
+    ? e.code === "MCP_ABORTED" || (e as unknown as { __mcpAbort?: unknown }).__mcpAbort === true
+    : e instanceof Error && (e as unknown as { __mcpAbort?: unknown }).__mcpAbort === true;
+
+const timeoutSafeError = (serverName: string, method: string, timeoutMs: number): PrivacySafeError =>
+  markMcpTimeout(
+    new PrivacySafeError(
+      "MCP_TIMEOUT",
+      `MCP request "${method}" on server "${serverName}" timed out after ${timeoutMs}ms`,
+      { server: serverName, method },
+    ),
+  );
+
+const abortSafeError = (serverName: string, method: string): PrivacySafeError =>
+  markMcpAbort(new PrivacySafeError("MCP_ABORTED", `MCP request "${method}" aborted`, { server: serverName, method }));
+
+const transportSafeError = (
+  code: "MCP_TRANSPORT_ERROR" | "MCP_INVALID_JSON" | "MCP_HTTP_ERROR" | "MCP_PROCESS_EXITED",
+  serverName: string,
+  message: string,
+  details: Record<string, string | number | boolean | undefined> = {},
+): PrivacySafeError => new PrivacySafeError(code, message, safeErrorDetails({ server: serverName, ...details }));
+
+function maskError(e: unknown, _maskFn: (s: string) => string, serverName: string, method = ""): Error {
+  if (e instanceof PrivacySafeError) return e;
+  return new PrivacySafeError(
+    "MCP_TRANSPORT_ERROR",
+    `MCP server "${serverName}" transport error${method ? ` for "${method}"` : ""}`,
+    safeErrorDetails({ server: serverName, method: method || undefined }),
+  );
 }
 
 const hasRpcPayload = (item: Record<string, unknown>): boolean =>
@@ -1412,12 +1483,14 @@ async function createStdioTransport(
   protectedPaths?: readonly string[],
   onNotification?: (method: string, params: unknown) => void,
   opts: {
+    safeErrors?: boolean;
     timeoutMs?: number;
     signal?: AbortSignal;
     winJobBackend?: WindowsJobBackend;
     forceWindowsJob?: boolean;
   } = {},
 ): Promise<InternalTransport> {
+  const safeErrors = opts.safeErrors === true;
   const command = config.command ?? "";
   const args = config.args ?? [];
   const cwd = config.cwd ?? baseCwd;
@@ -1428,7 +1501,6 @@ async function createStdioTransport(
   let closed = false;
   let exited = false;
   let exitError: Error | undefined;
-  let stderrBuf = "";
   let fatalError: Error | undefined;
   const fatalHandlers: Array<(err: Error) => void> = [];
   const reportFatal = (err: Error) => {
@@ -1484,6 +1556,11 @@ async function createStdioTransport(
       });
     }
   } catch (e) {
+    if (safeErrors) {
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `failed to start MCP server "${serverName}"`, {
+        reason: "spawn_failed",
+      });
+    }
     throw new Error(maskFn(`failed to start MCP server "${serverName}": ${errText(e)}`));
   }
 
@@ -1527,7 +1604,7 @@ async function createStdioTransport(
     if ((msg.id === null || msg.id === undefined) && msg.error !== undefined && msg.error !== null) {
       if (allowNullIdError && pending.size === 1) {
         const [onlyId, onlyPending] = pending.entries().next().value!;
-        settle(onlyId, false, makeRpcError(onlyPending.method, msg.error, maskFn));
+        settle(onlyId, false, makeRpcError(serverName, onlyPending.method, msg.error, maskFn));
       }
       return;
     }
@@ -1536,7 +1613,8 @@ async function createStdioTransport(
     if (!Number.isSafeInteger(id)) return;
     const p = pending.get(id);
     if (!p) return;
-    if (msg.error !== undefined && msg.error !== null) settle(id, false, makeRpcError(p.method, msg.error, maskFn));
+    if (msg.error !== undefined && msg.error !== null)
+      settle(id, false, makeRpcError(serverName, p.method, msg.error, maskFn));
     else if ("result" in msg) settle(id, true, msg.result);
   };
 
@@ -1549,7 +1627,9 @@ async function createStdioTransport(
     try {
       msg = JSON.parse(line);
     } catch {
-      const err = new Error(maskFn(`MCP server "${serverName}" sent malformed JSON`));
+      const err = new PrivacySafeError("MCP_INVALID_JSON", `MCP server "${serverName}" sent malformed JSON`, {
+        server: serverName,
+      });
       rejectAll(err);
       reportFatal(err);
       void closeTransport?.();
@@ -1598,7 +1678,11 @@ async function createStdioTransport(
         if (fatalError) break;
         if (tooLong) {
           stdoutBuf = "";
-          const err = new Error(maskFn(`MCP server "${serverName}" exceeded max line length`));
+          const err = new PrivacySafeError(
+            "MCP_TRANSPORT_ERROR",
+            `MCP server "${serverName}" exceeded max line length`,
+            { server: serverName, reason: "max_line_length" },
+          );
           rejectAll(err);
           reportFatal(err);
           void closeTransport?.();
@@ -1612,27 +1696,39 @@ async function createStdioTransport(
     }
   })();
 
-  const errDecoder = new TextDecoder();
+  // Drain stderr so the child never blocks on a full pipe. Raw stderr is never surfaced:
+  // only a masked, bounded tail is kept for legacy (non-privacy) startup diagnostics.
+  const stderrDecoder = new TextDecoder();
+  const STDERR_DIAGNOSTIC_MAX = 4_096;
+  let stderrBuf = "";
   const errReader = proc.stderr.getReader();
   const pumpErr = (async () => {
     try {
       for (;;) {
         const r = await errReader.read();
         if (r.done) break;
-        stderrBuf += errDecoder.decode(r.value, { stream: true });
-        if (stderrBuf.length > STDERR_MAX) stderrBuf = stderrBuf.slice(-STDERR_MAX);
+        if (safeErrors) continue;
+        stderrBuf += stderrDecoder.decode(r.value, { stream: true });
+        if (stderrBuf.length > STDERR_DIAGNOSTIC_MAX) stderrBuf = stderrBuf.slice(-STDERR_DIAGNOSTIC_MAX);
       }
-      stderrBuf += errDecoder.decode();
-      if (stderrBuf.length > STDERR_MAX) stderrBuf = stderrBuf.slice(-STDERR_MAX);
+      if (!safeErrors) {
+        stderrBuf += stderrDecoder.decode();
+        if (stderrBuf.length > STDERR_DIAGNOSTIC_MAX) stderrBuf = stderrBuf.slice(-STDERR_DIAGNOSTIC_MAX);
+      }
     } catch {
       // stream closed/cancelled
     }
   })();
 
-  const exitReason = (code: number | null): Error => {
-    const tail = stderrBuf.trim().slice(-400);
-    const codeText = code !== null ? ` (code ${code})` : "";
-    return new Error(maskFn(`MCP server "${serverName}" exited${codeText}${tail ? `: ${tail}` : ""}`));
+  const exitReason = (code: number | null): PrivacySafeError => {
+    const exitCode = typeof code === "number" ? code : undefined;
+    const codeText = exitCode !== undefined ? ` (code ${exitCode})` : "";
+    const tail = safeErrors ? "" : maskFn(stderrBuf.trim()).slice(-400);
+    return new PrivacySafeError(
+      "MCP_PROCESS_EXITED",
+      `MCP server "${serverName}" exited${codeText}${tail ? `: ${tail}` : ""}`,
+      safeErrorDetails({ server: serverName, exitCode }),
+    );
   };
 
   const onExit = proc.exited.then(async (code) => {
@@ -1648,20 +1744,31 @@ async function createStdioTransport(
   onExit.catch(() => {});
 
   const writeJson = async (obj: unknown): Promise<void> => {
-    if (closed) throw new Error(maskFn(`MCP server "${serverName}" is closed`));
-    if (exited) throw exitError ?? new Error(maskFn(`MCP server "${serverName}" is not running`));
+    if (closed) throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" is closed`);
+    if (exited)
+      throw (
+        exitError ?? transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" is not running`)
+      );
     try {
       await proc.stdin.write(JSON.stringify(obj) + "\n");
       await proc.stdin.flush();
-    } catch (e) {
-      throw new Error(maskFn(`failed to write to MCP server "${serverName}": ${errText(e)}`));
+    } catch {
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `failed to write to MCP server "${serverName}"`, {
+        reason: "write_failed",
+      });
     }
   };
 
   const request = (method: string, params: unknown, opts: McpRequestOpts = {}): Promise<unknown> => {
-    if (closed) return Promise.reject(new Error(maskFn(`MCP server "${serverName}" is closed`)));
-    if (exited) return Promise.reject(exitError ?? new Error(maskFn(`MCP server "${serverName}" is not running`)));
-    if (opts.signal?.aborted) return Promise.reject(markMcpAbort(new Error(`MCP request "${method}" aborted`)));
+    if (closed)
+      return Promise.reject(
+        transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" is closed`),
+      );
+    if (exited)
+      return Promise.reject(
+        exitError ?? transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" is not running`),
+      );
+    if (opts.signal?.aborted) return Promise.reject(abortSafeError(serverName, method));
     const id = nextId++;
     const timeoutMs = Math.max(1, Math.min(opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, MAX_TIMER));
     const notifyCancelled = (reason: string) => {
@@ -1672,25 +1779,25 @@ async function createStdioTransport(
     return new Promise((resolve, reject) => {
       const entry: Pending = { method, resolve, reject, signal: opts.signal };
       entry.timer = setTimeout(() => {
-        settle(id, false, markMcpTimeout(new Error(maskFn(`MCP request "${method}" timed out after ${timeoutMs}ms`))));
+        settle(id, false, timeoutSafeError(serverName, method, timeoutMs));
         notifyCancelled(`request timed out after ${timeoutMs}ms`);
       }, timeoutMs);
       if (opts.signal) {
         entry.onAbort = () => {
-          settle(id, false, markMcpAbort(new Error(`MCP request "${method}" aborted`)));
+          settle(id, false, abortSafeError(serverName, method));
           notifyCancelled("request aborted");
         };
         opts.signal.addEventListener("abort", entry.onAbort, { once: true });
       }
       pending.set(id, entry);
       writeJson({ jsonrpc: "2.0", id, method, params: params ?? {} }).catch((e) => {
-        settle(id, false, maskError(e, maskFn));
+        settle(id, false, maskError(e, maskFn, serverName, method));
       });
     });
   };
 
   const notify = async (method: string, params?: unknown, opts: McpRequestOpts = {}): Promise<void> => {
-    if (opts.signal?.aborted) throw markMcpAbort(new Error(`MCP request "${method}" aborted`));
+    if (opts.signal?.aborted) throw abortSafeError(serverName, method);
     const msg: Record<string, unknown> = { jsonrpc: "2.0", method };
     if (params !== undefined) msg.params = params;
     await writeJson(msg);
@@ -1701,7 +1808,7 @@ async function createStdioTransport(
     if (closePromise) return closePromise;
     closed = true;
     closePromise = (async () => {
-      rejectAll(new Error(maskFn(`MCP server "${serverName}" closed`)));
+      rejectAll(transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" closed`));
       try {
         const ended = proc.stdin.end();
         if (ended && typeof (ended as any).catch === "function") (ended as any).catch(() => {});
@@ -1771,7 +1878,7 @@ function rpcNullIdError(parsed: unknown): Record<string, unknown> | undefined {
   return matches(parsed) ? parsed : undefined;
 }
 
-async function readBoundedText(res: Response, maxBytes = MAX_HTTP_BODY_BYTES): Promise<string> {
+async function readBoundedText(res: Response, maxBytes = MAX_HTTP_BODY_BYTES, serverName = ""): Promise<string> {
   if (!res.body) return "";
   const reader = res.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -1783,7 +1890,12 @@ async function readBoundedText(res: Response, maxBytes = MAX_HTTP_BODY_BYTES): P
       total += r.value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error(`MCP HTTP response exceeds max size (${maxBytes} bytes)`);
+        throw transportSafeError(
+          "MCP_TRANSPORT_ERROR",
+          serverName,
+          `MCP HTTP response exceeds max size (${maxBytes} bytes)`,
+          { reason: "response_too_large" },
+        );
       }
       chunks.push(r.value);
     }
@@ -1807,10 +1919,16 @@ type McpHttpFetchOpts = {
 
 type PinnedLoopbackAddress = { address: string; family: 4 | 6 };
 
-const loopbackVerificationError = (host: string): Error =>
-  new Error(`MCP HTTP loopback verification failed for "${host}": resolved to non-loopback address`);
+const loopbackVerificationError = (serverName: string, host: string): Error =>
+  transportSafeError(
+    "MCP_TRANSPORT_ERROR",
+    serverName,
+    `MCP HTTP loopback verification failed for "${host}": resolved to non-loopback address`,
+    { reason: "loopback_verification_failed" },
+  );
 
 async function verifyLoopbackAddresses(
+  serverName: string,
   hostname: string,
   lookup?: (host: string) => Promise<string[]>,
   signal?: AbortSignal,
@@ -1822,7 +1940,7 @@ async function verifyLoopbackAddresses(
   const host = stripIpDecorations(hostname);
   if (isLoopbackIp(hostname)) {
     const version = isIP(host);
-    if (version !== 4 && version !== 6) throw loopbackVerificationError(host);
+    if (version !== 4 && version !== 6) throw loopbackVerificationError(serverName, host);
     return [{ address: host, family: version }];
   }
   const raceAbort = <T>(p: Promise<T>): Promise<T> => {
@@ -1857,19 +1975,19 @@ async function verifyLoopbackAddresses(
     addresses = await raceAbort(pending);
   } catch (e) {
     if (signal?.aborted) throw e;
-    throw loopbackVerificationError(host);
+    throw loopbackVerificationError(serverName, host);
   }
   if (signal?.aborted) {
     const r = signal.reason;
     throw r instanceof Error ? r : new Error(typeof r === "string" && r ? r : "aborted");
   }
-  if (!Array.isArray(addresses) || addresses.length === 0) throw loopbackVerificationError(host);
+  if (!Array.isArray(addresses) || addresses.length === 0) throw loopbackVerificationError(serverName, host);
   const pinned: PinnedLoopbackAddress[] = [];
   for (const address of addresses) {
-    if (typeof address !== "string" || !isLoopbackIp(address)) throw loopbackVerificationError(host);
+    if (typeof address !== "string" || !isLoopbackIp(address)) throw loopbackVerificationError(serverName, host);
     const clean = stripIpDecorations(address);
     const version = isIP(clean);
-    if (version !== 4 && version !== 6) throw loopbackVerificationError(host);
+    if (version !== 4 && version !== 6) throw loopbackVerificationError(serverName, host);
     pinned.push({ address: clean, family: version });
   }
   return pinned;
@@ -2089,58 +2207,89 @@ function pinnedLoopbackFetch(
   });
 }
 
-async function fetchMcpLoopbackHttp(current: URL, init: RequestInit, opts: McpHttpFetchOpts): Promise<Response> {
-  const addresses = await verifyLoopbackAddresses(current.hostname, opts.lookup, init.signal ?? undefined);
+async function fetchMcpLoopbackHttp(
+  serverName: string,
+  current: URL,
+  init: RequestInit,
+  opts: McpHttpFetchOpts,
+): Promise<Response> {
+  const addresses = await verifyLoopbackAddresses(serverName, current.hostname, opts.lookup, init.signal ?? undefined);
   return pinnedLoopbackFetch(current, addresses, init);
 }
 
-const assertLoopbackHttpAllowed = (url: URL, opts: McpHttpFetchOpts): void => {
+const assertLoopbackHttpAllowed = (serverName: string, url: URL, opts: McpHttpFetchOpts): void => {
   if (url.protocol !== "http:") return;
   if (opts.allowInsecureLoopback !== true) {
-    throw new Error('MCP HTTP URL requires https:// (set "allowInsecureLoopback": true for loopback development)');
+    throw transportSafeError(
+      "MCP_TRANSPORT_ERROR",
+      serverName,
+      'MCP HTTP URL requires https:// (set "allowInsecureLoopback": true for loopback development)',
+      { reason: "https_required" },
+    );
   }
   if (!isLoopbackHostname(url.hostname)) {
-    throw new Error("MCP HTTP allowInsecureLoopback only permits loopback hosts (127.0.0.1, ::1, localhost)");
+    throw transportSafeError(
+      "MCP_TRANSPORT_ERROR",
+      serverName,
+      "MCP HTTP allowInsecureLoopback only permits loopback hosts (127.0.0.1, ::1, localhost)",
+      { reason: "non_loopback_refused" },
+    );
   }
 };
 
-async function fetchMcpSameOrigin(startUrl: string, init: RequestInit, opts: McpHttpFetchOpts = {}): Promise<Response> {
+async function fetchMcpSameOrigin(
+  serverName: string,
+  startUrl: string,
+  init: RequestInit,
+  opts: McpHttpFetchOpts = {},
+): Promise<Response> {
   let current = new URL(startUrl);
   for (let redirects = 0; ; redirects++) {
-    if (current.protocol === "http:") assertLoopbackHttpAllowed(current, opts);
+    if (current.protocol === "http:") assertLoopbackHttpAllowed(serverName, current, opts);
     const res =
       current.protocol === "http:"
-        ? await fetchMcpLoopbackHttp(current, init, opts)
+        ? await fetchMcpLoopbackHttp(serverName, current, init, opts)
         : await fetch(current.toString(), { ...init, redirect: "manual" });
     if (!REDIRECT_STATUSES.includes(res.status)) return res;
     const location = res.headers.get("location");
     res.body?.cancel().catch(() => {});
-    if (!location) throw new Error("MCP redirect without a Location header");
-    if (redirects >= 5) throw new Error("MCP too many redirects (max 5)");
+    if (!location)
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, "MCP redirect without a Location header");
+    if (redirects >= 5) throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, "MCP too many redirects (max 5)");
     let next: URL;
     try {
       next = new URL(location, current);
     } catch {
-      throw new Error("MCP redirect URL is invalid");
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, "MCP redirect URL is invalid");
     }
     if (next.protocol !== "http:" && next.protocol !== "https:")
-      throw new Error("MCP redirect URL must be http:// or https://");
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, "MCP redirect URL must be http:// or https://");
     if (current.protocol === "https:" && next.protocol === "http:")
-      throw new Error("MCP redirect from https to http is not allowed");
-    if (next.origin !== current.origin) throw new Error(`MCP cross-origin redirect refused (${next.origin})`);
-    if (res.status !== 307 && res.status !== 308) throw new Error(`MCP HTTP ${res.status} redirect on POST refused`);
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, "MCP redirect from https to http is not allowed");
+    if (next.origin !== current.origin)
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, "MCP cross-origin redirect refused");
+    if (res.status !== 307 && res.status !== 308)
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP HTTP ${res.status} redirect on POST refused`, {
+        reason: "redirect_refused",
+        status: res.status,
+      });
     current = next;
   }
 }
 
 async function readSseResult(
+  serverName: string,
   res: Response,
   id: number,
   method: string,
   isTimedOut: () => boolean,
   timeoutMs: number,
+  maskFn: (s: string) => string = (s) => s,
 ): Promise<unknown> {
-  if (!res.body) throw new Error(`MCP server returned an empty SSE body for ${method}`);
+  if (!res.body)
+    throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server returned an empty SSE body for ${method}`, {
+      reason: "empty_sse_body",
+    });
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -2177,7 +2326,12 @@ async function readSseResult(
     if (field === "data") {
       dataBytes += value.length + 1;
       if (dataBytes > MAX_HTTP_BODY_BYTES)
-        throw new Error(`MCP SSE event exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
+        throw transportSafeError(
+          "MCP_TRANSPORT_ERROR",
+          serverName,
+          `MCP SSE event exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`,
+          { reason: "sse_event_too_large" },
+        );
       dataLines.push(value);
     }
   };
@@ -2188,15 +2342,30 @@ async function readSseResult(
       if (r.done) break;
       totalBytes += r.value.byteLength;
       if (totalBytes > MAX_HTTP_BODY_BYTES)
-        throw new Error(`MCP SSE stream exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
+        throw transportSafeError(
+          "MCP_TRANSPORT_ERROR",
+          serverName,
+          `MCP SSE stream exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`,
+          { reason: "sse_stream_too_large" },
+        );
       buf += decoder.decode(r.value, { stream: true });
       if (buf.length > MAX_HTTP_BODY_BYTES)
-        throw new Error(`MCP SSE stream exceeds max buffer size (${MAX_HTTP_BODY_BYTES} bytes)`);
+        throw transportSafeError(
+          "MCP_TRANSPORT_ERROR",
+          serverName,
+          `MCP SSE stream exceeds max buffer size (${MAX_HTTP_BODY_BYTES} bytes)`,
+          { reason: "sse_buffer_too_large" },
+        );
       const lines = buf.split(/\r?\n/);
       buf = lines.pop() ?? "";
       for (const line of lines) {
         if (line.length > MAX_HTTP_BODY_BYTES)
-          throw new Error(`MCP SSE line exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`);
+          throw transportSafeError(
+            "MCP_TRANSPORT_ERROR",
+            serverName,
+            `MCP SSE line exceeds max size (${MAX_HTTP_BODY_BYTES} bytes)`,
+            { reason: "sse_line_too_large" },
+          );
         processLine(line);
         if (found) break;
       }
@@ -2211,10 +2380,15 @@ async function readSseResult(
   }
 
   if (!found) {
-    if (isTimedOut()) throw markMcpTimeout(new Error(`MCP request "${method}" timed out after ${timeoutMs}ms`));
-    throw new Error(`MCP server SSE stream ended without a response for ${method}`);
+    if (isTimedOut()) throw timeoutSafeError(serverName, method, timeoutMs);
+    throw transportSafeError(
+      "MCP_TRANSPORT_ERROR",
+      serverName,
+      `MCP server SSE stream ended without a response for ${method}`,
+      { reason: "sse_stream_ended" },
+    );
   }
-  if (found.error !== undefined && found.error !== null) throw makeRpcError(method, found.error);
+  if (found.error !== undefined && found.error !== null) throw makeRpcError(serverName, method, found.error, maskFn);
   return found.result;
 }
 
@@ -2258,6 +2432,7 @@ function createHttpTransport(
     const timer = setTimeout(() => controller.abort(), 1_000);
     timer.unref?.();
     void fetchMcpSameOrigin(
+      serverName,
       url,
       { method: "POST", headers, body: JSON.stringify(msg), signal: controller.signal },
       fetchOpts,
@@ -2273,8 +2448,8 @@ function createHttpTransport(
     readResponse: boolean,
     method: string,
   ): Promise<unknown> => {
-    if (closed) throw new Error(maskFn(`MCP server "${serverName}" is closed`));
-    if (opts.signal?.aborted) throw markMcpAbort(new Error(`MCP request "${method}" aborted`));
+    if (closed) throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" is closed`);
+    if (opts.signal?.aborted) throw abortSafeError(serverName, method);
     const timeoutMs = Math.max(1, Math.min(opts.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, MAX_TIMER));
     const controller = new AbortController();
     let timedOut = false;
@@ -2287,6 +2462,7 @@ function createHttpTransport(
       const headers: Record<string, string> = { ...defaultHeaders };
       if (sessionId !== undefined) setHeaderCI(headers, "Mcp-Session-Id", sessionId);
       const res = await fetchMcpSameOrigin(
+        serverName,
         url,
         { method: "POST", headers, body: JSON.stringify(msg), signal },
         fetchOpts,
@@ -2294,11 +2470,12 @@ function createHttpTransport(
       const sid = res.headers.get("mcp-session-id");
       if (sid !== null && sid.trim() !== "") sessionId = sid;
       if (!res.ok) {
-        const body = await readBoundedText(res).catch(() => "");
-        const masked = maskFn(
-          `MCP HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}: ${clip(body.trim() || "(no body)", 300)}`,
+        await readBoundedText(res, MAX_HTTP_BODY_BYTES, serverName).catch(() => "");
+        throw new PrivacySafeError(
+          "MCP_HTTP_ERROR",
+          `MCP HTTP ${res.status} for "${method}" on server "${serverName}" (body [redacted])`,
+          { server: serverName, status: res.status, method },
         );
-        throw new Error(masked);
       }
       if (!readResponse) {
         if (res.body) await res.body.cancel().catch(() => {});
@@ -2306,40 +2483,55 @@ function createHttpTransport(
       }
       const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
       if (contentType.includes("text/event-stream")) {
-        return await readSseResult(res, msg.id as number, method, () => timedOut, timeoutMs);
+        return await readSseResult(serverName, res, msg.id as number, method, () => timedOut, timeoutMs, maskFn);
       }
-      const text = await readBoundedText(res);
-      if (!text.trim()) throw new Error(`MCP server "${serverName}" returned an empty response for ${method}`);
+      const text = await readBoundedText(res, MAX_HTTP_BODY_BYTES, serverName);
+      if (!text.trim())
+        throw transportSafeError(
+          "MCP_TRANSPORT_ERROR",
+          serverName,
+          `MCP server "${serverName}" returned an empty response for ${method}`,
+          { reason: "empty_response", method },
+        );
       let parsed: unknown;
       try {
         parsed = JSON.parse(text);
       } catch {
-        throw new Error(maskFn(`MCP server "${serverName}" returned invalid JSON for ${method}: ${clip(text, 200)}`));
+        throw new PrivacySafeError(
+          "MCP_INVALID_JSON",
+          `MCP server "${serverName}" returned invalid JSON for ${method}`,
+          { server: serverName, method },
+        );
       }
       const hit = rpcResponseOf(parsed, msg.id as number) ?? rpcNullIdError(parsed);
       if (!hit) {
-        throw new Error(`MCP server "${serverName}" returned a response with mismatched id for ${method}`);
+        throw transportSafeError(
+          "MCP_TRANSPORT_ERROR",
+          serverName,
+          `MCP server "${serverName}" returned a response with mismatched id for ${method}`,
+          { reason: "mismatched_id", method },
+        );
       }
-      if (hit.error !== undefined && hit.error !== null) throw makeRpcError(method, hit.error);
+      if (hit.error !== undefined && hit.error !== null) throw makeRpcError(serverName, method, hit.error, maskFn);
       return hit.result;
     } catch (e) {
       if (timedOut) {
         if (method === "tools/call") sendCancelled(msg.id, `request timed out after ${timeoutMs}ms`);
-        throw markMcpTimeout(new Error(maskFn(`MCP request "${method}" timed out after ${timeoutMs}ms`)));
+        throw timeoutSafeError(serverName, method, timeoutMs);
       }
       if (opts.signal?.aborted) {
         if (method === "tools/call") sendCancelled(msg.id, "request aborted");
-        throw markMcpAbort(new Error(`MCP request "${method}" aborted`));
+        throw abortSafeError(serverName, method);
       }
-      const masked = maskError(e, maskFn);
-      if (
-        !/^MCP HTTP (?:4|5)\d\d/.test(masked.message) &&
-        /invalid JSON|mismatched id|empty response|SSE stream ended|exceeds max (?:size|buffer|line)|malformed/i.test(
-          masked.message,
-        )
-      ) {
-        reportFatal(masked);
+      if (e instanceof PrivacySafeError) {
+        const fatal =
+          e.code === "MCP_INVALID_JSON" ||
+          (e.code === "MCP_TRANSPORT_ERROR" && !e.message.includes("cross-origin redirect refused"));
+        if (fatal) reportFatal(e);
+        throw e;
       }
+      const masked = maskError(e, maskFn, serverName, method);
+      reportFatal(masked);
       throw masked;
     } finally {
       clearTimeout(timer);
@@ -2347,8 +2539,8 @@ function createHttpTransport(
   };
 
   const request = async (method: string, params: unknown, opts: McpRequestOpts = {}): Promise<unknown> => {
-    if (closed) throw new Error(maskFn(`MCP server "${serverName}" is closed`));
-    if (opts.signal?.aborted) throw markMcpAbort(new Error(`MCP request "${method}" aborted`));
+    if (closed) throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP server "${serverName}" is closed`);
+    if (opts.signal?.aborted) throw abortSafeError(serverName, method);
     const id = nextId++;
     return post({ jsonrpc: "2.0", id, method, params: params ?? {} }, opts, true, method);
   };
@@ -2510,6 +2702,8 @@ type OpenConnectionOpts = {
   onTransportClosed?: (transport: InternalTransport) => void;
   onNotification?: (method: string, params: unknown) => void;
   onWarning?: (warning: string) => void;
+  // Privacy-safe mode: never surface any child stderr, only safe codes/metadata.
+  safeErrors?: boolean;
   lookup?: (host: string) => Promise<string[]>;
   winJobBackend?: WindowsJobBackend;
   forceWindowsJob?: boolean;
@@ -2525,7 +2719,12 @@ async function fetchToolList(
   let cursor: string | undefined;
   for (let page = 0; ; page++) {
     if (page >= MAX_TOOLS_PAGES) {
-      throw new Error(`MCP server "${serverName}" tools/list exceeded max pages (${MAX_TOOLS_PAGES})`);
+      throw transportSafeError(
+        "MCP_TRANSPORT_ERROR",
+        serverName,
+        `MCP server "${serverName}" tools/list exceeded max pages (${MAX_TOOLS_PAGES})`,
+        { reason: "max_pages" },
+      );
     }
     const result = await requestPage(cursor);
     const r = isObj(result) ? result : {};
@@ -2534,14 +2733,25 @@ async function fetchToolList(
         const validated = validateRemoteTool(item, serverName, warn);
         if (!validated) continue;
         if (rawTools.length >= MAX_TOOLS_PER_SERVER) {
-          throw new Error(`MCP server "${serverName}" tools/list exceeded max tools (${MAX_TOOLS_PER_SERVER})`);
+          throw transportSafeError(
+            "MCP_TRANSPORT_ERROR",
+            serverName,
+            `MCP server "${serverName}" tools/list exceeded max tools (${MAX_TOOLS_PER_SERVER})`,
+            { reason: "max_tools" },
+          );
         }
         rawTools.push(validated);
       }
     }
     const next = typeof r.nextCursor === "string" && r.nextCursor !== "" ? r.nextCursor : undefined;
     if (!next) break;
-    if (seenCursors.has(next)) throw new Error(`MCP server "${serverName}" tools/list pagination looped`);
+    if (seenCursors.has(next))
+      throw transportSafeError(
+        "MCP_TRANSPORT_ERROR",
+        serverName,
+        `MCP server "${serverName}" tools/list pagination looped`,
+        { reason: "pagination_loop" },
+      );
     seenCursors.add(next);
     cursor = next;
   }
@@ -2550,12 +2760,12 @@ async function fetchToolList(
 
 async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts): Promise<InternalConnection> {
   const signal = opts.signal;
-  if (signal?.aborted) throw new Error(`MCP server "${server.name}" failed to connect: connection aborted`);
+  if (signal?.aborted) throw abortSafeError(server.name, "connect");
   const timeoutMs = server.config.timeoutMs ?? opts.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const remaining = (): number => {
     const left = deadline - Date.now();
-    if (left <= 0) throw new Error(`MCP server "${server.name}" timed out after ${timeoutMs}ms`);
+    if (left <= 0) throw timeoutSafeError(server.name, "connect", timeoutMs);
     return Math.max(1, Math.floor(left));
   };
   const transport =
@@ -2569,6 +2779,7 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
           opts.protectedPaths,
           opts.onNotification,
           {
+            safeErrors: opts.safeErrors === true,
             timeoutMs,
             signal,
             winJobBackend: opts.winJobBackend,
@@ -2587,9 +2798,8 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
     try {
       await transport.request("initialize", initParams("2025-03-26"), requestOpts());
     } catch (e) {
-      const message = errText(e);
-      const protocolError = /protocol\s*version|unsupported.*version|version.*not.*support/i.test(message);
-      if (!protocolError || /timed out|aborted/i.test(message)) throw e;
+      const protocolError = isUnsupportedProtocolError(e);
+      if (!protocolError || isMcpTimeout(e) || isMcpAbort(e)) throw e;
       await transport.request("initialize", initParams("2024-11-05"), requestOpts());
     }
     await transport.notify("notifications/initialized", undefined, requestOpts());
@@ -2609,8 +2819,12 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
   } catch (e) {
     await transport.close().catch(() => {});
     opts.onTransportClosed?.(transport);
-    const text = maskSecrets(errText(e), server.secrets);
-    throw new Error(`MCP server "${server.name}" failed to connect: ${text}`);
+    if (e instanceof PrivacySafeError) throw e;
+    if (isMcpTimeout(e)) throw timeoutSafeError(server.name, "connect", timeoutMs);
+    if (isMcpAbort(e)) throw abortSafeError(server.name, "connect");
+    throw transportSafeError("MCP_TRANSPORT_ERROR", server.name, maskSecrets(errText(e), server.secrets), {
+      reason: "connect_failed",
+    });
   }
 }
 
@@ -2629,8 +2843,22 @@ type BuiltToolMeta = {
 type BuildServerToolsOpts = {
   beginCall?: () => () => void;
   autoApproveFor?: (remote: McpRemoteTool) => boolean;
+  privacy?: PrivacyController;
+  getDestination?: () => DestinationFingerprint | undefined;
   isolationProbe?: HostIsolationProbe;
 };
+
+function restrictedMcpPayload(result: unknown): unknown {
+  const r = isObj(result) ? result : {};
+  if (r.structuredContent !== undefined) return r.structuredContent;
+  if (Array.isArray(r.content)) {
+    const texts = r.content
+      .filter((entry): entry is Record<string, unknown> => isObj(entry) && entry.type === "text")
+      .map((entry) => (typeof entry.text === "string" ? entry.text : ""));
+    if (texts.length > 0) return texts.join("\n");
+  }
+  return result;
+}
 
 function buildServerTools(
   conn: InternalConnection,
@@ -2638,7 +2866,6 @@ function buildServerTools(
   opts: BuildServerToolsOpts = {},
 ): { tools: Tool[]; meta: BuiltToolMeta[] } {
   const serverName = conn.server.name;
-  const severitySecrets = conn.server.secrets;
   const serverConfig = conn.server.config;
   const probe = opts.isolationProbe ?? createDefaultHostIsolationProbe();
   const autoApproveFor =
@@ -2696,46 +2923,168 @@ function buildServerTools(
       },
       async run(args: any, ctx: ToolCtx): Promise<ToolOutput> {
         if (deniedMessage !== undefined) throw new Error(deniedMessage);
-        if (ctx?.signal?.aborted)
-          throw new Error(maskSecrets(`MCP tool "${remote.name}" call aborted`, severitySecrets));
+        if (ctx?.signal?.aborted) throw abortSafeError(serverName, "tools/call");
+        const privacy = opts.privacy;
+        if (privacy) {
+          const classification = privacy.classifyMcpServer(serverName);
+          if (classification === "unknown") {
+            throw new PrivacySafeError(
+              "PRIVACY_CLASSIFICATION_UNKNOWN",
+              `MCP server "${serverName}" is not classified for privacy; call blocked`,
+              { server: serverName, tool: remote.name },
+            );
+          }
+          const guarded = privacy.isGuarded();
+          const restricted = classification === "restricted";
+          if (restricted) {
+            privacy.freezePersistenceBeforeRestricted();
+            if (!privacy.grants().processing) {
+              throw new PrivacySafeError(
+                "PRIVACY_PROCESSING_DENIED",
+                "restricted MCP processing is not granted; call blocked",
+                { server: serverName, tool: remote.name },
+              );
+            }
+          }
+          if (restricted || guarded) {
+            if (conn.server.transport === "http") {
+              const httpCheck = privacy.canCallHttpMcp(serverName, conn.server.config.url ?? "");
+              if (!httpCheck.allowed) {
+                throw new PrivacySafeError(httpCheck.code, httpCheck.message, {
+                  server: serverName,
+                  tool: remote.name,
+                });
+              }
+            }
+            if (restricted) {
+              const dest = opts.getDestination?.();
+              if (!privacy.canExposeMcpServer(serverName, dest)) {
+                const sendCheck = privacy.checkBeforeSend(dest, { purpose: "turn" });
+                if (!sendCheck.allowed) {
+                  throw new PrivacySafeError(sendCheck.code, sendCheck.message, {
+                    server: serverName,
+                    tool: remote.name,
+                  });
+                }
+              }
+            }
+          }
+        }
         const requestArgs = isObj(args) ? args : {};
         const timeoutMs = conn.server.config.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
         let release: () => void = () => {};
         let result: unknown;
         try {
-          if (opts.beginCall) release = opts.beginCall();
+          if (opts.beginCall) {
+            try {
+              release = opts.beginCall();
+            } catch (e) {
+              if (e instanceof Error) throw e;
+              throw new PrivacySafeError("MCP_TRANSPORT_ERROR", `MCP tool "${remote.name}" call failed`, {
+                server: serverName,
+                tool: remote.name,
+                method: "tools/call",
+              });
+            }
+          }
           result = await conn.request(
             "tools/call",
             { name: remote.name, arguments: requestArgs },
             { timeoutMs, signal: ctx?.signal },
           );
         } catch (e) {
-          const tagged = e as TaggedMcpError | undefined;
-          if (!tagged?.rpc && (tagged?.mcpTimeout || tagged?.mcpAbort)) {
-            const raw = errText(e);
-            const reason = tagged.mcpAbort
-              ? "aborted"
-              : tagged.mcpTimeout
-                ? "timed out"
-                : ctx?.signal?.aborted
-                  ? "aborted"
-                  : "timed out";
-            throw new Error(
-              maskSecrets(
-                `MCP tool "${remote.name}" call ${reason} (${raw}); server-side effects are unknown and the call was not replayed`,
-                severitySecrets,
-              ),
-            );
+          if (e instanceof PrivacySafeError) {
+            if (e.code === "MCP_TIMEOUT" || e.code === "MCP_ABORTED") {
+              const reason = e.code === "MCP_ABORTED" ? "aborted" : "timed out";
+              const uncertainWarning = "server-side effects are unknown and the call was not replayed";
+              const next = new PrivacySafeError(
+                e.code,
+                `MCP tool "${remote.name}" call ${reason} (${errText(e)}); ${uncertainWarning}`,
+                { ...e.details, tool: remote.name },
+              );
+              if (e.code === "MCP_TIMEOUT") markMcpTimeout(next);
+              else markMcpAbort(next);
+              throw next;
+            }
+            if (e.code === "MCP_RPC_ERROR") {
+              if (opts.privacy) throw safeRpcWithoutClientMessage(e, remote.name);
+              const clientMessage = rpcClientMessageOf(e);
+              if (clientMessage !== undefined) {
+                const withMsg = new PrivacySafeError(
+                  e.code,
+                  `MCP error in ${String(e.details.method ?? "tools/call")}${e.details.rpcCode !== undefined ? ` (code ${e.details.rpcCode})` : ""}: ${clientMessage}`,
+                  { ...e.details, tool: remote.name },
+                );
+                Object.defineProperty(withMsg, "__mcpRpcClientMessage", {
+                  value: clientMessage,
+                  enumerable: false,
+                  configurable: true,
+                });
+                throw withMsg;
+              }
+            }
+            throw e;
           }
-          throw maskError(e, (s) => maskSecrets(s, severitySecrets));
+          if (isMcpTimeout(e) || isMcpAbort(e)) {
+            const reason = isMcpAbort(e) || ctx?.signal?.aborted ? "aborted" : "timed out";
+            const code = reason === "aborted" ? "MCP_ABORTED" : "MCP_TIMEOUT";
+            const uncertainWarning = "server-side effects are unknown and the call was not replayed";
+            const next = new PrivacySafeError(code, `MCP tool "${remote.name}" call ${reason}; ${uncertainWarning}`, {
+              server: serverName,
+              tool: remote.name,
+              method: "tools/call",
+            });
+            if (code === "MCP_TIMEOUT") markMcpTimeout(next);
+            else markMcpAbort(next);
+            throw next;
+          }
+          if (e instanceof Error && /max concurrency/i.test(e.message)) throw e;
+          throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `MCP tool "${remote.name}" call failed`, {
+            tool: remote.name,
+            method: "tools/call",
+            reason: "transport_error",
+          });
         } finally {
           release();
         }
         const isError = isObj(result) && result.isError === true;
         if (isError) {
-          const masked = maskSecrets(flattenMcpContent(result), severitySecrets);
-          const text = masked.trim() !== "" ? masked : `MCP tool "${remote.name}" returned an error`;
-          throw new Error(clip(text, MAX_RESULT));
+          const rawContent = opts.privacy ? "" : maskSecrets(flattenMcpContent(result), conn.server.secrets).trim();
+          throw new PrivacySafeError(
+            "MCP_TOOL_ERROR",
+            rawContent !== ""
+              ? clip(rawContent, MAX_RESULT)
+              : `MCP tool "${remote.name}" on server "${serverName}" returned an error`,
+            { server: serverName, tool: remote.name },
+          );
+        }
+        if (!privacy) return formatMcpToolCallResult(result, conn.server);
+        const classification = privacy.classifyMcpServer(serverName);
+        const restricted = classification === "restricted";
+        if (restricted || privacy.isGuarded()) {
+          if (!restricted) {
+            const checked = formatMcpToolCallResult(result, conn.server);
+            const sendCheck = privacy.checkBeforeSend(opts.getDestination?.(), { purpose: "turn" });
+            if (!sendCheck.allowed) {
+              throw new PrivacySafeError(sendCheck.code, sendCheck.message, {
+                server: serverName,
+                tool: remote.name,
+              });
+            }
+            return checked;
+          }
+          const sanitized = privacy.sanitizeRestrictedOutput(restrictedMcpPayload(result), {
+            alias: serverName,
+            source: remote.name,
+          });
+          const sendCheck = privacy.checkBeforeSend(opts.getDestination?.(), { purpose: "turn" });
+          if (!sendCheck.allowed) {
+            throw new PrivacySafeError(sendCheck.code, sendCheck.message, {
+              server: serverName,
+              tool: remote.name,
+            });
+          }
+          return sanitized;
         }
         return formatMcpToolCallResult(result, conn.server);
       },
@@ -2800,6 +3149,7 @@ export async function connectMcpServer(
     protectedPaths: opts.protectedPaths,
     timeoutMs: opts.timeoutMs,
     onWarning: opts.onWarning,
+    safeErrors: opts.safeErrors === true,
     lookup: opts.lookup,
     winJobBackend: opts.winJobBackend,
     forceWindowsJob: opts.forceWindowsJob,
@@ -3083,6 +3433,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
       isolationProbe,
       autoApproveFor: (remote) =>
         isAutoApproveEligible(state.loaded.config, remote, state.driftedTools.has(remote.name)),
+      privacy: opts.privacy,
+      getDestination: opts.getDestination,
       beginCall: () => {
         if (closed || state.conn !== conn || state.status !== "connected") {
           throw new Error(maskAll(`MCP server "${state.name}" is not connected`));
@@ -3331,6 +3683,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         },
         onNotification: (method, params) => handleServerNotification(state, generation, method, params),
         onWarning: (w) => warn(w),
+        safeErrors: opts.privacy !== undefined,
         lookup: opts.lookup,
         winJobBackend: opts.winJobBackend,
         forceWindowsJob: opts.forceWindowsJob,
@@ -3569,15 +3922,18 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   const catalogEntries = (): McpCatalogEntry[] =>
     states
       .filter((s) => s.status !== "disabled" && s.disabledSource === undefined && !s.loaded.disabled)
-      .map((s) => ({
-        name: s.name,
-        scope: s.loaded.scope,
-        transport: s.loaded.transport,
-        startup: s.loaded.startup,
-        status: s.status,
-        ...(s.loaded.description !== undefined && { description: maskAll(s.loaded.description) }),
-        toolCount: s.status === "connected" ? s.builtTools.length : 0,
-      }));
+      .map((s) => {
+        const hideDescription = opts.privacy !== undefined && opts.privacy.classifyMcpServer(s.name) !== "standard";
+        return {
+          name: s.name,
+          scope: s.loaded.scope,
+          transport: s.loaded.transport,
+          startup: s.loaded.startup,
+          status: s.status,
+          ...(!hideDescription && s.loaded.description !== undefined && { description: maskAll(s.loaded.description) }),
+          toolCount: s.status === "connected" ? s.builtTools.length : 0,
+        };
+      });
 
   const metaToolObj: Tool = {
     name: "mcp",
@@ -3673,9 +4029,34 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
           throw new Error(maskAll(`MCP server "${server}" is disabled; enable it first`));
         }
         if (closed) throw new Error("MCP manager is closed");
+        if (opts.privacy) {
+          const classification = opts.privacy.classifyMcpServer(server);
+          if (classification === "unknown") {
+            throw new PrivacySafeError(
+              "PRIVACY_CLASSIFICATION_UNKNOWN",
+              `MCP server "${server}" is not classified for privacy; activation blocked`,
+              { server },
+            );
+          }
+          if (classification === "restricted" || opts.privacy.isGuarded()) {
+            opts.privacy.freezePersistenceBeforeRestricted();
+            if (!opts.privacy.grants().processing) {
+              throw new PrivacySafeError(
+                "PRIVACY_PROCESSING_DENIED",
+                "restricted MCP processing is not granted; activation blocked",
+                { server },
+              );
+            }
+          }
+        }
         const outcome = await startState(state, ctx?.signal);
-        if (!outcome.ok) throw new Error(maskAll(outcome.message));
-        const names = state.status === "connected" ? state.builtTools.map((t) => t.name) : [];
+        if (!outcome.ok)
+          throw transportSafeError("MCP_TRANSPORT_ERROR", server, maskAll(outcome.message), {
+            reason: "activation_failed",
+          });
+        const dest = opts.getDestination?.();
+        const canExpose = !opts.privacy || opts.privacy.canExposeMcpServer(server, dest);
+        const names = state.status === "connected" && canExpose ? state.builtTools.map((t) => t.name) : [];
         const text =
           names.length > 0
             ? `Activated MCP server "${server}" (${names.length} tool${names.length === 1 ? "" : "s"}):\n${names.join("\n")}`
@@ -3689,8 +4070,12 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   const manager: McpManager = {
     tools: () => {
       const out: Tool[] = [];
+      const dest = opts.getDestination?.();
       for (const state of states) {
-        if (state.status === "connected" && state.conn) out.push(...state.builtTools);
+        if (state.status === "connected" && state.conn) {
+          if (opts.privacy && !opts.privacy.canExposeMcpServer(state.name, dest)) continue;
+          out.push(...state.builtTools);
+        }
       }
       return out;
     },

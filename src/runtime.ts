@@ -19,6 +19,13 @@ import {
 } from "./context.ts";
 import { distillMemoryFromSummary, type MemoryDistillResult } from "./memory.ts";
 import type { HostIsolationProbe, PolicyAuditSink } from "./policy.ts";
+import {
+  type DestinationFingerprint,
+  type PrivacyController,
+  PrivacySafeError,
+  privacyPolicyPath,
+  projectPrivacyPolicyPath,
+} from "./privacy.ts";
 import { createProvider, type Message, type Provider, type ToolCall, type Usage } from "./provider.ts";
 import { providersPath } from "./providers.ts";
 import {
@@ -45,7 +52,9 @@ export function extraProtectedPaths(cwd: string, home: string): string[] {
     realOrResolve(join(home, ".mte", "mcp.json")),
     realOrResolve(join(home, ".mte", "mcp-state.json")),
     realOrResolve(trustedPath(home)),
+    realOrResolve(privacyPolicyPath(home)),
     realOrResolve(join(cwd, ".mte", "mcp.json")),
+    realOrResolve(projectPrivacyPolicyPath(cwd)),
   ];
 }
 
@@ -96,11 +105,15 @@ export function computeToolsHash(toolList: readonly Tool[]): string {
   );
 }
 
-export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
+export function createLiveArtifacts(
+  getLiveRoot: () => string | undefined,
+  opts?: { canPersist?: (kind: "spill" | "archive") => boolean },
+) {
   let archiveRoot: string | undefined;
   let archiveSeq = 0;
 
   const archiveMessages = async (messages: readonly Message[]): Promise<void> => {
+    if (opts?.canPersist && !opts.canPersist("archive")) return;
     const root = getLiveRoot();
     if (!root) return;
     const dir = assertSafeLiveDir(root, "archives");
@@ -123,6 +136,7 @@ export function createLiveArtifacts(getLiveRoot: () => string | undefined) {
     turn: number,
     fullOutput: string,
   ): Promise<string | undefined> => {
+    if (opts?.canPersist && !opts.canPersist("spill")) return undefined;
     const root = getLiveRoot();
     if (!root) return undefined;
     try {
@@ -172,6 +186,8 @@ export function createSessionRuntime(o: {
   onDistilled?: (res: MemoryDistillResult) => void;
   emitContext?: (ev: Extract<AgentEvent, { type: "context" }>) => void;
   emitCompactionSkipped?: (res: CompactResult) => void;
+  privacy?: PrivacyController;
+  getDestination?: () => DestinationFingerprint | undefined;
 }) {
   const activeWindow = (
     lineage: readonly SessionEntry[],
@@ -370,7 +386,7 @@ export function createSessionRuntime(o: {
       isUnpersistedTrailingUser = false;
       firstKeptEntryId = firstKept ? entryIdFor(firstKept) : null;
     }
-    if (session) {
+    if (session && (!o.privacy || o.privacy.canPersist("summary"))) {
       const needsTranscript =
         (res.fallback && !res.summary && res.split) ||
         (firstKept !== undefined && !isUnpersistedTrailingUser && firstKeptEntryId === null);
@@ -413,9 +429,11 @@ export function createSessionRuntime(o: {
     }
     o.setPreviousSummary(res.summary || undefined);
     if (!o.getPlanMode() && o.allowMemoryDistill?.() !== false) {
-      const distilled = await distillMemoryFromSummary(o.cwd, res.summary, { home: o.home }).catch(() => undefined);
-      if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
-        o.onDistilled?.(distilled);
+      if (!o.privacy || o.privacy.canPersist("memory")) {
+        const distilled = await distillMemoryFromSummary(o.cwd, res.summary, { home: o.home }).catch(() => undefined);
+        if (distilled && (distilled.notesAdded > 0 || distilled.notesUpdated > 0)) {
+          o.onDistilled?.(distilled);
+        }
       }
     }
     o.getTracker().reset();
@@ -441,7 +459,8 @@ export function createSessionRuntime(o: {
     const fp = o.getFingerprint();
     let working = messages;
     let updated = false;
-    if (transcriptSync) {
+    const canTranscript = !o.privacy || o.privacy.canPersist("transcript");
+    if (transcriptSync && canTranscript) {
       await transcriptWriter.settled();
       let sync: SyncInResult | undefined;
       try {
@@ -478,8 +497,12 @@ export function createSessionRuntime(o: {
     }
     const before = tracker.status(working, fp);
     if (before.used < before.compactLimit) {
-      if (transcriptSync) await transcriptWriter.out(working);
+      if (transcriptSync && canTranscript) await transcriptWriter.out(working);
       return updated ? working : undefined;
+    }
+    if (o.privacy) {
+      const gate = o.privacy.checkBeforeSend(o.getDestination?.(), { purpose: "compact" });
+      if (!gate.allowed) throw new PrivacySafeError(gate.code, gate.message);
     }
     const res = await compactMessages(working, {
       provider: o.provider,
@@ -491,12 +514,13 @@ export function createSessionRuntime(o: {
     });
     if (res.skipped || (res.chunks === 0 && !res.fallback)) {
       o.emitCompactionSkipped?.(res);
-      if (transcriptSync) await transcriptWriter.out(working);
+      if (transcriptSync && canTranscript) await transcriptWriter.out(working);
       return updated ? working : undefined;
     }
-    if (shouldArchive()) await o.archiveMessages(working).catch(() => {});
+    if (shouldArchive() && (!o.privacy || o.privacy.canPersist("archive")))
+      await o.archiveMessages(working).catch(() => {});
     await commitCompaction(working, res, res.fallback ? "fallback" : "compact");
-    if (transcriptSync) await transcriptWriter.out(res.messages);
+    if (transcriptSync && canTranscript) await transcriptWriter.out(res.messages);
     return res.messages;
   };
 
@@ -509,7 +533,12 @@ export function createSessionRuntime(o: {
     if (signal.aborted) return { action: "fail" };
     const transcriptSync = o.getTranscriptSync();
     const transcriptWriter = o.getTranscriptWriter();
+    const canTranscript = !o.privacy || o.privacy.canPersist("transcript");
     if (!attempt.overflowRetried && isContextOverflowError(err)) {
+      if (o.privacy) {
+        const gate = o.privacy.checkBeforeSend(o.getDestination?.(), { purpose: "compact" });
+        if (!gate.allowed) throw new PrivacySafeError(gate.code, gate.message);
+      }
       const res = await compactMessages(messages, {
         provider: o.provider,
         contextWindow: o.cfg.contextWindow,
@@ -519,9 +548,10 @@ export function createSessionRuntime(o: {
         allowFallback: true,
       });
       if (signal.aborted || res.skipped || (res.chunks === 0 && !res.fallback)) return { action: "fail" };
-      if (shouldArchive()) await o.archiveMessages(messages).catch(() => {});
+      if (shouldArchive() && (!o.privacy || o.privacy.canPersist("archive")))
+        await o.archiveMessages(messages).catch(() => {});
       await commitCompaction(messages, res, "overflow_retry");
-      if (transcriptSync) await transcriptWriter.out(res.messages);
+      if (transcriptSync && canTranscript) await transcriptWriter.out(res.messages);
       return { action: "retry", messages: res.messages, kind: "overflow" };
     }
     if (!attempt.reasoningRetried && isReasoningRejectError(err)) {
@@ -533,13 +563,14 @@ export function createSessionRuntime(o: {
         before: estimateMessagesTokens(messages, o.getSystem()),
         after: estimateMessagesTokens(stripped.messages, o.getSystem()),
       });
-      if (transcriptSync) await transcriptWriter.out(stripped.messages);
+      if (transcriptSync && canTranscript) await transcriptWriter.out(stripped.messages);
       return { action: "retry", messages: stripped.messages, kind: "reasoning" };
     }
     return { action: "fail" };
   };
 
   const onMessage = (m: Message, usage?: Usage) => {
+    if (o.privacy && !o.privacy.canPersist("session")) return;
     const store = o.getSession();
     if (!store) return;
     const cp = o.getPendingCheckpoint();
@@ -562,7 +593,8 @@ export function createSessionRuntime(o: {
     if (!transcriptSync) return undefined;
     const st = o.getTracker().status(messages, o.getFingerprint());
     const budget = meta ? ` · turn ${meta.turn}/${meta.maxTurns} · elapsed ${fmtElapsed(meta.elapsedMs)}` : "";
-    let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)}${budget} · transcript: ${transcriptSync.transcriptPath}]`;
+    const transcriptPart = o.privacy?.isGuarded() ? "" : ` · transcript: ${transcriptSync.transcriptPath}`;
+    let line = `[context: ${fmtTokens(st.used)}/${fmtTokens(st.limit)} (${st.percent}%) · compact at ${fmtTokens(st.compactLimit)}${budget}${transcriptPart}]`;
     if (o.getPlanMode()) line += " · mode: plan (read-only)";
     const rollback = o.getLastRollbackReason();
     if (rollback !== undefined) {
@@ -592,6 +624,8 @@ export function createSubagentRunner(o: {
   audit?: PolicyAuditSink;
   approve: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent: (ev: AgentEvent) => void;
+  privacy?: PrivacyController;
+  getDestinationForModel?: (model: string) => DestinationFingerprint | undefined;
 }) {
   return async (args: Record<string, unknown>, ctx: ToolCtx): Promise<string> => {
     let profile: SubagentProfile | undefined;
@@ -628,7 +662,18 @@ export function createSubagentRunner(o: {
       ...(maxTurns !== undefined && { maxTurns }),
       cwd: o.cwd,
       tools: o.getTools(),
-      providerFor: (model: string) => createProvider({ ...o.cfg, model }),
+      providerFor: (model: string) => {
+        if (!o.privacy) return createProvider({ ...o.cfg, model });
+        return createProvider(
+          { ...o.cfg, model },
+          {
+            beforeSend: (purpose) => {
+              const gate = o.privacy!.checkBeforeSend(o.getDestinationForModel?.(model), { purpose });
+              if (!gate.allowed) throw new PrivacySafeError(gate.code, gate.message);
+            },
+          },
+        );
+      },
       env: { TAVILY_API_KEY: o.cfg.tavilyApiKey, HOME: o.home, USERPROFILE: o.home },
       protectedPaths: o.getProtectedPaths(),
       home: o.home,
@@ -643,6 +688,8 @@ export function createSubagentRunner(o: {
       signal: ctx.signal,
       approve: o.approve,
       onEvent: o.onEvent,
+      ...(o.privacy !== undefined && { privacy: o.privacy }),
+      ...(o.getDestinationForModel !== undefined && { getDestinationForModel: o.getDestinationForModel }),
     });
   };
 }

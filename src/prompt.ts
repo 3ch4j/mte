@@ -46,7 +46,7 @@ function catalogText(value = ""): string {
   return text.slice(0, cutAt(text, 160));
 }
 
-function mcpSection(entries: readonly McpCatalogEntry[]): string {
+function mcpSection(entries: readonly McpCatalogEntry[], opts: { hideDescriptions?: boolean } = {}): string {
   if (!entries.length) return "";
   const lines = [
     "# Available MCP Servers",
@@ -58,7 +58,7 @@ function mcpSection(entries: readonly McpCatalogEntry[]): string {
   for (const { name, description, transport } of entries) {
     const server = catalogText(name);
     if (!server) continue;
-    const detail = catalogText(description);
+    const detail = opts.hideDescriptions ? "" : catalogText(description);
     const kind = transport === "stdio" || transport === "http" ? transport : "";
     const row = `- ${server}${detail ? `: ${detail}` : kind ? ` (${kind})` : ""}`;
     bytes += Buffer.byteLength(row) + 1;
@@ -70,7 +70,13 @@ function mcpSection(entries: readonly McpCatalogEntry[]): string {
 
 export async function buildSystem(
   cwd: string,
-  opts: { home?: string; now?: Date; skills?: readonly SkillEntry[]; mcpCatalog?: readonly McpCatalogEntry[] } = {},
+  opts: {
+    home?: string;
+    now?: Date;
+    skills?: readonly SkillEntry[];
+    mcpCatalog?: readonly McpCatalogEntry[];
+    privacy?: { active?: boolean; hideLivePaths?: boolean; allowedMcpNames?: ReadonlySet<string> };
+  } = {},
 ): Promise<string> {
   const home = opts.home ?? homedir();
   const globalPath = join(home, ".mte", "AGENTS.md");
@@ -119,7 +125,13 @@ export async function buildSystem(
       `# Available Skills\n\nUse the \`skill\` tool to read a skill's full instructions, or /<skill-name> [args].\n\n${skillsIndex}`,
     );
   }
-  const mcp = mcpSection(opts.mcpCatalog ?? []);
+  // In privacy mode only approved MCP server names may appear; restricted/unapproved server metadata is excluded.
+  let catalog = opts.mcpCatalog ?? [];
+  if (opts.privacy?.allowedMcpNames) {
+    const allowed = opts.privacy.allowedMcpNames;
+    catalog = catalog.filter((entry) => allowed.has(entry.name));
+  }
+  const mcp = mcpSection(catalog, { hideDescriptions: opts.privacy?.active === true });
   if (mcp) parts.push(mcp);
   return parts.join("\n\n") + "\n";
 }

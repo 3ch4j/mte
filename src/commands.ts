@@ -36,6 +36,12 @@ import {
   validateManualModelId,
 } from "./model-info.ts";
 import { loadPluginTools, type PluginLoadResult, pluginsSummary } from "./plugins.ts";
+import {
+  computeDestinationFingerprint,
+  type DestinationFingerprint,
+  type PrivacyController,
+  type PrivacyGrantKind,
+} from "./privacy.ts";
 import { buildSystem } from "./prompt.ts";
 import {
   classifyDiscoveryError,
@@ -124,6 +130,10 @@ export type CommandCtx = {
   taskBridge: TaskBridge;
   protectedPaths: string[];
   noModelMessage: string;
+  privacy?: PrivacyController;
+  getDestination?: () => DestinationFingerprint | undefined;
+  getDestinationFor?: (profile: ProviderProfile | undefined, model?: string) => DestinationFingerprint | undefined;
+  clearForCleanSession?: () => Promise<void>;
   // state getters / setters
   getBusy: () => boolean;
   setBusy: (b: boolean) => void;
@@ -230,6 +240,93 @@ const isHttp = (s: string) => {
 const BUILTIN_SLASH_NAMES = new Set<string>(SLASH_COMMANDS.map((c) => c.slice(1)));
 const lvIsUnavailable = (lv: Effort, unavailable: readonly Effort[]) => unavailable.includes(lv);
 
+async function promptCleanSession(ctx: Pick<CommandCtx, "term" | "askLine" | "print">): Promise<boolean> {
+  const items = [
+    { value: "clean", label: "Clean session" },
+    { value: "cancel", label: "Cancel" },
+  ];
+  if (ctx.term) {
+    const picked = await ctx.term.pick({
+      title: "Privacy: destination switch with restricted session data",
+      items,
+      selected: 1,
+      hint: "Restricted history cannot be replayed to a new destination; only a clean session is allowed",
+    });
+    return picked === "clean";
+  }
+  const answer = await ctx.askLine("privacy: destination switch with restricted data — [Clean session / Cancel] ");
+  if (answer === undefined) return false;
+  return /^(?:c|clean|clean session|1)$/i.test(answer.trim());
+}
+
+export type DestinationSwitchCtx = Pick<
+  CommandCtx,
+  "privacy" | "term" | "askLine" | "print" | "agent" | "clearForCleanSession"
+> & {
+  getActiveProvider?: () => ProviderProfile | undefined;
+};
+
+export async function confirmDestinationSwitch(
+  ctx: DestinationSwitchCtx,
+  nextDest: DestinationFingerprint | undefined,
+): Promise<boolean> {
+  if (!ctx.privacy) return true;
+  const check = ctx.privacy.checkDestinationSwitch(nextDest);
+  if (check.allowed) return true;
+  ctx.print(`${clean(check.message)} (${check.code})\n`);
+  const ok = await promptCleanSession(ctx);
+  if (!ok) {
+    ctx.print("cancelled: provider/model unchanged\n");
+    return false;
+  }
+  if (ctx.clearForCleanSession) {
+    await ctx.clearForCleanSession();
+  } else {
+    ctx.agent.clearApprovals();
+    ctx.agent.replaceMessages([]);
+    ctx.privacy.resetForCleanSession();
+  }
+  ctx.print("clean session started; fresh grants are required for restricted data\n");
+  return true;
+}
+
+function destinationForProfile(
+  ctx: Pick<CommandCtx, "getDestinationFor" | "cfg" | "getActiveProvider">,
+  profile: ProviderProfile | undefined,
+  model?: string,
+): DestinationFingerprint | undefined {
+  if (ctx.getDestinationFor) return ctx.getDestinationFor(profile, model);
+  const nextModel = model ?? profile?.model?.trim() ?? ctx.cfg.model;
+  if (profile) {
+    return computeDestinationFingerprint(
+      { baseUrl: profile.baseUrl, protocol: protocolOf(profile), model: nextModel },
+      { mode: "profile", profileName: profile.name },
+    );
+  }
+  return computeDestinationFingerprint(
+    { baseUrl: ctx.cfg.baseUrl, protocol: ctx.cfg.protocol ?? DEFAULT_PROTOCOL, model: nextModel },
+    { mode: "env" },
+  );
+}
+
+function formatPrivacyStatus(ctx: CommandCtx): string {
+  const privacy = ctx.privacy;
+  if (!privacy) return "privacy: unavailable\n";
+  const st = privacy.statusSummary();
+  const dest = ctx.getDestination?.();
+  const grants = st.grants;
+  const lines = [
+    `privacy: ${st.privacyMode ? "on" : "off"} · tainted: ${st.tainted ? "yes" : "no"} · persistence frozen: ${st.persistenceFrozen ? "yes" : "no"}`,
+    `grants: processing=${grants.processing ? "granted" : "denied"} persistence=${grants.persistence ? "granted" : "denied"} disclosure=${grants.disclosureDestinationId ? `bound ${clean(grants.disclosureDestinationId)}` : "none"} http-mcp=${grants.httpMcpCount}`,
+    `bound destination: ${st.boundDestinationId ? clean(st.boundDestinationId) : "none"}`,
+    `rules: restrictedPaths=${st.restrictedPathRuleCount} restrictedMcp=${st.restrictedMcpCount} aliases=${st.aliasCount}`,
+    dest
+      ? `destination: id=${clean(dest.id)} hash=${clean(dest.hash)} loopback=${dest.isLoopback ? "yes" : "no"} (loopback is NOT isolation)`
+      : "destination: unknown (fail-closed for restricted disclosure)",
+  ];
+  return lines.join("\n");
+}
+
 // Helper to handle /providers subcommands and TUI menus.
 export function createProviderCommands(ctx: CommandCtx) {
   const reloadStore = async (): Promise<ProvidersStore> => {
@@ -249,6 +346,10 @@ export function createProviderCommands(ctx: CommandCtx) {
   };
 
   const applyProviderSwitch = async (profile: ProviderProfile) => {
+    const nextDest = destinationForProfile(ctx, profile, profile.model?.trim() ?? "");
+    // Switching destinations with restricted history is gated even when --config keeps this session's connection:
+    // the saved profile is the next destination for a later launch.
+    if (!(await confirmDestinationSwitch(ctx, nextDest))) return;
     if (ctx.configOnly) {
       try {
         await saveStore(setActiveProvider(await reloadStore(), profile.name));
@@ -1128,6 +1229,13 @@ export type ManualModelCtx = Pick<
   | "loadContextInBackground"
   | "saveModel"
   | "isCatalogOptedIn"
+  | "privacy"
+  | "getDestination"
+  | "getDestinationFor"
+  | "getActiveProvider"
+  | "clearForCleanSession"
+  | "agent"
+  | "askLine"
 >;
 
 export async function selectManualModel(
@@ -1143,6 +1251,11 @@ export async function selectManualModel(
       return;
     }
     model = checked.id;
+  }
+  if (ctx.privacy) {
+    const profile = opts?.expectedProfile ?? (ctx.getActiveProvider ? ctx.getActiveProvider() : undefined);
+    const dest = destinationForProfile(ctx as CommandCtx, profile, model);
+    if (!(await confirmDestinationSwitch(ctx, dest))) return;
   }
   const apply = () => {
     ctx.cfg.model = model;
@@ -1176,6 +1289,97 @@ export async function selectManualModel(
     );
   }
   if (warning) ctx.print(`⚠ ${clean(warning)}\n`);
+}
+
+// `/privacy` is handled before routeBlock (ui.ts owns the route table), so it lives in its own entry point.
+export async function runPrivacyCommand(args: string, ctx: CommandCtx): Promise<void> {
+  const { print } = ctx;
+  ctx.flushText();
+  ctx.flushTools();
+  const privacy = ctx.privacy;
+  if (!privacy) {
+    print("privacy: unavailable in this session\n");
+    return;
+  }
+  const [sub = "", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+  const arg = rest.join(" ");
+  const refresh = async () => {
+    if (ctx.refreshSystemPrompt) await ctx.refreshSystemPrompt();
+    ctx.recomputeToolsHash();
+  };
+  switch (sub) {
+    case "":
+    case "status": {
+      print(`${formatPrivacyStatus(ctx)}\n`);
+      return;
+    }
+    case "on": {
+      const r = privacy.setPrivacyMode(true);
+      await refresh();
+      print(`${clean(r.message)}\n`);
+      return;
+    }
+    case "off": {
+      const r = privacy.setPrivacyMode(false);
+      if (r.ok) await refresh();
+      print(`${clean(r.message)}\n`);
+      return;
+    }
+    case "attach": {
+      if (!arg) {
+        print("usage: /privacy attach <path>\n");
+        return;
+      }
+      const r = privacy.attachLocalPath(arg, ctx.cwd);
+      if (!r.ok) {
+        print(`privacy: ${clean(r.message)} (${r.code})\n`);
+        return;
+      }
+      print(`attached as ${r.alias} (alias only; no processing, persistence or disclosure grant)\n`);
+      return;
+    }
+    case "grant": {
+      const kind = arg.trim().toLowerCase();
+      if (kind === "processing") {
+        privacy.grantProcessing();
+        await refresh();
+        print("granted: local processing\n");
+        return;
+      }
+      if (kind === "persistence") {
+        privacy.grantPersistence();
+        print(
+          "granted: local persistence (safe metadata only; restricted content artifacts stay disabled while tainted)\n",
+        );
+        return;
+      }
+      if (kind === "disclosure") {
+        const dest = ctx.getDestination?.();
+        if (!dest) {
+          print("denied: outbound destination is unknown; disclosure grant fails closed (set provider/model first)\n");
+          return;
+        }
+        privacy.grantDisclosure(dest);
+        print(`granted: disclosure to ${clean(dest.id)} (hash ${clean(dest.hash)})\n`);
+        return;
+      }
+      print("usage: /privacy grant processing|persistence|disclosure\n");
+      return;
+    }
+    case "revoke": {
+      const kind = (arg.trim().toLowerCase() || "all") as PrivacyGrantKind | "all";
+      if (kind !== "all" && kind !== "processing" && kind !== "persistence" && kind !== "disclosure") {
+        print("usage: /privacy revoke [processing|persistence|disclosure|all]\n");
+        return;
+      }
+      privacy.revoke(kind);
+      await refresh();
+      print(`revoked: ${kind}\n`);
+      return;
+    }
+    default:
+      print("usage: /privacy [status | on | off | attach <path> | grant <kind> | revoke [kind|all]]\n");
+  }
 }
 
 export async function runSlashCommand(name: RouteCommandName, args: string, ctx: CommandCtx): Promise<void> {
@@ -1443,6 +1647,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         ctx.refuseBusy("clear");
         return;
       }
+      ctx.privacy?.resetForCleanSession();
       agent.clearApprovals();
       agent.replaceMessages([]);
       ctx.setPreviousSummary(undefined);
@@ -1585,8 +1790,16 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       }
       if (!target) return;
       try {
-        const loaded = await loadSession(target.path);
+        const loaded = await loadSession(target.path, {
+          ...(ctx.privacy && { canWrite: () => ctx.privacy!.canPersist("session") }),
+        });
         const built = buildSessionContext(loaded.entries());
+        if (built.privacy?.restricted) {
+          ctx.privacy?.markResumedRestricted(built.privacy);
+          print(
+            "⚠ resumed session carries restricted metadata: destination re-verification and fresh grants are required before sending\n",
+          );
+        }
         ctx.setSession(loaded);
         ctx.setRetracted(false);
         ctx.clearPendingCheckpoint();
@@ -1624,7 +1837,12 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         }
         const header = loaded.entries()[0];
         if (header?.type === "session" && header.git) {
-          const now = await captureGitSnapshot(cwd).catch(() => undefined);
+          const now = await captureGitSnapshot(cwd, {
+            ...(ctx.privacy && {
+              shouldSkip: () => ctx.privacy!.canCaptureGitSnapshot(cwd),
+              onWarning: (msg) => print(`⚠ ${clean(msg)}\n`),
+            }),
+          }).catch(() => undefined);
           if (!now || now.head !== header.git.head || now.branch !== header.git.branch) {
             const cur = now ? clean(ctx.gitLabel(now)) : "not a git repository";
             print(
@@ -1696,6 +1914,12 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         return;
       }
       const built = buildSessionContext(session.entries());
+      if (built.privacy?.restricted) {
+        ctx.privacy?.markResumedRestricted(built.privacy);
+        print(
+          "⚠ switched branch carries restricted metadata: destination re-verification and fresh grants are required before sending\n",
+        );
+      }
       ctx.setRetracted(false);
       ctx.clearPendingCheckpoint();
       agent.clearApprovals();
@@ -2124,6 +2348,13 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       const ctl = new AbortController();
       ctx.setCmdAbort(ctl);
       try {
+        if (ctx.privacy) {
+          const gate = ctx.privacy.checkBeforeSend(ctx.getDestination?.(), { purpose: "compact" });
+          if (!gate.allowed) {
+            print(`compact denied: ${clean(gate.message)} (${gate.code})\n`);
+            return;
+          }
+        }
         const res = await compactMessages(agent.messages, {
           provider: ctx.provider,
           contextWindow: cfg.contextWindow,
@@ -2140,10 +2371,16 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
           print(`compact: ${res.warning ?? "nothing to compact"}\n`);
           return;
         }
-        await ctx.archiveMessages(agent.messages).catch(() => {});
-        await ctx.commitCompaction(agent.messages, res, "compact", { emit: false, hasUnpersistedTrailingUser: false });
+        if (!ctx.privacy || ctx.privacy.canPersist("archive"))
+          await ctx.archiveMessages(agent.messages).catch(() => {});
+        if (!ctx.privacy || ctx.privacy.canPersist("summary")) {
+          await ctx.commitCompaction(agent.messages, res, "compact", {
+            emit: false,
+            hasUnpersistedTrailingUser: false,
+          });
+        }
         agent.replaceMessages(res.messages);
-        await ctx.transcriptOut(agent.messages);
+        if (!ctx.privacy || ctx.privacy.canPersist("transcript")) await ctx.transcriptOut(agent.messages);
         ctx.setMeter();
         print(`compacted: ${res.tokensBefore} → ${res.tokensAfter} tokens (${res.chunks} chunk(s))\n`);
       } catch (e) {
@@ -2159,6 +2396,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     case "remember": {
       ctx.flushText();
       ctx.flushTools();
+      if (ctx.privacy && !ctx.privacy.canPersist("memory")) {
+        print("denied: memory persistence is disabled while persistence is frozen or not granted\n");
+        return;
+      }
       if (!args) {
         print("usage: /remember [global:] [topic:] <note>\n");
         return;
@@ -2285,6 +2526,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         return;
       }
       if (verb === "delete") {
+        if (ctx.privacy && !ctx.privacy.canPersist("memory")) {
+          print("denied: memory persistence is disabled while persistence is frozen or not granted\n");
+          return;
+        }
         const parts = rest.match(/^(\S+)\s+([\s\S]+)$/);
         if (!parts) {
           print(usage);
@@ -2313,7 +2558,9 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
     case "help": {
       ctx.flushText();
       ctx.flushTools();
-      print(`${formatHelp()}\n`);
+      print(
+        `${formatHelp().replace("\n  Model & Provider:\n", "\n  Privacy:\n    /privacy [status|on|off|attach <path>|grant <kind>|revoke [kind|all]]  Inspect or manage local privacy controls\n  Model & Provider:\n")}\n`,
+      );
       return;
     }
     case "status": {
@@ -2458,6 +2705,10 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
       ctx.flushTools();
       if (ctx.getBusy()) {
         ctx.refuseBusy("export");
+        return;
+      }
+      if (ctx.privacy && !ctx.privacy.canPersist("export")) {
+        print("denied: /export is disabled while persistence is frozen or not granted\n");
         return;
       }
       if (!agent.messages.length) {

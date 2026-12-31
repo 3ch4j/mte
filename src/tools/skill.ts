@@ -1,6 +1,7 @@
 // The auto-approved skill tool (Step 6b): list, read, save or delete skills in project and global scopes.
 // See docs/plan-step-6-capabilities.md §3.2.
 import { homedir } from "node:os";
+import { PrivacySafeError } from "../privacy.ts";
 import {
   deleteSkill,
   discoverSkills,
@@ -54,6 +55,12 @@ export const skill: Tool<string> = {
     const action = args?.action;
     if (typeof action !== "string" || !(ACTIONS as readonly string[]).includes(action)) {
       throw new Error(`argument "action" must be one of: ${ACTIONS.join(", ")}`);
+    }
+    if (ctx.privacy && (action === "save" || action === "delete") && !ctx.privacy.canPersist("skill")) {
+      throw new PrivacySafeError(
+        "PRIVACY_PERSISTENCE_DENIED",
+        "skill writes are blocked while persistence is not granted",
+      );
     }
     const home = ctx.env?.HOME ?? ctx.env?.USERPROFILE ?? homedir();
     const scope = optScope(args);
