@@ -38,6 +38,7 @@ import type { Tool, ToolCtx } from "../src/tools/guard.ts";
 import { read } from "../src/tools/read.ts";
 import { findDeviceCommand, shell } from "../src/tools/shell.ts";
 import { write } from "../src/tools/write.ts";
+import { testOn } from "./platform.ts";
 
 const ENTRY = join(import.meta.dir, "..", "src", "index.ts");
 
@@ -688,7 +689,8 @@ describe("L3 Safeguards errors, security and recovery", () => {
     expect(audit.entries().filter((e) => e.code === "noninteractive_restricted")).toHaveLength(2);
   });
 
-  test.skipIf(process.platform === "win32")(
+  testOn(
+    ["linux", "darwin"],
     "built-in read, edit, and write reject special FIFO nodes without opening or overwriting them",
     async () => {
       const fifoPath = join(cwd, "device.fifo");
@@ -705,9 +707,11 @@ describe("L3 Safeguards errors, security and recovery", () => {
       // FIFO remains untouched as a FIFO (never replaced by write).
       expect(statSync(fifoPath).isFIFO()).toBe(true);
     },
+    { reason: "mkfifo has no Windows equivalent" },
   );
 
-  test.skipIf(process.platform === "win32")(
+  testOn(
+    ["linux", "darwin"],
     "audit logger refuses symlinked audit files and redacts secrets across records",
     async () => {
       const victim = join(caseRoot, "victim.txt");
@@ -734,6 +738,7 @@ describe("L3 Safeguards errors, security and recovery", () => {
       expect(readFileSync(victim, "utf8")).toBe("ORIGINAL");
       expect(JSON.stringify(logger.entries())).not.toContain("secret-token-123456");
     },
+    { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" },
   );
 });
 
