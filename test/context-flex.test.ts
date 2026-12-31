@@ -471,7 +471,6 @@ describe("L2 format and framing", () => {
 
   test("the status meter renders k and M and keeps the 75/90 tone thresholds", () => {
     const status = (used: number, limit: number, color = false) =>
-      initEditor() &&
       renderBar(initEditor(), {
         cols: 80,
         rows: 20,
@@ -915,7 +914,7 @@ describe("L4 real-world edges", () => {
         fd = -1;
         await s.waitFor(/model: b \(context: 32k router\)/);
         await s.sendFor("/context", /limit: 32000 \(router\)/);
-        expect(parseEnv(readFileSync(file, "utf8")).MODEL).toBe("b");
+        expect(parseEnv(await Bun.file(file).text()).MODEL).toBe("b");
         expect(await s.exit()).toBe(0);
       } finally {
         if (fd >= 0)

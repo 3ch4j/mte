@@ -77,11 +77,6 @@ const echo: Tool = {
     return `echo:${String(args.text)}`;
   },
 };
-const echoCall = (id: string, text: string): ToolCall => ({
-  id,
-  type: "function",
-  function: { name: "echo", arguments: JSON.stringify({ text }) },
-});
 
 function makeAgent(provider: Provider, onMessage?: (m: Message) => void) {
   const events: AgentEvent[] = [];

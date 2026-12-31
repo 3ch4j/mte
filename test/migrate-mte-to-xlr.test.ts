@@ -4,10 +4,14 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -134,6 +138,18 @@ function sha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function readRegularFileAndMode(path: string): { mode: number; bytes: Buffer } {
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  const fd = openSync(path, constants.O_RDONLY | noFollow);
+  try {
+    const st = fstatSync(fd);
+    expect(st.isFile()).toBe(true);
+    return { mode: st.mode & 0o777, bytes: readFileSync(fd) };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function snapshot(root: string): TreeSnapshot {
   const out: TreeSnapshot = {};
   if (!existsSync(root)) return out;
@@ -143,20 +159,22 @@ function snapshot(root: string): TreeSnapshot {
     mode: rootSt.mode & 0o777,
   };
   const visit = (absDir: string, relDir: string): void => {
-    const names = readdirSync(absDir).sort();
-    for (const name of names) {
-      const rel = relDir ? `${relDir}/${name}` : name;
-      const abs = join(absDir, name);
-      const st = lstatSync(abs);
-      if (st.isSymbolicLink()) {
-        out[rel] = { kind: "symlink", mode: st.mode & 0o777 };
-      } else if (st.isDirectory()) {
-        out[rel] = { kind: "dir", mode: st.mode & 0o777 };
+    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
+      const abs = join(absDir, entry.name);
+      if (entry.isSymbolicLink()) {
+        out[rel] = { kind: "symlink", mode: lstatSync(abs).mode & 0o777 };
+      } else if (entry.isDirectory()) {
+        out[rel] = { kind: "dir", mode: lstatSync(abs).mode & 0o777 };
         visit(abs, rel);
-      } else if (st.isFile()) {
-        out[rel] = { kind: "file", mode: st.mode & 0o777, sha256: sha256Hex(readFileSync(abs)) };
+      } else if (entry.isFile()) {
+        const { mode, bytes } = readRegularFileAndMode(abs);
+        out[rel] = { kind: "file", mode, sha256: sha256Hex(bytes) };
       } else {
-        out[rel] = { kind: "other", mode: st.mode & 0o777 };
+        out[rel] = { kind: "other", mode: lstatSync(abs).mode & 0o777 };
       }
     }
   };
@@ -179,11 +197,13 @@ function stagingEntries(home: string): string[] {
 function readAllText(root: string): string {
   const parts: string[] = [];
   const visit = (absDir: string): void => {
-    for (const name of readdirSync(absDir).sort()) {
-      const abs = join(absDir, name);
-      const st = lstatSync(abs);
-      if (st.isDirectory()) visit(abs);
-      else if (st.isFile()) parts.push(readFileSync(abs, "utf8"));
+    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const abs = join(absDir, entry.name);
+      if (entry.isDirectory()) visit(abs);
+      else if (entry.isFile()) parts.push(readRegularFileAndMode(abs).bytes.toString("utf8"));
     }
   };
   if (existsSync(root)) visit(root);
@@ -603,7 +623,7 @@ describe("L3 errors and recovery", () => {
     });
     let raced = false;
     const deadline = Date.now() + 15_000;
-    while (!raced && Date.now() < deadline) {
+    while (Date.now() < deadline) {
       if (stagingEntries(fx.home).length > 0) {
         mkdirSync(join(fx.home, ".xlr"));
         writeFileSync(join(fx.home, ".xlr", "sentinel.txt"), "race sentinel\n", "utf8");
@@ -674,7 +694,7 @@ describe("L3 errors and recovery", () => {
     });
     let raced = false;
     const deadline = Date.now() + 20_000;
-    while (!raced && Date.now() < deadline) {
+    while (Date.now() < deadline) {
       if (findBackupDirs(fx.home).length > 0) {
         writeFileSync(join(fx.home, ".xlr"), "race regular file\n", { flag: "wx" });
         raced = true;
@@ -692,8 +712,7 @@ describe("L3 errors and recovery", () => {
     expect(exitCode, `stdout=${stdout} stderr=${stderr}`).not.toBe(0);
     expect(stderr).toContain("already exists");
     const targetPath = join(fx.home, ".xlr");
-    expect(lstatSync(targetPath).isFile()).toBe(true);
-    expect(readFileSync(targetPath, "utf8")).toBe("race regular file\n");
+    expect(readRegularFileAndMode(targetPath).bytes.toString("utf8")).toBe("race regular file\n");
     expect(stagingEntries(fx.home)).toEqual([]);
     expect(findBackupDirs(fx.home)).toEqual([]);
   });
