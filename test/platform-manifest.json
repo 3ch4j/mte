@@ -19652,5 +19652,195 @@
       "darwin",
       "win32"
     ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp supervision contract > normal close terminates Job Object even when direct child exits first with lingering active processes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp supervision contract > request timeout sends notifications/cancelled and keeps supervised server and Job Object alive",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp supervision contract > reconnect closes old Job Object and creates a fresh supervised Job Object",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp supervision contract > Windows Job Object supervision does not weaken HostIsolationProbe or allow restricted launches",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L2 windows mcp shim framing and Unicode > preserves spaces and non-ASCII Unicode in paths, cwd, and argv without corrupting MCP stdio",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L2 windows mcp shim framing and Unicode > buildShimEnv strips BUN_OPTIONS and secrets while keeping minimal baseline vars",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > Job assignment failure fails closed, kills shim by handle, closes Job, and masks secrets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > Job creation failure fails closed without spawning shim and masks secrets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > spawn_error for missing executable fails closed, closes Job, and masks secrets",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > concurrent and repeated close() calls are idempotent and never double-close Job handle",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > unexpected server crash triggers idempotent Job Object teardown",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > shim resists workspace bunfig.toml preload and .env injection",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > EOF before READY, setup timeout, and external abort during setup clean up Job fail-closed",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp native Job Object cleanup > normal close kills immediately-spawned grandchild holding exclusive file lock and pipes while bystander survives",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp native Job Object cleanup > request timeout sends notifications/cancelled and keeps real server and grandchild alive",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L1 windows mcp native Job Object cleanup > reconnect kills previous server and grandchild, releases lock, and starts fresh generation",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L2 windows mcp native Unicode paths > native Job Object handles spaces and non-ASCII Unicode paths, cwd, and argv cleanly",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L4 windows mcp native hung child and abrupt parent exit > hung child ignoring stdin EOF is terminated with grandchild after grace window while bystander survives",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L4 windows mcp native hung child and abrupt parent exit > abrupt parent exit kills server and immediately-spawned grandchild via KILL_ON_JOB_CLOSE and releases lock while bystander survives",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp native crash recovery > unexpected server crash kills lingering grandchild and releases its exclusive file lock",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > createJobBackendFromSymbols enforces Win32 struct flags, non-inheritable handles, offset 40, and all fail-closed checks",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp native crash recovery > createKernel32JobBackend loads real kernel32.dll ABI, queries active processes, and fails closed on invalid PID",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll FFI ABI load"
   }
 ]
