@@ -622,7 +622,18 @@ describe("L3 MCP hardening errors, security and recovery", () => {
       offline: offline.config,
     });
 
-    const mgr = track(await connectMcpServers({ cwd, home, allowProject: false }));
+    const mgr = track(
+      await connectMcpServers({
+        cwd,
+        home,
+        allowProject: false,
+        // Provide a test isolation probe so device_read/third_party_app launch and specifically prove autoApprove stays ignored.
+        isolationProbe: {
+          platform: process.platform,
+          check: () => ({ enforced: true, reason: "test-probe" }),
+        },
+      }),
+    );
     const warns = mgr.warnings();
     for (const s of ["undeclared", "devread", "comapp", "sens"]) {
       expect(warns.some((w) => w.includes(s) && /autoApprove.*ignored/i.test(w))).toBe(true);

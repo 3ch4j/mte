@@ -2,10 +2,19 @@
 // One call runs ONE child agent (research or worker) to completion and returns its final report; no parallel fan-out.
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
+import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
+import type { HostIsolationProbe, PolicyAuditSink } from "./policy.ts";
 import type { Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { TaskBridge } from "./tasks.ts";
-import { clip, ensurePrivateDir, isInside, MAX_RESULT, realTarget, writePrivateFile, type Tool } from "./tools/guard.ts";
+import {
+  clip,
+  ensurePrivateDir,
+  isInside,
+  MAX_RESULT,
+  realTarget,
+  type Tool,
+  writePrivateFile,
+} from "./tools/guard.ts";
 
 export type SubagentProfile = "research" | "worker";
 export type SubagentStatus = "done" | "error" | "aborted";
@@ -52,6 +61,9 @@ export type SubagentOpts = {
   onSkillsChanged?: (change?: { action: "save" | "delete"; scope: "project" | "global" }) => void | Promise<void>; // parent's live skill registry refresh hook
   readOnlyMode?: () => boolean; // parent's live /plan toggle, enforced on workers too
   allowProjectSkills?: () => boolean | Promise<boolean>;
+  isolationProbe?: HostIsolationProbe;
+  nonInteractive?: boolean;
+  audit?: PolicyAuditSink;
   signal?: AbortSignal;
   approve?: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent?: (e: AgentEvent) => void;
@@ -191,10 +203,7 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
         ? opts.tools.filter((t) => toolNames.has(t.name)).map(researchTool)
         : opts.tools.filter((t) => t.name !== "subagent");
 
-    const childEnv =
-      opts.home !== undefined
-        ? { ...(opts.env ?? {}), HOME: opts.env?.HOME ?? opts.home }
-        : opts.env;
+    const childEnv = opts.home !== undefined ? { ...(opts.env ?? {}), HOME: opts.env?.HOME ?? opts.home } : opts.env;
 
     const childErrors: string[] = [];
     child = createAgent({
@@ -208,6 +217,9 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
       ...(opts.tasks !== undefined && { tasks: opts.tasks }),
       ...(opts.onSkillsChanged !== undefined && { onSkillsChanged: opts.onSkillsChanged }),
       ...(opts.allowProjectSkills !== undefined && { allowProjectSkills: opts.allowProjectSkills }),
+      ...(opts.isolationProbe !== undefined && { isolationProbe: opts.isolationProbe }),
+      ...(opts.nonInteractive !== undefined && { nonInteractive: opts.nonInteractive }),
+      ...(opts.audit !== undefined && { audit: opts.audit }),
       readOnlyMode: profile === "research" ? () => true : () => Boolean(opts.readOnlyMode?.()),
       approve:
         profile === "research"
