@@ -87,6 +87,28 @@ Example redacted profile fragment (`~/.mte/providers.json`):
 - **Stale, retry, and auth states**: transient failures (network, timeout, 408/429/5xx, invalid catalog) keep the last complete snapshot marked `stale` and retry after 120s, 240s, then 300s (honoring longer `Retry-After` on 429, including for manual refreshes with `model discovery: retry later`, and stepping in bounded intervals for very large deadlines). HTTP 401/403 clears the cached catalog and pauses automatic retries until you refresh or change the connection.
 - **Downgrade note**: older `mte` versions may drop optional fields on save; re-enable discovery after upgrading if needed, or set `autoDiscover: false` and restart.
 
+## MCP servers
+
+MCP servers are configured in `~/.mte/mcp.json` (global) and `<cwd>/.mte/mcp.json` (project, gated by project trust) under `"mcpServers"`. Use `mte`'s `/mcp inspect <server>` and `/mcp doctor` to review resolved policy metadata and diagnostics without revealing secret values.
+
+- **Minimal stdio environment**: both global and project `stdio` servers start with a minimal allowlisted OS/terminal/locale environment, not your full shell environment. Declare every variable a server needs in its `env` block explicitly. `${VAR}` interpolation reads only from mte's filtered configuration env (never ambient `process.env` or a project `.env`):
+  ```json
+  {
+    "mcpServers": {
+      "local-search": {
+        "command": "bun",
+        "args": ["run", "server.ts"],
+        "env": { "INDEX_DIR": "${MCP_INDEX_DIR}" }
+      }
+    }
+  }
+  ```
+- **HTTPS by default**: remote HTTP servers must use `https://`. `http://` is permitted only for verified loopback hosts (`127.0.0.1`, `::1`, or `localhost` whose DNS resolves exclusively to loopback) when `"allowInsecureLoopback": true` is explicitly set; remote HTTP and non-loopback resolution are always refused.
+- **Capabilities, sensitivity, and `autoApprove`**: optionally declare server-wide `capabilities`, per-tool `toolCapabilities`, and `sensitiveData`:
+  - Valid capabilities: `offline_analysis`, `workspace_write`, `network`, `third_party_app`, `device_read`, `physical_effect`.
+  - `autoApprove` applies only to tools explicitly classified with `offline_analysis` capabilities, when the server is not `sensitiveData: true` and server tool annotations do not escalate risk (`destructiveHint`, `openWorldHint`, `readOnlyHint: false`). Undeclared, non-`offline_analysis`, sensitive, drifted, or escalated tools still require approval.
+  - `physical_effect` servers and tools are hard-denied pending separate safety review; they cannot be approved interactively, bypassed with `--yes`, or reached via `autoApprove`.
+
 ## In-session commands
 
 | Command | Purpose |

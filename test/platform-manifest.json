@@ -3536,6 +3536,141 @@
     ]
   },
   {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L1 MCP hardening contract > global and project stdio servers do not inherit unrelated parent secrets, including after reconnect",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L1 MCP hardening contract > HTTP MCP rejects plain http:// by default and connects with explicit allowInsecureLoopback for 127.0.0.1 and verified localhost",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L1 MCP hardening contract > autoApprove applies to explicitly classified offline_analysis tools and inspect exposes policy metadata",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L2 MCP hardening format and framing > buildStdioEnv enforces Windows case-insensitive allowlist matching, override dedup, prototype safety, and protected BUN_OPTIONS",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L2 MCP hardening format and framing > isLoopbackIp and isLoopbackHostname handle IPv4, IPv6, IPv4-mapped loopback, and reject non-loopback",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L2 MCP hardening format and framing > config validation rejects malformed policy fields and configFingerprint changes when policy fields change",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L3 MCP hardening errors, security and recovery > remote http:// is always refused even with allowInsecureLoopback: true, and localhost resolving to non-loopback fails closed without connecting",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L3 MCP hardening errors, security and recovery > physical_effect server is hard-denied before launch/discovery across connectMcpServer, start, reconnect, doctor, and agent meta-tool even with --yes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L3 MCP hardening errors, security and recovery > physical_effect tool is hard-denied before approve() even with autoApprove and --yes; disabling autoApprove never turns hard-deny into a prompt",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L3 MCP hardening errors, security and recovery > autoApprove is ignored fail-closed for undeclared, non-offline_analysis, sensitiveData, and escalated annotations; safe annotations never grant autoApprove",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L3 MCP hardening errors, security and recovery > mid-session annotation drift and config reload re-evaluate policy and revoke autoApprove and session grants",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L3 MCP hardening errors, security and recovery > protected dotenv strips BUN_OPTIONS without copying ambient BUN_OPTIONS, and launch errors remain masked without full-inheritance retry",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L4 MCP hardening real-world edges > verified loopback HTTP MCP bypasses ambient HTTP_PROXY/ALL_PROXY and preserves cross-origin redirect refusal",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L4 MCP hardening real-world edges > mixed server with per-tool toolCapabilities enforces distinct offline_analysis, workspace_write, and physical_effect outcomes",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/mcp-hardening.test.ts",
+    "title": "L4 MCP hardening real-world edges > toolCapabilities ignores Object.prototype keys like toString/__proto__ and loopback DNS verification honors timeoutMs/AbortSignal",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
     "file": "test/mcp-lifecycle.test.ts",
     "title": "L1 MCP lifecycle contract basics > 0 configured/enabled servers produces undefined metaTool and empty catalog",
     "os": [

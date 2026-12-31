@@ -1,9 +1,12 @@
 // Zero-dependency MCP JSON-RPC 2.0 client (Step 6c, docs/plan-step-6-capabilities.md §3.3/§4).
 // Config: ~/.mte/mcp.json plus <cwd>/.mte/mcp.json when the caller allows the project (trust is gated outside).
-// Transports: stdio (spawnTool child, newline-delimited JSON-RPC) and Streamable HTTP (JSON or SSE responses,
+// Transports: stdio (Bun.spawn child with a minimal allowlisted env, newline-delimited JSON-RPC) and Streamable HTTP (JSON or SSE responses,
 // Mcp-Session-Id). MCP Tools only. All secrets from config env/headers are masked from statuses, errors and warnings.
+import { lookup as dnsLookup } from "node:dns/promises";
 import { constants, realpathSync } from "node:fs";
 import { access, lstat, open, stat } from "node:fs/promises";
+import http from "node:http";
+import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { urlSecretsOf } from "./provider.ts";
@@ -28,6 +31,23 @@ import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
 
 export type ConfigEnv = Record<string, string | undefined>;
 
+export const MCP_CAPABILITIES = [
+  "offline_analysis",
+  "workspace_write",
+  "network",
+  "third_party_app",
+  "device_read",
+  "physical_effect",
+] as const;
+export type McpCapability = (typeof MCP_CAPABILITIES)[number];
+
+export type McpToolAnnotations = {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+};
+
 export type McpServerStartup = "on-demand" | "eager";
 
 export type McpServerConfig = {
@@ -44,6 +64,10 @@ export type McpServerConfig = {
   description?: string;
   idleTimeoutMs?: number;
   maxConcurrent?: number;
+  allowInsecureLoopback?: boolean;
+  capabilities?: McpCapability[];
+  toolCapabilities?: Record<string, McpCapability[]>;
+  sensitiveData?: boolean;
 };
 
 export type McpTransportKind = "stdio" | "http";
@@ -118,6 +142,8 @@ export type McpToolInspect = {
   requiresApproval: boolean;
   autoApprove: boolean;
   inputSchema: unknown;
+  capabilities?: McpCapability[];
+  denied: boolean;
 };
 
 export type McpServerInspect = {
@@ -134,6 +160,9 @@ export type McpServerInspect = {
   envKeys: string[];
   headerKeys: string[];
   autoApprove: string[];
+  capabilities?: McpCapability[];
+  sensitiveData?: boolean;
+  allowInsecureLoopback?: boolean;
   timeoutMs?: number;
   idleTimeoutMs: number;
   maxConcurrent: number;
@@ -181,12 +210,14 @@ export type McpManagerOpts = {
   listChangedDebounceMs?: number;
   onChange?: () => void;
   onWarning?: (warning: string) => void;
+  lookup?: (host: string) => Promise<string[]>;
 };
 
 export type McpRemoteTool = {
   name: string;
   description?: string;
   inputSchema?: unknown;
+  annotations?: McpToolAnnotations;
   fingerprint?: string;
 };
 
@@ -206,6 +237,7 @@ export type McpConnectOpts = {
   protectedPaths?: readonly string[];
   timeoutMs?: number;
   onWarning?: (warning: string) => void;
+  lookup?: (host: string) => Promise<string[]>;
 };
 
 export type McpRequestOpts = { timeoutMs?: number; signal?: AbortSignal };
@@ -243,7 +275,7 @@ const MCP_BLOCKED_ENV_KEYS = new Set([
   "ANTHROPIC_API_KEY",
   "GEMINI_API_KEY",
 ]);
-const PROJECT_STDIO_ENV_ALLOWLIST = [
+const STDIO_ENV_ALLOWLIST = [
   "PATH",
   "HOME",
   "USER",
@@ -271,6 +303,154 @@ const PROJECT_STDIO_ENV_ALLOWLIST = [
   "PROGRAMFILES",
   "NUMBER_OF_PROCESSORS",
 ] as const;
+
+const MCP_CAPABILITY_SET = new Set<string>(MCP_CAPABILITIES);
+const isMcpCapability = (v: unknown): v is McpCapability => typeof v === "string" && MCP_CAPABILITY_SET.has(v);
+
+export function buildStdioEnv(
+  parentEnv: ConfigEnv,
+  serverEnv?: Record<string, string>,
+  opts?: { platform?: NodeJS.Platform; configInside?: boolean },
+): Record<string, string> {
+  const win = (opts?.platform ?? process.platform) === "win32";
+  const out: Record<string, string> = {};
+  const parentEntries = Object.entries(parentEnv);
+  for (const key of STDIO_ENV_ALLOWLIST) {
+    let value: string | undefined;
+    if (win) {
+      const lower = key.toLowerCase();
+      for (const [pk, pv] of parentEntries) {
+        if (pk.toLowerCase() === lower && typeof pv === "string") {
+          value = pv;
+          break;
+        }
+      }
+    } else if (typeof parentEnv[key] === "string") {
+      value = parentEnv[key];
+    }
+    if (value !== undefined) out[key] = value;
+  }
+  if (serverEnv) {
+    for (const [k, v] of Object.entries(serverEnv)) {
+      if (typeof v !== "string") continue;
+      if (win) {
+        const lower = k.toLowerCase();
+        for (const existing of Object.keys(out)) {
+          if (existing.toLowerCase() === lower) delete out[existing];
+        }
+      }
+      Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  if (opts?.configInside === true) {
+    let sourceValue: string | undefined;
+    if (win) {
+      for (const [k, v] of Object.entries(out)) {
+        if (k.toLowerCase() === "bun_options") {
+          sourceValue = v;
+          break;
+        }
+      }
+      for (const k of Object.keys(out)) {
+        if (k.toLowerCase() === "bun_options") delete out[k];
+      }
+    } else {
+      sourceValue = out.BUN_OPTIONS;
+      delete out.BUN_OPTIONS;
+    }
+    out.BUN_OPTIONS = stripBunEnvFileFlags(sourceValue);
+  }
+  return out;
+}
+
+const envValueCI = (env: Record<string, string | undefined>, key: string): string | undefined => {
+  if (process.platform === "win32") {
+    const lower = key.toLowerCase();
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toLowerCase() === lower) return v;
+    }
+    return undefined;
+  }
+  return env[key];
+};
+
+const stripIpDecorations = (ip: string): string => {
+  let s = String(ip ?? "").trim();
+  if (s.startsWith("[") && s.endsWith("]")) s = s.slice(1, -1);
+  if (s.includes(":")) {
+    const zoneAt = s.indexOf("%");
+    if (zoneAt !== -1) s = s.slice(0, zoneAt);
+  }
+  return s;
+};
+
+const parseIpv4Parts = (s: string): number[] | null => {
+  const parts = s.split(".");
+  if (parts.length !== 4) return null;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    nums.push(n);
+  }
+  return nums;
+};
+
+const parseIpv6Words = (s: string): number[] | null => {
+  if (s.includes("%")) return null;
+  const halves = s.split("::");
+  if (halves.length > 2) return null;
+  const parseSide = (part: string): number[] | null => {
+    if (part === "") return [];
+    const out: number[] = [];
+    for (const piece of part.split(":")) {
+      if (piece.includes(".")) {
+        const v4 = parseIpv4Parts(piece);
+        if (!v4) return null;
+        out.push((v4[0]! << 8) | v4[1]!, (v4[2]! << 8) | v4[3]!);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(piece)) return null;
+        out.push(parseInt(piece, 16));
+      }
+    }
+    return out;
+  };
+  const head = parseSide(halves[0]!);
+  const tail = halves.length === 2 ? parseSide(halves[1]!) : [];
+  if (!head || !tail) return null;
+  if (halves.length === 2) {
+    const missing = 8 - head.length - tail.length;
+    if (missing < 1) return null;
+    return [...head, ...new Array<number>(missing).fill(0), ...tail];
+  }
+  return head.length === 8 ? head : null;
+};
+
+export function isLoopbackIp(ip: string): boolean {
+  const s = stripIpDecorations(ip);
+  if (s === "") return false;
+  const v4 = parseIpv4Parts(s);
+  if (v4) return v4[0] === 127;
+  const words = parseIpv6Words(s);
+  if (!words) return false;
+  const [a, b, c, d, e, f, g, h] = words as [number, number, number, number, number, number, number, number];
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0 && g === 0 && h === 1) return true;
+  if (a === 0 && b === 0 && c === 0 && d === 0 && e === 0 && f === 0xffff && (g & 0xff00) === 0x7f00) return true;
+  return false;
+}
+
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = String(hostname ?? "").trim();
+  if (h === "") return false;
+  const lower = h.toLowerCase();
+  if (lower === "localhost" || lower === "localhost.") return true;
+  return isLoopbackIp(h);
+}
+
+export function annotationsEscalateRisk(ann?: McpToolAnnotations): boolean {
+  return ann?.destructiveHint === true || ann?.openWorldHint === true || ann?.readOnlyHint === false;
+}
 
 // Strip mte's own provider/tool secrets from the env map used for mcp.json ${VAR} interpolation.
 export function filterMcpConfigEnv(rawEnv: ConfigEnv, extraSecrets: readonly (string | undefined)[] = []): ConfigEnv {
@@ -377,8 +557,71 @@ const canonicalJson = (v: unknown): string => {
 
 const sha256Hex = (s: string): string => new Bun.CryptoHasher("sha256").update(s).digest("hex");
 
-const toolFingerprint = (tool: Pick<McpRemoteTool, "name" | "description" | "inputSchema">): string =>
-  sha256Hex(canonicalJson({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }));
+const toolFingerprint = (tool: Pick<McpRemoteTool, "name" | "description" | "inputSchema" | "annotations">): string =>
+  sha256Hex(
+    canonicalJson({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      annotations: tool.annotations,
+    }),
+  );
+
+const effectiveCapabilitiesFor = (config: McpServerConfig, remoteName: string): McpCapability[] | undefined =>
+  config.toolCapabilities && Object.hasOwn(config.toolCapabilities, remoteName)
+    ? config.toolCapabilities[remoteName]
+    : config.capabilities;
+
+const physicalEffectToolNames = (config: McpServerConfig): string[] => {
+  if (!config.toolCapabilities) return [];
+  const out: string[] = [];
+  for (const [toolName, caps] of Object.entries(config.toolCapabilities)) {
+    if (Array.isArray(caps) && caps.includes("physical_effect")) out.push(toolName);
+  }
+  return out;
+};
+
+const serverHasPhysicalEffectCapability = (config: McpServerConfig): boolean =>
+  config.capabilities?.includes("physical_effect") === true;
+
+const toolHasPhysicalEffectCapability = (config: McpServerConfig, remoteName: string): boolean =>
+  effectiveCapabilitiesFor(config, remoteName)?.includes("physical_effect") === true;
+
+const serverPolicyDenyMessage = (name: string): string =>
+  `MCP server "${name}" denied by policy: physical_effect capability is disabled pending safety review`;
+
+const toolPolicyDenyMessage = (serverName: string, remoteName: string): string =>
+  `MCP tool "${remoteName}" on server "${serverName}" denied by policy: physical_effect capability is disabled pending safety review`;
+
+const isAutoApproveStaticallyEligible = (config: McpServerConfig, remoteName: string): boolean => {
+  if (serverHasPhysicalEffectCapability(config) || toolHasPhysicalEffectCapability(config, remoteName)) return false;
+  if (config.sensitiveData === true) return false;
+  const capabilities = effectiveCapabilitiesFor(config, remoteName);
+  if (!capabilities || capabilities.length === 0) return false;
+  return capabilities.every((c) => c === "offline_analysis");
+};
+
+const autoApproveStaticDisqualifiers = (config: McpServerConfig, remoteName: string): string[] => {
+  const reasons: string[] = [];
+  const capabilities = effectiveCapabilitiesFor(config, remoteName);
+  if (serverHasPhysicalEffectCapability(config) || capabilities?.includes("physical_effect") === true) {
+    reasons.push("denied by policy: physical_effect capability is disabled pending safety review");
+  } else if (!capabilities || capabilities.length === 0) {
+    reasons.push('capabilities must be declared as ["offline_analysis"]');
+  } else if (!capabilities.every((c) => c === "offline_analysis")) {
+    reasons.push('capabilities must be exactly ["offline_analysis"]');
+  }
+  if (config.sensitiveData === true) reasons.push("sensitiveData is true");
+  return reasons;
+};
+
+const isAutoApproveEligible = (config: McpServerConfig, remote: McpRemoteTool, drifted: boolean): boolean => {
+  if (drifted) return false;
+  if (!(config.autoApprove ?? []).includes(remote.name)) return false;
+  if (!isAutoApproveStaticallyEligible(config, remote.name)) return false;
+  if (annotationsEscalateRisk(remote.annotations)) return false;
+  return true;
+};
 
 const configFingerprintOf = (
   name: string,
@@ -534,6 +777,16 @@ const validateRemoteTool = (
     }
     tool.inputSchema = schema.schema;
   }
+  if (isObj(item.annotations)) {
+    const annotations: McpToolAnnotations = {};
+    if (typeof item.annotations.readOnlyHint === "boolean") annotations.readOnlyHint = item.annotations.readOnlyHint;
+    if (typeof item.annotations.destructiveHint === "boolean")
+      annotations.destructiveHint = item.annotations.destructiveHint;
+    if (typeof item.annotations.idempotentHint === "boolean")
+      annotations.idempotentHint = item.annotations.idempotentHint;
+    if (typeof item.annotations.openWorldHint === "boolean") annotations.openWorldHint = item.annotations.openWorldHint;
+    if (Object.keys(annotations).length > 0) tool.annotations = annotations;
+  }
   tool.fingerprint = toolFingerprint(tool);
   return tool;
 };
@@ -672,6 +925,64 @@ function resolveServerConfig(
     }
     maxConcurrent = raw.maxConcurrent;
   }
+  let allowInsecureLoopback: boolean | undefined;
+  if (raw.allowInsecureLoopback !== undefined) {
+    if (typeof raw.allowInsecureLoopback !== "boolean") {
+      return { warnings: [`mcp server "${name}" skipped: allowInsecureLoopback must be a boolean`] };
+    }
+    allowInsecureLoopback = raw.allowInsecureLoopback;
+  }
+  let capabilities: McpCapability[] | undefined;
+  if (raw.capabilities !== undefined) {
+    if (!Array.isArray(raw.capabilities) || raw.capabilities.some((c) => !isMcpCapability(c))) {
+      return {
+        warnings: [
+          `mcp server "${name}" skipped: capabilities must be an array of known capability names (${MCP_CAPABILITIES.join(", ")})`,
+        ],
+      };
+    }
+    capabilities = [...(raw.capabilities as McpCapability[])];
+  }
+  let toolCapabilities: Record<string, McpCapability[]> | undefined;
+  if (raw.toolCapabilities !== undefined) {
+    if (!isObj(raw.toolCapabilities)) {
+      return {
+        warnings: [
+          `mcp server "${name}" skipped: toolCapabilities must be an object mapping tool names to capability arrays`,
+        ],
+      };
+    }
+    const parsedToolCapabilities: Record<string, McpCapability[]> = Object.create(null);
+    for (const [toolName, list] of Object.entries(raw.toolCapabilities)) {
+      if (!Array.isArray(list) || list.some((c) => !isMcpCapability(c))) {
+        return {
+          warnings: [
+            `mcp server "${name}" skipped: toolCapabilities["${toolName}"] must be an array of known capability names (${MCP_CAPABILITIES.join(", ")})`,
+          ],
+        };
+      }
+      Object.defineProperty(parsedToolCapabilities, toolName, {
+        value: [...(list as McpCapability[])],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    toolCapabilities = parsedToolCapabilities;
+  }
+  let sensitiveData: boolean | undefined;
+  if (raw.sensitiveData !== undefined) {
+    if (typeof raw.sensitiveData !== "boolean") {
+      return { warnings: [`mcp server "${name}" skipped: sensitiveData must be a boolean`] };
+    }
+    sensitiveData = raw.sensitiveData;
+  }
+  const assignPolicyFields = (config: McpServerConfig): void => {
+    if (allowInsecureLoopback !== undefined) config.allowInsecureLoopback = allowInsecureLoopback;
+    if (capabilities !== undefined) config.capabilities = capabilities;
+    if (toolCapabilities !== undefined) config.toolCapabilities = toolCapabilities;
+    if (sensitiveData !== undefined) config.sensitiveData = sensitiveData;
+  };
   const effectiveIdleTimeoutMs = idleTimeoutMs ?? (startup === "on-demand" ? DEFAULT_IDLE_TIMEOUT_MS : 0);
   const effectiveMaxConcurrent = maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
   const metaFields = {
@@ -684,6 +995,7 @@ function resolveServerConfig(
   if (raw.disabled === true) {
     const transport: McpTransportKind = typeof raw.url === "string" && raw.url.trim() !== "" ? "http" : "stdio";
     const config: McpServerConfig = { disabled: true, ...metaFields };
+    assignPolicyFields(config);
     const server: LoadedMcpServer = {
       name,
       transport,
@@ -745,6 +1057,14 @@ function resolveServerConfig(
     }
     autoApprove = [...(raw.autoApprove as string[])];
   }
+  const warnAutoApprove = (config: McpServerConfig): void => {
+    for (const toolName of config.autoApprove ?? []) {
+      const reasons = autoApproveStaticDisqualifiers(config, toolName);
+      if (reasons.length > 0) {
+        warnings.push(`mcp server "${name}": autoApprove for tool "${toolName}" ignored: ${reasons.join("; ")}`);
+      }
+    }
+  };
 
   const hasUrl = typeof raw.url === "string" && raw.url.trim() !== "";
   const hasCommand = typeof raw.command === "string" && raw.command.trim() !== "";
@@ -770,16 +1090,35 @@ function resolveServerConfig(
       return { warnings: [`mcp server "${name}" skipped: missing config env ${[...missing].join(", ")}`] };
     }
     if (url === "") return { warnings: [`mcp server "${name}" skipped: url resolves to empty`] };
+    let parsedUrl: URL;
     try {
-      const parsed = new URL(url);
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("bad protocol");
+      parsedUrl = new URL(url);
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") throw new Error("bad protocol");
     } catch {
       return { warnings: [`mcp server "${name}" skipped: invalid url`] };
     }
+    if (parsedUrl.protocol === "http:") {
+      if (allowInsecureLoopback !== true) {
+        return {
+          warnings: [
+            `mcp server "${name}" skipped: HTTP URL requires https:// (set "allowInsecureLoopback": true for loopback development)`,
+          ],
+        };
+      }
+      if (!isLoopbackHostname(parsedUrl.hostname)) {
+        return {
+          warnings: [
+            `mcp server "${name}" skipped: allowInsecureLoopback only permits loopback hosts (127.0.0.1, ::1, localhost)`,
+          ],
+        };
+      }
+    }
     for (const s of urlSecretsOf(url)) addSecret(s, true);
     const config: McpServerConfig = { url, headers, disabled: false, ...metaFields };
+    assignPolicyFields(config);
     if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
     if (raw.autoApprove !== undefined) config.autoApprove = autoApprove;
+    warnAutoApprove(config);
     const server: LoadedMcpServer = {
       name,
       transport: "http",
@@ -827,8 +1166,10 @@ function resolveServerConfig(
   }
   if (command === "") return { warnings: [`mcp server "${name}" skipped: command resolves to empty`] };
   const config: McpServerConfig = { command, args, env, cwd: cwd ?? resolve(baseCwd), disabled: false, ...metaFields };
+  assignPolicyFields(config);
   if (timeoutMs !== undefined) config.timeoutMs = timeoutMs;
   if (raw.autoApprove !== undefined) config.autoApprove = autoApprove;
+  warnAutoApprove(config);
   const server: LoadedMcpServer = {
     name,
     transport: "stdio",
@@ -1000,7 +1341,6 @@ function createStdioTransport(
   config: McpServerConfig,
   baseCwd: string,
   secrets: string[],
-  scope: "global" | "project" = "global",
   protectedPaths?: readonly string[],
   onNotification?: (method: string, params: unknown) => void,
 ): InternalTransport {
@@ -1040,35 +1380,18 @@ function createStdioTransport(
 
   const configInside =
     hasProtectedEnvFileAbove(cwd, protectedPaths) || hasProtectedEnvFileAbove(baseCwd, protectedPaths);
-  const bunNoEnv = configInside ? { BUN_OPTIONS: stripBunEnvFileFlags(process.env.BUN_OPTIONS) } : undefined;
 
   let proc: Bun.PipedSubprocess;
   try {
-    if (scope === "project") {
-      // Project stdio MCP servers get a minimal allowlisted baseline env + explicit config.env (never full process.env).
-      const env: Record<string, string | undefined> = {};
-      for (const k of PROJECT_STDIO_ENV_ALLOWLIST) {
-        if (process.env[k] !== undefined) env[k] = process.env[k];
-      }
-      Object.assign(env, config.env, bunNoEnv);
-      proc = Bun.spawn<"pipe", "pipe", "pipe">([command, ...args], {
-        cwd,
-        env,
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-        detached: posix,
-      });
-    } else {
-      proc = spawnTool<"pipe", "pipe", "pipe">([command, ...args], {
-        cwd,
-        env: { ...config.env, ...bunNoEnv },
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-        detached: posix,
-      });
-    }
+    const env = buildStdioEnv(process.env, config.env, { configInside });
+    proc = Bun.spawn<"pipe", "pipe", "pipe">([command, ...args], {
+      cwd,
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: posix,
+    });
   } catch (e) {
     throw new Error(maskFn(`failed to start MCP server "${serverName}": ${errText(e)}`));
   }
@@ -1385,10 +1708,318 @@ async function readBoundedText(res: Response, maxBytes = MAX_HTTP_BODY_BYTES): P
   return new TextDecoder("utf-8").decode(merged);
 }
 
-async function fetchMcpSameOrigin(startUrl: string, init: RequestInit): Promise<Response> {
+type McpHttpFetchOpts = {
+  allowInsecureLoopback?: boolean;
+  lookup?: (host: string) => Promise<string[]>;
+};
+
+type PinnedLoopbackAddress = { address: string; family: 4 | 6 };
+
+const loopbackVerificationError = (host: string): Error =>
+  new Error(`MCP HTTP loopback verification failed for "${host}": resolved to non-loopback address`);
+
+async function verifyLoopbackAddresses(
+  hostname: string,
+  lookup?: (host: string) => Promise<string[]>,
+  signal?: AbortSignal,
+): Promise<PinnedLoopbackAddress[]> {
+  if (signal?.aborted) {
+    const r = signal.reason;
+    throw r instanceof Error ? r : new Error(typeof r === "string" && r ? r : "aborted");
+  }
+  const host = stripIpDecorations(hostname);
+  if (isLoopbackIp(hostname)) {
+    const version = isIP(host);
+    if (version !== 4 && version !== 6) throw loopbackVerificationError(host);
+    return [{ address: host, family: version }];
+  }
+  const raceAbort = <T>(p: Promise<T>): Promise<T> => {
+    if (!signal) return p;
+    if (signal.aborted) {
+      const r = signal.reason;
+      return Promise.reject(r instanceof Error ? r : new Error(typeof r === "string" && r ? r : "aborted"));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        const r = signal.reason;
+        reject(r instanceof Error ? r : new Error(typeof r === "string" && r ? r : "aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      p.then(
+        (v) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
+  };
+  let addresses: string[];
+  try {
+    const pending = lookup
+      ? Promise.resolve(lookup(host))
+      : dnsLookup(host, { all: true, verbatim: true }).then((list) => list.map((a) => a.address));
+    addresses = await raceAbort(pending);
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    throw loopbackVerificationError(host);
+  }
+  if (signal?.aborted) {
+    const r = signal.reason;
+    throw r instanceof Error ? r : new Error(typeof r === "string" && r ? r : "aborted");
+  }
+  if (!Array.isArray(addresses) || addresses.length === 0) throw loopbackVerificationError(host);
+  const pinned: PinnedLoopbackAddress[] = [];
+  for (const address of addresses) {
+    if (typeof address !== "string" || !isLoopbackIp(address)) throw loopbackVerificationError(host);
+    const clean = stripIpDecorations(address);
+    const version = isIP(clean);
+    if (version !== 4 && version !== 6) throw loopbackVerificationError(host);
+    pinned.push({ address: clean, family: version });
+  }
+  return pinned;
+}
+
+function pinnedLoopbackFetch(
+  url: URL,
+  addresses: readonly PinnedLoopbackAddress[],
+  init: RequestInit,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    let host = url.hostname;
+    if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+    const signal = init.signal ?? undefined;
+    const requestHeaders = new Headers(init.headers ?? undefined);
+    const headers: Record<string, string> = {};
+    requestHeaders.forEach((value, key) => {
+      headers[key] = value;
+    });
+    headers.host = url.host;
+    if (!requestHeaders.has("accept-encoding")) headers["accept-encoding"] = "identity";
+    let body: string | Uint8Array | undefined;
+    if (typeof init.body === "string") body = init.body;
+    else if (init.body instanceof Uint8Array) body = init.body;
+    else if (init.body instanceof ArrayBuffer) body = new Uint8Array(init.body);
+    if (body !== undefined && !requestHeaders.has("content-length")) {
+      const len = typeof body === "string" ? new TextEncoder().encode(body).byteLength : body.byteLength;
+      headers["content-length"] = String(len);
+    }
+    let settled = false;
+    let streamEnded = false;
+    let activeRes: http.IncomingMessage | undefined;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const cleanupAbort = () => signal?.removeEventListener("abort", onAbort);
+    const toErr = (r: unknown) => (r instanceof Error ? r : new Error(String(r)));
+    // Reject pre-aborted signals BEFORE creating req/socket so req.destroy() can never emit an uncaught 'error'.
+    if (signal?.aborted) {
+      fail(toErr(signal.reason ?? new Error("aborted")));
+      return;
+    }
+    const req = http.request(
+      {
+        protocol: "http:",
+        hostname: host,
+        port: url.port ? Number(url.port) : 80,
+        path: `${url.pathname}${url.search}`,
+        method: init.method ?? "GET",
+        headers,
+        agent: false, // never reuse sockets; ambient HTTP_PROXY/ALL_PROXY cannot hijack loopback traffic
+        lookup(_h: string, lopts: unknown, cb: (...args: any[]) => void) {
+          const all = typeof lopts === "object" && lopts !== null && (lopts as { all?: boolean }).all;
+          if (all)
+            cb(
+              null,
+              addresses.map((a) => ({ address: a.address, family: a.family })),
+            );
+          else cb(null, addresses[0]!.address, addresses[0]!.family);
+        },
+      },
+      (res) => {
+        if (settled) {
+          res.destroy();
+          return;
+        }
+        res.pause();
+        try {
+          const responseHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) for (const item of v) responseHeaders.append(k, item);
+            else if (typeof v === "string") responseHeaders.set(k, v);
+          }
+          const status = res.statusCode ?? 500;
+          const nullBody = status === 204 || status === 205 || status === 304;
+          if (nullBody) {
+            cleanupAbort();
+            res.destroy();
+            const response = new Response(null, { status, headers: responseHeaders });
+            settled = true;
+            resolve(response);
+            return;
+          }
+          activeRes = res;
+          let attached = false;
+          let hasEarlyError = false;
+          let earlyError: unknown;
+          res.on("error", (e) => {
+            if (!attached) {
+              earlyError = e;
+              hasEarlyError = true;
+              return;
+            }
+            if (streamEnded) return;
+            streamEnded = true;
+            cleanupAbort();
+            try {
+              streamController?.error(e);
+            } catch {}
+          });
+          const attach = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+            if (attached) return;
+            attached = true;
+            if (streamEnded) return;
+            if (hasEarlyError) {
+              streamEnded = true;
+              cleanupAbort();
+              try {
+                controller.error(earlyError);
+              } catch {}
+              return;
+            }
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            if (res.readableEnded) {
+              streamEnded = true;
+              cleanupAbort();
+              try {
+                controller.close();
+              } catch {}
+              return;
+            }
+            if (res.destroyed && res.readableLength === 0) {
+              streamEnded = true;
+              cleanupAbort();
+              try {
+                controller.error(new Error("response stream closed"));
+              } catch {}
+              return;
+            }
+            res.on("data", (chunk: Buffer | Uint8Array) => {
+              if (streamEnded) return;
+              try {
+                controller.enqueue(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+                if ((controller.desiredSize ?? 0) <= 0) res.pause();
+              } catch {
+                streamEnded = true;
+                cleanupAbort();
+                res.destroy();
+              }
+            });
+            res.on("end", () => {
+              if (streamEnded) return;
+              streamEnded = true;
+              cleanupAbort();
+              try {
+                controller.close();
+              } catch {}
+            });
+            res.on("close", () => {
+              if (streamEnded || res.readableEnded || res.readableLength > 0) return;
+              streamEnded = true;
+              cleanupAbort();
+              try {
+                controller.error(new Error("response stream closed prematurely"));
+              } catch {}
+            });
+          };
+          const stream = new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                streamController = controller;
+              },
+              pull(controller) {
+                if (streamEnded) return;
+                if (!attached) attach(controller);
+                if (!streamEnded) res.resume();
+              },
+              cancel() {
+                if (streamEnded) return;
+                streamEnded = true;
+                cleanupAbort();
+                res.destroy();
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          const response = new Response(stream, { status, headers: responseHeaders });
+          settled = true;
+          resolve(response);
+        } catch (e) {
+          cleanupAbort();
+          res.destroy();
+          fail(e);
+        }
+      },
+    );
+    const onAbort = () => {
+      const err = toErr(signal?.reason ?? new Error("aborted"));
+      if (activeRes) {
+        if (streamEnded) return;
+        streamEnded = true;
+        cleanupAbort();
+        activeRes.destroy(err);
+        try {
+          streamController?.error(err);
+        } catch {}
+        return;
+      }
+      req.destroy(err);
+      fail(err);
+    };
+    req.on("error", (e) => {
+      if (!settled) {
+        cleanupAbort();
+        fail(e);
+      }
+    });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (body !== undefined) req.end(body);
+    else req.end();
+  });
+}
+
+async function fetchMcpLoopbackHttp(current: URL, init: RequestInit, opts: McpHttpFetchOpts): Promise<Response> {
+  const addresses = await verifyLoopbackAddresses(current.hostname, opts.lookup, init.signal ?? undefined);
+  return pinnedLoopbackFetch(current, addresses, init);
+}
+
+const assertLoopbackHttpAllowed = (url: URL, opts: McpHttpFetchOpts): void => {
+  if (url.protocol !== "http:") return;
+  if (opts.allowInsecureLoopback !== true) {
+    throw new Error('MCP HTTP URL requires https:// (set "allowInsecureLoopback": true for loopback development)');
+  }
+  if (!isLoopbackHostname(url.hostname)) {
+    throw new Error("MCP HTTP allowInsecureLoopback only permits loopback hosts (127.0.0.1, ::1, localhost)");
+  }
+};
+
+async function fetchMcpSameOrigin(startUrl: string, init: RequestInit, opts: McpHttpFetchOpts = {}): Promise<Response> {
   let current = new URL(startUrl);
   for (let redirects = 0; ; redirects++) {
-    const res = await fetch(current.toString(), { ...init, redirect: "manual" });
+    if (current.protocol === "http:") assertLoopbackHttpAllowed(current, opts);
+    const res =
+      current.protocol === "http:"
+        ? await fetchMcpLoopbackHttp(current, init, opts)
+        : await fetch(current.toString(), { ...init, redirect: "manual" });
     if (!REDIRECT_STATUSES.includes(res.status)) return res;
     const location = res.headers.get("location");
     res.body?.cancel().catch(() => {});
@@ -1495,8 +2126,17 @@ async function readSseResult(
   return found.result;
 }
 
-function createHttpTransport(serverName: string, config: McpServerConfig, secrets: string[]): InternalTransport {
+function createHttpTransport(
+  serverName: string,
+  config: McpServerConfig,
+  secrets: string[],
+  lookup?: (host: string) => Promise<string[]>,
+): InternalTransport {
   const url = config.url ?? "";
+  const fetchOpts: McpHttpFetchOpts = {
+    allowInsecureLoopback: config.allowInsecureLoopback === true,
+    lookup,
+  };
   const defaultHeaders: Record<string, string> = {};
   setHeaderCI(defaultHeaders, "Content-Type", "application/json");
   setHeaderCI(defaultHeaders, "Accept", "application/json, text/event-stream");
@@ -1525,7 +2165,11 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1_000);
     timer.unref?.();
-    void fetchMcpSameOrigin(url, { method: "POST", headers, body: JSON.stringify(msg), signal: controller.signal })
+    void fetchMcpSameOrigin(
+      url,
+      { method: "POST", headers, body: JSON.stringify(msg), signal: controller.signal },
+      fetchOpts,
+    )
       .then((res) => res.body?.cancel().catch(() => {}))
       .catch(() => {})
       .finally(() => clearTimeout(timer));
@@ -1550,7 +2194,11 @@ function createHttpTransport(serverName: string, config: McpServerConfig, secret
     try {
       const headers: Record<string, string> = { ...defaultHeaders };
       if (sessionId !== undefined) setHeaderCI(headers, "Mcp-Session-Id", sessionId);
-      const res = await fetchMcpSameOrigin(url, { method: "POST", headers, body: JSON.stringify(msg), signal });
+      const res = await fetchMcpSameOrigin(
+        url,
+        { method: "POST", headers, body: JSON.stringify(msg), signal },
+        fetchOpts,
+      );
       const sid = res.headers.get("mcp-session-id");
       if (sid !== null && sid.trim() !== "") sessionId = sid;
       if (!res.ok) {
@@ -1770,6 +2418,7 @@ type OpenConnectionOpts = {
   onTransportClosed?: (transport: InternalTransport) => void;
   onNotification?: (method: string, params: unknown) => void;
   onWarning?: (warning: string) => void;
+  lookup?: (host: string) => Promise<string[]>;
 };
 
 async function fetchToolList(
@@ -1817,13 +2466,12 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
   };
   const transport =
     server.transport === "http"
-      ? createHttpTransport(server.name, server.config, server.secrets)
+      ? createHttpTransport(server.name, server.config, server.secrets, opts.lookup)
       : createStdioTransport(
           server.name,
           server.config,
           opts.cwd,
           server.secrets,
-          server.scope,
           opts.protectedPaths,
           opts.onNotification,
         );
@@ -1874,11 +2522,13 @@ type BuiltToolMeta = {
   requiresApproval: boolean;
   autoApprove: boolean;
   inputSchema: unknown;
+  capabilities?: McpCapability[];
+  denied: boolean;
 };
 
 type BuildServerToolsOpts = {
   beginCall?: () => () => void;
-  autoApproveFor?: (remoteName: string) => boolean;
+  autoApproveFor?: (remote: McpRemoteTool) => boolean;
 };
 
 function buildServerTools(
@@ -1888,8 +2538,8 @@ function buildServerTools(
 ): { tools: Tool[]; meta: BuiltToolMeta[] } {
   const serverName = conn.server.name;
   const severitySecrets = conn.server.secrets;
-  const configuredAutoApprove = new Set(conn.server.config.autoApprove ?? []);
-  const autoApproveFor = opts.autoApproveFor ?? ((remoteName: string) => configuredAutoApprove.has(remoteName));
+  const autoApproveFor =
+    opts.autoApproveFor ?? ((remote: McpRemoteTool) => isAutoApproveEligible(conn.server.config, remote, false));
   const tools: Tool[] = [];
   const meta: BuiltToolMeta[] = [];
   for (const remote of conn.rawTools) {
@@ -1904,7 +2554,11 @@ function buildServerTools(
         : `MCP tool "${remote.name}" from server "${serverName}"`;
     const parameters = isObj(remote.inputSchema) ? remote.inputSchema : { type: "object", properties: {} };
     const fingerprint = remote.fingerprint ?? toolFingerprint(remote);
-    const autoApproved = autoApproveFor(remote.name);
+    const effectiveCapabilities = effectiveCapabilitiesFor(conn.server.config, remote.name);
+    const denied = toolHasPhysicalEffectCapability(conn.server.config, remote.name);
+    const deniedMessage = denied ? toolPolicyDenyMessage(serverName, remote.name) : undefined;
+    const autoApproved = !denied && autoApproveFor(remote);
+    const requiresApproval = denied ? true : !autoApproved;
     const tool: Tool = {
       name,
       description,
@@ -1912,8 +2566,11 @@ function buildServerTools(
       fingerprint,
       dangerous: true,
       readOnlyAllowed: false, // autoApprove skips the prompt only; /plan mode still blocks MCP tools
-      requiresApproval: !autoApproved,
+      requiresApproval,
+      ...(denied && { alwaysable: false }),
+      ...(deniedMessage !== undefined && { denyReason: deniedMessage }),
       async run(args: any, ctx: ToolCtx): Promise<ToolOutput> {
+        if (deniedMessage !== undefined) throw new Error(deniedMessage);
         if (ctx?.signal?.aborted)
           throw new Error(maskSecrets(`MCP tool "${remote.name}" call aborted`, severitySecrets));
         const requestArgs = isObj(args) ? args : {};
@@ -1964,9 +2621,11 @@ function buildServerTools(
       remoteName: remote.name,
       description,
       fingerprint,
-      requiresApproval: !autoApproved,
+      requiresApproval,
       autoApprove: autoApproved,
       inputSchema: parameters,
+      ...(effectiveCapabilities !== undefined && { capabilities: [...effectiveCapabilities] }),
+      denied,
     });
   }
   return { tools, meta };
@@ -1985,14 +2644,24 @@ export async function connectMcpServer(
     throw new Error(resolved.warnings.join("; ") || `MCP server "${name}" is not valid`);
   }
   if (resolved.server.disabled) throw new Error(`MCP server "${name}" is disabled`);
+  if (serverHasPhysicalEffectCapability(resolved.server.config)) {
+    throw new Error(serverPolicyDenyMessage(name));
+  }
   const conn = await openConnection(resolved.server, {
     cwd,
     protectedPaths: opts.protectedPaths,
     timeoutMs: opts.timeoutMs,
     onWarning: opts.onWarning,
+    lookup: opts.lookup,
   });
   const used = new Set<string>(BUILTIN_TOOL_NAMES);
-  const built = buildServerTools(conn, used);
+  let built: { tools: Tool[]; meta: BuiltToolMeta[] };
+  try {
+    built = buildServerTools(conn, used);
+  } catch (e) {
+    await conn.close().catch(() => {});
+    throw e;
+  }
   return {
     name,
     transport: resolved.server.transport,
@@ -2260,8 +2929,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
   ): { tools: Tool[]; meta: BuiltToolMeta[] } => {
     const conn = state.conn!;
     return buildServerTools(conn, used, {
-      autoApproveFor: (remoteName) =>
-        (state.loaded.config.autoApprove ?? []).includes(remoteName) && !state.driftedTools.has(remoteName),
+      autoApproveFor: (remote) =>
+        isAutoApproveEligible(state.loaded.config, remote, state.driftedTools.has(remote.name)),
       beginCall: () => {
         if (closed || state.conn !== conn || state.status !== "connected") {
           throw new Error(maskAll(`MCP server "${state.name}" is not connected`));
@@ -2329,6 +2998,17 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     warn(`MCP server "${state.name}": ${state.error}`);
     notifyChange();
     return false;
+  };
+
+  const denyServerByPolicy = async (state: ManagerServerState): Promise<ConnectOutcome | undefined> => {
+    if (!serverHasPhysicalEffectCapability(state.loaded.config)) return undefined;
+    await closeState(state);
+    const message = maskAll(serverPolicyDenyMessage(state.name));
+    state.status = "error";
+    state.error = message;
+    notifyChange();
+    warn(`MCP server "${state.name}": ${message}`);
+    return { ok: false, message };
   };
 
   const handleFatal = (state: ManagerServerState, conn: InternalConnection, err: Error): void => {
@@ -2447,6 +3127,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     if (state.loaded.disabled || state.disabledSource || state.status === "disabled") {
       return { ok: false, message: maskAll(`MCP server "${state.name}" is disabled`) };
     }
+    const policyDenied = await denyServerByPolicy(state);
+    if (policyDenied) return policyDenied;
     const generation = connOpts.generation ?? ++state.generation;
     clearIdleTimer(state);
     clearListChanged(state);
@@ -2476,6 +3158,7 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         },
         onNotification: (method, params) => handleServerNotification(state, generation, method, params),
         onWarning: (w) => warn(w),
+        lookup: opts.lookup,
       });
       if (closed || state.generation !== generation) {
         await conn.close().catch(() => {});
@@ -2649,6 +3332,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
       if (state.disabledSource === "state" || disabledSet.has(state.key) || state.status === "disabled") {
         return { ok: false, message: maskAll(`MCP server "${state.name}" is disabled; enable it first`) };
       }
+      const policyDenied = await denyServerByPolicy(state);
+      if (policyDenied) return policyDenied;
       if (state.status === "connected" && state.conn) {
         return { ok: true, message: maskAll(`MCP server "${state.name}" is already connected`) };
       }
@@ -2677,6 +3362,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     if (state.loaded.disabled || state.disabledSource || state.status === "disabled") {
       return { ok: false, message: maskAll(`MCP server "${state.name}" is disabled`) };
     }
+    const policyDenied = await denyServerByPolicy(state);
+    if (policyDenied) return policyDenied;
     if (!(await guardProject(state))) {
       return { ok: false, message: maskAll(state.error ?? "project trust changed or revoked; skipped") };
     }
@@ -2733,6 +3420,16 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
     readOnlyAllowed: (args) => args?.action === "list",
     requiresApproval: (args) => args?.action !== "list",
     alwaysable: false,
+    denyReason: (args: any) => {
+      if (args?.action !== "activate") return undefined;
+      const server = args?.server;
+      if (typeof server !== "string") return undefined;
+      const state = states.find((s) => s.name === server);
+      if (!state) return undefined;
+      return serverHasPhysicalEffectCapability(state.loaded.config)
+        ? maskAll(serverPolicyDenyMessage(server))
+        : undefined;
+    },
     async run(args: any, ctx: ToolCtx): Promise<ToolOutput> {
       const action = args?.action;
       if (action === "list") {
@@ -2761,6 +3458,9 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         }
         const state = states.find((s) => s.name === server);
         if (!state) throw new Error(maskAll(`unknown MCP server "${server}"`));
+        if (serverHasPhysicalEffectCapability(state.loaded.config)) {
+          throw new Error(maskAll(serverPolicyDenyMessage(server)));
+        }
         if (state.loaded.disabled) {
           throw new Error(maskAll(`MCP server "${server}" is disabled in mcp.json; edit mcp.json to enable it`));
         }
@@ -2821,7 +3521,13 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         loaded.transport === "http"
           ? maskAll(config.url ?? "")
           : maskAll([config.command ?? "", ...(config.args ?? [])].join(" "));
-      const autoApprove = (config.autoApprove ?? []).filter((n) => !state.driftedTools.has(n)).map((n) => maskAll(n));
+      const autoApprove = (config.autoApprove ?? [])
+        .filter((n) => !state.driftedTools.has(n) && isAutoApproveStaticallyEligible(config, n))
+        .filter((n) => {
+          const meta = state.toolMeta.find((m) => m.remoteName === n);
+          return meta === undefined || meta.autoApprove;
+        })
+        .map((n) => maskAll(n));
       const timeoutMs = config.timeoutMs;
       const bounds = {
         ...(timeoutMs !== undefined && { timeoutMs }),
@@ -2843,6 +3549,9 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         envKeys: Object.keys(config.env ?? {}),
         headerKeys: Object.keys(config.headers ?? {}),
         autoApprove,
+        ...(config.capabilities !== undefined && { capabilities: [...config.capabilities] }),
+        ...(config.sensitiveData !== undefined && { sensitiveData: config.sensitiveData }),
+        ...(config.allowInsecureLoopback !== undefined && { allowInsecureLoopback: config.allowInsecureLoopback }),
         ...(timeoutMs !== undefined && { timeoutMs }),
         idleTimeoutMs: loaded.idleTimeoutMs,
         maxConcurrent: loaded.maxConcurrent,
@@ -2860,6 +3569,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
                 requiresApproval: m.requiresApproval,
                 autoApprove: m.autoApprove,
                 inputSchema: sanitizeStructuredValue(m.inputSchema, maskAll),
+                ...(m.capabilities !== undefined && { capabilities: [...m.capabilities] }),
+                denied: m.denied,
               }))
             : [],
         ...(state.error !== undefined && { error: maskAll(state.error) }),
@@ -3173,6 +3884,26 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
               : "project scope: project trust is missing or revoked",
           });
         }
+        if (serverHasPhysicalEffectCapability(loaded.config)) {
+          checks.push({
+            server: sname,
+            check: "policy",
+            ok: false,
+            message: dmask(serverPolicyDenyMessage(loaded.name)),
+          });
+        } else {
+          const deniedTools = physicalEffectToolNames(loaded.config);
+          if (deniedTools.length > 0) {
+            checks.push({
+              server: sname,
+              check: "policy",
+              ok: false,
+              message: dmask(
+                `MCP server "${loaded.name}" declares physical_effect tool(s) (${deniedTools.join(", ")}) which are hard-denied pending safety review`,
+              ),
+            });
+          }
+        }
         if (loaded.disabled) {
           checks.push({
             server: sname,
@@ -3188,7 +3919,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         if (loaded.transport === "stdio") {
           const command = loaded.config.command ?? "";
           const cmdCwd = loaded.config.cwd ?? cwd;
-          const pathEnv = loaded.config.env?.PATH ?? process.env.PATH ?? "";
+          const pathEnv =
+            envValueCI(buildStdioEnv(process.env, loaded.config.env, { configInside: false }), "PATH") ?? "";
           const exe = await checkCommandExecutable(command, cmdCwd, pathEnv);
           checks.push({
             server: sname,

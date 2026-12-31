@@ -459,6 +459,7 @@ describe("L1 contract basics", () => {
         ...fake.config,
         env: { API_KEY: "${API_KEY}" },
         autoApprove: ["echo"],
+        capabilities: ["offline_analysis"],
       },
     });
     const m = track(
@@ -534,6 +535,8 @@ describe("L1 contract basics", () => {
         url: `${httpBase}/mcp`,
         headers: { Authorization: "Bearer ${HTTP_TOKEN}" },
         autoApprove: ["echo"],
+        allowInsecureLoopback: true,
+        capabilities: ["offline_analysis"],
       },
     });
     const m = track(
@@ -575,12 +578,12 @@ describe("L1 contract basics", () => {
   test("project config is read only when allowProject is true, project overrides global, disabled is skipped", async () => {
     writeGlobal({
       alpha: { command: process.execPath, args: ["global-a.js"] },
-      beta: { url: "http://127.0.0.1:9/global" },
+      beta: { url: "http://127.0.0.1:9/global", allowInsecureLoopback: true },
       disabled_one: { command: process.execPath, args: ["never.js"], disabled: true },
     });
     writeProject({
       alpha: { command: process.execPath, args: ["project-a.js"] },
-      gamma: { url: "http://127.0.0.1:9/project" },
+      gamma: { url: "http://127.0.0.1:9/project", allowInsecureLoopback: true },
     });
     const without = await loadMcpConfig({ cwd, home, allowProject: false });
     expect(without.servers.map((s) => s.name)).toEqual(["alpha", "beta", "disabled_one"]);
@@ -642,7 +645,7 @@ describe("L2 format and framing", () => {
       callResult: () => ({ content: [{ type: "text", text: "SSE ✓ hello 😀" }] }),
     });
     httpHandler = mcp.handler;
-    writeGlobal({ remote: { url: `${httpBase}/sse`, headers: { "X-Test": "1" } } });
+    writeGlobal({ remote: { url: `${httpBase}/sse`, headers: { "X-Test": "1" }, allowInsecureLoopback: true } });
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 3000 }));
     expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 1 });
     expect(await tool(m, "mcp__remote__echo").run({}, ctx())).toBe("SSE ✓ hello 😀");
@@ -837,6 +840,7 @@ describe("L3 errors, security and recovery", () => {
       httpbad: {
         url: `${httpBase}/bad`,
         headers: { Authorization: "Bearer ${HTTP_TOKEN}", "X-Api-Key": "${HTTP_TOKEN}" },
+        allowInsecureLoopback: true,
       },
     });
     const warnings: string[] = [];
@@ -863,7 +867,7 @@ describe("L3 errors, security and recovery", () => {
   test("HTTP timeout and aborted tool call fail cleanly with readable errors", async () => {
     const hang = createHttpMcp({ hangMethods: ["initialize"] });
     httpHandler = hang.handler;
-    writeGlobal({ hang: { url: `${httpBase}/hang`, timeoutMs: 120 } });
+    writeGlobal({ hang: { url: `${httpBase}/hang`, timeoutMs: 120, allowInsecureLoopback: true } });
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 1000 }));
     expect(m.servers()[0]).toMatchObject({ status: "error", toolCount: 0 });
     expect(m.servers()[0]!.error).toMatch(/timed out/i);
@@ -897,7 +901,7 @@ describe("L3 errors, security and recovery", () => {
       }
       return mcp.handler(req);
     };
-    writeGlobal({ slowhttp: { url: `${httpBase}/slow`, timeoutMs: 120 } });
+    writeGlobal({ slowhttp: { url: `${httpBase}/slow`, timeoutMs: 120, allowInsecureLoopback: true } });
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 2000 }));
     expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 1 });
     const err = await fail(tool(m, "mcp__slowhttp__slow").run({}, ctx()));
@@ -1109,6 +1113,7 @@ describe("L4 real-world edges", () => {
       secured: {
         url: `${httpBase}/secured`,
         headers: { Authorization: "Bearer ${TOKEN}", "X-Extra": "${TOKEN}" },
+        allowInsecureLoopback: true,
       },
     });
     const warnings: string[] = [];
@@ -1134,7 +1139,7 @@ describe("L4 real-world edges", () => {
       pages: [{ tools: [toolDesc("one")], nextCursor: "p1" }, { tools: [toolDesc("two")] }],
     });
     httpHandler = mcp.handler;
-    writeGlobal({ paged: { url: `${httpBase}/paged` } });
+    writeGlobal({ paged: { url: `${httpBase}/paged`, allowInsecureLoopback: true } });
     const m = track(await connectMcpServers({ cwd, home, allowProject: false, timeoutMs: 3000 }));
     expect(m.servers()[0]).toMatchObject({ status: "connected", toolCount: 2 });
     expect(m.tools().map((t) => t.name)).toEqual(["mcp__paged__one", "mcp__paged__two"]);

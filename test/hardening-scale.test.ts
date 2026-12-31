@@ -413,6 +413,7 @@ describe("L2 hardening & scale: format and framing", () => {
       {
         url: `${base}/mcp`,
         headers: { "content-type": "application/json; charset=utf-8", accept: "application/json" },
+        allowInsecureLoopback: true,
       },
       { cwd },
     );
