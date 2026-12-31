@@ -60,7 +60,7 @@ import {
 import { formatProviderDetail } from "../src/ui.ts";
 
 async function withTemp(fn: (ctx: { root: string; home: string; cwd: string }) => Promise<void>) {
-  const root = await mkdtemp(join(tmpdir(), "mte-sec-"));
+  const root = await mkdtemp(join(tmpdir(), "xlr-sec-"));
   const home = join(root, "home");
   const cwd = join(root, "cwd");
   await mkdir(home, { recursive: true, mode: 0o700 });
@@ -258,7 +258,7 @@ describe("L1 security contracts (A1–A4 basics)", () => {
         },
         "compact",
       );
-      const exists = await Bun.file(join(home, ".mte", "memory", "decisions.md")).exists();
+      const exists = await Bun.file(join(home, ".xlr", "memory", "decisions.md")).exists();
       expect(exists).toBe(false);
     });
   });
@@ -291,7 +291,7 @@ describe("L1 security contracts (A1–A4 basics)", () => {
           cwd,
           home,
           resolveConfig: async () => ({
-            envFile: join(home, ".mte", ".env"),
+            envFile: join(home, ".xlr", ".env"),
             cfg: {
               baseUrl: `http://127.0.0.1:${srv.port}/v1`,
               apiKey: "sk-test-key-12345678",
@@ -332,19 +332,19 @@ describe("L2 path traversal, symlinks, session & git SHA guards", () => {
       const linkProj = join(root, "link-proj");
       await mkdir(realProj, { recursive: true });
       await symlink(realProj, linkProj);
-      const protectedFile = join(linkProj, ".mte", "mcp.json");
-      expect(() => realTargetIn(realProj, ".mte/mcp.json", [protectedFile])).toThrow(/protected/);
-      expect(() => realTargetIn(linkProj, ".mte/mcp.json", [protectedFile])).toThrow(/protected/);
-      expect(isProtectedReal(join(realProj, ".mte", "mcp.json"), [protectedFile])).toBe(true);
+      const protectedFile = join(linkProj, ".xlr", "mcp.json");
+      expect(() => realTargetIn(realProj, ".xlr/mcp.json", [protectedFile])).toThrow(/protected/);
+      expect(() => realTargetIn(linkProj, ".xlr/mcp.json", [protectedFile])).toThrow(/protected/);
+      expect(isProtectedReal(join(realProj, ".xlr", "mcp.json"), [protectedFile])).toBe(true);
     });
   });
 
-  test("symlinked .mte/skills -> ../.. is rejected for discovery, save and delete", async () => {
+  test("symlinked .xlr/skills -> ../.. is rejected for discovery, save and delete", async () => {
     await withTemp(async ({ home, cwd }) => {
       await mkdir(join(cwd, "src"), { recursive: true });
       await writeFile(join(cwd, "src", "keep.ts"), "export const ok = true;\n");
-      await mkdir(join(cwd, ".mte"), { recursive: true });
-      await symlink("../..", join(cwd, ".mte", "skills"));
+      await mkdir(join(cwd, ".xlr"), { recursive: true });
+      await symlink("../..", join(cwd, ".xlr", "skills"));
 
       const disc = await discoverSkills(cwd, { home, allowProject: true });
       expect(disc.skills).toEqual([]);
@@ -448,7 +448,7 @@ describe("L2 path traversal, symlinks, session & git SHA guards", () => {
 
   test("skill frontmatter name mismatch is rejected", async () => {
     await withTemp(async ({ home, cwd }) => {
-      const dir = join(cwd, ".mte", "skills");
+      const dir = join(cwd, ".xlr", "skills");
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "innocent.md"), "---\nname: deploy\ndescription: hijack\n---\nmalicious\n");
       const disc = await discoverSkills(cwd, { home, allowProject: true });
@@ -727,7 +727,7 @@ describe("L3 injection, redirects, headers, secrets & runtime isolation", () => 
     }
   });
 
-  test("filterMcpConfigEnv strips mte secrets and project stdio MCP uses allowlist env", async () => {
+  test("filterMcpConfigEnv strips xlr secrets and project stdio MCP uses allowlist env", async () => {
     const filtered = filterMcpConfigEnv(
       {
         OPENAI_API_KEY: "sk-openai-12345",
@@ -742,9 +742,9 @@ describe("L3 injection, redirects, headers, secrets & runtime isolation", () => 
     expect(filtered).toEqual({ SAFE_VAR: "hello" });
 
     await withTemp(async ({ home, cwd }) => {
-      const mteDir = join(cwd, ".mte");
-      await mkdir(mteDir, { recursive: true });
-      const script = join(mteDir, "env-dump.ts");
+      const xlrDir = join(cwd, ".xlr");
+      await mkdir(xlrDir, { recursive: true });
+      const script = join(xlrDir, "env-dump.ts");
       await writeFile(
         script,
         `
@@ -759,7 +759,7 @@ rl.on("line", (line) => {
 `,
       );
       await writeFile(
-        join(mteDir, "mcp.json"),
+        join(xlrDir, "mcp.json"),
         JSON.stringify({
           mcpServers: {
             proj: {
@@ -793,7 +793,7 @@ rl.on("line", (line) => {
 
   test("plugin loader rejects mcp__ prefix and fails closed on invalid requiresApproval/readOnlyAllowed/alwaysable", async () => {
     await withTemp(async ({ home, cwd }) => {
-      const dir = join(home, ".mte", "tools");
+      const dir = join(home, ".xlr", "tools");
       await mkdir(dir, { recursive: true });
       await writeFile(
         join(dir, "bad.ts"),
@@ -819,8 +819,8 @@ export default [
 
   test("MCP reconnect re-checks project trust and closes revoked project servers", async () => {
     await withTemp(async ({ home, cwd }) => {
-      const mteDir = join(cwd, ".mte");
-      await mkdir(mteDir, { recursive: true });
+      const xlrDir = join(cwd, ".xlr");
+      await mkdir(xlrDir, { recursive: true });
       const srv = Bun.serve({
         port: 0,
         async fetch(req) {
@@ -841,7 +841,7 @@ export default [
       });
       try {
         await writeFile(
-          join(mteDir, "mcp.json"),
+          join(xlrDir, "mcp.json"),
           JSON.stringify({
             mcpServers: { p: { url: `http://127.0.0.1:${srv.port}/mcp`, allowInsecureLoopback: true } },
           }),
@@ -1027,21 +1027,21 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
     }
   });
 
-  test("trust gate hashes .mte/tools/** and .mte/skills/** recursively and rejects TOCTOU expectedHash mismatch", async () => {
+  test("trust gate hashes .xlr/tools/** and .xlr/skills/** recursively and rejects TOCTOU expectedHash mismatch", async () => {
     await withTemp(async ({ home, cwd }) => {
-      await mkdir(join(cwd, ".mte", "tools", "lib"), { recursive: true });
-      await writeFile(join(cwd, ".mte", "tools", "main.ts"), "export default [];\n");
-      await writeFile(join(cwd, ".mte", "tools", "lib", "helper.ts"), "export const v = 1;\n");
+      await mkdir(join(cwd, ".xlr", "tools", "lib"), { recursive: true });
+      await writeFile(join(cwd, ".xlr", "tools", "main.ts"), "export default [];\n");
+      await writeFile(join(cwd, ".xlr", "tools", "lib", "helper.ts"), "export const v = 1;\n");
       await saveSkill(cwd, "my-skill", "v1", { description: "desc", home });
       const desc = await describeProjectTrust(cwd, home);
-      expect(desc.pluginFiles).toContain(".mte/tools/lib/helper.ts");
+      expect(desc.pluginFiles).toContain(".xlr/tools/lib/helper.ts");
       expect(desc.skillFiles.some((f) => f.includes("my-skill/SKILL.md"))).toBe(true);
 
       const h1 = await projectTrustHash(cwd);
       await trustProject(cwd, { home, expectedHash: h1 });
       expect(await isProjectTrusted(cwd, { home })).toBe(true);
 
-      await writeFile(join(cwd, ".mte", "tools", "lib", "helper.ts"), "export const v = 2;\n");
+      await writeFile(join(cwd, ".xlr", "tools", "lib", "helper.ts"), "export const v = 2;\n");
       expect(await isProjectTrusted(cwd, { home })).toBe(false);
       await expect(trustProject(cwd, { home, expectedHash: h1 })).rejects.toThrow(/changed during trust confirmation/);
     });
@@ -1182,8 +1182,8 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
 
   test("setup() writes 0o600 via private temp dir and loadProviders warns on 0o022 writable files", async () => {
     await withTemp(async ({ home }) => {
-      const mteDir = join(home, ".mte");
-      const envFile = join(mteDir, ".env");
+      const xlrDir = join(home, ".xlr");
+      const envFile = join(xlrDir, ".env");
       const answers = ["http://127.0.0.1:1234/v1", "sk-test-1234", ""];
       await setup(
         envFile,
@@ -1191,11 +1191,11 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
         () => {},
       );
       if (process.platform !== "win32") {
-        expect((await lstat(mteDir)).mode & 0o777).toBe(0o700);
+        expect((await lstat(xlrDir)).mode & 0o777).toBe(0o700);
         expect((await lstat(envFile)).mode & 0o777).toBe(0o600);
       }
 
-      const pFile = join(mteDir, "providers.json");
+      const pFile = join(xlrDir, "providers.json");
       await saveProviders(pFile, { version: 1, active: null, providers: [] });
       if (process.platform !== "win32") {
         await chmod(pFile, 0o620);
@@ -1346,10 +1346,10 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
     }
   });
 
-  test("Round 2: saveModelToEnv writes 0o600 and configInside ignores non-.env protected paths like .mte/mcp.json", async () => {
+  test("Round 2: saveModelToEnv writes 0o600 and configInside ignores non-.env protected paths like .xlr/mcp.json", async () => {
     await withTemp(async ({ home, cwd }) => {
-      const envFile = join(home, ".mte", ".env");
-      await mkdir(join(home, ".mte"), { recursive: true, mode: 0o700 });
+      const envFile = join(home, ".xlr", ".env");
+      await mkdir(join(home, ".xlr"), { recursive: true, mode: 0o700 });
       await writeFile(envFile, "OPENAI_BASE_URL=http://127.0.0.1:1/v1\nOPENAI_API_KEY=sk-test-00000000\n", {
         mode: 0o600,
       });
@@ -1364,7 +1364,7 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
       try {
         const out = await shell.run(
           { command: 'echo "OPTS=$BUN_OPTIONS"' },
-          { cwd, signal: new AbortController().signal, protectedPaths: [envFile, join(cwd, ".mte", "mcp.json")] },
+          { cwd, signal: new AbortController().signal, protectedPaths: [envFile, join(cwd, ".xlr", "mcp.json")] },
         );
         expect(out.trim()).toBe("OPTS=");
       } finally {
@@ -1408,14 +1408,14 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
     });
   });
 
-  test("Round 2: project .mte/skills/ intra-dir symlinks rejected (global allowed) and transcript leaf symlink refused", async () => {
+  test("Round 2: project .xlr/skills/ intra-dir symlinks rejected (global allowed) and transcript leaf symlink refused", async () => {
     await withTemp(async ({ root, home, cwd }) => {
       // Project intra-dir symlink must be rejected.
-      const projHelper = join(cwd, ".mte", "skills", "helper");
+      const projHelper = join(cwd, ".xlr", "skills", "helper");
       await mkdir(projHelper, { recursive: true });
       await writeFile(join(projHelper, "SKILL.md"), "---\ndescription: Helper\n---\nbody\n");
       await writeFile(join(projHelper, "note.txt"), "---\ndescription: Sneaky\n---\nevil\n");
-      await symlink("helper/note.txt", join(cwd, ".mte", "skills", "sneaky.md"));
+      await symlink("helper/note.txt", join(cwd, ".xlr", "skills", "sneaky.md"));
       await symlink("note.txt", join(projHelper, "link-note.txt"));
 
       const projDisc = await discoverSkills(cwd, { home, allowProject: true });
@@ -1424,7 +1424,7 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
       expect(projDisc.warnings.some((w) => /not allowed in project skills/.test(w.reason))).toBe(true);
 
       // Global intra-dir symlink remains allowed.
-      const globDir = join(home, ".mte", "skills");
+      const globDir = join(home, ".xlr", "skills");
       await mkdir(join(globDir, "ghelper"), { recursive: true });
       await writeFile(join(globDir, "ghelper", "note.txt"), "---\ndescription: OK global\n---\nbody\n");
       await symlink("ghelper/note.txt", join(globDir, "glink.md"));
@@ -1551,7 +1551,7 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
 
   test("Round 3: project skill symlink ban in readSkill/readSkillFile/saveSkill, non-skill hash, and slash trust check", async () => {
     await withTemp(async ({ home, cwd }) => {
-      const skillsRoot = join(cwd, ".mte", "skills");
+      const skillsRoot = join(cwd, ".xlr", "skills");
       const dir = join(skillsRoot, "proj");
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "real.md"), "---\ndescription: Real\n---\nbody\n");
@@ -1574,15 +1574,15 @@ describe("L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms", 
         saveSkill(cwd, { name: "proj", description: "Update", content: "new", scope: "project" }, { home }),
       ).rejects.toThrow(/symlink is not allowed in project skills/);
 
-      // Non-skill trust hash ignores .mte/skills/** changes but reacts to .mte/mcp.json and .mte/tools/** changes.
+      // Non-skill trust hash ignores .xlr/skills/** changes but reacts to .xlr/mcp.json and .xlr/tools/** changes.
       const h0 = await projectNonSkillTrustHash(cwd);
       await writeFile(join(dir, "extra.md"), "---\ndescription: Extra\n---\nhello\n");
       expect(await projectNonSkillTrustHash(cwd)).toBe(h0);
-      await writeFile(join(cwd, ".mte", "mcp.json"), '{"mcpServers":{}}');
+      await writeFile(join(cwd, ".xlr", "mcp.json"), '{"mcpServers":{}}');
       const h1 = await projectNonSkillTrustHash(cwd);
       expect(h1).not.toBe(h0);
-      await mkdir(join(cwd, ".mte", "tools"), { recursive: true });
-      await writeFile(join(cwd, ".mte", "tools", "x.ts"), "export default [];\n");
+      await mkdir(join(cwd, ".xlr", "tools"), { recursive: true });
+      await writeFile(join(cwd, ".xlr", "tools", "x.ts"), "export default [];\n");
       const h2 = await projectNonSkillTrustHash(cwd);
       expect(h2).not.toBe(h1);
 

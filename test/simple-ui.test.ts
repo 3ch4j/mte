@@ -116,15 +116,15 @@ describe("L1 theme and semantic palette", () => {
 });
 
 describe("L1 header, user card, assistant header and activity", () => {
-  test("header shows mte, model, cwd and branch cleanly", () => {
+  test("header shows xlr, model, cwd and branch cleanly", () => {
     expect(
-      formatHeader("deepseek-flash", "/home/a/mte", { home: "/home/a", branch: "feat/simple-ui", color: false }),
-    ).toBe("mte · deepseek-flash · ~/mte (feat/simple-ui)");
-    expect(formatHeader("", "/work", { color: false })).toBe("mte · (no model) · /work");
+      formatHeader("deepseek-flash", "/home/a/xlr", { home: "/home/a", branch: "feat/simple-ui", color: false }),
+    ).toBe("xlr · deepseek-flash · ~/xlr (feat/simple-ui)");
+    expect(formatHeader("", "/work", { color: false })).toBe("xlr · (no model) · /work");
     withNoColor(undefined, () => {
       const styled = formatHeader("gpt-5", "/home/a/p", { home: "/home/a", color: true });
-      expect(plain(styled)).toBe("mte · gpt-5 · ~/p");
-      expect(styled).toContain("\x1b[1m\x1b[38;5;255mmte\x1b[0m");
+      expect(plain(styled)).toBe("xlr · gpt-5 · ~/p");
+      expect(styled).toContain("\x1b[1m\x1b[38;5;255mxlr\x1b[0m");
       expect(styled).toContain(theme.palette.dim);
     });
   });

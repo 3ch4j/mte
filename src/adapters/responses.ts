@@ -1,13 +1,31 @@
 // OpenAI Responses (`POST /v1/responses`, streamed SSE). See docs/plan-native-endpoints.md §3.6.
-// Strictly stateless: `store: false` and the full `input` every turn, because mte mutates local history (/undo, /compact,
+// Strictly stateless: `store: false` and the full `input` every turn, because xlr mutates local history (/undo, /compact,
 // /resume, live transcript edits). Encrypted reasoning items are opaque and replayed only to this same protocol.
 import {
-  MAX_TOKENS, applyExtraBody, clipSegments, emptyCall, endStreamCheck, extraSettingsHint, finalizeToolCalls, lines,
-  nativeReasoningHint, openSse, ownedBodyFor, responsesUrl, retryOf, segmentedError, transportOf,
-  type Message, type ProviderConfig, type ProviderEvent, type ToolCall, type ToolSchema, type Usage,
+  applyExtraBody,
+  clipSegments,
+  emptyCall,
+  endStreamCheck,
+  extraSettingsHint,
+  finalizeToolCalls,
+  lines,
+  MAX_TOKENS,
+  type Message,
+  nativeReasoningHint,
+  openSse,
+  ownedBodyFor,
+  type ProviderConfig,
+  type ProviderEvent,
+  responsesUrl,
+  retryOf,
+  segmentedError,
+  type ToolCall,
+  type ToolSchema,
+  transportOf,
+  type Usage,
 } from "../provider.ts";
 import { buildAuthHeaders } from "../providers.ts";
-import { isObj, type Effort } from "../reasoning.ts";
+import { type Effort, isObj } from "../reasoning.ts";
 
 type Item = Record<string, unknown>;
 
@@ -18,7 +36,10 @@ function thinkingFields(level: Effort | undefined): Record<string, unknown> {
 }
 
 function systemText(messages: Message[]): string {
-  return messages.filter((m) => m.role === "system").map((m) => m.content).join("\n\n");
+  return messages
+    .filter((m) => m.role === "system")
+    .map((m) => m.content)
+    .join("\n\n");
 }
 
 function translate(messages: Message[], tools: ToolSchema[]): { instructions: string; input: Item[]; tools: Item[] } {
@@ -44,15 +65,26 @@ function translate(messages: Message[], tools: ToolSchema[]): { instructions: st
         input.push(clean);
       }
     }
-    if (m.content) input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: m.content }] });
+    if (m.content)
+      input.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: m.content }] });
     for (const tc of m.tool_calls ?? []) {
-      input.push({ type: "function_call", call_id: tc.id, name: tc.function.name, arguments: tc.function.arguments.trim() ? tc.function.arguments : "{}" });
+      input.push({
+        type: "function_call",
+        call_id: tc.id,
+        name: tc.function.name,
+        arguments: tc.function.arguments.trim() ? tc.function.arguments : "{}",
+      });
     }
   }
   return {
     instructions: systemText(messages),
     input,
-    tools: tools.map((t) => ({ type: "function", name: t.function.name, description: t.function.description, parameters: t.function.parameters })),
+    tools: tools.map((t) => ({
+      type: "function",
+      name: t.function.name,
+      description: t.function.description,
+      parameters: t.function.parameters,
+    })),
   };
 }
 
@@ -98,7 +130,8 @@ export async function* streamResponses(
     body,
     signal,
     transport: transportOf(cfg),
-    hint: nativeReasoningHint("responses", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
+    hint:
+      nativeReasoningHint("responses", cfg.reasoningEffort) + extraSettingsHint(cfg.extraBody, cfg.extraHeaders, owned),
     apiKey: cfg.apiKey,
     retry: retryOf(cfg),
   });
@@ -112,7 +145,12 @@ export async function* streamResponses(
     const idxWithoutIdBuf = new Map<number, string>();
     let anonymousBuf = "";
     const isLineBreak = (ch: string | undefined): boolean => ch === "\n" || ch === "\r";
-    const matchInBuffer = (buf: string, offset: number, itemText: string, itemParts?: readonly string[]): number | undefined => {
+    const matchInBuffer = (
+      buf: string,
+      offset: number,
+      itemText: string,
+      itemParts?: readonly string[],
+    ): number | undefined => {
       if (buf.startsWith(itemText, offset)) {
         return offset + itemText.length;
       }
@@ -153,7 +191,11 @@ export async function* streamResponses(
       }
       return undefined;
     };
-    const matchPrefixWithLeadingLineBreaks = (buf: string, itemText: string, itemParts?: readonly string[]): number | undefined => {
+    const matchPrefixWithLeadingLineBreaks = (
+      buf: string,
+      itemText: string,
+      itemParts?: readonly string[],
+    ): number | undefined => {
       for (let offset = 0; ; offset++) {
         const end = matchInBuffer(buf, offset, itemText, itemParts);
         if (end !== undefined) return end;
@@ -331,7 +373,8 @@ export async function* streamResponses(
     if (Number.isInteger(index) && byIndex.has(index as number)) {
       const candidate = byIndex.get(index as number)!;
       if (typeof callId === "string" && callId && candidate.id && candidate.id !== callId) return undefined;
-      if (typeof itemId === "string" && itemId && itemIdOf.has(candidate) && itemIdOf.get(candidate) !== itemId) return undefined;
+      if (typeof itemId === "string" && itemId && itemIdOf.has(candidate) && itemIdOf.get(candidate) !== itemId)
+        return undefined;
       return candidate;
     }
     return undefined;
@@ -353,9 +396,15 @@ export async function* streamResponses(
   };
 
   for await (const line of lines(conn.body, () => conn.watch(ended ? conn.drainMs : conn.idleMs), conn.idle.signal)) {
-    if (line === "") { event = ""; continue; }
+    if (line === "") {
+      event = "";
+      continue;
+    }
     if (line.startsWith(":")) continue;
-    if (line.startsWith("event:")) { event = line.slice(6).trim(); continue; }
+    if (line.startsWith("event:")) {
+      event = line.slice(6).trim();
+      continue;
+    }
     if (!line.startsWith("data:")) {
       if (!sawData && raw.length < 200) raw += line + "\n";
       continue;
@@ -372,7 +421,10 @@ export async function* streamResponses(
       chunk = JSON.parse(data);
     } catch {
       if (conn.idle.signal.aborted) break;
-      throw segmentedError([{ text: "Bad JSON in stream: ", generated: false }, ...clipSegments(conn.redactSegments(data), 200)]);
+      throw segmentedError([
+        { text: "Bad JSON in stream: ", generated: false },
+        ...clipSegments(conn.redactSegments(data), 200),
+      ]);
     }
     const type = event || (typeof chunk?.type === "string" ? chunk.type : "");
     event = "";
@@ -417,14 +469,16 @@ export async function* streamResponses(
       }
       case "response.function_call_arguments.done": {
         const call = findCall(chunk?.output_index, chunk?.item_id);
-        if (call && !call.function.arguments && typeof chunk?.arguments === "string") call.function.arguments = chunk.arguments;
+        if (call && !call.function.arguments && typeof chunk?.arguments === "string")
+          call.function.arguments = chunk.arguments;
         break;
       }
       case "response.output_item.done": {
         const item = isObj(chunk?.item) ? chunk.item : {};
         if (item.type === "function_call") {
-          const call = findCall(chunk?.output_index, item.id, item.call_id)
-            ?? registerCall(emptyCall(), chunk?.output_index, item.id);
+          const call =
+            findCall(chunk?.output_index, item.id, item.call_id) ??
+            registerCall(emptyCall(), chunk?.output_index, item.id);
           if (!call.id && typeof item.call_id === "string" && item.call_id) {
             call.id = item.call_id;
             byCallId.set(call.id, call);
@@ -438,7 +492,7 @@ export async function* streamResponses(
           const summary = Array.isArray(item.summary) && item.summary.length > 0;
           const hasId = typeof item.id === "string" && item.id !== "";
           if (encrypted || summary || hasId) {
-            const key = hasId ? item.id as string : JSON.stringify(item);
+            const key = hasId ? (item.id as string) : JSON.stringify(item);
             if (!reasoningSeen.has(key)) {
               reasoningSeen.add(key);
               const { status: _status, ...clean } = item; // status is transient stream state, not replay data
@@ -473,11 +527,15 @@ export async function* streamResponses(
       case "response.incomplete": {
         const response = isObj(chunk?.response) ? chunk.response : {};
         if (response.status === "failed" || response.status === "cancelled") {
-          throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(response.error ?? chunk)))]);
+          throw segmentedError([
+            { text: "Provider error: ", generated: false },
+            ...clipSegments(conn.redactSegments(JSON.stringify(response.error ?? chunk))),
+          ]);
         }
         if (type === "response.incomplete" || response.status === "incomplete") {
           const reason = response.incomplete_details?.reason;
-          finishReason = reason === "max_output_tokens" ? "length" : typeof reason === "string" && reason ? reason : "length";
+          finishReason =
+            reason === "max_output_tokens" ? "length" : typeof reason === "string" && reason ? reason : "length";
         } else {
           finishReason = calls.length ? "tool_calls" : "stop";
         }
@@ -487,9 +545,10 @@ export async function* streamResponses(
           const completion = finite(u.output_tokens) ? u.output_tokens : undefined;
           if (prompt !== undefined && completion !== undefined) {
             const total = finite(u.total_tokens) ? u.total_tokens : undefined;
-            const cached = isObj(u.input_tokens_details) && finite(u.input_tokens_details.cached_tokens)
-              ? u.input_tokens_details.cached_tokens
-              : undefined;
+            const cached =
+              isObj(u.input_tokens_details) && finite(u.input_tokens_details.cached_tokens)
+                ? u.input_tokens_details.cached_tokens
+                : undefined;
             usage = {
               prompt_tokens: prompt,
               completion_tokens: completion,
@@ -504,7 +563,10 @@ export async function* streamResponses(
       case "response.failed":
       case "response.cancelled":
       case "error":
-        throw segmentedError([{ text: "Provider error: ", generated: false }, ...clipSegments(conn.redactSegments(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk)))]);
+        throw segmentedError([
+          { text: "Provider error: ", generated: false },
+          ...clipSegments(conn.redactSegments(JSON.stringify(chunk?.error ?? chunk?.response?.error ?? chunk))),
+        ]);
       default:
         break; // unknown event: forward compatible, never throw
     }

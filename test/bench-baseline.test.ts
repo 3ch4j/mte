@@ -63,7 +63,7 @@ let tmpRoot = "";
 const spawned: ReturnType<typeof Bun.spawn>[] = [];
 
 beforeEach(() => {
-  tmpRoot = mkdtempSync(join(tmpdir(), "mte-bench-test-"));
+  tmpRoot = mkdtempSync(join(tmpdir(), "xlr-bench-test-"));
 });
 
 afterEach(() => {

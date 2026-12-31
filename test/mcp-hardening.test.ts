@@ -197,8 +197,8 @@ const writeJson = (p: string, data: unknown) => {
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, JSON.stringify(data));
 };
-const writeGlobal = (mcpServers: Record<string, unknown>) => writeJson(join(home, ".mte", "mcp.json"), { mcpServers });
-const writeProject = (mcpServers: Record<string, unknown>) => writeJson(join(cwd, ".mte", "mcp.json"), { mcpServers });
+const writeGlobal = (mcpServers: Record<string, unknown>) => writeJson(join(home, ".xlr", "mcp.json"), { mcpServers });
+const writeProject = (mcpServers: Record<string, unknown>) => writeJson(join(cwd, ".xlr", "mcp.json"), { mcpServers });
 const track = (m: McpManager): McpManager => {
   managers.push(m);
   return m;
@@ -231,7 +231,7 @@ const makeStdio = (name: string, state: Record<string, unknown>, extra: Record<s
 };
 
 beforeAll(() => {
-  suiteRoot = mkdtempSync(join(tmpdir(), "mte-mcp-hardening-"));
+  suiteRoot = mkdtempSync(join(tmpdir(), "xlr-mcp-hardening-"));
   scriptPath = join(suiteRoot, "fake-stdio.ts");
   writeFileSync(scriptPath, fakeStdioSource);
 });
@@ -263,7 +263,7 @@ afterEach(async () => {
 
 describe("L1 MCP hardening contract", () => {
   test("global and project stdio servers do not inherit unrelated parent secrets, including after reconnect", async () => {
-    const canaryKey = "MTE_HARDENING_PARENT_ONLY_SECRET";
+    const canaryKey = "XLR_HARDENING_PARENT_ONLY_SECRET";
     const prev = process.env[canaryKey];
     process.env[canaryKey] = "synthetic-parent-canary-001";
     try {
@@ -705,9 +705,9 @@ describe("L3 MCP hardening errors, security and recovery", () => {
 
   test("protected dotenv strips BUN_OPTIONS without copying ambient BUN_OPTIONS, and launch errors remain masked without full-inheritance retry", async () => {
     const prevBunOpts = process.env.BUN_OPTIONS;
-    const prevParentSecret = process.env.MTE_HARDENING_RETRY_CANARY;
+    const prevParentSecret = process.env.XLR_HARDENING_RETRY_CANARY;
     process.env.BUN_OPTIONS = "--env-file=/tmp/ambient.env --smol";
-    process.env.MTE_HARDENING_RETRY_CANARY = "never-on-retry-secret";
+    process.env.XLR_HARDENING_RETRY_CANARY = "never-on-retry-secret";
     try {
       const protectedDotEnv = join(cwd, ".env");
       writeFileSync(protectedDotEnv, "SECRET_IN_DOTENV=1\n");
@@ -724,7 +724,7 @@ describe("L3 MCP hardening errors, security and recovery", () => {
           spawnMarkerPath,
           exitStderr: "boot failure",
           echoEnvKey: "SRV_API_TOKEN",
-          leakEnvKey: "MTE_HARDENING_RETRY_CANARY",
+          leakEnvKey: "XLR_HARDENING_RETRY_CANARY",
         },
         { env: { SRV_API_TOKEN: "${SRV_API_TOKEN}" } },
       );
@@ -758,8 +758,8 @@ describe("L3 MCP hardening errors, security and recovery", () => {
     } finally {
       if (prevBunOpts === undefined) delete process.env.BUN_OPTIONS;
       else process.env.BUN_OPTIONS = prevBunOpts;
-      if (prevParentSecret === undefined) delete process.env.MTE_HARDENING_RETRY_CANARY;
-      else process.env.MTE_HARDENING_RETRY_CANARY = prevParentSecret;
+      if (prevParentSecret === undefined) delete process.env.XLR_HARDENING_RETRY_CANARY;
+      else process.env.XLR_HARDENING_RETRY_CANARY = prevParentSecret;
     }
   });
 });

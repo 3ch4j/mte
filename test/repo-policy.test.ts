@@ -13,7 +13,7 @@ function makeRepoFixture(overrides: {
   manifest?: unknown | string | null;
   extraFiles?: Record<string, string>;
 }): string {
-  const root = mkdtempSync(join(tmpdir(), "mte-policy-test-"));
+  const root = mkdtempSync(join(tmpdir(), "xlr-policy-test-"));
   mkdirSync(join(root, "src"), { recursive: true });
   mkdirSync(join(root, "test"), { recursive: true });
 
@@ -205,7 +205,7 @@ describe("L3 errors and recovery", () => {
 });
 
 describe("L4 real-world edges", () => {
-  test("real mte repository passes scripts/check-repo-policy.ts via CLI", () => {
+  test("real xlr repository passes scripts/check-repo-policy.ts via CLI", () => {
     const proc = Bun.spawnSync([process.execPath, "--no-env-file", POLICY_SCRIPT, "--root", REPO_ROOT], {
       stdout: "pipe",
       stderr: "pipe",

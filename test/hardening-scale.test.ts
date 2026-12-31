@@ -27,7 +27,7 @@ let outside = "";
 let servers: ReturnType<typeof Bun.serve>[] = [];
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-hard-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-hard-")));
   cwd = join(root, "work");
   home = join(root, "home");
   outside = join(root, "outside");
@@ -112,7 +112,7 @@ const makeCmdCtx = (overrides: Partial<CommandCtx> = {}): { ctx: CommandCtx; out
     cwd,
     configHome: home,
     envFile: join(home, ".env"),
-    storePath: join(home, ".mte", "providers.json"),
+    storePath: join(home, ".xlr", "providers.json"),
     configOnly: false,
     color: false,
     cfg,
@@ -126,10 +126,10 @@ const makeCmdCtx = (overrides: Partial<CommandCtx> = {}): { ctx: CommandCtx; out
     taskBridge: { get: () => [], set: () => {} },
     protectedPaths: [
       realpathSync.native(cwd) && join(home, ".env"),
-      join(home, ".mte", "providers.json"),
-      join(home, ".mte", "mcp.json"),
-      join(home, ".mte", "trusted.json"),
-      join(cwd, ".mte", "mcp.json"),
+      join(home, ".xlr", "providers.json"),
+      join(home, ".xlr", "mcp.json"),
+      join(home, ".xlr", "trusted.json"),
+      join(cwd, ".xlr", "mcp.json"),
     ],
     noModelMessage: "No model",
     getBusy: () => false,
@@ -342,7 +342,7 @@ describe("L1 hardening & scale: contract basics", () => {
       const body = chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
       return new Response(body, { headers: { "content-type": "text/event-stream" } });
     });
-    const envFile = join(home, "mte.env");
+    const envFile = join(home, "xlr.env");
     writeFileSync(envFile, `OPENAI_BASE_URL=${base}/v1\nOPENAI_API_KEY=sk-test-secret-999\nMODEL=m-1\n`, {
       mode: 0o600,
     });
@@ -367,7 +367,7 @@ describe("L1 hardening & scale: contract basics", () => {
     expect(code).toBe(0);
     expect(stderr).toBe("");
     expect(stdout).toBe("saved ok\n");
-    const sessionsDir = join(home, ".mte", "sessions");
+    const sessionsDir = join(home, ".xlr", "sessions");
     expect(existsSync(sessionsDir)).toBe(true);
     expect(readdirSync(sessionsDir, { recursive: true }).some((p) => String(p).endsWith(".jsonl"))).toBe(true);
     expect(readdirSync(sessionsDir, { recursive: true }).some((p) => String(p).endsWith(".live"))).toBe(true);
@@ -499,21 +499,21 @@ rl.on("line", (line) => {
 });
 
 describe("L3 hardening & scale: errors and security", () => {
-  test("/export refuses protected paths including .mte/mcp.json", async () => {
-    const mcpPath = join(cwd, ".mte", "mcp.json");
-    mkdirSync(join(cwd, ".mte"), { recursive: true });
+  test("/export refuses protected paths including .xlr/mcp.json", async () => {
+    const mcpPath = join(cwd, ".xlr", "mcp.json");
+    mkdirSync(join(cwd, ".xlr"), { recursive: true });
     writeFileSync(mcpPath, JSON.stringify({ mcpServers: {} }));
     const { ctx, output } = makeCmdCtx({
       protectedPaths: [
         join(home, ".env"),
-        join(home, ".mte", "providers.json"),
-        join(home, ".mte", "mcp.json"),
-        join(home, ".mte", "trusted.json"),
+        join(home, ".xlr", "providers.json"),
+        join(home, ".xlr", "mcp.json"),
+        join(home, ".xlr", "trusted.json"),
         realpathSync.native(mcpPath),
       ],
     });
     ctx.agent.replaceMessages([{ role: "user", content: "hi" }]);
-    await runSlashCommand("export", ".mte/mcp.json", ctx);
+    await runSlashCommand("export", ".xlr/mcp.json", ctx);
     expect(output.join("")).toContain("export failed: path is protected");
   });
 

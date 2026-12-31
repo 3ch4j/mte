@@ -15,16 +15,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { testOn } from "./platform.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import {
   BUILTIN_TOOL_NAMES,
-  RESERVED_BUILTIN_NAMES,
-  RESERVED_TOOL_NAMES,
-  loadPluginTools,
   loadPlugins,
+  loadPluginTools,
   pluginFiles,
   pluginsSummary,
+  RESERVED_BUILTIN_NAMES,
+  RESERVED_TOOL_NAMES,
 } from "../src/plugins.ts";
+import type { AssistantMessage, Provider } from "../src/provider.ts";
+import type { Tool, ToolCtx } from "../src/tools/guard.ts";
 import {
   isProjectTrusted,
   loadTrustedStore,
@@ -32,12 +34,10 @@ import {
   projectTrustKey,
   saveTrustedStore,
   setProjectTrusted,
-  trustProject,
   trustedPath,
+  trustProject,
 } from "../src/trust.ts";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
-import type { AssistantMessage, Provider } from "../src/provider.ts";
-import type { Tool, ToolCtx } from "../src/tools/guard.ts";
+import { testOn } from "./platform.ts";
 
 const POSIX = process.platform !== "win32";
 
@@ -46,7 +46,7 @@ let cwd: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-plugins-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-plugins-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -66,8 +66,8 @@ const put = (base: string, rel: string, body: string): string => {
   return p;
 };
 
-const globalPlugin = (name: string, body: string) => put(home, join(".mte", "tools", name), body);
-const projectPlugin = (name: string, body: string) => put(cwd, join(".mte", "tools", name), body);
+const globalPlugin = (name: string, body: string) => put(home, join(".xlr", "tools", name), body);
+const projectPlugin = (name: string, body: string) => put(cwd, join(".xlr", "tools", name), body);
 const ctx = (): ToolCtx => ({ cwd, env: { HOME: home, USERPROFILE: home }, signal: new AbortController().signal });
 
 const singleTool = (name: string, ret = "ok") => `
@@ -80,7 +80,7 @@ export default {
 `;
 
 describe("L1 contract basics", () => {
-  test("loads default single tool, default array, and named tools exports from ~/.mte/tools", async () => {
+  test("loads default single tool, default array, and named tools exports from ~/.xlr/tools", async () => {
     globalPlugin("a-single.ts", singleTool("single_tool", "one"));
     globalPlugin(
       "b-array.js",
@@ -110,14 +110,24 @@ describe("L1 contract basics", () => {
 
     // Reserved names are exported and match the spec list.
     expect([...RESERVED_TOOL_NAMES]).toEqual([
-      "read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent",
+      "read",
+      "edit",
+      "write",
+      "shell",
+      "search",
+      "glob",
+      "web",
+      "memory",
+      "task",
+      "skill",
+      "subagent",
     ]);
     expect(BUILTIN_TOOL_NAMES).toEqual(RESERVED_TOOL_NAMES);
     expect(RESERVED_BUILTIN_NAMES).toEqual(RESERVED_TOOL_NAMES);
     expect(loadPlugins).toBe(loadPluginTools);
   });
 
-  test("missing ~/.mte/tools produces zero errors and zero warnings", async () => {
+  test("missing ~/.xlr/tools produces zero errors and zero warnings", async () => {
     const res = await loadPluginTools({ cwd, home });
     expect(res).toEqual({ tools: [], files: [], warnings: [], skippedProject: false });
     expect(await pluginFiles(cwd, home)).toEqual([]);
@@ -134,7 +144,7 @@ describe("L1 contract basics", () => {
     expect(await isProjectTrusted(cwd, { home })).toBe(true);
 
     const file = trustedPath(home);
-    expect(file).toBe(join(home, ".mte", "trusted.json"));
+    expect(file).toBe(join(home, ".xlr", "trusted.json"));
     const parsed = JSON.parse(readFileSync(file, "utf8"));
     expect(parsed.version).toBe(1);
     expect(parsed.projects[projectTrustKey(cwd)] ?? parsed.projects[realpathSync.native(cwd)]).toEqual(entry);
@@ -326,7 +336,10 @@ describe("L3 errors, security and recovery", () => {
         { name: "ok_tool", description: "d", parameters: {}, run: async () => "ok" },
       ];`,
     );
-    globalPlugin("tools-not-array.ts", `export const tools = { name: "x", description: "d", parameters: {}, run: async () => "x" };`);
+    globalPlugin(
+      "tools-not-array.ts",
+      `export const tools = { name: "x", description: "d", parameters: {}, run: async () => "x" };`,
+    );
     globalPlugin("throws-import.ts", `throw new Error("import boom");`);
 
     const res = await loadPluginTools({ cwd, home });
@@ -345,8 +358,14 @@ describe("L3 errors, security and recovery", () => {
 
   test("corrupt or wrong-shaped trusted.json is tolerated and never crashes trust checks", async () => {
     const file = trustedPath(home);
-    mkdirSync(join(home, ".mte"), { recursive: true });
-    for (const body of ["{ not json", "null", "[]", '{"version":1,"projects":"bad"}', '{"projects":{"k":{"hash":5}}}']) {
+    mkdirSync(join(home, ".xlr"), { recursive: true });
+    for (const body of [
+      "{ not json",
+      "null",
+      "[]",
+      '{"version":1,"projects":"bad"}',
+      '{"projects":{"k":{"hash":5}}}',
+    ]) {
       writeFileSync(file, body);
       expect(await loadTrustedStore(home)).toEqual({ version: 1, projects: {} });
       expect(await isProjectTrusted(cwd, { home })).toBe(false);
@@ -381,7 +400,7 @@ describe("L4 real-world edges", () => {
     expect(await isProjectTrusted(cwd, { home })).toBe(true);
 
     // Add mcp.json
-    const mcp = put(cwd, join(".mte", "mcp.json"), '{"mcpServers":{}}\n');
+    const mcp = put(cwd, join(".xlr", "mcp.json"), '{"mcpServers":{}}\n');
     const h1 = await projectTrustHash(cwd, home);
     expect(h1).not.toBe(initial);
     expect(await isProjectTrusted(cwd, { home })).toBe(false);
@@ -404,7 +423,7 @@ describe("L4 real-world edges", () => {
 
     // Rename the same content: relative path is part of the hash
     await trustProject(cwd, { home });
-    const renamed = join(cwd, ".mte", "tools", "renamed.ts");
+    const renamed = join(cwd, ".xlr", "tools", "renamed.ts");
     writeFileSync(renamed, singleTool("t", "v2"));
     rmSync(tool);
     expect(await isProjectTrusted(cwd, { home })).toBe(false);
@@ -424,37 +443,45 @@ describe("L4 real-world edges", () => {
     expect(await isProjectTrusted(cwd, { home })).toBe(false);
   });
 
-  testOn(["linux", "darwin"], "symlinks, directories and odd files in tools do not crash hashing or loading", async () => {
-    const outside = join(root, "outside.ts");
-    writeFileSync(outside, singleTool("escaped", "bad"));
-    const toolsDir = join(cwd, ".mte", "tools");
-    mkdirSync(toolsDir, { recursive: true });
-    projectPlugin("real.ts", singleTool("real_tool", "ok"));
-    symlinkSync(outside, join(toolsDir, "link.ts"));
-    mkdirSync(join(toolsDir, "nested.ts"), { recursive: true });
-    put(cwd, join(".mte", "tools", "nested.ts", "inner.ts"), singleTool("inner", "bad"));
-    // Dangling symlink and a symlinked mcp.json
-    symlinkSync(join(root, "missing-target"), join(toolsDir, "dangling.js"));
-    symlinkSync(join(root, "missing-mcp"), join(cwd, ".mte", "mcp.json"));
+  testOn(
+    ["linux", "darwin"],
+    "symlinks, directories and odd files in tools do not crash hashing or loading",
+    async () => {
+      const outside = join(root, "outside.ts");
+      writeFileSync(outside, singleTool("escaped", "bad"));
+      const toolsDir = join(cwd, ".xlr", "tools");
+      mkdirSync(toolsDir, { recursive: true });
+      projectPlugin("real.ts", singleTool("real_tool", "ok"));
+      symlinkSync(outside, join(toolsDir, "link.ts"));
+      mkdirSync(join(toolsDir, "nested.ts"), { recursive: true });
+      put(cwd, join(".xlr", "tools", "nested.ts", "inner.ts"), singleTool("inner", "bad"));
+      // Dangling symlink and a symlinked mcp.json
+      symlinkSync(join(root, "missing-target"), join(toolsDir, "dangling.js"));
+      symlinkSync(join(root, "missing-mcp"), join(cwd, ".xlr", "mcp.json"));
 
-    const hash = await projectTrustHash(cwd, home);
-    expect(hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(await projectTrustHash(cwd, home)).toBe(hash); // deterministic
+      const hash = await projectTrustHash(cwd, home);
+      expect(hash).toMatch(/^[0-9a-f]{64}$/);
+      expect(await projectTrustHash(cwd, home)).toBe(hash); // deterministic
 
-    await trustProject(cwd, { home });
-    const res = await loadPluginTools({ cwd, home });
-    expect(res.tools.map((t) => t.name)).toEqual(["real_tool"]);
-    expect(res.warnings).toEqual([]);
+      await trustProject(cwd, { home });
+      const res = await loadPluginTools({ cwd, home });
+      expect(res.tools.map((t) => t.name)).toEqual(["real_tool"]);
+      expect(res.warnings).toEqual([]);
 
-    // The symlink target's content is not part of the tool hash (regular project files only).
-    writeFileSync(outside, singleTool("escaped", "changed"));
-    expect(await projectTrustHash(cwd, home)).toBe(hash);
-  }, { reason: "file and directory symlinks in tools; Windows file symlinks may need privilege" });
+      // The symlink target's content is not part of the tool hash (regular project files only).
+      writeFileSync(outside, singleTool("escaped", "changed"));
+      expect(await projectTrustHash(cwd, home)).toBe(hash);
+    },
+    { reason: "file and directory symlinks in tools; Windows file symlinks may need privilege" },
+  );
 
   test("trustedStore option and explicit trusted override work without touching disk store", async () => {
     projectPlugin("p.ts", singleTool("p_tool", "p"));
     const hash = await projectTrustHash(cwd, home);
-    const store = { version: 1 as const, projects: { [projectTrustKey(cwd)]: { hash, trustedAt: new Date().toISOString() } } };
+    const store = {
+      version: 1 as const,
+      projects: { [projectTrustKey(cwd)]: { hash, trustedAt: new Date().toISOString() } },
+    };
     const viaStore = await loadPluginTools({ cwd, home, trustedStore: store });
     expect(viaStore.tools.map((t) => t.name)).toEqual(["p_tool"]);
     expect(await isProjectTrusted(cwd, { home, trustedStore: store })).toBe(true);

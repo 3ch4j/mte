@@ -274,13 +274,13 @@ function track<T extends McpManager>(m: T): T {
 }
 
 function writeGlobalMcp(mcpServers: Record<string, unknown>) {
-  mkdirSync(join(home, ".mte"), { recursive: true });
-  writeFileSync(join(home, ".mte", "mcp.json"), JSON.stringify({ mcpServers }, null, 2));
+  mkdirSync(join(home, ".xlr"), { recursive: true });
+  writeFileSync(join(home, ".xlr", "mcp.json"), JSON.stringify({ mcpServers }, null, 2));
 }
 
 function writeProjectMcp(mcpServers: Record<string, unknown>) {
-  mkdirSync(join(cwd, ".mte"), { recursive: true });
-  writeFileSync(join(cwd, ".mte", "mcp.json"), JSON.stringify({ mcpServers }, null, 2));
+  mkdirSync(join(cwd, ".xlr"), { recursive: true });
+  writeFileSync(join(cwd, ".xlr", "mcp.json"), JSON.stringify({ mcpServers }, null, 2));
 }
 
 function makeFakeServerSpec(name: string, cfg: Record<string, unknown>, extra: Record<string, unknown> = {}) {
@@ -297,7 +297,7 @@ function makeFakeServerSpec(name: string, cfg: Record<string, unknown>, extra: R
 }
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "mte-mcp-life-"));
+  root = mkdtempSync(join(tmpdir(), "xlr-mcp-life-"));
   home = join(root, "home");
   cwd = join(root, "proj");
   mkdirSync(home, { recursive: true });
@@ -367,18 +367,18 @@ describe("L1 MCP lifecycle contract basics", () => {
     expect(mgr.tools().map((t) => t.name)).toEqual(["mcp__eager_srv__analyze"]);
   });
 
-  test("disable/enable persists in ~/.mte/mcp-state.json without mutating mcp.json and obeys config hard-lock", async () => {
+  test("disable/enable persists in ~/.xlr/mcp-state.json without mutating mcp.json and obeys config hard-lock", async () => {
     const s1 = makeFakeServerSpec("alpha", {}, { description: "Alpha tool" });
     const s2 = makeFakeServerSpec("locked", {}, { disabled: true });
     writeGlobalMcp({ alpha: s1.entry, locked: s2.entry });
-    const rawBefore = readFileSync(join(home, ".mte", "mcp.json"), "utf8");
+    const rawBefore = readFileSync(join(home, ".xlr", "mcp.json"), "utf8");
 
     const mgr1 = track(await createMcpManager({ cwd, home, allowProject: false }));
     const dis = await mgr1.disable("alpha");
     expect(dis.ok).toBe(true);
     expect(mgr1.servers().find((s) => s.name === "alpha")?.status).toBe("disabled");
     expect(mgr1.servers().find((s) => s.name === "alpha")?.disabledSource).toBe("state");
-    expect(readFileSync(join(home, ".mte", "mcp.json"), "utf8")).toBe(rawBefore);
+    expect(readFileSync(join(home, ".xlr", "mcp.json"), "utf8")).toBe(rawBefore);
     expect(existsSync(mcpStatePath(home))).toBe(true);
     if (process.platform !== "win32") {
       expect(statSync(mcpStatePath(home)).mode & 0o777).toBe(0o600);
@@ -605,7 +605,7 @@ describe("L3 MCP lifecycle errors, security, anti-rug-pull and recovery", () => 
     );
     writeGlobalMcp({
       secret_srv: s1.entry,
-      bad_bin: { command: "/nonexistent/mte-missing-binary-9999", args: [] },
+      bad_bin: { command: "/nonexistent/xlr-missing-binary-9999", args: [] },
     });
 
     const mgr = track(await createMcpManager({ cwd, home, configEnv: { MY_TOK: SECRET }, allowProject: false }));
@@ -776,8 +776,8 @@ describe("L3 MCP lifecycle errors, security, anti-rug-pull and recovery", () => 
     expect(formatToolOutputForModel(r3)).toContain("slow-done:after-cancel");
   });
 
-  test("corrupt ~/.mte/mcp-state.json warns and fails safe without crashing", async () => {
-    mkdirSync(join(home, ".mte"), { recursive: true });
+  test("corrupt ~/.xlr/mcp-state.json warns and fails safe without crashing", async () => {
+    mkdirSync(join(home, ".xlr"), { recursive: true });
     writeFileSync(mcpStatePath(home), "{not valid json!!!");
     const s1 = makeFakeServerSpec("alpha", {});
     writeGlobalMcp({ alpha: s1.entry });
@@ -1186,7 +1186,7 @@ describe("L4 MCP lifecycle real-world edges & 0-vs-20 benchmark", () => {
     expect((await mgr.start("proj_r1")).ok).toBe(true);
 
     allowed = false;
-    rmSync(join(cwd, ".mte", "mcp.json"), { force: true });
+    rmSync(join(cwd, ".xlr", "mcp.json"), { force: true });
     expect((await mgr.reload()).ok).toBe(true);
     expect(mgr.servers().some((s) => s.name === "proj_r1")).toBe(false);
     const warnCountAfterFirst = mgr.warnings().length;

@@ -8,7 +8,7 @@ const REPO_ROOT = resolve(import.meta.dir, "..");
 const SMOKE_SCRIPT = join(REPO_ROOT, "scripts", "ci-smoke.ts");
 
 describe("L1 contract basics", () => {
-  test("runCliSmoke passes all three checks against the real mte entrypoint", async () => {
+  test("runCliSmoke passes all three checks against the real xlr entrypoint", async () => {
     const res = await runCliSmoke();
     expect(res.ok, JSON.stringify(res.checks)).toBe(true);
     expect(res.checks.map((c) => c.name)).toEqual(["cli-help", "providers-presets", "print-mode-and-env-isolation"]);
@@ -49,7 +49,7 @@ describe("L3 errors and recovery", () => {
     expect(missing.ok).toBe(false);
     expect(missing.checks[0]?.detail).toContain("entrypoint not found");
 
-    const dir = mkdtempSync(join(tmpdir(), "mte-bad-entry-"));
+    const dir = mkdtempSync(join(tmpdir(), "xlr-bad-entry-"));
     try {
       const badEntry = join(dir, "bad.ts");
       writeFileSync(badEntry, 'console.error("boom"); process.exit(7);\n', "utf8");

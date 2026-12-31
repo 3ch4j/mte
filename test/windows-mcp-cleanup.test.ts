@@ -403,9 +403,9 @@ function createFakeJobBackend(opts?: {
 }
 
 function writeGlobalMcpConfig(home: string, servers: Record<string, unknown>): void {
-  const mteDir = join(home, ".mte");
-  mkdirSync(mteDir, { recursive: true });
-  writeFileSync(join(mteDir, "mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2));
+  const xlrDir = join(home, ".xlr");
+  mkdirSync(xlrDir, { recursive: true });
+  writeFileSync(join(xlrDir, "mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2));
 }
 
 function makeToolCtx(cwd: string, signal?: AbortSignal) {
@@ -427,7 +427,7 @@ describe("L1 windows mcp supervision contract", () => {
   const managers: McpManager[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-mcp-l1-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-mcp-l1-"));
     home = join(root, "home");
     cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
@@ -609,7 +609,7 @@ describe("L2 windows mcp shim framing and Unicode", () => {
   const managers: McpManager[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-mcp-l2-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-mcp-l2-"));
     home = join(root, "home");
     mkdirSync(home, { recursive: true });
   });
@@ -687,7 +687,7 @@ describe("L3 windows mcp fail-closed errors and recovery", () => {
   const managers: McpManager[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-mcp-l3-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-mcp-l3-"));
     home = join(root, "home");
     cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
@@ -1203,7 +1203,7 @@ describe("L1 windows mcp native Job Object cleanup", () => {
   const bystanders: Bun.Subprocess[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-native-l1-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-native-l1-"));
     home = join(root, "home");
     cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
@@ -1397,7 +1397,7 @@ describe("L2 windows mcp native Unicode paths", () => {
   const managers: McpManager[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-native-l2-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-native-l2-"));
     home = join(root, "home");
     mkdirSync(home, { recursive: true });
   });
@@ -1475,7 +1475,7 @@ describe("L3 windows mcp native crash recovery", () => {
   const managers: McpManager[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-native-l3-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-native-l3-"));
     home = join(root, "home");
     cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
@@ -1565,7 +1565,7 @@ describe("L4 windows mcp native hung child and abrupt parent exit", () => {
   const bystanders: Bun.Subprocess[] = [];
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), "mte-win-native-l4-"));
+    root = mkdtempSync(join(tmpdir(), "xlr-win-native-l4-"));
     home = join(root, "home");
     cwd = join(root, "work");
     mkdirSync(home, { recursive: true });

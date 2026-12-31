@@ -1,20 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { blockRows, formatApprovalBlock } from "../src/ui.ts";
 import { createTerm } from "../src/term.ts";
+import { blockRows, formatApprovalBlock } from "../src/ui.ts";
 
 describe("L1 contract basics (terminal UI #16/#22)", () => {
   test("blockRows breaks at word boundaries for Vietnamese text", () => {
-    expect(blockRows("Giao diện này rất đẹp và gọn gàng", 20)).toEqual([
-      "Giao diện này rất",
-      "đẹp và gọn gàng",
-    ]);
+    expect(blockRows("Giao diện này rất đẹp và gọn gàng", 20)).toEqual(["Giao diện này rất", "đẹp và gọn gàng"]);
   });
 
   test("blockRows breaks at word boundaries for plain ASCII prose", () => {
-    expect(blockRows("alpha beta gamma delta", 12)).toEqual([
-      "alpha beta",
-      "gamma delta",
-    ]);
+    expect(blockRows("alpha beta gamma delta", 12)).toEqual(["alpha beta", "gamma delta"]);
   });
 });
 
@@ -37,7 +31,11 @@ describe("L2 format (terminal UI #16/#22)", () => {
 
   test("formatApprovalBlock wraps long shell commands on spaces when possible", () => {
     const cmd = Array.from({ length: 40 }, (_, i) => `arg${i}`).join(" ");
-    const out = formatApprovalBlock({ id: "1", type: "function", function: { name: "shell", arguments: JSON.stringify({ command: cmd }) } });
+    const out = formatApprovalBlock({
+      id: "1",
+      type: "function",
+      function: { name: "shell", arguments: JSON.stringify({ command: cmd }) },
+    });
     const lines = out.split("\n");
     expect(lines.length).toBeGreaterThan(1);
     expect(lines[0]!.endsWith(" ")).toBe(false);
@@ -57,8 +55,11 @@ describe("L3 errors (terminal UI #16/#22)", () => {
 describe("L4 real-world edges (terminal UI #16/#22)", () => {
   test("narrowing a multi-line draft with short lines above the cursor never over-erases committed output", async () => {
     const stdout = process.stdout as unknown as {
-      isTTY: boolean; columns: number; rows: number;
-      write: (s: string) => boolean; emit: (e: string) => boolean;
+      isTTY: boolean;
+      columns: number;
+      rows: number;
+      write: (s: string) => boolean;
+      emit: (e: string) => boolean;
     };
     const origIsTTY = stdout.isTTY;
     const origCols = stdout.columns;
@@ -69,9 +70,12 @@ describe("L4 real-world edges (terminal UI #16/#22)", () => {
     stdout.isTTY = true;
     stdout.columns = 80;
     stdout.rows = 24;
-    stdout.write = (s: string) => { out += s; return true; };
+    stdout.write = (s: string) => {
+      out += s;
+      return true;
+    };
     process.stdin.setRawMode = (() => process.stdin) as typeof process.stdin.setRawMode;
-    const term = createTerm({ cwd: "/tmp/mte-ui-test", model: "test-model", onCtrlC: () => {}, onExit: () => {} });
+    const term = createTerm({ cwd: "/tmp/xlr-ui-test", model: "test-model", onCtrlC: () => {}, onExit: () => {} });
     try {
       term.write("committed output line\n");
       // Type a 3-line draft with short rows 0 and 1, cursor on row 2 (col 4)

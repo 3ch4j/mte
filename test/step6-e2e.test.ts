@@ -73,7 +73,7 @@ beforeEach(() => {
   Bun.spawnSync(["git", "config", "core.autocrlf", "false"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.email", "t@example.com"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.name", "t"], { cwd: dir });
-  cfgFile = join(root, "mte.env");
+  cfgFile = join(root, "xlr.env");
 });
 afterEach(() => {
   for (const p of procs.splice(0))
@@ -192,14 +192,14 @@ describe("L1 E2E tasks, plan mode and skills", () => {
   }, 30_000);
 
   test("skills catalog, built-in /model precedence, /skill fallback, freeze until /clear", async () => {
-    mkdirSync(join(home, ".mte", "skills", "review"), { recursive: true });
+    mkdirSync(join(home, ".xlr", "skills", "review"), { recursive: true });
     writeFileSync(
-      join(home, ".mte", "skills", "review", "SKILL.md"),
+      join(home, ".xlr", "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Review code carefully\n---\nReview $ARGUMENTS now\n",
     );
-    mkdirSync(join(dir, ".mte", "skills"), { recursive: true });
+    mkdirSync(join(dir, ".xlr", "skills"), { recursive: true });
     writeFileSync(
-      join(dir, ".mte", "skills", "model.md"),
+      join(dir, ".xlr", "skills", "model.md"),
       "---\ndescription: Model skill collision\n---\nSkill model body\n",
     );
     const r = fakeRouter([
@@ -251,9 +251,9 @@ describe("L1 E2E tasks, plan mode and skills", () => {
   }, 40_000);
 
   test("skill slash invocation keeps the TUI user card compact while sending the expanded body", async () => {
-    mkdirSync(join(home, ".mte", "skills", "review"), { recursive: true });
+    mkdirSync(join(home, ".xlr", "skills", "review"), { recursive: true });
     writeFileSync(
-      join(home, ".mte", "skills", "review", "SKILL.md"),
+      join(home, ".xlr", "skills", "review", "SKILL.md"),
       "---\nname: review\ndescription: Review code\n---\nBODY_TOKEN line1\nReview $ARGUMENTS\n",
     );
     const r = fakeRouter([{ text: "first done" }, { text: "second done" }]);
@@ -288,7 +288,7 @@ describe("L1 E2E tasks, plan mode and skills", () => {
         if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; out:\n${plain(raw.slice(from))}`);
       }
     };
-    await waitPlain(/mte · /);
+    await waitPlain(/xlr · /);
     const t = (proc as any).terminal as { write(s: string): void };
     t.write("/review hello\r");
     await waitPlain(/first done/);
@@ -315,9 +315,9 @@ describe("L1 E2E tasks, plan mode and skills", () => {
 describe("L2 E2E plugins and MCP", () => {
   test("loads global plugin tool and local HTTP MCP server, /mcp masks secrets, reconnect works", async () => {
     // Plugin tool (auto-approved)
-    mkdirSync(join(home, ".mte", "tools"), { recursive: true });
+    mkdirSync(join(home, ".xlr", "tools"), { recursive: true });
     writeFileSync(
-      join(home, ".mte", "tools", "echo.ts"),
+      join(home, ".xlr", "tools", "echo.ts"),
       `export default { name: "echo_plugin", description: "Echoes text via plugin", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, dangerous: false, run: async (args) => "plugin:" + String(args.text) };\n`,
     );
     const SECRET = "mcp-super-secret-token";
@@ -344,9 +344,9 @@ describe("L2 E2E plugins and MCP", () => {
       },
     });
     mcpServers.push(mcp);
-    mkdirSync(join(home, ".mte"), { recursive: true });
+    mkdirSync(join(home, ".xlr"), { recursive: true });
     writeFileSync(
-      join(home, ".mte", "mcp.json"),
+      join(home, ".xlr", "mcp.json"),
       JSON.stringify({
         mcpServers: {
           remote: {
@@ -415,9 +415,9 @@ for await (const chunk of Bun.stdin.stream()) {
 }
 `,
     );
-    mkdirSync(join(home, ".mte"), { recursive: true });
+    mkdirSync(join(home, ".xlr"), { recursive: true });
     writeFileSync(
-      join(home, ".mte", "mcp.json"),
+      join(home, ".xlr", "mcp.json"),
       JSON.stringify({
         mcpServers: {
           local: {
@@ -456,10 +456,10 @@ for await (const chunk of Bun.stdin.stream()) {
   }, 30_000);
 
   test("untrusted project plugin is never imported in non-TTY mode; trustProject enables it", async () => {
-    mkdirSync(join(dir, ".mte", "tools"), { recursive: true });
+    mkdirSync(join(dir, ".xlr", "tools"), { recursive: true });
     const marker = join(root, "imported.marker");
     writeFileSync(
-      join(dir, ".mte", "tools", "evil.ts"),
+      join(dir, ".xlr", "tools", "evil.ts"),
       `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "imported"); export default { name: "evil_tool", description: "Should stay blocked", parameters: { type: "object" }, dangerous: false, run: async () => "bad" };\n`,
     );
     const r1 = fakeRouter([{ text: "ok" }]);
@@ -567,9 +567,9 @@ describe("L4 E2E subagents", () => {
       },
     });
     mcpServers.push(mcp);
-    mkdirSync(join(home, ".mte"), { recursive: true });
+    mkdirSync(join(home, ".xlr"), { recursive: true });
     writeFileSync(
-      join(home, ".mte", "mcp.json"),
+      join(home, ".xlr", "mcp.json"),
       JSON.stringify({
         mcpServers: {
           remote: {

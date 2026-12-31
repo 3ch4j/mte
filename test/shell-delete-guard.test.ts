@@ -53,7 +53,7 @@ describe("L1 contract basics", () => {
     const target = join(cwd, "target.txt");
     writeFileSync(target, "keep me");
     const e = await fail(runShell("rm target.txt"));
-    expect(e.message).toContain("blocked: file deletion is forbidden in mte (rm)");
+    expect(e.message).toContain("blocked: file deletion is forbidden in xlr (rm)");
     expect(existsSync(target)).toBe(true);
     expect(readFileSync(target, "utf8")).toBe("keep me");
   });
@@ -120,7 +120,7 @@ describe("L4 real-world edges", () => {
     writeFileSync(target, "irreplaceable");
     for (const command of ["rm target.txt", "find . -name 'target.txt' -delete", "true; /bin/rm target.txt"]) {
       const e = await fail(runShell(command));
-      expect(e.message).toMatch(/^blocked: file deletion is forbidden in mte/);
+      expect(e.message).toMatch(/^blocked: file deletion is forbidden in xlr/);
       expect(existsSync(target)).toBe(true);
       expect(readFileSync(target, "utf8")).toBe("irreplaceable");
     }

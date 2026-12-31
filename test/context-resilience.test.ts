@@ -1,16 +1,29 @@
 // Context resilience (plan-context-resilience.md §7): split-turn compaction, the effective limit, the fingerprint-validated
 // tracker, the sanity guard, the reactive recovery hooks and tool spillover. No network, no real router, no real HOME.
 import { describe, expect, test } from "bun:test";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import {
-  COMPACT_THRESHOLD, DEFAULT_SOFT_CAP, DEFAULT_CONTEXT_WINDOW, RESERVE_TOKENS, SOFT_CAP_MIN_WINDOW, SPLIT_FORMAT, SPLIT_HEADER,
+  COMPACT_THRESHOLD,
   compactMessages,
-  createContextTracker, effectiveCompactLimit, estimateMessageTokens, estimateMessagesTokens, findCutIndex, findCutPoint,
-  isContextOverflowError, isReasoningRejectError, stripReasoningFields,
+  createContextTracker,
+  DEFAULT_CONTEXT_WINDOW,
+  DEFAULT_SOFT_CAP,
+  effectiveCompactLimit,
+  estimateMessagesTokens,
+  estimateMessageTokens,
+  findCutIndex,
+  findCutPoint,
+  isContextOverflowError,
+  isReasoningRejectError,
+  RESERVE_TOKENS,
+  SOFT_CAP_MIN_WINDOW,
+  SPLIT_FORMAT,
+  SPLIT_HEADER,
+  stripReasoningFields,
 } from "../src/context.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "../src/provider.ts";
-import { clip, MAX_RESULT } from "../src/tools/index.ts";
 import type { Tool } from "../src/tools/index.ts";
+import { clip, MAX_RESULT } from "../src/tools/index.ts";
 
 const user = (content: string): Message => ({ role: "user", content });
 const assistant = (content: string): Message => ({ role: "assistant", content });
@@ -20,10 +33,12 @@ const call = (id: string, name = "read", args: object = { path: `src/${id}.ts` }
   tool_calls: [{ id, type: "function", function: { name, arguments: JSON.stringify(args) } }],
 });
 const result = (id: string, content: string): Message => ({ role: "tool", tool_call_id: id, content });
-const noAdjacentUsers = (messages: readonly Message[]) => messages.every((m, i) => !(m.role === "user" && messages[i - 1]?.role === "user"));
+const noAdjacentUsers = (messages: readonly Message[]) =>
+  messages.every((m, i) => !(m.role === "user" && messages[i - 1]?.role === "user"));
 const toolCalls = (messages: readonly Message[]) =>
   messages.flatMap((m) => (m.role === "assistant" ? (m.tool_calls ?? []).map((c) => c.id) : []));
-const toolResults = (messages: readonly Message[]) => messages.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : []));
+const toolResults = (messages: readonly Message[]) =>
+  messages.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : []));
 
 // Every kept tool result has its call and every kept call has its result: the sequence a router will accept.
 const noOrphans = (messages: readonly Message[]) => {
@@ -84,7 +99,14 @@ describe("L1 context-resilience: contract basics", () => {
   });
 
   test("findCutPoint cuts at a user boundary when the recent window covers the last turn", () => {
-    const messages: Message[] = [user("first"), assistant("a"), user("second"), call("c1"), result("c1", "r"), assistant("b")];
+    const messages: Message[] = [
+      user("first"),
+      assistant("a"),
+      user("second"),
+      call("c1"),
+      result("c1", "r"),
+      assistant("b"),
+    ];
     const keep = estimateMessagesTokens(messages.slice(2));
     expect(findCutPoint(messages, keep)).toEqual({ cut: 2, turnStart: 2, split: false });
     // The user-boundary wrapper keeps its old contract (0 or a user index).
@@ -105,7 +127,14 @@ describe("L1 context-resilience: contract basics", () => {
     const rich: Message = {
       role: "assistant",
       content: null,
-      tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" }, extra_content: { thought_signature: "s" } }],
+      tool_calls: [
+        {
+          id: "c1",
+          type: "function",
+          function: { name: "read", arguments: "{}" },
+          extra_content: { thought_signature: "s" },
+        },
+      ],
       reasoning: "raw",
       reasoning_content: "deepseek",
       reasoning_details: [{ type: "reasoning.text", text: "t", signature: "sig" }],
@@ -113,14 +142,18 @@ describe("L1 context-resilience: contract basics", () => {
     const messages: Message[] = [user("go"), rich, result("c1", "ok"), assistant("plain")];
     const out = stripReasoningFields(messages);
     expect(out.strippedCount).toBe(1);
-    expect(out.messages[1]).toEqual({ role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] });
+    expect(out.messages[1]).toEqual({
+      role: "assistant",
+      content: null,
+      tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }],
+    });
     expect(out.messages[3]).toBe(messages[3] as Message); // untouched messages are not copied
     expect(messages[1]).toEqual(rich); // the input is byte-identical
     expect(stripReasoningFields([user("x")])).toEqual({ messages: [user("x")], strippedCount: 0 });
   });
 
   test("clip(s, max, spillPath) names the file in the marker and stays within max", () => {
-    const path = "/home/u/.mte/sessions/proj-abc123/sess1.live/outputs/t001_c0.txt";
+    const path = "/home/u/.xlr/sessions/proj-abc123/sess1.live/outputs/t001_c0.txt";
     const long = "H".repeat(20_000) + "m".repeat(20_000) + "T".repeat(10_000);
     const c = clip(long, MAX_RESULT, path);
     expect(c.length).toBeLessThanOrEqual(MAX_RESULT);
@@ -223,13 +256,14 @@ describe("L2 context-resilience: format and framing", () => {
 
   test("clip with a spill path never splits a surrogate pair, on either cut", () => {
     const path = "/tmp/x.live/outputs/t000_c0.txt";
-    for (const pad of [0, 1, 2, 3]) for (const end of ["", "y"]) {
-      const c = clip("x".repeat(pad) + "🙂".repeat(25_000) + end, MAX_RESULT, path);
-      expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(c)).toBe(false);
-      expect(c.length).toBeLessThanOrEqual(MAX_RESULT);
-      expect(c).toContain(path);
-      expect(c.endsWith("🙂" + end)).toBe(true);
-    }
+    for (const pad of [0, 1, 2, 3])
+      for (const end of ["", "y"]) {
+        const c = clip("x".repeat(pad) + "🙂".repeat(25_000) + end, MAX_RESULT, path);
+        expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(c)).toBe(false);
+        expect(c.length).toBeLessThanOrEqual(MAX_RESULT);
+        expect(c).toContain(path);
+        expect(c.endsWith("🙂" + end)).toBe(true);
+      }
   });
 
   test("clip with a spill path cuts on line boundaries, so no fragment passes for a real line", () => {
@@ -274,7 +308,12 @@ describe("L3 context-resilience: errors and recovery", () => {
     const messages: Message[] = [user("a"), assistant("b"), user("c"), assistant("d")];
     const provider = fake(() => "## Goal & Invariants\n" + "- a long summary ".repeat(8)); // longer than the history
     const keep = estimateMessagesTokens(messages.slice(2));
-    const res = await compactMessages(messages, { provider, contextWindow: 10_000, keepRecentTokens: keep, signal: new AbortController().signal });
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 10_000,
+      keepRecentTokens: keep,
+      signal: new AbortController().signal,
+    });
     expect(res.skipped).toBe(true);
     expect(res.warning).toBe("compaction summary did not reduce context size; kept original history");
     expect(res.tokensAfter).toBe(res.tokensBefore);
@@ -307,7 +346,9 @@ describe("L3 context-resilience: errors and recovery", () => {
       yield { type: "text", delta: "X" };
       yield { type: "done", message: { role: "assistant", content: "X" }, finishReason: "stop" };
     };
-    await expect(compactMessages(messages, { provider, contextWindow: 6_000, keepRecentTokens: 1, signal: ctl.signal })).rejects.toThrow();
+    await expect(
+      compactMessages(messages, { provider, contextWindow: 6_000, keepRecentTokens: 1, signal: ctl.signal }),
+    ).rejects.toThrow();
     expect(calls).toBe(1);
     expect(messages.length).toBe(1 + 6 * 3);
   });
@@ -334,7 +375,9 @@ describe("L3 context-resilience: errors and recovery", () => {
     expect(isContextOverflowError(new Error("HTTP 413: too large"))).toBe(true);
     expect(isContextOverflowError({ status: 413 })).toBe(true);
     expect(isContextOverflowError({ code: "context_length_exceeded", message: "nope" })).toBe(true);
-    expect(isContextOverflowError(new Error("HTTP 400: This model's maximum context length is 8192 tokens"))).toBe(true);
+    expect(isContextOverflowError(new Error("HTTP 400: This model's maximum context length is 8192 tokens"))).toBe(
+      true,
+    );
     expect(isContextOverflowError(new Error("please reduce the length of the messages"))).toBe(true);
     expect(isContextOverflowError(new Error("the prompt is too long"))).toBe(true);
     expect(isContextOverflowError(new Error("input token count (9000) exceeds the maximum"))).toBe(true);
@@ -350,7 +393,9 @@ describe("L3 context-resilience: errors and recovery", () => {
     expect(isContextOverflowError("")).toBe(false);
 
     expect(isReasoningRejectError({ status: 400, message: "thinking block signature is invalid" })).toBe(true);
-    expect(isReasoningRejectError(new Error("HTTP 400: encrypted reasoning content could not be decrypted"))).toBe(true);
+    expect(isReasoningRejectError(new Error("HTTP 400: encrypted reasoning content could not be decrypted"))).toBe(
+      true,
+    );
     expect(isReasoningRejectError(new Error("invalid request: thought signature mismatch"))).toBe(true);
     // An effort-validation 400 cannot be fixed by stripping history.
     expect(isReasoningRejectError(new Error("HTTP 400: reasoning_effort must be one of low|medium|high"))).toBe(false);
@@ -369,14 +414,19 @@ describe("L3 context-resilience: errors and recovery", () => {
     expect(isReasoningRejectError(new Error("invalid_request_error: thinking signature mismatch"))).toBe(true);
     // The invalid-request marker alone is not enough: the error must name reasoning data, and an effort error still loses.
     expect(isReasoningRejectError({ code: "invalid_request_error", message: "invalid tool schema" })).toBe(false);
-    expect(isReasoningRejectError({ code: "invalid_request_error", message: "reasoning_effort must be low|high" })).toBe(false);
+    expect(
+      isReasoningRejectError({ code: "invalid_request_error", message: "reasoning_effort must be low|high" }),
+    ).toBe(false);
     expect(isReasoningRejectError({ code: "server_error", message: "invalid thinking signature" })).toBe(false);
   });
 
   test("the agent retries once after onModelError and never loops", async () => {
     const attempts: { overflowRetried: boolean; reasoningRetried: boolean }[] = [];
     const make = (
-      hook: (attempt: { overflowRetried: boolean; reasoningRetried: boolean }) => { kind: "overflow" | "reasoning" } | "fail",
+      hook: (attempt: {
+        overflowRetried: boolean;
+        reasoningRetried: boolean;
+      }) => { kind: "overflow" | "reasoning" } | "fail",
       replies: (Error | string)[] = [new Error("HTTP 413: too large"), "recovered"],
     ) => {
       const events: AgentEvent[] = [];
@@ -395,7 +445,9 @@ describe("L3 context-resilience: errors and recovery", () => {
         onModelError: async (_err, messages, _signal, attempt) => {
           attempts.push(attempt);
           const verdict = hook(attempt);
-          return verdict === "fail" ? { action: "fail" } : { action: "retry", messages: messages.slice(0, 1), kind: verdict.kind };
+          return verdict === "fail"
+            ? { action: "fail" }
+            : { action: "retry", messages: messages.slice(0, 1), kind: verdict.kind };
         },
       });
       return { agent, events, calls: () => n };
@@ -409,7 +461,10 @@ describe("L3 context-resilience: errors and recovery", () => {
 
     // A hook that keeps asking for the same retry must not produce a second one: the turn fails after exactly two calls.
     attempts.length = 0;
-    const loop = make(() => ({ kind: "overflow" }), [new Error("HTTP 413: too large"), new Error("HTTP 413: still too large")]);
+    const loop = make(
+      () => ({ kind: "overflow" }),
+      [new Error("HTTP 413: too large"), new Error("HTTP 413: still too large")],
+    );
     await loop.agent.prompt("hi");
     expect(loop.calls()).toBe(2);
     expect(loop.events.some((e) => e.type === "error")).toBe(true);
@@ -457,9 +512,8 @@ describe("L3 context-resilience: errors and recovery", () => {
     let n = 0;
     const provider: Provider = async function* () {
       n++;
-      const message: AssistantMessage = n === 1
-        ? { role: "assistant", content: null, tool_calls: bigCall() }
-        : { role: "assistant", content: "done" };
+      const message: AssistantMessage =
+        n === 1 ? { role: "assistant", content: null, tool_calls: bigCall() } : { role: "assistant", content: "done" };
       yield { type: "done", message, finishReason: n === 1 ? "tool_calls" : "stop" };
     };
     const agent = createAgent({
@@ -485,9 +539,10 @@ describe("L3 context-resilience: errors and recovery", () => {
     const agent2 = createAgent({
       provider: async function* () {
         m++;
-        const message: AssistantMessage = m === 1
-          ? { role: "assistant", content: null, tool_calls: bigCall() }
-          : { role: "assistant", content: "done" };
+        const message: AssistantMessage =
+          m === 1
+            ? { role: "assistant", content: null, tool_calls: bigCall() }
+            : { role: "assistant", content: "done" };
         yield { type: "done", message, finishReason: m === 1 ? "tool_calls" : "stop" };
       },
       tools: [tool],
@@ -511,7 +566,12 @@ describe("L4 context-resilience: real-world edges", () => {
   test("a single 30-tool-call user turn compacts without orphaning a tool_call_id", async () => {
     const messages = longTurn(30, 900);
     const provider = fake(SUMMARIES);
-    const res = await compactMessages(messages, { provider, contextWindow: 6_000, keepRecentTokens: 1, signal: new AbortController().signal });
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 6_000,
+      keepRecentTokens: 1,
+      signal: new AbortController().signal,
+    });
     expect(res.split).toBe(true);
     expect(res.messages.filter((m) => m.role === "user")).toHaveLength(1);
     expect(noOrphans(res.messages)).toBe(true);
@@ -522,22 +582,34 @@ describe("L4 context-resilience: real-world edges", () => {
   });
 
   test("a dangling tool call (no result yet) returns cut: 0", () => {
-    expect(findCutPoint([user("go"), call("c1"), result("c1", "ok"), call("c2")], 1)).toEqual({ cut: 0, turnStart: 0, split: false });
+    expect(findCutPoint([user("go"), call("c1"), result("c1", "ok"), call("c2")], 1)).toEqual({
+      cut: 0,
+      turnStart: 0,
+      split: false,
+    });
     expect(findCutPoint([], 10)).toEqual({ cut: 0, turnStart: 0, split: false });
     expect(findCutPoint([user("only")], 1_000_000)).toEqual({ cut: 0, turnStart: 0, split: false });
   });
 
   test("split-turn compaction combines with a chunked map-reduce for the older turns", async () => {
-    const older = Array.from({ length: 16 }, (_, i) => [user(`turn ${i}`), assistant(`answer ${i} ${"q".repeat(3_000)}`)]).flat();
+    const older = Array.from({ length: 16 }, (_, i) => [
+      user(`turn ${i}`),
+      assistant(`answer ${i} ${"q".repeat(3_000)}`),
+    ]).flat();
     const messages = [...older, ...longTurn(4, 500)];
     const calls: Call[] = [];
     const provider = fake(SUMMARIES, calls);
-    const res = await compactMessages(messages, { provider, contextWindow: 6_000, keepRecentTokens: 1, signal: new AbortController().signal });
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 6_000,
+      keepRecentTokens: 1,
+      signal: new AbortController().signal,
+    });
     expect(res.split).toBe(true);
     expect(res.chunks).toBeGreaterThan(2); // K map calls for the history + 1 reduce + the early-steps slice
     expect(calls.length).toBe(res.chunks + 1);
     for (const c of calls) expect(c.tools).toEqual([]);
-    expect((res.messages[0]!.content as string)).toContain("## Current Turn (Earlier Steps)");
+    expect(res.messages[0]!.content as string).toContain("## Current Turn (Earlier Steps)");
     expect(noOrphans(res.messages)).toBe(true);
     expect(res.messages.at(-1)).toEqual(messages.at(-1)!);
   });
@@ -552,7 +624,11 @@ describe("L4 context-resilience: real-world edges", () => {
       signal: new AbortController().signal,
     });
     expect(res.messages[0]!.role).toBe("user");
-    expect((res.messages[0]!.content as string).startsWith("[Context summary from earlier turns]\n\nHISTORY\n\n## Current Turn (Earlier Steps)\nSPLIT")).toBe(true);
+    expect(
+      (res.messages[0]!.content as string).startsWith(
+        "[Context summary from earlier turns]\n\nHISTORY\n\n## Current Turn (Earlier Steps)\nSPLIT",
+      ),
+    ).toBe(true);
     expect(res.messages[1]!.role).toBe("assistant");
     expect(noAdjacentUsers(res.messages)).toBe(true);
   });
@@ -597,7 +673,8 @@ describe("L4 context-resilience: real-world edges", () => {
     expect(first.summary.startsWith("## Goal & Invariants")).toBe(true);
     expect(first.summary.split(SPLIT_HEADER)).toHaveLength(2);
     const continued: Message[] = [...first.messages];
-    for (let i = 100; i < 106; i++) continued.push(call(`c${i}`), result(`c${i}`, `output ${i} `.repeat(90)), assistant(`step ${i} done`));
+    for (let i = 100; i < 106; i++)
+      continued.push(call(`c${i}`), result(`c${i}`, `output ${i} `.repeat(90)), assistant(`step ${i} done`));
     const second = await compactMessages(continued, {
       provider,
       contextWindow: 6_000,

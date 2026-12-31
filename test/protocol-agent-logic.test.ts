@@ -22,7 +22,7 @@ let home = "";
 let servers: ReturnType<typeof Bun.serve>[] = [];
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-proto-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-proto-")));
   cwd = join(root, "work");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });

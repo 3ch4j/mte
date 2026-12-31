@@ -319,7 +319,7 @@ type ShimMessage = { type?: unknown; pid?: unknown; message?: unknown };
 const errMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
 function createEmptyBunfig(): { path: string; cleanup: () => void } {
-  const dir = mkdtempSync(join(tmpdir(), "mte-win-job-"));
+  const dir = mkdtempSync(join(tmpdir(), "xlr-win-job-"));
   const path = join(dir, "bunfig.toml");
   writeFileSync(path, "", { mode: 0o600 });
   let cleaned = false;

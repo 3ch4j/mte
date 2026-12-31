@@ -4,8 +4,17 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  MAX_INDEX_CHARS, MAX_SHARD_CHARS, appendMemoryNote, distillMemoryFromSummary, isValidTopic, listShards,
-  memoryDir, readMemoryIndex, readShard, rebuildMemoryIndex, writeShard,
+  appendMemoryNote,
+  distillMemoryFromSummary,
+  isValidTopic,
+  listShards,
+  MAX_INDEX_CHARS,
+  MAX_SHARD_CHARS,
+  memoryDir,
+  readMemoryIndex,
+  readShard,
+  rebuildMemoryIndex,
+  writeShard,
 } from "../src/memory.ts";
 import { buildSystem } from "../src/prompt.ts";
 import { memory as memoryTool } from "../src/tools/memory.ts";
@@ -18,7 +27,7 @@ let home: string;
 const NOW = new Date(2026, 11, 5, 12, 0, 0);
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-memory-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-memory-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -45,7 +54,9 @@ describe("L1 contract basics", () => {
     expect(text).toContain("# decisions");
     expect(text).toContain("- [2026-12-05] Use the shadow git index for undos");
     const shards = await listShards(cwd, { home });
-    expect(shards).toEqual([{ topic: "decisions", lines: 3, chars: text!.length, summary: "Use the shadow git index for undos" }]);
+    expect(shards).toEqual([
+      { topic: "decisions", lines: 3, chars: text!.length, summary: "Use the shadow git index for undos" },
+    ]);
     const index = await readMemoryIndex(cwd, { home });
     expect(index).toContain("- `decisions` (3 lines): Use the shadow git index for undos");
     expect(index!.length).toBeLessThanOrEqual(MAX_INDEX_CHARS);
@@ -57,15 +68,19 @@ describe("L1 contract basics", () => {
     await appendMemoryNote(cwd, "gotchas", "Bun.spawn inherits the startup env", { home, now: NOW });
     const after = await buildSystem(cwd, { home, now: NOW });
     expect(after).toContain("# Project Memory Index");
-    expect(after).toContain('Use the `memory` tool');
+    expect(after).toContain("Use the `memory` tool");
     expect(after).toContain("gotchas");
     expect(after.indexOf("# Project Memory Index")).toBeGreaterThan(after.indexOf("# Environment"));
   });
 
   test("the memory tool lists, reads and saves shards", async () => {
     expect(await memoryTool.run({ action: "list" }, ctx())).toBe("no memory shards yet");
-    expect(await memoryTool.run({ action: "save", topic: "decisions", note: "Keep it boring" }, ctx())).toBe("saved to memory/decisions.md");
-    expect(await memoryTool.run({ action: "save", topic: "decisions", note: "keep it BORING" }, ctx())).toBe("already recorded in memory/decisions.md");
+    expect(await memoryTool.run({ action: "save", topic: "decisions", note: "Keep it boring" }, ctx())).toBe(
+      "saved to memory/decisions.md",
+    );
+    expect(await memoryTool.run({ action: "save", topic: "decisions", note: "keep it BORING" }, ctx())).toBe(
+      "already recorded in memory/decisions.md",
+    );
     expect(await memoryTool.run({ action: "read", topic: "decisions" }, ctx())).toContain("Keep it boring");
     expect(await memoryTool.run({ action: "list" }, ctx())).toContain("decisions");
     expect(await memoryTool.run({ action: "read", topic: "missing" }, ctx())).toContain('no memory shard "missing"');
@@ -131,16 +146,23 @@ describe("L3 errors and recovery", () => {
     await expect(appendMemoryNote(cwd, "big", "y".repeat(MAX_SHARD_CHARS), { home })).rejects.toThrow(/is full/);
   });
 
-  testOn(["linux", "darwin"], "a symlink that escapes the memory directory is refused", async () => {
-    const dir = memoryDir(cwd, home);
-    mkdirSync(dir, { recursive: true });
-    const outside = join(root, "outside.md");
-    writeFileSync(outside, "secret\n");
-    symlinkSync(outside, join(dir, "decisions.md"));
-    await expect(readShard(cwd, "decisions", { home })).rejects.toThrow(/escapes the memory directory/);
-    await expect(appendMemoryNote(cwd, "decisions", "note", { home })).rejects.toThrow(/escapes the memory directory/);
-    expect(await Bun.file(outside).text()).toBe("secret\n");
-  }, { reason: "file symlink shard; Windows file symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "a symlink that escapes the memory directory is refused",
+    async () => {
+      const dir = memoryDir(cwd, home);
+      mkdirSync(dir, { recursive: true });
+      const outside = join(root, "outside.md");
+      writeFileSync(outside, "secret\n");
+      symlinkSync(outside, join(dir, "decisions.md"));
+      await expect(readShard(cwd, "decisions", { home })).rejects.toThrow(/escapes the memory directory/);
+      await expect(appendMemoryNote(cwd, "decisions", "note", { home })).rejects.toThrow(
+        /escapes the memory directory/,
+      );
+      expect(await Bun.file(outside).text()).toBe("secret\n");
+    },
+    { reason: "file symlink shard; Windows file symlinks may need privilege" },
+  );
 });
 
 describe("L4 real-world edges", () => {
@@ -153,7 +175,12 @@ describe("L4 real-world edges", () => {
   });
 
   test("distill ignores placeholders and a full shard never throws", async () => {
-    await writeShard(cwd, "decisions", "# decisions\n\n" + "- [2026-01-01] " + "x".repeat(MAX_SHARD_CHARS - 40) + "\n", { home });
+    await writeShard(
+      cwd,
+      "decisions",
+      "# decisions\n\n" + "- [2026-01-01] " + "x".repeat(MAX_SHARD_CHARS - 40) + "\n",
+      { home },
+    );
     const summary = [
       "## Decisions & Rationale",
       "- None",
@@ -167,10 +194,15 @@ describe("L4 real-world edges", () => {
     expect(res.notesAdded).toBe(1);
   });
 
-  testOn(["linux", "darwin"], "the saved shard and the memory directory are private on POSIX", async () => {
-    await appendMemoryNote(cwd, "decisions", "private note", { home, now: NOW });
-    expect(statSync(join(memoryDir(cwd, home), "decisions.md")).mode & 0o777).toBe(0o600);
-    expect(statSync(join(memoryDir(cwd, home), "index.md")).mode & 0o777).toBe(0o600);
-    expect(statSync(memoryDir(cwd, home)).mode & 0o777).toBe(0o700);
-  }, { reason: "POSIX mode bits; Windows ACLs are not asserted here" });
+  testOn(
+    ["linux", "darwin"],
+    "the saved shard and the memory directory are private on POSIX",
+    async () => {
+      await appendMemoryNote(cwd, "decisions", "private note", { home, now: NOW });
+      expect(statSync(join(memoryDir(cwd, home), "decisions.md")).mode & 0o777).toBe(0o600);
+      expect(statSync(join(memoryDir(cwd, home), "index.md")).mode & 0o777).toBe(0o600);
+      expect(statSync(memoryDir(cwd, home)).mode & 0o777).toBe(0o700);
+    },
+    { reason: "POSIX mode bits; Windows ACLs are not asserted here" },
+  );
 });

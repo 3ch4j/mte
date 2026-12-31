@@ -10,7 +10,7 @@ export type ToolCtx = {
   cwd: string;
   signal: AbortSignal;
   env?: Record<string, string | undefined>; // variables a tool may use (e.g. the search key); never process.env
-  protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
+  protectedPaths?: string[]; // real paths no tool may read or write (the xlr config)
   allowedReadDirs?: string[]; // real directories outside cwd that read() may read (the session's .live/)
   allowedWritePaths?: string[]; // exact real file paths outside cwd that edit()/write() may modify (the live transcript.json)
   privacy?: PrivacyController; // privacy engine; absent in normal sessions
@@ -172,7 +172,7 @@ export function isToolDangerous(tool: Pick<Tool, "dangerous">, args: any): boole
 // `delete process.env.X`, and index.ts deletes the API key there; a copy of the live env keeps it out of children.
 // `TAVILY_API_KEY` is also removed by name: index.ts deletes it before tools run, but a tool imported by a test or a
 // future caller must not hand it to a child either. Project `.env` loading is deliberately left alone here; shell.ts
-// disables it only when the mte config itself lives inside cwd (see below).
+// disables it only when the xlr config itself lives inside cwd (see below).
 export const childEnv = () => {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.TAVILY_API_KEY;
@@ -306,11 +306,11 @@ export async function ensurePrivateDir(dir: string): Promise<void> {
   }
 }
 
-// Atomic private (0o600 on POSIX) file write for mte-owned state/artifacts (transcript, tasks, subagent logs, archives, outputs).
+// Atomic private (0o600 on POSIX) file write for xlr-owned state/artifacts (transcript, tasks, subagent logs, archives, outputs).
 export async function writePrivateFile(path: string, data: string): Promise<void> {
   const dir = dirname(path);
   await ensurePrivateDir(dir);
-  const tmp = join(dir, `.mte-${process.pid}-${crypto.randomUUID().slice(0, 8)}.tmp`);
+  const tmp = join(dir, `.xlr-${process.pid}-${crypto.randomUUID().slice(0, 8)}.tmp`);
   try {
     await writeFile(tmp, data, { mode: 0o600, flag: "wx" });
     if (process.platform !== "win32") await chmod(tmp, 0o600).catch(() => {});
@@ -364,7 +364,7 @@ export const realTarget = (abs: string): string => {
 
 // The safety check of every path tool, and the real target it judged. The write approval shows THIS path, so what the user
 // reads is what was checked: `innocent/x` where `innocent` is a link to `.git/hooks` is shown (and checked) as `.git/hooks/x`.
-// Also refuses a protected path (the mte config, through a link or not), so every tool that reads or writes a file judges both
+// Also refuses a protected path (the xlr config, through a link or not), so every tool that reads or writes a file judges both
 // in this one call and then uses the path it returned.
 export const canonicalPath = (p: string): string => {
   const abs = resolve(p);
@@ -467,7 +467,7 @@ export function realTargetIn(
     }
   }
   if (real === undefined) throw new Error(`path is outside the working directory: ${p}`);
-  if (isProtectedReal(real, protectedPaths)) throw new Error(`path is protected (mte config): ${p}`);
+  if (isProtectedReal(real, protectedPaths)) throw new Error(`path is protected (xlr config): ${p}`);
   return real;
 }
 
@@ -521,7 +521,7 @@ export async function replaceFile(real: string, data: string, opts?: { private?:
   unmoved();
   if (!old) await mkdir(dir, { recursive: true }); // write creates missing parent directories
   unmoved(); // `dir` itself (now made) again, before the temp file: a swap in between is refused
-  const tmp = join(dir, `.mte-${crypto.randomUUID().slice(0, 8)}.tmp`); // short and fixed: a 255-byte file name still gets a name ENAMETOOLONG does not hit
+  const tmp = join(dir, `.xlr-${crypto.randomUUID().slice(0, 8)}.tmp`); // short and fixed: a 255-byte file name still gets a name ENAMETOOLONG does not hit
   const mode = opts?.private ? 0o600 : old ? old.mode & 0o777 : 0o666 & ~process.umask(); // private writes stay 0o600; existing files drop setuid/setgid/sticky
   try {
     await writeFile(tmp, "", { mode: 0o600, flag: "wx" }); // Bun.write would create it with the umask (e.g. 0o644) before the data

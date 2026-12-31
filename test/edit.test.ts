@@ -4,7 +4,21 @@
 // HARNESS_ROOT=<worktree> runs this suite against another checkout (two-agent comparison, plan §15).
 // The "(holdout)" groups were the hidden suite of that comparison: run against both agents before being merged in here.
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testOn } from "./platform.ts";
@@ -19,7 +33,8 @@ const ROOTUSER = POSIX && process.getuid?.() === 0; // root ignores file modes
 // Directory-link tests use symlinks on POSIX and directory junctions on Windows (a junction needs no developer privilege).
 // File-symlink tests, FIFO tests and POSIX mode-bit tests are native POSIX-only; Windows file symlinks may need privilege
 // and Windows has no chmod/FIFO equivalent here. The product does not claim a Windows ACL guarantee.
-const dirLink = (target: string, link: string) => symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+const dirLink = (target: string, link: string) =>
+  symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
 let cwd: string; // fresh real (symlink-free) temp dir per test
 let outside: string; // sibling temp dir the tool must never touch
 beforeEach(() => {
@@ -27,7 +42,10 @@ beforeEach(() => {
   outside = realpathSync(mkdtempSync(join(tmpdir(), "edit-out-")));
 });
 afterEach(() => {
-  for (const d of [cwd, outside]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const d of [cwd, outside])
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch {}
 });
 
 const tool = (name: string) => {
@@ -35,7 +53,8 @@ const tool = (name: string) => {
   if (!t) throw new Error(`tool ${name} not registered`);
   return t;
 };
-const run = (args: any, name = "edit") => tool(name).run(args, { cwd, signal: new AbortController().signal }) as Promise<string>;
+const run = (args: any, name = "edit") =>
+  tool(name).run(args, { cwd, signal: new AbortController().signal }) as Promise<string>;
 const put = (rel: string, body: string | Uint8Array) => {
   const p = join(cwd, rel);
   mkdirSync(join(p, ".."), { recursive: true });
@@ -49,18 +68,41 @@ const enc = (s: string) => Buffer.from(s, "utf8");
 // The call must reject with exactly `msg`, and the file (when given) must be byte-for-byte unchanged.
 async function refuses(args: any, msg: string, file?: string) {
   const before = file !== undefined && existsSync(join(cwd, file)) ? Buffer.from(bytes(file)) : undefined;
-  const e = await run(args).then(() => { throw new Error("expected rejection, got success"); }, (e: Error) => e);
+  const e = await run(args).then(
+    () => {
+      throw new Error("expected rejection, got success");
+    },
+    (e: Error) => e,
+  );
   expect(e.message).toBe(msg);
   if (before) expect(Buffer.compare(bytes(file!), before)).toBe(0);
 }
 
-const notFound = (p: string) => `old_string not found in ${p} (read the file and match its exact text, line endings included)`;
-const many = (p: string) => `old_string matches more than once in ${p}; include more surrounding text to make it unique`;
-const call = (name: string, args: object | string) => ({ id: "c1", type: "function" as const, function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } });
+const notFound = (p: string) =>
+  `old_string not found in ${p} (read the file and match its exact text, line endings included)`;
+const many = (p: string) =>
+  `old_string matches more than once in ${p}; include more surrounding text to make it unique`;
+const call = (name: string, args: object | string) => ({
+  id: "c1",
+  type: "function" as const,
+  function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) },
+});
 
 describe("L1 contract basics", () => {
   test("registered between read and write: read, edit, write, shell, search, glob, web, memory", () => {
-    expect(tools.map((t: any) => t.name)).toEqual(["read", "edit", "write", "shell", "search", "glob", "web", "memory", "task", "skill", "subagent"]);
+    expect(tools.map((t: any) => t.name)).toEqual([
+      "read",
+      "edit",
+      "write",
+      "shell",
+      "search",
+      "glob",
+      "web",
+      "memory",
+      "task",
+      "skill",
+      "subagent",
+    ]);
   });
 
   test("schema: three required string parameters", () => {
@@ -84,7 +126,11 @@ describe("L1 contract basics", () => {
 
   test("replaces a multi-line block", async () => {
     put("f.ts", "function a() {\n  return 1;\n}\n\nfunction b() {\n  return 2;\n}\n");
-    await run({ path: "f.ts", old_string: "function b() {\n  return 2;\n}", new_string: "function b() {\n  const x = 2;\n  return x;\n}" });
+    await run({
+      path: "f.ts",
+      old_string: "function b() {\n  return 2;\n}",
+      new_string: "function b() {\n  const x = 2;\n  return x;\n}",
+    });
     expect(text("f.ts")).toBe("function a() {\n  return 1;\n}\n\nfunction b() {\n  const x = 2;\n  return x;\n}\n");
   });
 });
@@ -151,34 +197,72 @@ describe("L3 errors and recovery", () => {
 
   test("an empty old_string is refused, even before the path is looked at", async () => {
     put("a.txt", "abc");
-    await refuses({ path: "a.txt", old_string: "", new_string: "z" }, `argument "old_string" must not be empty`, "a.txt");
+    await refuses(
+      { path: "a.txt", old_string: "", new_string: "z" },
+      `argument "old_string" must not be empty`,
+      "a.txt",
+    );
     await refuses({ path: "nope.txt", old_string: "", new_string: "z" }, `argument "old_string" must not be empty`);
-    await refuses({ path: "a.txt", old_string: "", new_string: "" }, `argument "old_string" must not be empty`, "a.txt");
+    await refuses(
+      { path: "a.txt", old_string: "", new_string: "" },
+      `argument "old_string" must not be empty`,
+      "a.txt",
+    );
   });
 
   // Plan §6.2 steps 3a–3b, §7. JSON.parse is how a lone surrogate really arrives: the router sends "\udE00" as an escape.
   test("a lone surrogate in old_string is refused: it would match half of an emoji", async () => {
     put("e.txt", "x😀y\n");
     const lowHalf = JSON.parse('"\\udE00"');
-    await refuses({ path: "e.txt", old_string: lowHalf, new_string: "z" }, `argument "old_string" is not valid UTF-16 text`, "e.txt");
-    await refuses({ path: "e.txt", old_string: JSON.parse('"\\uD83D"'), new_string: "z" }, `argument "old_string" is not valid UTF-16 text`, "e.txt");
+    await refuses(
+      { path: "e.txt", old_string: lowHalf, new_string: "z" },
+      `argument "old_string" is not valid UTF-16 text`,
+      "e.txt",
+    );
+    await refuses(
+      { path: "e.txt", old_string: JSON.parse('"\\uD83D"'), new_string: "z" },
+      `argument "old_string" is not valid UTF-16 text`,
+      "e.txt",
+    );
     expect(await run({ path: "e.txt", old_string: "😀", new_string: "🙂" })).toBe("edited e.txt"); // a whole pair is fine
     expect(Buffer.compare(bytes("e.txt"), enc("x🙂y\n"))).toBe(0);
   });
 
   test("a lone surrogate in new_string is refused: it would be written as U+FFFD", async () => {
     put("a.txt", "abc");
-    await refuses({ path: "a.txt", old_string: "b", new_string: JSON.parse('"q\\uD800q"') }, `argument "new_string" is not valid UTF-16 text`, "a.txt");
+    await refuses(
+      { path: "a.txt", old_string: "b", new_string: JSON.parse('"q\\uD800q"') },
+      `argument "new_string" is not valid UTF-16 text`,
+      "a.txt",
+    );
   });
 
   test("the UTF-16 check comes after the type checks and before empty, identical and path checks", async () => {
     put("a.txt", "abc");
     const lone = JSON.parse('"\\uD800"');
-    await refuses({ path: "a.txt", old_string: lone, new_string: 5 }, `argument "new_string" is required and must be a string`, "a.txt");
-    await refuses({ path: "a.txt", old_string: "", new_string: lone }, `argument "new_string" is not valid UTF-16 text`, "a.txt");
-    await refuses({ path: "a.txt", old_string: lone, new_string: lone }, `argument "old_string" is not valid UTF-16 text`, "a.txt");
-    await refuses({ path: "../escape.txt", old_string: "b", new_string: lone }, `argument "new_string" is not valid UTF-16 text`);
-    await refuses({ path: "nope.txt", old_string: lone, new_string: "b" }, `argument "old_string" is not valid UTF-16 text`);
+    await refuses(
+      { path: "a.txt", old_string: lone, new_string: 5 },
+      `argument "new_string" is required and must be a string`,
+      "a.txt",
+    );
+    await refuses(
+      { path: "a.txt", old_string: "", new_string: lone },
+      `argument "new_string" is not valid UTF-16 text`,
+      "a.txt",
+    );
+    await refuses(
+      { path: "a.txt", old_string: lone, new_string: lone },
+      `argument "old_string" is not valid UTF-16 text`,
+      "a.txt",
+    );
+    await refuses(
+      { path: "../escape.txt", old_string: "b", new_string: lone },
+      `argument "new_string" is not valid UTF-16 text`,
+    );
+    await refuses(
+      { path: "nope.txt", old_string: lone, new_string: "b" },
+      `argument "old_string" is not valid UTF-16 text`,
+    );
   });
 
   test("identical strings are refused, before the path is checked", async () => {
@@ -192,16 +276,27 @@ describe("L3 errors and recovery", () => {
   test("a path outside the working directory is refused and nothing outside is touched", async () => {
     writeFileSync(join(outside, "t.txt"), "secret");
     const rel = `../${outside.split(/[\\/]/).pop()}/t.txt`;
-    await refuses({ path: rel, old_string: "secret", new_string: "pwned" }, `path is outside the working directory: ${rel}`);
+    await refuses(
+      { path: rel, old_string: "secret", new_string: "pwned" },
+      `path is outside the working directory: ${rel}`,
+    );
     expect(readFileSync(join(outside, "t.txt"), "utf8")).toBe("secret");
   });
 
-  testOn(["linux", "darwin"], "a link pointing outside is refused and its target is untouched", async () => {
-    writeFileSync(join(outside, "t.txt"), "secret");
-    symlinkSync(join(outside, "t.txt"), join(cwd, "link.txt"));
-    await refuses({ path: "link.txt", old_string: "secret", new_string: "pwned" }, "path is outside the working directory: link.txt");
-    expect(readFileSync(join(outside, "t.txt"), "utf8")).toBe("secret");
-  }, { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "a link pointing outside is refused and its target is untouched",
+    async () => {
+      writeFileSync(join(outside, "t.txt"), "secret");
+      symlinkSync(join(outside, "t.txt"), join(cwd, "link.txt"));
+      await refuses(
+        { path: "link.txt", old_string: "secret", new_string: "pwned" },
+        "path is outside the working directory: link.txt",
+      );
+      expect(readFileSync(join(outside, "t.txt"), "utf8")).toBe("secret");
+    },
+    { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" },
+  );
 
   test("a missing file is refused and not created (nor its parent dirs)", async () => {
     await refuses({ path: "nope.txt", old_string: "a", new_string: "b" }, "file not found: nope.txt");
@@ -251,7 +346,10 @@ describe("L3 errors and recovery", () => {
 
   test("error messages never echo old_string or file content", async () => {
     put("s.txt", "API_KEY=sk-live-123\n");
-    const e = await run({ path: "s.txt", old_string: "TOKEN_ZZZ", new_string: "x" }).then(() => null, (e: Error) => e);
+    const e = await run({ path: "s.txt", old_string: "TOKEN_ZZZ", new_string: "x" }).then(
+      () => null,
+      (e: Error) => e,
+    );
     expect(e!.message).not.toContain("TOKEN_ZZZ");
     expect(e!.message).not.toContain("sk-live");
   });
@@ -264,7 +362,9 @@ describe("L4 real-world edges", () => {
     const ac = new AbortController();
     ac.abort();
     const before = Buffer.from(bytes("a.txt"));
-    await expect(tool("edit").run({ path: "a.txt", old_string: "b", new_string: "B" }, { cwd, signal: ac.signal })).rejects.toBeDefined();
+    await expect(
+      tool("edit").run({ path: "a.txt", old_string: "b", new_string: "B" }, { cwd, signal: ac.signal }),
+    ).rejects.toBeDefined();
     expect(Buffer.compare(bytes("a.txt"), before)).toBe(0);
   });
 
@@ -277,11 +377,16 @@ describe("L4 real-world edges", () => {
     expect(text("big.txt").endsWith("MARK")).toBe(true);
   });
 
-  testOn(["linux", "darwin"], "a FIFO is not a file and is never opened (no hang)", async () => {
-    const p = join(cwd, "pipe");
-    expect(Bun.spawnSync(["mkfifo", p]).exitCode).toBe(0);
-    await refuses({ path: "pipe", old_string: "a", new_string: "b" }, "not a file: pipe");
-  }, { timeout: 3000, reason: "mkfifo has no Windows equivalent" });
+  testOn(
+    ["linux", "darwin"],
+    "a FIFO is not a file and is never opened (no hang)",
+    async () => {
+      const p = join(cwd, "pipe");
+      expect(Bun.spawnSync(["mkfifo", p]).exitCode).toBe(0);
+      await refuses({ path: "pipe", old_string: "a", new_string: "b" }, "not a file: pipe");
+    },
+    { timeout: 3000, reason: "mkfifo has no Windows equivalent" },
+  );
 
   test("consecutive edits on one file, and a retried edit fails cleanly", async () => {
     put("c.txt", "let a = 1;\nlet b = 2;\nlet c = 3;\n");
@@ -323,42 +428,57 @@ describe("L4 real-world edges", () => {
     expect(text("sub/x.txt")).toBe("ABc");
   });
 
-  testOn(["linux", "darwin"], "a link inside the working directory edits its target and stays a link", async () => {
-    put("real.txt", "v1\n");
-    symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
-    await run({ path: "alias.txt", old_string: "v1", new_string: "v2" });
-    expect(text("real.txt")).toBe("v2\n");
-    expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
-  }, { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "a link inside the working directory edits its target and stays a link",
+    async () => {
+      put("real.txt", "v1\n");
+      symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
+      await run({ path: "alias.txt", old_string: "v1", new_string: "v2" });
+      expect(text("real.txt")).toBe("v2\n");
+      expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
+    },
+    { reason: "file symlink creation/behavior; Windows file symlinks may need privilege" },
+  );
 });
 
 describe("L4 approval and UI", () => {
   const five = "o1\no2\no3\no4\no5";
 
   test("approval block: real target, 3 - lines with the hidden count, then + lines", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: five, new_string: "n1" }), cwd))
-      .toBe("edit a.txt\n  - o1\n  - o2\n  - o3\n  (-2 more lines)\n  + n1");
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "o1", new_string: five.replaceAll("o", "n") }), cwd))
-      .toBe("edit a.txt\n  - o1\n  + n1\n  + n2\n  + n3\n  (+2 more lines)");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: five, new_string: "n1" }), cwd)).toBe(
+      "edit a.txt\n  - o1\n  - o2\n  - o3\n  (-2 more lines)\n  + n1",
+    );
+    expect(
+      ui.formatApprovalBlock(
+        call("edit", { path: "a.txt", old_string: "o1", new_string: five.replaceAll("o", "n") }),
+        cwd,
+      ),
+    ).toBe("edit a.txt\n  - o1\n  + n1\n  + n2\n  + n3\n  (+2 more lines)");
   });
 
   test("approval prompt: same lines at a 4-column indent", () => {
-    expect(ui.formatApproval(call("edit", { path: "a.txt", old_string: five, new_string: "n1" }), cwd))
-      .toBe("a.txt\n    - o1\n    - o2\n    - o3\n    (-2 more lines)\n    + n1");
+    expect(ui.formatApproval(call("edit", { path: "a.txt", old_string: five, new_string: "n1" }), cwd)).toBe(
+      "a.txt\n    - o1\n    - o2\n    - o3\n    (-2 more lines)\n    + n1",
+    );
   });
 
   test("a trailing newline does not count as a hidden line", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "l1\nl2\nl3\n", new_string: "m\n" }), cwd))
-      .toBe("edit a.txt\n  - l1\n  - l2\n  - l3\n  + m");
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "l1\nl2\nl3\n", new_string: "m\n" }), cwd),
+    ).toBe("edit a.txt\n  - l1\n  - l2\n  - l3\n  + m");
   });
 
   test("deletion and empty-old markers", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x", new_string: "" }), cwd))
-      .toBe("edit a.txt\n  - x\n  + (deletes the matched text)");
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "", new_string: "y" }), cwd))
-      .toBe("edit a.txt\n  - (empty: the tool will refuse)\n  + y");
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: 5, new_string: "y" }), cwd))
-      .toContain("- (not a string: the tool will refuse)");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x", new_string: "" }), cwd)).toBe(
+      "edit a.txt\n  - x\n  + (deletes the matched text)",
+    );
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "", new_string: "y" }), cwd)).toBe(
+      "edit a.txt\n  - (empty: the tool will refuse)\n  + y",
+    );
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: 5, new_string: "y" }), cwd)).toContain(
+      "- (not a string: the tool will refuse)",
+    );
   });
 
   test("head, question and block show the real target behind a link", () => {
@@ -373,12 +493,16 @@ describe("L4 approval and UI", () => {
   });
 
   test("an outside path is flagged in the approval", () => {
-    expect(ui.formatApproval(call("edit", { path: "/../../../../etc/x", old_string: "a", new_string: "b" }), cwd))
-      .toContain("(outside the working directory or invalid: the tool will refuse)");
+    expect(
+      ui.formatApproval(call("edit", { path: "/../../../../etc/x", old_string: "a", new_string: "b" }), cwd),
+    ).toContain("(outside the working directory or invalid: the tool will refuse)");
   });
 
   test("control bytes are cleaned; bad arguments never throw", () => {
-    const block = ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\x1b[31mb", new_string: "c\x07d" }), cwd);
+    const block = ui.formatApprovalBlock(
+      call("edit", { path: "a.txt", old_string: "a\x1b[31mb", new_string: "c\x07d" }),
+      cwd,
+    );
     expect(block).not.toContain("\x1b");
     expect(block).not.toContain("\x07");
     for (const args of ["{bad json", { path: 5, old_string: "a", new_string: "b" }, {}]) {
@@ -386,13 +510,18 @@ describe("L4 approval and UI", () => {
       expect(() => ui.formatApproval(call("edit", args), cwd)).not.toThrow();
       expect(() => ui.formatAsk(call("edit", args), false, cwd)).not.toThrow();
     }
-    expect(ui.formatApprovalBlock(call("edit", { path: 5, old_string: "a", new_string: "b" }), cwd).startsWith("edit ")).toBe(true);
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: 5, old_string: "a", new_string: "b" }), cwd).startsWith("edit "),
+    ).toBe(true);
   });
 });
 
 describe("L3 errors and recovery (holdout): check order and file system", () => {
   test("outside cwd wins over a missing file (step 6 before 7)", async () => {
-    await refuses({ path: "../holdout-nope/x.txt", old_string: "a", new_string: "b" }, "path is outside the working directory: ../holdout-nope/x.txt");
+    await refuses(
+      { path: "../holdout-nope/x.txt", old_string: "a", new_string: "b" },
+      "path is outside the working directory: ../holdout-nope/x.txt",
+    );
   });
 
   test("not UTF-8 wins over not found (decode before match)", async () => {
@@ -403,7 +532,11 @@ describe("L3 errors and recovery (holdout): check order and file system", () => 
   test("identical wins over not-a-file and not-UTF-8", async () => {
     mkdirSync(join(cwd, "d"));
     put("bad.bin", new Uint8Array([0xff]));
-    for (const path of ["d", "bad.bin"]) await refuses({ path, old_string: "q", new_string: "q" }, "old_string and new_string are identical; nothing to change");
+    for (const path of ["d", "bad.bin"])
+      await refuses(
+        { path, old_string: "q", new_string: "q" },
+        "old_string and new_string are identical; nothing to change",
+      );
   });
 
   test("a link to a directory inside cwd is not a file", async () => {
@@ -412,41 +545,65 @@ describe("L3 errors and recovery (holdout): check order and file system", () => 
     await refuses({ path: "dirlink", old_string: "a", new_string: "b" }, "not a file: dirlink");
   });
 
-  testOn(["linux", "darwin"], "stat EACCES (unsearchable parent dir) is not reported as file not found", async () => {
-    put("locked/f.txt", "x");
-    chmodSync(join(cwd, "locked"), 0o000);
-    try {
-      const e = await run({ path: "locked/f.txt", old_string: "x", new_string: "y" }).then(() => null, (e: Error) => e);
-      expect(e).not.toBeNull();
-      expect(e!.message).not.toBe("file not found: locked/f.txt");
-    } finally {
-      chmodSync(join(cwd, "locked"), 0o755);
-    }
-  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
+  testOn(
+    ["linux", "darwin"],
+    "stat EACCES (unsearchable parent dir) is not reported as file not found",
+    async () => {
+      put("locked/f.txt", "x");
+      chmodSync(join(cwd, "locked"), 0o000);
+      try {
+        const e = await run({ path: "locked/f.txt", old_string: "x", new_string: "y" }).then(
+          () => null,
+          (e: Error) => e,
+        );
+        expect(e).not.toBeNull();
+        expect(e!.message).not.toBe("file not found: locked/f.txt");
+      } finally {
+        chmodSync(join(cwd, "locked"), 0o755);
+      }
+    },
+    { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" },
+  );
 
-  testOn(["linux", "darwin"], "an unreadable file is not reported as file not found", async () => {
-    put("unreadable.txt", "secret");
-    chmodSync(join(cwd, "unreadable.txt"), 0o000);
-    try {
-      const e = await run({ path: "unreadable.txt", old_string: "secret", new_string: "x" }).then(() => null, (e: Error) => e);
-      expect(e).not.toBeNull();
-      expect(e!.message).not.toBe("file not found: unreadable.txt");
-    } finally {
-      chmodSync(join(cwd, "unreadable.txt"), 0o644);
-    }
-  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
+  testOn(
+    ["linux", "darwin"],
+    "an unreadable file is not reported as file not found",
+    async () => {
+      put("unreadable.txt", "secret");
+      chmodSync(join(cwd, "unreadable.txt"), 0o000);
+      try {
+        const e = await run({ path: "unreadable.txt", old_string: "secret", new_string: "x" }).then(
+          () => null,
+          (e: Error) => e,
+        );
+        expect(e).not.toBeNull();
+        expect(e!.message).not.toBe("file not found: unreadable.txt");
+      } finally {
+        chmodSync(join(cwd, "unreadable.txt"), 0o644);
+      }
+    },
+    { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" },
+  );
 
-  testOn(["linux", "darwin"], "a read-only file: the write error surfaces and the content is unchanged", async () => {
-    put("ro.txt", "keep me\n");
-    chmodSync(join(cwd, "ro.txt"), 0o444);
-    try {
-      const e = await run({ path: "ro.txt", old_string: "keep", new_string: "lose" }).then(() => null, (e: Error) => e);
-      expect(e).not.toBeNull();
-    } finally {
-      chmodSync(join(cwd, "ro.txt"), 0o644);
-    }
-    expect(text("ro.txt")).toBe("keep me\n");
-  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
+  testOn(
+    ["linux", "darwin"],
+    "a read-only file: the write error surfaces and the content is unchanged",
+    async () => {
+      put("ro.txt", "keep me\n");
+      chmodSync(join(cwd, "ro.txt"), 0o444);
+      try {
+        const e = await run({ path: "ro.txt", old_string: "keep", new_string: "lose" }).then(
+          () => null,
+          (e: Error) => e,
+        );
+        expect(e).not.toBeNull();
+      } finally {
+        chmodSync(join(cwd, "ro.txt"), 0o644);
+      }
+      expect(text("ro.txt")).toBe("keep me\n");
+    },
+    { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" },
+  );
 
   test("BOM + CRLF together stay byte-exact around the edit", async () => {
     put("x.txt", new Uint8Array([0xef, 0xbb, 0xbf, ...enc("a\r\nb\r\nc\r\n")]));
@@ -490,25 +647,30 @@ describe("L4 real-world edges (holdout): contract details", () => {
 
 describe("L4 approval and UI (holdout): display rules", () => {
   test("boundary: exactly 3 lines hide nothing; 4 lines hide one", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "1\n2\n3", new_string: "x" }), cwd))
-      .toBe("edit a.txt\n  - 1\n  - 2\n  - 3\n  + x");
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "1\n2\n3\n4", new_string: "x" }), cwd))
-      .toBe("edit a.txt\n  - 1\n  - 2\n  - 3\n  (-1 more lines)\n  + x");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "1\n2\n3", new_string: "x" }), cwd)).toBe(
+      "edit a.txt\n  - 1\n  - 2\n  - 3\n  + x",
+    );
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "1\n2\n3\n4", new_string: "x" }), cwd),
+    ).toBe("edit a.txt\n  - 1\n  - 2\n  - 3\n  (-1 more lines)\n  + x");
   });
 
   test("both sides empty show both markers", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "", new_string: "" }), cwd))
-      .toBe("edit a.txt\n  - (empty: the tool will refuse)\n  + (deletes the matched text)");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "", new_string: "" }), cwd)).toBe(
+      "edit a.txt\n  - (empty: the tool will refuse)\n  + (deletes the matched text)",
+    );
   });
 
   test("a non-string new_string gets the refusal marker, not the deletion marker", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x", new_string: 5 }), cwd))
-      .toBe("edit a.txt\n  - x\n  + (not a string: the tool will refuse)");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x", new_string: 5 }), cwd)).toBe(
+      "edit a.txt\n  - x\n  + (not a string: the tool will refuse)",
+    );
   });
 
   test("CRLF lines in the preview carry no \\r", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\r\nb\r\n", new_string: "c\r\n" }), cwd))
-      .toBe("edit a.txt\n  - a\n  - b\n  + c");
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\r\nb\r\n", new_string: "c\r\n" }), cwd),
+    ).toBe("edit a.txt\n  - a\n  - b\n  + c");
   });
 
   test("the start line shows the real target too", () => {
@@ -526,69 +688,95 @@ describe("L4 approval and UI (holdout): display rules", () => {
 describe("L1 review fixes: approval rows show what changes", () => {
   test("shared context lines are trimmed and counted; the changed line shows on both sides", () => {
     const o = "function f() {\n  const a = 1;\n  const b = 2;\n  return a;\n}";
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: o, new_string: o.replace("return a", "return b") }), cwd))
-      .toBe("edit a.txt\n  (3 same lines above)\n  -   return a;\n  +   return b;\n  (1 same line below)");
+    expect(
+      ui.formatApprovalBlock(
+        call("edit", { path: "a.txt", old_string: o, new_string: o.replace("return a", "return b") }),
+        cwd,
+      ),
+    ).toBe("edit a.txt\n  (3 same lines above)\n  -   return a;\n  +   return b;\n  (1 same line below)");
   });
 
   test("the prompt uses the same rows at a 4-column indent", () => {
-    expect(ui.formatApproval(call("edit", { path: "a.txt", old_string: "ctx\nold\nctx2", new_string: "ctx\nnew\nctx2" }), cwd))
-      .toBe("a.txt\n    (1 same line above)\n    - old\n    + new\n    (1 same line below)");
+    expect(
+      ui.formatApproval(
+        call("edit", { path: "a.txt", old_string: "ctx\nold\nctx2", new_string: "ctx\nnew\nctx2" }),
+        cwd,
+      ),
+    ).toBe("a.txt\n    (1 same line above)\n    - old\n    + new\n    (1 same line below)");
   });
 
   test("non-string write content gets the refusal marker instead of a stringified value", () => {
     for (const content of [123, null, { a: 1 }, ["x"]]) {
-      expect(ui.formatApprovalBlock(call("write", { path: "a.txt", content }), cwd)).toBe("write a.txt\n  + (not a string: the tool will refuse)");
+      expect(ui.formatApprovalBlock(call("write", { path: "a.txt", content }), cwd)).toBe(
+        "write a.txt\n  + (not a string: the tool will refuse)",
+      );
     }
-    expect(ui.formatApprovalBlock(call("write", { path: "a.txt" }), cwd)).toBe("write a.txt\n  + (not a string: the tool will refuse)");
+    expect(ui.formatApprovalBlock(call("write", { path: "a.txt" }), cwd)).toBe(
+      "write a.txt\n  + (not a string: the tool will refuse)",
+    );
   });
 
   test("both edit sides not strings: both markers", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: 1, new_string: null }), cwd))
-      .toBe("edit a.txt\n  - (not a string: the tool will refuse)\n  + (not a string: the tool will refuse)");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: 1, new_string: null }), cwd)).toBe(
+      "edit a.txt\n  - (not a string: the tool will refuse)\n  + (not a string: the tool will refuse)",
+    );
   });
 });
 
 describe("L2 review fixes: trimming edge shapes", () => {
   test("a pure insertion shows no removed lines; a pure removal shows no added lines", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nb", new_string: "a\nX\nb" }), cwd))
-      .toBe("edit a.txt\n  (1 same line above)\n  - (no lines removed)\n  + X\n  (1 same line below)");
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nX\nb", new_string: "a\nb" }), cwd))
-      .toBe("edit a.txt\n  (1 same line above)\n  - X\n  + (no lines added)\n  (1 same line below)");
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nb", new_string: "a\nX\nb" }), cwd),
+    ).toBe("edit a.txt\n  (1 same line above)\n  - (no lines removed)\n  + X\n  (1 same line below)");
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nX\nb", new_string: "a\nb" }), cwd),
+    ).toBe("edit a.txt\n  (1 same line above)\n  - X\n  + (no lines added)\n  (1 same line below)");
   });
 
   test("only a final newline differs: nothing is trimmed away, both sides are shown whole", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nb", new_string: "a\nb\n" }), cwd))
-      .toBe("edit a.txt\n  - a\n  - b\n  + a\n  + b");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "a\nb", new_string: "a\nb\n" }), cwd)).toBe(
+      "edit a.txt\n  - a\n  - b\n  + a\n  + b",
+    );
   });
 
   test("CRLF vs LF lines count as different and are shown without \\r", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "k\r\nv\r\n", new_string: "k\r\nv\n" }), cwd))
-      .toBe("edit a.txt\n  (1 same line above)\n  - v\n  + v");
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "k\r\nv\r\n", new_string: "k\r\nv\n" }), cwd),
+    ).toBe("edit a.txt\n  (1 same line above)\n  - v\n  + v");
   });
 
   test("the 3-line cap applies to the changed lines after trimming", () => {
     const ctx = "c1\nc2\nc3\nc4\n";
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: ctx + "o1\no2\no3\no4\n" + ctx, new_string: ctx + "n1\n" + ctx }), cwd))
-      .toBe("edit a.txt\n  (4 same lines above)\n  - o1\n  - o2\n  - o3\n  (-1 more lines)\n  + n1\n  (4 same lines below)");
+    expect(
+      ui.formatApprovalBlock(
+        call("edit", { path: "a.txt", old_string: ctx + "o1\no2\no3\no4\n" + ctx, new_string: ctx + "n1\n" + ctx }),
+        cwd,
+      ),
+    ).toBe(
+      "edit a.txt\n  (4 same lines above)\n  - o1\n  - o2\n  - o3\n  (-1 more lines)\n  + n1\n  (4 same lines below)",
+    );
   });
 
   test("a repeated line shared at both ends is not counted twice", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x\nx", new_string: "x\nx\nx" }), cwd))
-      .toBe("edit a.txt\n  (2 same lines above)\n  - (no lines removed)\n  + x");
+    expect(
+      ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "x\nx", new_string: "x\nx\nx" }), cwd),
+    ).toBe("edit a.txt\n  (2 same lines above)\n  - (no lines removed)\n  + x");
   });
 
   test("single-line edits are not trimmed", () => {
-    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "foo", new_string: "bar" }), cwd))
-      .toBe("edit a.txt\n  - foo\n  + bar");
+    expect(ui.formatApprovalBlock(call("edit", { path: "a.txt", old_string: "foo", new_string: "bar" }), cwd)).toBe(
+      "edit a.txt\n  - foo\n  + bar",
+    );
   });
 });
 
 describe("L3 review fixes: a failed write leaves the file whole", () => {
   // Bun.write truncates before it writes: this fake writes part of the data, then fails like a full disk.
-  const fullDisk = () => spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
-    writeFileSync(String(dest), String(data).slice(0, 2));
-    throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
-  }) as any);
+  const fullDisk = () =>
+    spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
+      writeFileSync(String(dest), String(data).slice(0, 2));
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    }) as any);
 
   for (const [name, args] of [
     ["edit", { path: "f.txt", old_string: "beta", new_string: "BETA" }],
@@ -598,7 +786,10 @@ describe("L3 review fixes: a failed write leaves the file whole", () => {
       put("f.txt", "alpha\nbeta\ngamma\n");
       const spy = fullDisk();
       try {
-        const e = await run(args, name).then(() => null, (e: Error) => e);
+        const e = await run(args, name).then(
+          () => null,
+          (e: Error) => e,
+        );
         expect(e?.message).toContain("ENOSPC");
       } finally {
         spy.mockRestore();
@@ -632,7 +823,10 @@ describe("L3 review fixes: a failed write leaves the file whole", () => {
     mkdirSync(join(cwd, "sub"));
     const spy = spyOn(Bun, "write");
     try {
-      const e = await run({ path: "sub", content: "nope" }, "write").then(() => null, (err: any) => err);
+      const e = await run({ path: "sub", content: "nope" }, "write").then(
+        () => null,
+        (err: any) => err,
+      );
       expect(e?.code).toBe("EISDIR");
       expect(spy).not.toHaveBeenCalled();
     } finally {
@@ -648,31 +842,45 @@ describe("L3 review fixes: a failed write leaves the file whole", () => {
     const paths = POSIX ? [".env", "sub/../.env", "alias.env"] : [".env", "sub/../.env"];
     const ctx = { cwd, signal: new AbortController().signal, protectedPaths: [secret] };
     for (const p of paths) {
-      await expect(tool("edit").run({ path: p, old_string: "secret", new_string: "leaked" }, ctx)).rejects.toThrow("path is protected (mte config)");
-      await expect(tool("write").run({ path: p, content: "overwritten\n" }, ctx)).rejects.toThrow("path is protected (mte config)");
+      await expect(tool("edit").run({ path: p, old_string: "secret", new_string: "leaked" }, ctx)).rejects.toThrow(
+        "path is protected (xlr config)",
+      );
+      await expect(tool("write").run({ path: p, content: "overwritten\n" }, ctx)).rejects.toThrow(
+        "path is protected (xlr config)",
+      );
     }
     expect(text(".env")).toBe("API_KEY=secret\n");
   });
 });
 
 describe("L4 review fixes: real target, mode and links", () => {
-  testOn(["linux", "darwin"], "edit and write keep the file mode", async () => {
-    put("run.sh", "echo a\n");
-    chmodSync(join(cwd, "run.sh"), 0o750);
-    await run({ path: "run.sh", old_string: "a", new_string: "b" });
-    expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
-    await run({ path: "run.sh", content: "echo c\n" }, "write");
-    expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
-    expect(text("run.sh")).toBe("echo c\n");
-  }, { reason: "POSIX chmod/mode bits have no Windows chmod/ACL equivalent asserted here" });
+  testOn(
+    ["linux", "darwin"],
+    "edit and write keep the file mode",
+    async () => {
+      put("run.sh", "echo a\n");
+      chmodSync(join(cwd, "run.sh"), 0o750);
+      await run({ path: "run.sh", old_string: "a", new_string: "b" });
+      expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
+      await run({ path: "run.sh", content: "echo c\n" }, "write");
+      expect(statSync(join(cwd, "run.sh")).mode & 0o777).toBe(0o750);
+      expect(text("run.sh")).toBe("echo c\n");
+    },
+    { reason: "POSIX chmod/mode bits have no Windows chmod/ACL equivalent asserted here" },
+  );
 
-  testOn(["linux", "darwin"], "write through an inside link replaces the target and keeps the link", async () => {
-    put("real.txt", "v1\n");
-    symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
-    expect(await run({ path: "alias.txt", content: "v2\n" }, "write")).toBe("wrote 3 bytes to alias.txt");
-    expect(text("real.txt")).toBe("v2\n");
-    expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
-  }, { reason: "file symlink creation/preservation; Windows file symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "write through an inside link replaces the target and keeps the link",
+    async () => {
+      put("real.txt", "v1\n");
+      symlinkSync(join(cwd, "real.txt"), join(cwd, "alias.txt"));
+      expect(await run({ path: "alias.txt", content: "v2\n" }, "write")).toBe("wrote 3 bytes to alias.txt");
+      expect(text("real.txt")).toBe("v2\n");
+      expect(lstatSync(join(cwd, "alias.txt")).isSymbolicLink()).toBe(true);
+    },
+    { reason: "file symlink creation/preservation; Windows file symlinks may need privilege" },
+  );
 
   test("write still creates missing parent directories and leaves no temp file", async () => {
     await run({ path: "n/e/w.txt", content: "ok" }, "write");
@@ -687,35 +895,45 @@ describe("L4 review fixes: real target, mode and links", () => {
     expect(readdirSync(cwd)).toEqual(["r.txt"]);
   });
 
-  testOn(["linux", "darwin"], "write to a read-only file is refused, as before", async () => {
-    put("ro.txt", "keep\n");
-    chmodSync(join(cwd, "ro.txt"), 0o444);
-    try {
-      await expect(run({ path: "ro.txt", content: "lose\n" }, "write")).rejects.toThrow();
-    } finally {
-      chmodSync(join(cwd, "ro.txt"), 0o644);
-    }
-    expect(text("ro.txt")).toBe("keep\n");
-  }, { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" });
+  testOn(
+    ["linux", "darwin"],
+    "write to a read-only file is refused, as before",
+    async () => {
+      put("ro.txt", "keep\n");
+      chmodSync(join(cwd, "ro.txt"), 0o444);
+      try {
+        await expect(run({ path: "ro.txt", content: "lose\n" }, "write")).rejects.toThrow();
+      } finally {
+        chmodSync(join(cwd, "ro.txt"), 0o644);
+      }
+      expect(text("ro.txt")).toBe("keep\n");
+    },
+    { skip: ROOTUSER, reason: "POSIX chmod mode bits; root ignores them and Windows has no equivalent" },
+  );
 
-  testOn(["linux", "darwin"], "temp file is 0o600 while data is written, and special mode bits are dropped", async () => {
-    put("priv.txt", "old\n");
-    chmodSync(join(cwd, "priv.txt"), 0o1750);
-    let tmpModeDuringWrite: number | undefined;
-    const orig = Bun.write;
-    const spy = spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
-      tmpModeDuringWrite = statSync(String(dest)).mode & 0o777;
-      return orig(dest, data);
-    }) as any);
-    try {
-      await run({ path: "priv.txt", old_string: "old", new_string: "new" });
-    } finally {
-      spy.mockRestore();
-    }
-    expect(tmpModeDuringWrite).toBe(0o600);
-    expect(statSync(join(cwd, "priv.txt")).mode & 0o7777).toBe(0o750);
-    expect(text("priv.txt")).toBe("new\n");
-  }, { reason: "0o600 temp mode and special mode bits are Unix mode semantics; Windows ACLs are not asserted here" });
+  testOn(
+    ["linux", "darwin"],
+    "temp file is 0o600 while data is written, and special mode bits are dropped",
+    async () => {
+      put("priv.txt", "old\n");
+      chmodSync(join(cwd, "priv.txt"), 0o1750);
+      let tmpModeDuringWrite: number | undefined;
+      const orig = Bun.write;
+      const spy = spyOn(Bun, "write").mockImplementation((async (dest: any, data: any) => {
+        tmpModeDuringWrite = statSync(String(dest)).mode & 0o777;
+        return orig(dest, data);
+      }) as any);
+      try {
+        await run({ path: "priv.txt", old_string: "old", new_string: "new" });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(tmpModeDuringWrite).toBe(0o600);
+      expect(statSync(join(cwd, "priv.txt")).mode & 0o7777).toBe(0o750);
+      expect(text("priv.txt")).toBe("new\n");
+    },
+    { reason: "0o600 temp mode and special mode bits are Unix mode semantics; Windows ACLs are not asserted here" },
+  );
 
   test("250-byte filename succeeds through both write and edit without ENAMETOOLONG", async () => {
     const longName = "a".repeat(246) + ".txt";

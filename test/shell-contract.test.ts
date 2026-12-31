@@ -11,7 +11,7 @@ const HAS_BASH = POSIX && Boolean(Bun.which("bash"));
 const dirs: string[] = [];
 
 function makeDir(): string {
-  const d = mkdtempSync(join(tmpdir(), "mte-shell-contract-"));
+  const d = mkdtempSync(join(tmpdir(), "xlr-shell-contract-"));
   dirs.push(d);
   return d;
 }
@@ -66,10 +66,7 @@ describe("L2 format (shell contract #17)", () => {
     const redirected = await shell.run({ command: "echo hidden 2>&1 && echo visible" }, ctx(cwd));
     expect(redirected.trim().split(/\r?\n/)).toEqual(["hidden", "visible"]);
 
-    const out = await shell.run(
-      { command: `bun -e "console.log('out-line'); console.error('err-line')"` },
-      ctx(cwd),
-    );
+    const out = await shell.run({ command: `bun -e "console.log('out-line'); console.error('err-line')"` }, ctx(cwd));
     expect(out).toContain("out-line");
     expect(out).toContain("err-line");
 
@@ -82,28 +79,33 @@ describe("L2 format (shell contract #17)", () => {
     expect(failed).toContain("exit code: 3");
   });
 
-  testOn(["linux", "darwin"], "POSIX bash supports for loops, heredocs, arithmetic, >&2, > /dev/null 2>&1, and set -e", async () => {
-    expect(Bun.which("bash")).toBeTruthy(); // a missing prerequisite on a required OS must fail, never skip
-    const cwd = makeDir();
-    const loop = await shell.run({ command: "for i in 1 2 3; do echo item-$i; done" }, ctx(cwd));
-    expect(loop.trim().split("\n")).toEqual(["item-1", "item-2", "item-3"]);
+  testOn(
+    ["linux", "darwin"],
+    "POSIX bash supports for loops, heredocs, arithmetic, >&2, > /dev/null 2>&1, and set -e",
+    async () => {
+      expect(Bun.which("bash")).toBeTruthy(); // a missing prerequisite on a required OS must fail, never skip
+      const cwd = makeDir();
+      const loop = await shell.run({ command: "for i in 1 2 3; do echo item-$i; done" }, ctx(cwd));
+      expect(loop.trim().split("\n")).toEqual(["item-1", "item-2", "item-3"]);
 
-    const heredoc = await shell.run({ command: "cat <<'EOF'\nline1\nline2\nEOF" }, ctx(cwd));
-    expect(heredoc.trim()).toBe("line1\nline2");
+      const heredoc = await shell.run({ command: "cat <<'EOF'\nline1\nline2\nEOF" }, ctx(cwd));
+      expect(heredoc.trim()).toBe("line1\nline2");
 
-    const arith = await shell.run({ command: "echo $((6 * 7))" }, ctx(cwd));
-    expect(arith.trim()).toBe("42");
+      const arith = await shell.run({ command: "echo $((6 * 7))" }, ctx(cwd));
+      expect(arith.trim()).toBe("42");
 
-    const stderr = await shell.run({ command: "echo err-msg >&2" }, ctx(cwd));
-    expect(stderr.trim()).toBe("err-msg");
+      const stderr = await shell.run({ command: "echo err-msg >&2" }, ctx(cwd));
+      expect(stderr.trim()).toBe("err-msg");
 
-    const redirect = await shell.run({ command: "echo hidden > /dev/null 2>&1 && echo visible" }, ctx(cwd));
-    expect(redirect.trim()).toBe("visible");
+      const redirect = await shell.run({ command: "echo hidden > /dev/null 2>&1 && echo visible" }, ctx(cwd));
+      expect(redirect.trim()).toBe("visible");
 
-    const setE = await shell.run({ command: "set -e; false; echo should-not-run" }, ctx(cwd));
-    expect(setE).not.toContain("should-not-run");
-    expect(setE).toContain("exit code: 1");
-  }, { reason: "Bash-only syntax and redirections; Windows runs the supported Bun Shell subset above" });
+      const setE = await shell.run({ command: "set -e; false; echo should-not-run" }, ctx(cwd));
+      expect(setE).not.toContain("should-not-run");
+      expect(setE).toContain("exit code: 1");
+    },
+    { reason: "Bash-only syntax and redirections; Windows runs the supported Bun Shell subset above" },
+  );
 });
 
 describe("L3 errors (shell contract #17)", () => {
@@ -121,21 +123,31 @@ describe("L3 errors (shell contract #17)", () => {
 });
 
 describe("L4 real-world edges (shell contract #17)", () => {
-  testOn(["linux", "darwin"], "timeout kills bash process group and protected .env is not loaded by bun inside bash", async () => {
-    expect(Bun.which("bash")).toBeTruthy(); // a missing prerequisite on a required OS must fail, never skip
-    const cwd = makeDir();
-    const secretFile = join(makeDir(), "secret.env");
-    writeFileSync(secretFile, "MTE_SECRET_TEST_KEY=super-secret-value\n");
-    symlinkSync(secretFile, join(cwd, ".env"));
+  testOn(
+    ["linux", "darwin"],
+    "timeout kills bash process group and protected .env is not loaded by bun inside bash",
+    async () => {
+      expect(Bun.which("bash")).toBeTruthy(); // a missing prerequisite on a required OS must fail, never skip
+      const cwd = makeDir();
+      const secretFile = join(makeDir(), "secret.env");
+      writeFileSync(secretFile, "XLR_SECRET_TEST_KEY=super-secret-value\n");
+      symlinkSync(secretFile, join(cwd, ".env"));
 
-    const leaked = await shell.run(
-      { command: `bun -e "console.log(process.env.MTE_SECRET_TEST_KEY ?? 'NONE')"` },
-      ctx(cwd, { protectedPaths: [secretFile] }),
-    );
-    expect(leaked.trim()).toBe("NONE");
+      const leaked = await shell.run(
+        { command: `bun -e "console.log(process.env.XLR_SECRET_TEST_KEY ?? 'NONE')"` },
+        ctx(cwd, { protectedPaths: [secretFile] }),
+      );
+      expect(leaked.trim()).toBe("NONE");
 
-    const start = Date.now();
-    await expect(shell.run({ command: "sleep 10" }, ctx(cwd, { signal: AbortSignal.timeout(300) }))).rejects.toThrow(/abort/i);
-    expect(Date.now() - start).toBeLessThan(3_000);
-  }, { reason: "Bash process-group timeout and file-symlink .env protection use POSIX semantics; no Git Bash assumption on Windows" });
+      const start = Date.now();
+      await expect(shell.run({ command: "sleep 10" }, ctx(cwd, { signal: AbortSignal.timeout(300) }))).rejects.toThrow(
+        /abort/i,
+      );
+      expect(Date.now() - start).toBeLessThan(3_000);
+    },
+    {
+      reason:
+        "Bash process-group timeout and file-symlink .env protection use POSIX semantics; no Git Bash assumption on Windows",
+    },
+  );
 });

@@ -156,7 +156,7 @@ export function routeBlock(lines: string[], running: boolean): Input | null {
   return lines.length === 1 || m?.kind !== "command" ? m : { kind: running ? "steer" : "prompt", text: text.trim() };
 }
 
-// The /thinking confirmation: what the next request will send, and the levels mte knows. Two plain lines, so the
+// The /thinking confirmation: what the next request will send, and the levels xlr knows. Two plain lines, so the
 // caller's one print call and its tests see the same text (the level allowlist is ui's only dependency on reasoning.ts).
 // Under `deepseek`, `default` drops only the level field: outboundMessages still inserts the reasoning_content placeholder
 // on tool-call turns (every level but `none`), so the label must not claim nothing is sent (same wording as the 400 hint).
@@ -240,7 +240,7 @@ export function formatHelp(): string {
     "    /export [path]                     Export the conversation to a Markdown file",
     "    /undo                              Undo last turn (chat + git snapshot)",
     "    /clear                             Start a fresh session",
-    "    /exit                              Quit mte",
+    "    /exit                              Quit xlr",
     "  Model & Provider:",
     "    /model [name]                      Pick or switch the active model",
     "    /providers [subcommand]            Manage named provider profiles",
@@ -380,7 +380,7 @@ export function formatSessionMarkdown(
   messages: readonly Message[],
   meta: { sessionId?: string; model?: string; cwd?: string; exportedAt?: string } = {},
 ): string {
-  const lines: string[] = ["# mte Session", ""];
+  const lines: string[] = ["# xlr Session", ""];
   const info: string[] = [];
   if (meta.sessionId) info.push(`- Session: \`${meta.sessionId}\``);
   if (meta.model) info.push(`- Model: \`${meta.model}\``);
@@ -462,7 +462,7 @@ export const startsWithNl = (s: string) => /^(?:\x1b\[[0-9;:?]*[@-~])*\n/.test(s
 // cost no more than a short one. Collapsing can shrink the head, so it is widened until it is long enough on its own (more than
 // W characters, so `short` cuts at the same place as on the whole text) or the whole argument has been used: same result as
 // processing everything.
-// `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which mte never
+// `cwd` is the agent's own working directory (index.ts passes it). The default is the process cwd, which xlr never
 // changes, so a caller that omits it still shows the real target instead of the path the model typed.
 // The one argument a head shows: the key argument for the five tools; write and edit show the real target, not the string
 // the model typed (`innocent/x` where `innocent` links to `.git/hooks` is a hook write); anything else shows its raw arguments.
@@ -770,7 +770,7 @@ export function displayPath(p: string, home?: string): string {
   return p;
 }
 
-// `mte · <model> · <cwd> (<branch>)`: clean single-line startup header.
+// `xlr · <model> · <cwd> (<branch>)`: clean single-line startup header.
 // Plain text when color is off; truncated to `width` display columns with `…`.
 export function formatHeader(
   model: string,
@@ -783,7 +783,7 @@ export function formatHeader(
   const safeBranch = o.branch ? clean(o.branch).replace(/\s+/g, " ").trim() : "";
   const cwdPart = safeBranch ? `${safeCwd} (${safeBranch})` : safeCwd;
   const rest = ` · ${safeModel} · ${cwdPart}`;
-  const plain = `mte${rest}`;
+  const plain = `xlr${rest}`;
   const w = o.width && o.width > 0 ? Math.floor(o.width) : Infinity;
   if (Bun.stringWidth(plain) > w) {
     let out = "";
@@ -797,7 +797,7 @@ export function formatHeader(
     return theme.dim(`${out}…`, color);
   }
   if (theme.noColor(color)) return plain;
-  const brand = theme.paint(`${theme.palette.bold}${theme.palette.bright}`, "mte", color);
+  const brand = theme.paint(`${theme.palette.bold}${theme.palette.bright}`, "xlr", color);
   return `${brand}${theme.dim(rest, color)}`;
 }
 
@@ -1015,7 +1015,7 @@ export function formatProviderList(store: ProvidersStore, fallback?: string, col
   return rows.join("\n");
 }
 
-// `/providers presets`: the routers mte knows by name, with whether they need a key.
+// `/providers presets`: the routers xlr knows by name, with whether they need a key.
 export function formatPresetList(color = true): string {
   return PROVIDER_PRESETS.map((p) => {
     const shape = p.protocol && p.protocol !== DEFAULT_PROTOCOL ? p.protocol : p.reasoningFormat;
@@ -1047,7 +1047,7 @@ export function formatProviderDetail(p: ProviderProfile, color = true): string {
   return rows.map((r) => (color ? theme.dim(r, color) : r)).join("\n");
 }
 
-// Parse SHOW_REASONING from mte's .env. Empty/unset defaults to off.
+// Parse SHOW_REASONING from xlr's .env. Empty/unset defaults to off.
 export function parseShowReasoning(raw: string | undefined, opts?: { safeErrors?: boolean }): boolean {
   const v = raw?.trim().toLowerCase() ?? "";
   if (v === "" || v === "0" || v === "false" || v === "off" || v === "no") return false;

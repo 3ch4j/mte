@@ -1,4 +1,4 @@
-// Antigravity lifecycle hooks for mte (`.agents/hooks.json`).
+// Antigravity lifecycle hooks for xlr (`.agents/hooks.json`).
 // Designed for near-zero token overhead: silent `{}` on clean passes, concise output only on real errors.
 //
 // Usage (invoked by Antigravity via stdin JSON):

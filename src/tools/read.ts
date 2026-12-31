@@ -76,7 +76,7 @@ export const read: Tool<string> = {
       }
     }
 
-    const real = realTargetIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the mte config before reading it
+    const real = realTargetIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the xlr config before reading it
     await assertNotDeviceNode(real, path, { includeIpc: false });
     const file = Bun.file(real);
     const st = await file.stat().catch((e: any) => {

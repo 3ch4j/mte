@@ -79,15 +79,15 @@ export async function buildSystem(
   } = {},
 ): Promise<string> {
   const home = opts.home ?? homedir();
-  const globalPath = join(home, ".mte", "AGENTS.md");
+  const globalPath = join(home, ".xlr", "AGENTS.md");
   const projectPath = join(cwd, "AGENTS.md");
-  const sameMemory = resolve(globalPath) === resolve(projectPath); // running inside ~/.mte must not load the file twice
+  const sameMemory = resolve(globalPath) === resolve(projectPath); // running inside ~/.xlr must not load the file twice
   const [fixed, globalMem, projectMem] = await Promise.all([
     Bun.file(join(import.meta.dir, "system.md")).text(),
     readMemory(globalPath),
     sameMemory ? Promise.resolve(undefined) : readMemory(projectPath),
   ]);
-  // The shard index is read only after AGENTS: when ~/.mte itself is unreadable (a regular file, EACCES), the AGENTS
+  // The shard index is read only after AGENTS: when ~/.xlr itself is unreadable (a regular file, EACCES), the AGENTS
   // error must surface first with its own path, as it did before memory existed.
   const memoryIndex = await readCombinedMemoryIndex(cwd, { home });
   let skills = opts.skills;

@@ -112,15 +112,15 @@ export async function runCliSmoke(options: SmokeOptions = {}): Promise<SmokeResu
     };
   }
 
-  const workRoot = mkdtempSync(join(tmpdir(), "mte-ci-smoke-"));
+  const workRoot = mkdtempSync(join(tmpdir(), "xlr-ci-smoke-"));
   const homeDir = join(workRoot, "home");
   const projectDir = join(workRoot, "project");
-  const cfgPath = join(workRoot, "mte-smoke.env");
+  const cfgPath = join(workRoot, "xlr-smoke.env");
 
   mkdirSync(homeDir, { recursive: true });
   mkdirSync(projectDir, { recursive: true });
 
-  // Decoy target project `.env` — must NEVER be loaded or leaked by `mte`.
+  // Decoy target project `.env` — must NEVER be loaded or leaked by `xlr`.
   writeFileSync(
     join(projectDir, ".env"),
     `OPENAI_API_KEY=${DECOY_SECRET}\nOPENAI_BASE_URL=http://127.0.0.1:1/v1\nMODEL=decoy-model\n`,
@@ -136,7 +136,7 @@ export async function runCliSmoke(options: SmokeOptions = {}): Promise<SmokeResu
     const helpOk =
       !helpRes.timedOut &&
       helpRes.exitCode === 0 &&
-      helpRes.stdout.includes("usage: mte") &&
+      helpRes.stdout.includes("usage: xlr") &&
       !helpRes.stdout.includes(DECOY_SECRET) &&
       !helpRes.stderr.includes(DECOY_SECRET);
     checks.push({

@@ -8,7 +8,11 @@ import { dirname, join } from "node:path";
 import { buildSessionContext, encodeProjectPath, loadSession } from "../src/session.ts";
 
 type Body = { messages: { role: string; content: string | null; tool_calls?: unknown[] }[]; tools?: unknown[] };
-type Answer = { text?: string; tool?: { name: string; args: object }; usage?: { prompt_tokens: number; completion_tokens: number } };
+type Answer = {
+  text?: string;
+  tool?: { name: string; args: object };
+  usage?: { prompt_tokens: number; completion_tokens: number };
+};
 
 let root: string;
 let cwd: string;
@@ -17,7 +21,7 @@ const procs: { kill(): void }[] = [];
 const servers: { stop(force?: boolean): void }[] = [];
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-etrans-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-etrans-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -25,16 +29,41 @@ beforeEach(() => {
   Bun.spawnSync(["git", "init", "-q"], { cwd });
 });
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const s of servers.splice(0)) try { s.stop(true); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const s of servers.splice(0))
+    try {
+      s.stop(true);
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 const sse = (a: Answer) => {
   const chunks: string[] = [];
   const d = (x: object) => chunks.push(`data: ${JSON.stringify(x)}\n\n`);
   if (a.text) d({ choices: [{ index: 0, delta: { content: a.text } }] });
-  if (a.tool) d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `call_${a.tool.name}`, type: "function", function: { name: a.tool.name, arguments: JSON.stringify(a.tool.args) } }] } }] });
+  if (a.tool)
+    d({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: `call_${a.tool.name}`,
+                type: "function",
+                function: { name: a.tool.name, arguments: JSON.stringify(a.tool.args) },
+              },
+            ],
+          },
+        },
+      ],
+    });
   d({ choices: [{ index: 0, delta: {}, finish_reason: a.tool ? "tool_calls" : "stop" }] });
   if (a.usage) d({ choices: [], usage: a.usage });
   chunks.push("data: [DONE]\n\n");
@@ -57,29 +86,48 @@ function serve(handler: (body: Body, n: number) => Response) {
 }
 
 async function repl(url: string, extra: Record<string, string> = {}) {
-  const cfg = join(root, "mte.env");
-  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  const cfg = join(root, "xlr.env");
+  writeFileSync(
+    cfg,
+    `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n")}\n`,
+  );
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
-    cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   let err = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr) err += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr) err += dec.decode(c, { stream: true });
+  })();
   const both = () => `${out}${err}`;
   for (const t0 = Date.now(); !/\n› /.test(out); await Bun.sleep(20)) {
-    if (Date.now() - t0 > 15_000) throw new Error(`timed out waiting for the startup prompt; stdout:\n${out}\nstderr:\n${err}`);
+    if (Date.now() - t0 > 15_000)
+      throw new Error(`timed out waiting for the startup prompt; stdout:\n${out}\nstderr:\n${err}`);
   }
   const prompts = () => (out.match(/› /g) ?? []).length;
   let want = 0;
-  const send = (line: string) => { want = prompts() + 1; proc.stdin.write(`${line}\n`); proc.stdin.flush(); };
+  const send = (line: string) => {
+    want = prompts() + 1;
+    proc.stdin.write(`${line}\n`);
+    proc.stdin.flush();
+  };
   const idle = async (ms = 30_000) => {
     for (const t0 = Date.now(); prompts() < want; await Bun.sleep(20)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
     }
   };
   const sendAnd = async (line: string, re: RegExp, ms = 30_000) => {
@@ -90,8 +138,12 @@ async function repl(url: string, extra: Record<string, string> = {}) {
     }
   };
   return {
-    send, sendAnd, idle,
-    get out() { return both(); },
+    send,
+    sendAnd,
+    idle,
+    get out() {
+      return both();
+    },
     exit: async () => {
       send("/exit");
       return Promise.race([proc.exited, Bun.sleep(5_000).then(() => `hung; tail:\n${both().slice(-800)}`)]);
@@ -99,7 +151,7 @@ async function repl(url: string, extra: Record<string, string> = {}) {
   };
 }
 
-const sessionDir = () => join(home, ".mte", "sessions", encodeProjectPath(cwd));
+const sessionDir = () => join(home, ".xlr", "sessions", encodeProjectPath(cwd));
 const sessionLive = (): string => {
   const live = readdirSync(sessionDir()).filter((n) => n.endsWith(".live"));
   if (live.length !== 1) throw new Error(`expected one .live dir, got ${JSON.stringify(live)}`);
@@ -108,7 +160,10 @@ const sessionLive = (): string => {
 
 describe("L1 contract basics", () => {
   test("spilled output is readable, transcript.json edits sync and roll back with a one-turn note", async () => {
-    writeFileSync(join(cwd, "big.txt"), Array.from({ length: 3000 }, (_, i) => `needle line ${i} ${"y".repeat(20)}`).join("\n"));
+    writeFileSync(
+      join(cwd, "big.txt"),
+      Array.from({ length: 3000 }, (_, i) => `needle line ${i} ${"y".repeat(20)}`).join("\n"),
+    );
     let live = "";
     const { url, bodies } = serve((body, n) => {
       if (n === 1) return sse({ tool: { name: "search", args: { pattern: "needle" } } });
@@ -121,9 +176,17 @@ describe("L1 contract basics", () => {
         return sse({ tool: { name: "read", args: { path: marker[1]!, limit: 3 } } });
       }
       if (n === 3) {
-        return sse({ tool: { name: "edit", args: { path: join(live, "transcript.json"), old_string: "hello-e2e", new_string: "edited prompt" } } });
+        return sse({
+          tool: {
+            name: "edit",
+            args: { path: join(live, "transcript.json"), old_string: "hello-e2e", new_string: "edited prompt" },
+          },
+        });
       }
-      if (n === 4) return sse({ tool: { name: "write", args: { path: join(live, "transcript.json"), content: "{ this is not json" } } });
+      if (n === 4)
+        return sse({
+          tool: { name: "write", args: { path: join(live, "transcript.json"), content: "{ this is not json" } },
+        });
       return sse({ text: "e2e-complete" });
     });
     const s = await repl(url);
@@ -146,7 +209,10 @@ describe("L1 contract basics", () => {
     expect(tail).toContain("last transcript.json edit rolled back");
     expect(tail).toContain("invalid JSON");
     // The on-disk transcript is valid again and keeps the edited turn.
-    const onDisk = JSON.parse(readFileSync(join(live, "transcript.json"), "utf8")) as { role: string; content: string | null }[];
+    const onDisk = JSON.parse(readFileSync(join(live, "transcript.json"), "utf8")) as {
+      role: string;
+      content: string | null;
+    }[];
     expect(onDisk[0]).toMatchObject({ role: "user", content: "edited prompt" });
     expect(await s.exit()).toBe(0);
   }, 60_000);
@@ -189,17 +255,19 @@ describe("L4 real-world edges", () => {
     const chunks: string[] = [];
     const d = (x: object) => chunks.push(`data: ${JSON.stringify(x)}\n\n`);
     d({
-      choices: [{
-        index: 0,
-        delta: {
-          tool_calls: calls.map((c, i) => ({
-            index: i,
-            id: `call_${i}_${c.name}`,
-            type: "function",
-            function: { name: c.name, arguments: JSON.stringify(c.args) },
-          })),
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: calls.map((c, i) => ({
+              index: i,
+              id: `call_${i}_${c.name}`,
+              type: "function",
+              function: { name: c.name, arguments: JSON.stringify(c.args) },
+            })),
+          },
         },
-      }],
+      ],
     });
     d({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] });
     chunks.push("data: [DONE]\n\n");
@@ -248,7 +316,8 @@ describe("L4 real-world edges", () => {
     let normal = 0;
     const { url } = serve((body) => {
       const sys = body.messages[0];
-      if (sys?.role === "system" && typeof sys.content === "string" && sys.content.startsWith("Compress")) return sse({ text: "SUMMARY-MARKER" });
+      if (sys?.role === "system" && typeof sys.content === "string" && sys.content.startsWith("Compress"))
+        return sse({ text: "SUMMARY-MARKER" });
       normal++;
       return sse({ text: normal === 1 ? "answer-one" : normal === 2 ? "answer-two" : `post-${normal}` });
     });
@@ -280,7 +349,7 @@ describe("L4 real-world edges", () => {
       if (n === 1) {
         return sseCalls([
           { name: "edit", args: { path: join(live, "transcript.json"), old_string: "one", new_string: "one-edited" } },
-          { name: "shell", args: { command: "bun -e \"await Bun.sleep(3000)\"" } },
+          { name: "shell", args: { command: 'bun -e "await Bun.sleep(3000)"' } },
         ]);
       }
       return new Response("boom", { status: 500 });

@@ -2,13 +2,22 @@
 // cause, graded L1–L4 like the coordinator suites. Provider calls are scripted fakes except in the two REPL tests,
 // which spawn the real entry point against a fake SSE router.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
-import { buildSessionContext, encodeProjectPath, restoreGitSnapshot, type SessionEntry } from "../src/session.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import { listShards, memoryDir, readMemoryIndex, readShard } from "../src/memory.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "../src/provider.ts";
+import { buildSessionContext, encodeProjectPath, restoreGitSnapshot, type SessionEntry } from "../src/session.ts";
 import type { Tool } from "../src/tools/index.ts";
 import { testOn } from "./platform.ts";
 
@@ -18,16 +27,24 @@ let cwd: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-pr39-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-pr39-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
   mkdirSync(home, { recursive: true });
 });
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const r of routers.splice(0))
+    try {
+      r.stop();
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 const user = (content: string): Message => ({ role: "user", content });
@@ -56,9 +73,10 @@ const echo: Tool = {
   name: "echo",
   description: "echo text",
   parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
-  async run(args) { return `echo:${String(args.text)}`; },
+  async run(args) {
+    return `echo:${String(args.text)}`;
+  },
 };
-const echoCall = (id: string, text: string): ToolCall => ({ id, type: "function", function: { name: "echo", arguments: JSON.stringify({ text }) } });
 
 function makeAgent(provider: Provider, onMessage?: (m: Message) => void) {
   const events: AgentEvent[] = [];
@@ -83,7 +101,7 @@ function fakeRouter(answers: Answer[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
-      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+      // flex-context: xlr asks for the router's model list in the background; this fake is a chat-only router.
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       bodies.push(await req.json());
       const a = answers[n++] ?? { status: 500 };
@@ -98,13 +116,16 @@ function fakeRouter(answers: Answer[]) {
       chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: reason }] })}\n\n`);
       if (a.usage) chunks.push(`data: ${JSON.stringify({ choices: [], usage: a.usage })}\n\n`);
       chunks.push("data: [DONE]\n\n");
-      return new Response(new ReadableStream({
-        start(c) {
-          const enc = new TextEncoder();
-          for (const ch of chunks) c.enqueue(enc.encode(ch));
-          c.close();
-        },
-      }), { headers: { "content-type": "text/event-stream" } });
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            const enc = new TextEncoder();
+            for (const ch of chunks) c.enqueue(enc.encode(ch));
+            c.close();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
     },
   });
   routers.push(server);
@@ -112,19 +133,32 @@ function fakeRouter(answers: Answer[]) {
 }
 
 async function repl(url: string, extra: Record<string, string> = {}) {
-  const cfg = join(root, "mte.env");
-  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  const cfg = join(root, "xlr.env");
+  writeFileSync(
+    cfg,
+    `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n")}\n`,
+  );
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
-    cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   let err = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr) err += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr) err += dec.decode(c, { stream: true });
+  })();
   // Two buffers: an error line goes to stderr while the prompt and sections go to stdout, and the streams interleave in no
   // fixed order, so a regex naming both is matched against them joined; `idle()` waits on stdout alone, because that is
   // where the end handler prints the prompt again after the run's pending session writes are flushed.
@@ -138,7 +172,8 @@ async function repl(url: string, extra: Record<string, string> = {}) {
   let want = 0; // prompts `out` must hold before the run started by the last send() is over
   const idle = async (ms = 15_000) => {
     for (const t0 = Date.now(); prompts() < want; await Bun.sleep(20)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
     }
   };
   // The header, the git warning and the startup prompt are three separate writes, and the git check races a 2s timeout,
@@ -146,25 +181,35 @@ async function repl(url: string, extra: Record<string, string> = {}) {
   // send()/idle() count prompts, and an early send() would let idle() catch the startup prompt and return before the
   // turn's own answer. The gate is the same counter idle() reads, so it cannot pass on a prompt idle() would still wait for.
   for (const t0 = Date.now(); prompts() === 0; await Bun.sleep(20)) {
-    if (Date.now() - t0 > 15_000) throw new Error(`timed out waiting for the startup prompt; stdout:\n${out}\nstderr:\n${err}`);
+    if (Date.now() - t0 > 15_000)
+      throw new Error(`timed out waiting for the startup prompt; stdout:\n${out}\nstderr:\n${err}`);
   }
   return {
-    send: (line: string) => { want = prompts() + 1; proc.stdin.write(line + "\n"); proc.stdin.flush(); },
+    send: (line: string) => {
+      want = prompts() + 1;
+      proc.stdin.write(line + "\n");
+      proc.stdin.flush();
+    },
     waitFor,
     idle,
     exit: async () => {
-      proc.stdin.write("/exit\n"); proc.stdin.flush();
+      proc.stdin.write("/exit\n");
+      proc.stdin.flush();
       return Promise.race([proc.exited, Bun.sleep(5_000).then(() => `hung; tail:\n${out.slice(-800)}`)]);
     },
-    get out() { return `${out}${err}`; },
+    get out() {
+      return `${out}${err}`;
+    },
   };
 }
 
 // The session file for the isolated HOME; the only project in it.
 function sessionFiles(): string[] {
-  const dir = join(home, ".mte", "sessions", encodeProjectPath(cwd));
+  const dir = join(home, ".xlr", "sessions", encodeProjectPath(cwd));
   try {
-    return readdirSync(dir).filter((n) => n.endsWith(".jsonl")).map((n) => join(dir, n));
+    return readdirSync(dir)
+      .filter((n) => n.endsWith(".jsonl"))
+      .map((n) => join(dir, n));
   } catch {
     return [];
   }
@@ -185,7 +230,16 @@ describe("L1 contract basics", () => {
       { id: "a1", parentId: "u1", ts, type: "message", message: assistant("old answer") },
       { id: "u2", parentId: "a1", ts, type: "message", message: user("kept question") },
       // The writer appends the compaction node AFTER the messages it keeps: firstKeptEntryId points backwards.
-      { id: "c1", parentId: "u2", ts, type: "compaction", summary: "S", firstKeptEntryId: "u2", tokensBefore: 100, tokensAfter: 20 },
+      {
+        id: "c1",
+        parentId: "u2",
+        ts,
+        type: "compaction",
+        summary: "S",
+        firstKeptEntryId: "u2",
+        tokensBefore: 100,
+        tokensAfter: 20,
+      },
     ];
     const ctx = buildSessionContext(entries);
     expect(ctx.messages).toHaveLength(1);
@@ -214,7 +268,9 @@ describe("L2 format and framing", () => {
       yield { type: "done", message: { role: "assistant", content: "answer" }, finishReason: "stop" };
     };
     const persisted: Message[] = [];
-    const { agent } = makeAgent(provider, (m) => { persisted.push(m); });
+    const { agent } = makeAgent(provider, (m) => {
+      persisted.push(m);
+    });
     const run = agent.prompt("A");
     while (call === 0) await Bun.sleep(0);
     agent.steer("B");
@@ -232,8 +288,12 @@ describe("L2 format and framing", () => {
 describe("L3 errors and recovery", () => {
   test("B2: a prompt that fails before any reply persists nothing", async () => {
     const persisted: Message[] = [];
-    const provider: Provider = async function* () { throw new Error("connect ECONNREFUSED"); };
-    const { agent, events } = makeAgent(provider, (m) => { persisted.push(m); });
+    const provider: Provider = async function* () {
+      throw new Error("connect ECONNREFUSED");
+    };
+    const { agent, events } = makeAgent(provider, (m) => {
+      persisted.push(m);
+    });
     await agent.prompt("hi");
     expect(persisted).toEqual([]);
     expect(events.filter((e) => e.type === "error")).toHaveLength(1);
@@ -246,18 +306,28 @@ describe("L3 errors and recovery", () => {
     // no stored result is unsendable after a resume.
     const broken = { id: "c1", type: "function" } as unknown as ToolCall;
     const provider: Provider = async function* () {
-      yield { type: "done", message: { role: "assistant", content: null, tool_calls: [broken] } as AssistantMessage, finishReason: "tool_calls" };
+      yield {
+        type: "done",
+        message: { role: "assistant", content: null, tool_calls: [broken] } as AssistantMessage,
+        finishReason: "tool_calls",
+      };
     };
     const persisted: Message[] = [];
-    const { agent, events } = makeAgent(provider, (m) => { persisted.push(m); });
+    const { agent, events } = makeAgent(provider, (m) => {
+      persisted.push(m);
+    });
     await agent.prompt("go");
     expect(events.some((e) => e.type === "error")).toBe(true);
     expect(persisted.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
-    expect(persisted[2]).toMatchObject({ role: "tool", tool_call_id: "c1", content: expect.stringContaining("the run failed") });
+    expect(persisted[2]).toMatchObject({
+      role: "tool",
+      tool_call_id: "c1",
+      content: expect.stringContaining("the run failed"),
+    });
     expect(agent.messages.map((m) => m.role)).toEqual(["user", "assistant", "tool"]);
   });
 
-  test("B5: an unborn HEAD captured as \"\" refuses to restore after an outside commit", async () => {
+  test('B5: an unborn HEAD captured as "" refuses to restore after an outside commit', async () => {
     Bun.spawnSync(["git", "init", "-q"], { cwd });
     Bun.spawnSync(["git", "config", "core.autocrlf", "false"], { cwd });
     writeFileSync(join(cwd, "a.txt"), "before\n");
@@ -270,24 +340,25 @@ describe("L3 errors and recovery", () => {
     expect(await Bun.file(join(cwd, "a.txt")).text()).toBe("before\n");
   });
 
-  testOn(["linux", "darwin"], "B6: a dangling symlink in the memory directory is refused for reads and writes", async () => {
-    const dir = memoryDir(cwd, home);
-    mkdirSync(dir, { recursive: true });
-    symlinkSync(join(root, "missing-target.md"), join(dir, "decisions.md"));
-    await expect(readShard(cwd, "decisions", { home })).rejects.toThrow(/unresolvable link/);
-    await expect(readMemoryIndex(cwd, { home })).resolves.toBeUndefined(); // index.md itself is not a link
-    // listShards skips a shard that cannot be resolved instead of failing the whole listing
-    expect(await listShards(cwd, { home })).toEqual([]);
-  }, { reason: "dangling file symlink shard; Windows file symlinks may need privilege" });
+  testOn(
+    ["linux", "darwin"],
+    "B6: a dangling symlink in the memory directory is refused for reads and writes",
+    async () => {
+      const dir = memoryDir(cwd, home);
+      mkdirSync(dir, { recursive: true });
+      symlinkSync(join(root, "missing-target.md"), join(dir, "decisions.md"));
+      await expect(readShard(cwd, "decisions", { home })).rejects.toThrow(/unresolvable link/);
+      await expect(readMemoryIndex(cwd, { home })).resolves.toBeUndefined(); // index.md itself is not a link
+      // listShards skips a shard that cannot be resolved instead of failing the whole listing
+      expect(await listShards(cwd, { home })).toEqual([]);
+    },
+    { reason: "dangling file symlink shard; Windows file symlinks may need privilege" },
+  );
 });
 
 describe("L4 real-world edges", () => {
   test("B2: a failed turn leaves no checkpoint, so /undo says nothing to undo and keeps an older turn intact", async () => {
-    const r = fakeRouter([
-      { text: "first answer" },
-      { status: 500 },
-      { text: "second answer" },
-    ]);
+    const r = fakeRouter([{ text: "first answer" }, { status: 500 }, { text: "second answer" }]);
     const s = await repl(r.url); // ready: the startup prompt is on stdout
     s.send("hello");
     await s.idle(); // the run is over: every append of the turn (checkpoint, user, assistant) is on disk
@@ -298,7 +369,10 @@ describe("L4 real-world edges", () => {
     await s.idle(); // the run is over: `end` flushed the session writes before it printed the prompt again
     expect(s.out).toContain("Error: HTTP 500");
     expect(entries("checkpoint")).toHaveLength(1); // the failed turn persisted no checkpoint of its own
-    expect(entries("message").map((e) => (e as Extract<SessionEntry, { type: "message" }>).message.role)).toEqual(["user", "assistant"]);
+    expect(entries("message").map((e) => (e as Extract<SessionEntry, { type: "message" }>).message.role)).toEqual([
+      "user",
+      "assistant",
+    ]);
 
     s.send("/undo");
     await s.idle();
@@ -317,7 +391,11 @@ describe("L4 real-world edges", () => {
     // router's cache. At 64% of a 10k window nothing is rewritten at all; a later turn that pushes the ROUTER's own count over
     // 80% (8000, the effective compact limit) compacts exactly once.
     writeFileSync(join(cwd, "big.txt"), "y".repeat(16_000));
-    const read: ToolCall = { id: "c1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: "big.txt" }) } };
+    const read: ToolCall = {
+      id: "c1",
+      type: "function",
+      function: { name: "read", arguments: JSON.stringify({ path: "big.txt" }) },
+    };
     const r = fakeRouter([
       { calls: [read], usage: { prompt_tokens: 3000, completion_tokens: 10 } },
       { text: "two", usage: { prompt_tokens: 6400, completion_tokens: 10 } }, // 64%: below the 80% line
@@ -348,11 +426,7 @@ describe("L4 real-world edges", () => {
     // distillation request 500s. The second user turn alone is over keepRecent, so there IS something to compact and only
     // the fallback path can bring the prompt back under the window.
     const hot: Usage = { prompt_tokens: 9000, completion_tokens: 10 };
-    const r = fakeRouter([
-      { text: "ok one", usage: hot },
-      { status: 500 },
-      { text: "ok two" },
-    ]);
+    const r = fakeRouter([{ text: "ok one", usage: hot }, { status: 500 }, { text: "ok two" }]);
     const s = await repl(r.url, { CONTEXT_WINDOW: "10000" }); // ready: the startup prompt is on stdout
     s.send("one");
     await s.idle();

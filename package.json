@@ -1,12 +1,12 @@
 {
-  "name": "mte",
+  "name": "xlr",
   "version": "0.1.0",
-  "description": "Coding agent for Mechatronics and Robotics Engineers",
+  "description": "A lightweight terminal coding agent built with TypeScript on Bun, designed for responsive streaming and efficient context use.",
   "author": "Bach Vi",
   "license": "MIT",
   "module": "src/index.ts",
   "bin": {
-    "mte": "src/index.ts"
+    "xlr": "src/index.ts"
   },
   "type": "module",
   "private": true,

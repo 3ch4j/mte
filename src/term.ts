@@ -1,12 +1,12 @@
 // The TTY screen: a scroll region on top, a prompt bar pinned to the bottom, and raw-mode line editing.
 // See docs/architecture.md §7b/§7c. The key parser, the editor and the bar renderer are pure; createTerm owns the real screen.
-// Everything mte prints in this mode goes through one write path (Term.write), never straight to stdout.
+// Everything xlr prints in this mode goes through one write path (Term.write), never straight to stdout.
 import { homedir } from "node:os";
 import type { Approval } from "./agent.ts";
 import { fmtTokens } from "./context.ts";
 import * as theme from "./theme.ts";
-import { blockRows, clean, displayPath, startsWithNl } from "./ui.ts";
 import { cutAt, isHigh, isLow } from "./tools/guard.ts";
+import { blockRows, clean, displayPath, startsWithNl } from "./ui.ts";
 
 const ESC = "\x1b[";
 const SGR = /(\x1b\[[0-9;:?]*[@-~])/; // a colour/mode sequence (styleText): no columns, goes through untouched
@@ -38,7 +38,8 @@ const flat = (s: string) => s.replace(/[\t\n]/g, " "); // nothing in the bar may
 // is not in it, and neither are DEL and C1 (U+007F-009F): they are 0 columns, and a C1 byte is a whole control sequence on a
 // terminal that reads 8-bit controls. Written with escapes and never as literals: one stray space turns the range around it
 // into U+0020- and pulls both of those back in.
-const PLAIN = /[\x20-\x7e\xa0-\xac\xae-\u024f\u1e00-\u1eff]+(?![\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200d\u0e33\u0eb3])/uy;
+const PLAIN =
+  /[\x20-\x7e\xa0-\xac\xae-\u024f\u1e00-\u1eff]+(?![\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u200d\u0e33\u0eb3])/uy;
 // A window in which clean() changes something: a control/format/blank char other than the few it keeps (tab, LF, ZWNJ, ZWJ,
 // VS16). Clean windows skip clean() per grapheme, which is what a big CJK or tab-heavy draft needs to stay in budget.
 const DIRTY = /(?![\t\n\u200c\u200d\ufe0f])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u{2800}]/u;
@@ -49,10 +50,12 @@ const DIRTY = /(?![\t\n\u200c\u200d\ufe0f])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_I
 // Every code point past U+FFFF needs the braced form (\uXXXXX is a 4-digit escape plus a literal): written short, "\u110bd"
 // read as U+110B and a "d", and the class ended up matching Latin letters and the digits 2-9, which cost the fast path below
 // half its windows.
-const JOIN = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Extended_Pictographic}\u200d\u{1F1E6}-\u{1F1FF}\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff\r\u0e33\u0eb3]/u;
+const JOIN =
+  /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\p{Extended_Pictographic}\u200d\u{1F1E6}-\u{1F1FF}\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff\r\u0e33\u0eb3]/u;
 // GCB Prepend: a character that joins the one after it. The list is the one the segmenter knows (Unicode 16 adds 113D1,
 // 16D63 and 16D67-16D6A); a full sweep over every code point against Intl.Segmenter found nothing else missing.
-const PREPEND = /[\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u{110bd}\u{110cd}\u{111c2}-\u{111c3}\u{1193f}\u{11941}\u{11a3a}\u{11a84}-\u{11a89}\u{113d1}\u{11d46}\u{11f02}\u{16d63}\u{16d67}-\u{16d6a}]/u;
+const PREPEND =
+  /[\u0600-\u0605\u06dd\u070f\u0890-\u0891\u08e2\u0d4e\u{110bd}\u{110cd}\u{111c2}-\u{111c3}\u{1193f}\u{11941}\u{11a3a}\u{11a84}-\u{11a89}\u{113d1}\u{11d46}\u{11f02}\u{16d63}\u{16d67}-\u{16d6a}]/u;
 const RI = /^[\u{1F1E6}-\u{1F1FF}]$/u; // one half of a flag, which the next delta may complete
 const PICTO = /\p{Emoji_Presentation}/u; // an emoji shown as emoji, which a ZWJ in the next delta can still join (©/™/✔ are not)
 // A tail the next delta may still join: it ends in a ZWJ or a VS16, it is one half of a flag, or it is an emoji a leading ZWJ
@@ -67,7 +70,22 @@ const PASTE_LATE = "paste not closed: Enter adds a line · Esc to leave"; // the
 
 export type Key =
   | { kind: "text" | "paste"; text: string }
-  | { kind: "enter" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "ctrlC" | "ctrlD" | "ctrlT" | "ctrlS" };
+  | {
+      kind:
+        | "enter"
+        | "backspace"
+        | "delete"
+        | "left"
+        | "right"
+        | "up"
+        | "down"
+        | "home"
+        | "end"
+        | "ctrlC"
+        | "ctrlD"
+        | "ctrlT"
+        | "ctrlS";
+    };
 // Keys a paste cannot contain: one of them ends a late paste and acts as itself. A printable char or Enter is text (Enter a line).
 const ENDS = new Set<Key["kind"]>(["ctrlC", "ctrlD", "ctrlS", "left", "right", "up", "down", "home", "end", "delete"]);
 
@@ -90,8 +108,16 @@ export function initEditor(): Editor {
 // The caller decodes bytes with TextDecoder({ stream: true }), so a multi-byte character is never cut here. A key sequence
 // (or a paste) that is still incomplete is returned in `rest` and prepended to the next chunk.
 const SIMPLE: Record<string, Key["kind"]> = {
-  "\r": "enter", "\n": "enter", "\x7f": "backspace", "\b": "backspace",
-  "\x01": "home", "\x05": "end", "\x03": "ctrlC", "\x04": "ctrlD", "\x14": "ctrlT", "\x13": "ctrlS",
+  "\r": "enter",
+  "\n": "enter",
+  "\x7f": "backspace",
+  "\b": "backspace",
+  "\x01": "home",
+  "\x05": "end",
+  "\x03": "ctrlC",
+  "\x04": "ctrlD",
+  "\x14": "ctrlT",
+  "\x13": "ctrlS",
 };
 const CSI: Record<string, Key["kind"]> = { A: "up", B: "down", C: "right", D: "left", H: "home", F: "end" };
 const TILDE: Record<string, Key["kind"]> = { "1": "home", "3": "delete", "4": "end", "7": "home", "8": "end" }; // 7/8: rxvt
@@ -122,7 +148,8 @@ function escape(text: string, i: number): { key?: Key; len: number; rest?: true 
   if (c1 === "\r") return { key: { kind: "text", text: "\n" }, len: text[i + 2] === "\n" ? 3 : 2 };
   if (c1 === "\n") return { key: { kind: "text", text: "\n" }, len: 2 };
   if (c1 === "[") {
-    if (text.startsWith(OPEN, i)) { // bracketed paste: one block, CRLF and CR become LF, control bytes are text
+    if (text.startsWith(OPEN, i)) {
+      // bracketed paste: one block, CRLF and CR become LF, control bytes are text
       const body = text.slice(i + OPEN.length);
       const end = body.indexOf(CLOSE);
       if (end < 0) return heldWhole(body) ? { len: 0, rest: true } : { key: pasted(body), len: text.length - i };
@@ -156,23 +183,47 @@ function scanKeys(text: string): { events: Key[]; rest: string; first: boolean }
   const events: Key[] = [];
   let run = "";
   let first = false;
-  const flush = () => { if (run) { events.push({ kind: "text", text: run }); run = ""; } };
+  const flush = () => {
+    if (run) {
+      events.push({ kind: "text", text: run });
+      run = "";
+    }
+  };
   let i = 0;
   while (i < text.length) {
     const ch = text[i]!;
     if (ch === "\x1b") {
       const e = escape(text, i);
-      if (e.rest) { flush(); return { events, rest: text.slice(i), first }; }
+      if (e.rest) {
+        flush();
+        return { events, rest: text.slice(i), first };
+      }
       flush();
-      if (e.key) { events.push(e.key); if (i === 0) first = true; }
+      if (e.key) {
+        events.push(e.key);
+        if (i === 0) first = true;
+      }
       i += e.len;
       continue;
     }
     // CRLF is one Enter: a terminal may map Enter to CRLF, and one key must not become a line break plus a send.
-    if (ch === "\r" && text[i + 1] === "\n") { flush(); events.push({ kind: "enter" }); i += 2; continue; }
+    if (ch === "\r" && text[i + 1] === "\n") {
+      flush();
+      events.push({ kind: "enter" });
+      i += 2;
+      continue;
+    }
     const kind = SIMPLE[ch];
-    if (kind) { flush(); events.push({ kind } as Key); i++; continue; }
-    if (ch < " " && ch !== "\t") { i++; continue; } // an unmapped control byte is not text (a typed Tab is, as in a paste)
+    if (kind) {
+      flush();
+      events.push({ kind } as Key);
+      i++;
+      continue;
+    }
+    if (ch < " " && ch !== "\t") {
+      i++;
+      continue;
+    } // an unmapped control byte is not text (a typed Tab is, as in a paste)
     run += ch;
     i++;
   }
@@ -213,7 +264,8 @@ const EXTEND = /[\p{M}\p{Grapheme_Extend}\p{Emoji_Modifier}\u0e33\u0eb3]/u; // c
 const JAMO = /[\u1100-\u11ff\ua960-\ua97c\ud7b0-\ud7ff]/u; // the L/V/T jamo blocks, the same ones JOIN names: a neighbour jamo joins them
 // GCB Linker: a virama, which joins the consonant after it through the Extend marks in between (GB9c). The list is every code
 // point Bun's segmenter joins this way (a full sweep, as with PREPEND); sweep again when Bun's Unicode tables change.
-const LINKER = /[\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d\u1039\u17d2\u1a60\u1b44\u1bab\ua9c0\uaaf6\u{10a3f}\u{11133}\u{113d0}\u{1193e}\u{11a47}\u{11a99}\u{11f42}]/u;
+const LINKER =
+  /[\u094d\u09cd\u0acd\u0b4d\u0c4d\u0d4d\u1039\u17d2\u1a60\u1b44\u1bab\ua9c0\uaaf6\u{10a3f}\u{11133}\u{113d0}\u{1193e}\u{11a47}\u{11a99}\u{11f42}]/u;
 // Whether the character at p is joined to the run before it by a Linker, through the Extend marks and ZWJ GB9c allows after it.
 function linked(s: string, p: number, prev: number) {
   for (let q = p, c = prev; ; ) {
@@ -242,7 +294,8 @@ function opens(s: string, p: number) {
   // "yes" would split a grapheme.
   if (PREPEND.test(pc) || prev === 0x200d || JAMO.test(pc)) return false; // GB9b, GB11, GB6/7/8
   if (linked(s, p, prev)) return false; // GB9c: consonant + virama + consonant is one cluster
-  if (RI.test(c)) { // GB12/13: RI pairs, so the run before it has to be even
+  if (RI.test(c)) {
+    // GB12/13: RI pairs, so the run before it has to be even
     let n = 0;
     for (let q = p; q > 0; ) {
       const before = prevCp(s, q);
@@ -282,7 +335,8 @@ function* near(text: string, cursor: number, to: number) {
 }
 // The cluster that ends (end) or starts (!end) at the cursor.
 const at = (text: string, cursor: number, end: boolean) => {
-  for (const b of near(text, cursor, Math.min(text.length, cursor + 32))) if ((end ? b.end : b.start) === cursor) return b;
+  for (const b of near(text, cursor, Math.min(text.length, cursor + 32)))
+    if ((end ? b.end : b.start) === cursor) return b;
   return undefined;
 };
 // Inserting or deleting can merge two graphemes (a base and its accent, the two halves of a flag): the cursor snaps forward to the
@@ -300,7 +354,8 @@ export function edit(s: Editor, k: Key): { state: Editor; submit?: string } {
       const text = s.text.slice(0, s.cursor) + k.text + s.text.slice(s.cursor);
       return { state: state(text, snap(text, s.cursor + k.text.length), s.history, keep) };
     }
-    case "enter": { // the caller decides what an empty line means; a blank line is never history
+    case "enter": {
+      // the caller decides what an empty line means; a blank line is never history
       const history = /\S/.test(s.text) && s.text !== s.history.at(-1) ? [...s.history, s.text] : s.history;
       return { state: state("", 0, history), submit: s.text };
     }
@@ -328,13 +383,15 @@ export function edit(s: Editor, k: Key): { state: Editor; submit?: string } {
       return s.cursor ? { state: state(s.text, 0, s.history, keep) } : { state: s };
     case "end":
       return s.cursor < s.text.length ? { state: state(s.text, s.text.length, s.history, keep) } : { state: s };
-    case "up": { // ↑ walks back; from a fresh line it first parks what was being typed
+    case "up": {
+      // ↑ walks back; from a fresh line it first parks what was being typed
       if (!s.history.length) return { state: s };
       const i = keep ? Math.max(0, keep.i - 1) : s.history.length - 1;
       const text = s.history[i]!;
       return { state: state(text, text.length, s.history, { i, draft: keep?.draft ?? s.text }) };
     }
-    case "down": { // ↓ past the newest entry gives the draft back
+    case "down": {
+      // ↓ past the newest entry gives the draft back
       if (!keep || keep.i >= s.history.length) return { state: s };
       const i = keep.i + 1;
       const text = i < s.history.length ? s.history[i]! : keep.draft;
@@ -380,10 +437,20 @@ const colorOn = () => !process.env.NO_COLOR;
 // effort, < 20 drops model. A late paste's notice overrides the whole row, and on tiny screens (rows < 6) the activity
 // indicator lives here. `fmtTokens` is shared with the model picker and `/context`, so 1M renders as `1M`, not `1000k`.
 function statusLine(o: {
-  cols: number; frame: number; model: string; cwd: string; home?: string; effort?: string;
-  branch?: string; late?: boolean; activity?: string; activityInStatus?: boolean; color: boolean;
+  cols: number;
+  frame: number;
+  model: string;
+  cwd: string;
+  home?: string;
+  effort?: string;
+  branch?: string;
+  late?: boolean;
+  activity?: string;
+  activityInStatus?: boolean;
+  color: boolean;
   context?: { used: number; limit: number };
-  plan?: boolean; tasks?: { done: number; total: number };
+  plan?: boolean;
+  tasks?: { done: number; total: number };
 }) {
   const cols = Math.max(1, o.cols);
   if (o.late) {
@@ -421,23 +488,41 @@ function statusLine(o: {
     const used = Math.max(0, Math.round(o.context.used));
     const limit = Math.max(0, Math.round(o.context.limit));
     const percent = limit > 0 ? Math.round((used / limit) * 100) : 0;
-    segs.push({ text: `${fmtTokens(used)}/${fmtTokens(limit)} (${percent}%)`, tone: percent >= 90 ? "error" : percent >= 75 ? "warn" : undefined });
+    segs.push({
+      text: `${fmtTokens(used)}/${fmtTokens(limit)} (${percent}%)`,
+      tone: percent >= 90 ? "error" : percent >= 75 ? "warn" : undefined,
+    });
   }
   if (!segs.length) return "";
   const plain = segs.map((s) => s.text).join(" · ");
   if (width(plain) > cols) return theme.dim(clip(plain, Math.max(0, cols - 1)) + "…", o.color);
   if (theme.noColor(o.color)) return plain;
   return segs
-    .map((s) => (s.tone === "error" ? theme.error(s.text, o.color) : s.tone === "warn" ? theme.warn(s.text, o.color) : s.accent ? theme.accent(s.text, o.color) : theme.dim(s.text, o.color)))
+    .map((s) =>
+      s.tone === "error"
+        ? theme.error(s.text, o.color)
+        : s.tone === "warn"
+          ? theme.warn(s.text, o.color)
+          : s.accent
+            ? theme.accent(s.text, o.color)
+            : theme.dim(s.text, o.color),
+    )
     .join(theme.dim(" · ", o.color));
 }
 
 // The interactive approval selector rows (§7c). Standard screens get a title, the selectable choices and one key-hint
 // row; a tiny screen (rows < 10) collapses to a single inline row. `selected` indexes `values`.
 export type ChoiceRequest = { question: string; tool: string; alwaysable: boolean };
-function selectorRows(a: { question: string; tool: string; alwaysable: boolean; selected: number }, cols: number, color: boolean, compact: boolean): string[] {
+function selectorRows(
+  a: { question: string; tool: string; alwaysable: boolean; selected: number },
+  cols: number,
+  color: boolean,
+  compact: boolean,
+): string[] {
   const w = Math.max(1, cols);
-  const labels = a.alwaysable ? ["Yes", "No", `Always (every ${flat(clean(a.tool))} call this session)`] : ["Yes", "No"];
+  const labels = a.alwaysable
+    ? ["Yes", "No", `Always (every ${flat(clean(a.tool))} call this session)`]
+    : ["Yes", "No"];
   // Measure and cut the PLAIN row first: the palette escapes take no columns, and clipping after them would count every
   // byte and cut the visible text far too early.
   if (compact) {
@@ -448,7 +533,11 @@ function selectorRows(a: { question: string; tool: string; alwaysable: boolean; 
     const row = clip(`${i === a.selected ? "▸" : " "} ${i + 1}. ${l}`, w);
     return i === a.selected ? theme.accent(row, color) : row;
   });
-  return [theme.bright(clip(flat(clean(a.question)), w), color), ...choices, theme.dim(clip("↑/↓ move · Enter confirm · Esc deny", w), color)];
+  return [
+    theme.bright(clip(flat(clean(a.question)), w), color),
+    ...choices,
+    theme.dim(clip("↑/↓ move · Enter confirm · Esc deny", w), color),
+  ];
 }
 
 // The input area, row by row: wrapped at `cols`, row 0 opening with `prefix` and the rest indented by `pad`. A run of plain
@@ -466,7 +555,10 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   let row = 0;
   let used = width(prefix);
   let cur: { row: number; col: number } | undefined;
-  const open = (at: number) => { spans[row] = []; starts[row] = at; };
+  const open = (at: number) => {
+    spans[row] = [];
+    starts[row] = at;
+  };
   const put = (from: number, n: number) => {
     const r = spans[row]!;
     const last = r[r.length - 1];
@@ -492,7 +584,11 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     if (clusterWidths.size < 4096) clusterWidths.set(piece, w);
     return w;
   };
-  const fresh = (at: number) => { row++; used = padW; open(at); };
+  const fresh = (at: number) => {
+    row++;
+    used = padW;
+    open(at);
+  };
   // One newline rule for the outer loop and for a cluster that is a newline (#13). A cursor before it stays at the end of the
   // row above; after an exactly full row it gets a wrap row of its own and the next line starts below it (§7c: two cursor
   // positions never draw in the same cell, so the cursor before the newline cannot share the last cell with the character
@@ -512,31 +608,49 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
   const emitWidth = (at: number, len: number, w: number) => {
     if (used + w > cols) {
       if (used > padW) fresh(at);
-      if (used + w > cols) { if (at === cursor) cur = { row, col: used }; return; } // wider than a row: not shown, but the cursor starts here
+      if (used + w > cols) {
+        if (at === cursor) cur = { row, col: used };
+        return;
+      } // wider than a row: not shown, but the cursor starts here
     }
     if (at === cursor) cur = { row, col: used }; // after the break: a cursor at a wrap belongs to the row below
     put(at, len);
     used += w;
   };
   const emit = (s: string, at: number, dirty: boolean) => {
-    if (s === "\n") { nl(at); return; } // a newline is a row, whatever follows it
+    if (s === "\n") {
+      nl(at);
+      return;
+    } // a newline is a row, whatever follows it
     const piece = s === "\t" ? " " : dirty ? clean(s) : s;
     emitWidth(at, s.length, clusterWidth(piece));
   };
   open(0);
   let i = 0;
   while (i < text.length) {
-    if (text[i] === "\n") { nl(i); i++; continue; }
-    if (text[i] === "\t") { emitWidth(i, 1, 1); i++; continue; } // UAX #29 GB4: Control always breaks before next char
+    if (text[i] === "\n") {
+      nl(i);
+      i++;
+      continue;
+    }
+    if (text[i] === "\t") {
+      emitWidth(i, 1, 1);
+      i++;
+      continue;
+    } // UAX #29 GB4: Control always breaks before next char
     const c0 = text.charCodeAt(i);
     if ((c0 >= 0x20 && c0 <= 0x7e) || (c0 >= 0xa0 && c0 <= 0x024f && c0 !== 0xad) || (c0 >= 0x1e00 && c0 <= 0x1eff)) {
       PLAIN.lastIndex = i;
       const run = PLAIN.exec(text);
-      if (run) { // single-column characters: a row holds (cols - used) of them, so each row is one slice
+      if (run) {
+        // single-column characters: a row holds (cols - used) of them, so each row is one slice
         let from = i;
         let n = run[0].length;
         while (n > 0) {
-          if (used >= cols) { fresh(from); continue; }
+          if (used >= cols) {
+            fresh(from);
+            continue;
+          }
           const take = Math.min(n, cols - used);
           if (cursor >= from && cursor < from + take) cur = { row, col: used + (cursor - from) };
           put(from, take);
@@ -556,7 +670,10 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     let hitAscii = false;
     while (bound < boundLim) {
       const c = text.charCodeAt(bound);
-      if (c >= 0x20 && c <= 0x7e) { hitAscii = true; break; }
+      if (c >= 0x20 && c <= 0x7e) {
+        hitAscii = true;
+        break;
+      }
       if (c === 0x0a || c === 0x0d || c === 0x09) break;
       bound++;
     }
@@ -594,16 +711,26 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     const end = winEnd(text, i, 2048);
     const win = text.slice(i, end);
     const dirty = DIRTY.test(win);
-    if (!JOIN.test(win) && !PREPEND.test(win)) { // every code point here is a cluster of its own: no segmenter (a 1 MB CJK draft's cost)
+    if (!JOIN.test(win) && !PREPEND.test(win)) {
+      // every code point here is a cluster of its own: no segmenter (a 1 MB CJK draft's cost)
       let stop = win.length;
       if (end < text.length && stop > 0) {
         const lastCode = win.charCodeAt(stop - 1);
         stop -= lastCode >= 0xdc00 && lastCode <= 0xdfff && stop >= 2 ? 2 : 1;
       }
-      if (stop === 0) { const s = cluster(text, i); emit(s, i, dirty); i += s.length; continue; }
+      if (stop === 0) {
+        const s = cluster(text, i);
+        emit(s, i, dirty);
+        i += s.length;
+        continue;
+      }
       for (let j = 0; j < stop; ) {
         const code = win.charCodeAt(j);
-        if (code === 0x0a) { nl(i + j); j++; continue; }
+        if (code === 0x0a) {
+          nl(i + j);
+          j++;
+          continue;
+        }
         if (!dirty && (code < 0xd800 || code > 0xdbff)) {
           const w = code === 0x09 ? 1 : codeWidth(code, win[j]!);
           emitWidth(i + j, 1, w);
@@ -623,12 +750,21 @@ function layout(text: string, o: { cols: number; prefix: string; pad: string; cu
     let heldAt = -1;
     let wholeEnd = i;
     for (const g of SEG.segment(win)) {
-      if (heldAt >= 0) { emit(heldS, heldAt, dirty); wholeEnd = heldAt + heldS.length; }
+      if (heldAt >= 0) {
+        emit(heldS, heldAt, dirty);
+        wholeEnd = heldAt + heldS.length;
+      }
       heldS = g.segment;
       heldAt = i + g.index;
     }
-    if (end === text.length && heldAt >= 0) { emit(heldS, heldAt, dirty); wholeEnd = heldAt + heldS.length; }
-    else if (wholeEnd === i) { const s = cluster(text, i); emit(s, i, dirty); wholeEnd = i + s.length; }
+    if (end === text.length && heldAt >= 0) {
+      emit(heldS, heldAt, dirty);
+      wholeEnd = heldAt + heldS.length;
+    } else if (wholeEnd === i) {
+      const s = cluster(text, i);
+      emit(s, i, dirty);
+      wholeEnd = i + s.length;
+    }
     i = wholeEnd;
   }
   if (!cur) cur = { row, col: used };
@@ -649,7 +785,11 @@ export type BarMemo = { text: string; cols: number; prefix: string; pad: string;
 
 // layout() for this draft, with the cursor found in a memo of the same text/cols/prefix/pad: its row from the row starts, its
 // column by laying out just that row's text before the cursor (one row's worth, never the whole draft).
-function place(text: string, o: { cols: number; prefix: string; pad: string; cursor: number }, memo: BarMemo | undefined): { g: Layout; memo: BarMemo } {
+function place(
+  text: string,
+  o: { cols: number; prefix: string; pad: string; cursor: number },
+  memo: BarMemo | undefined,
+): { g: Layout; memo: BarMemo } {
   if (!memo || memo.text !== text || memo.cols !== o.cols || memo.prefix !== o.prefix || memo.pad !== o.pad) {
     const g = layout(text, o);
     return { g, memo: { text, cols: o.cols, prefix: o.prefix, pad: o.pad, g } };
@@ -659,10 +799,16 @@ function place(text: string, o: { cols: number; prefix: string; pad: string; cur
   let row = 0;
   for (let hi = g.starts.length; row + 1 < hi; ) {
     const mid = (row + hi) >> 1;
-    if (g.starts[mid]! <= o.cursor) row = mid; else hi = mid;
+    if (g.starts[mid]! <= o.cursor) row = mid;
+    else hi = mid;
   }
   const from = g.starts[row]!;
-  const at = layout(text.slice(from, o.cursor), { cols: o.cols, prefix: row === 0 ? o.prefix : o.pad, pad: o.pad, cursor: o.cursor - from });
+  const at = layout(text.slice(from, o.cursor), {
+    cols: o.cols,
+    prefix: row === 0 ? o.prefix : o.pad,
+    pad: o.pad,
+    cursor: o.cursor - from,
+  });
   return { g: { ...g, cur: { row: row + at.cur.row, col: at.cur.col } }, memo };
 }
 
@@ -755,7 +901,10 @@ export function promptEdit(s: PromptState, k: Key): { state: PromptState; submit
 // `cursor.col` is a display column. A value wider than the row scrolls with the cursor, so the cursor is always visible and always
 // at the position after the graphemes before it; a masked value counts one column per grapheme.
 export function promptRows(
-  req: PromptRequest, s: PromptState, cols: number, color = true,
+  req: PromptRequest,
+  s: PromptState,
+  cols: number,
+  color = true,
 ): { lines: string[]; cursor: { row: number; col: number } } {
   const w = Math.max(4, cols);
   const room = Math.max(1, w - 2); // `› ` takes two columns
@@ -772,13 +921,14 @@ export function promptRows(
     at += g.segment.length;
   }
   // How many drawn graphemes the cursor follows: one bullet per grapheme before it when masked, else its own cell boundary.
-  const curCell = req.mask
-    ? graphemes(s.text.slice(0, s.cursor)).length
-    : cells.filter((c) => c.at < s.cursor).length;
+  const curCell = req.mask ? graphemes(s.text.slice(0, s.cursor)).length : cells.filter((c) => c.at < s.cursor).length;
   // The window starts as far left as the cursor still needs: the cursor keeps at least one column of room at the right edge.
   let curWidth = cells.slice(0, curCell).reduce((n, c) => n + c.w, 0);
   let first = 0;
-  while (first < curCell && curWidth > room - 1) { curWidth -= cells[first]!.w; first++; }
+  while (first < curCell && curWidth > room - 1) {
+    curWidth -= cells[first]!.w;
+    first++;
+  }
   let body = "";
   let used = 0;
   for (let i = first; i < cells.length; i++) {
@@ -809,7 +959,10 @@ function pickerRows(p: PickRequest, cols: number, room: number, color: boolean):
     if (p.notice && room >= 2) return [theme.bright(title, color), theme.warn(clip(flat(clean(p.notice)), w), color)];
     return [theme.bright(title, color)];
   }
-  const hint = clip(flat(clean([p.status, p.hint ?? "↑/↓ move · Enter select · Esc cancel"].filter(Boolean).join(" · "))), w);
+  const hint = clip(
+    flat(clean([p.status, p.hint ?? "↑/↓ move · Enter select · Esc cancel"].filter(Boolean).join(" · "))),
+    w,
+  );
   if (!shown.length) {
     const none = theme.dim(clip("no matches", w), color);
     if (room <= 1) return [none];
@@ -845,10 +998,21 @@ function pickerRows(p: PickRequest, cols: number, room: number, color: boolean):
 export function renderBar(
   s: Editor,
   o: {
-    cols: number; rows: number; busy: boolean; frame: number; model: string; cwd: string; ask?: string; home?: string;
-    activity?: string; effort?: string; branch?: string; color?: boolean;
+    cols: number;
+    rows: number;
+    busy: boolean;
+    frame: number;
+    model: string;
+    cwd: string;
+    ask?: string;
+    home?: string;
+    activity?: string;
+    effort?: string;
+    branch?: string;
+    color?: boolean;
     context?: { used: number; limit: number };
-    plan?: boolean; tasks?: { done: number; total: number };
+    plan?: boolean;
+    tasks?: { done: number; total: number };
     approval?: { question: string; tool: string; alwaysable: boolean; selected: number };
     picker?: PickRequest;
     prompt?: { req: PromptRequest; state: PromptState };
@@ -867,10 +1031,16 @@ export function renderBar(
   const maxIn = Math.min(maxInBase, room);
   // The question is cut to cols - 4 so the answer still fits on its row (legacy inline question; the selector below
   // is the TUI path). Normal input uses cyan `> ` on row 0 and `  ` on continuation rows (2 columns each).
-  const prefix = clip(o.ask !== undefined ? flat(clean(o.ask)) : "> ", o.ask !== undefined ? Math.max(1, cols - 4) : cols);
+  const prefix = clip(
+    o.ask !== undefined ? flat(clean(o.ask)) : "> ",
+    o.ask !== undefined ? Math.max(1, cols - 4) : cols,
+  );
   const pad = " ".repeat(Math.min(2, cols - 1));
   const lines: string[] = [];
-  if (activityRow) lines.push(theme.shimmer(clip(flat(clean(o.activity!)), Math.max(1, cols - width(theme.ACTIVITY_MARK))), o.frame, color));
+  if (activityRow)
+    lines.push(
+      theme.shimmer(clip(flat(clean(o.activity!)), Math.max(1, cols - width(theme.ACTIVITY_MARK))), o.frame, color),
+    );
   let cursor: { row: number; col: number };
   if (o.approval) {
     const rowsSel = selectorRows(o.approval, cols, color, rows < 10);
@@ -892,17 +1062,30 @@ export function renderBar(
     const g = p.g;
     const total = g.pending && g.cur.row !== g.total - 1 ? g.total - 1 : g.total; // the pending row is not a visible row unless the cursor is on it
     const first = Math.max(0, Math.min(g.cur.row, total - maxIn));
-    const head = (i: number) => (o.ask === undefined ? (i === 0 ? theme.user(prefix, color) : pad) : i === 0 ? prefix : pad);
+    const head = (i: number) =>
+      o.ask === undefined ? (i === 0 ? theme.user(prefix, color) : pad) : i === 0 ? prefix : pad;
     for (let i = first; i < Math.min(first + maxIn, total); i++) lines.push(buildRow(s.text, g, i, head(i)));
     cursor = { row: (activityRow ? 1 : 0) + g.cur.row - first, col: Math.min(g.cur.col, cols - 1) };
     memo = p.memo;
   }
   if (gap) lines.push("");
-  lines.push(statusLine({
-    cols, frame: o.frame, model: o.model, cwd: o.cwd, home: o.home, effort: o.effort,
-    branch: o.branch, activity: o.activity, activityInStatus, color, context: o.context,
-    plan: o.plan, tasks: o.tasks,
-  }));
+  lines.push(
+    statusLine({
+      cols,
+      frame: o.frame,
+      model: o.model,
+      cwd: o.cwd,
+      home: o.home,
+      effort: o.effort,
+      branch: o.branch,
+      activity: o.activity,
+      activityInStatus,
+      color,
+      context: o.context,
+      plan: o.plan,
+      tasks: o.tasks,
+    }),
+  );
   return { lines, cursor, memo };
 }
 
@@ -957,22 +1140,32 @@ export function createTerm(o: {
   let activity: string | undefined; // the transient activity row's label (undefined: no row while busy)
   let frame = 0;
   // The active approval selector: its draft is stashed, the cursor hidden, and every key below is consumed here.
-  let choice: {
-    question: string; tool: string; alwaysable: boolean; selected: number; values: Approval[];
-    resolve: (a: Approval) => void; signal: AbortSignal; onAbort: () => void;
-  } | undefined;
+  let choice:
+    | {
+        question: string;
+        tool: string;
+        alwaysable: boolean;
+        selected: number;
+        values: Approval[];
+        resolve: (a: Approval) => void;
+        signal: AbortSignal;
+        onAbort: () => void;
+      }
+    | undefined;
   // Active inline picker (e.g. /thinking effort selector): stashes draft, hides cursor, resolves to chosen value or undefined.
   // The controller owns the typed filter and the saved-default value; the renderer gets only a view of them.
-  let picker: (PickRequest & {
-    id: number;
-    resolve: (v: string | undefined) => void;
-    filter: string;
-    saving?: boolean;
-    selectedValue?: string;
-    selectionCleared?: boolean;
-    updateVersion: number;
-    unsubscribe?: () => void;
-  }) | undefined;
+  let picker:
+    | (PickRequest & {
+        id: number;
+        resolve: (v: string | undefined) => void;
+        filter: string;
+        saving?: boolean;
+        selectedValue?: string;
+        selectionCleared?: boolean;
+        updateVersion: number;
+        unsubscribe?: () => void;
+      })
+    | undefined;
   // Active inline prompt (a provider name, a URL, an API key): its value is kept here only, never in ed.history and never in
   // the scroll region. `stash` holds the draft, exactly as the picker and the selector do.
   let prompt: { req: PromptRequest; state: PromptState; resolve: (v: string | undefined) => void } | undefined;
@@ -1008,19 +1201,43 @@ export function createTerm(o: {
   let col = 0; // output cursor column on the last committed output row (col == cols: the row is full, break first)
   let cur = { row: 0, col: 0 }; // the bar cursor position from the last draw (0-based relative to row 0 of the bar)
   // The one memo: the last bar lines and the layout they came from. Closing drops it, so a 1 MB draft is not kept (§7c).
-  let memo: {
-    text: string; cursor: number; ask: string | undefined; cols: number; rows: number; busy: boolean; frame: number;
-    activity: string | undefined; effort: string; branch: string | undefined; context: string; plan: string; tasks: string; approval: string;
-    lines: string[]; at: { row: number; col: number }; bar: BarMemo | undefined;
-  } | undefined;
+  let memo:
+    | {
+        text: string;
+        cursor: number;
+        ask: string | undefined;
+        cols: number;
+        rows: number;
+        busy: boolean;
+        frame: number;
+        activity: string | undefined;
+        effort: string;
+        branch: string | undefined;
+        context: string;
+        plan: string;
+        tasks: string;
+        approval: string;
+        lines: string[];
+        at: { row: number; col: number };
+        bar: BarMemo | undefined;
+      }
+    | undefined;
   let closed = false;
   let eof = false;
   const queued: Submission[] = [];
   const waiting: ((v: Submission | undefined) => void)[] = [];
   const decoder = new TextDecoder();
-  const raw = (s: string) => { if (s) process.stdout.write(s); };
-  const stop = (t: ReturnType<typeof setTimeout> | undefined) => { clearTimeout(t); return undefined; }; // usage: t = stop(t)
-  const size = () => ({ cols: Math.max(4, process.stdout.columns || 80), rows: Math.max(4, process.stdout.rows || 24) }); // || : a 0 is no size either
+  const raw = (s: string) => {
+    if (s) process.stdout.write(s);
+  };
+  const stop = (t: ReturnType<typeof setTimeout> | undefined) => {
+    clearTimeout(t);
+    return undefined;
+  }; // usage: t = stop(t)
+  const size = () => ({
+    cols: Math.max(4, process.stdout.columns || 80),
+    rows: Math.max(4, process.stdout.rows || 24),
+  }); // || : a 0 is no size either
 
   function computeBar() {
     const { cols, rows } = size();
@@ -1028,13 +1245,20 @@ export function createTerm(o: {
     const approval = choice
       ? { question: choice.question, tool: choice.tool, alwaysable: choice.alwaysable, selected: choice.selected }
       : undefined;
-    const pickView = !approval && picker
-      ? {
-          title: picker.title, items: picker.items, selected: picker.selected, hint: picker.hint,
-          searchable: picker.searchable, filter: picker.filter, saved: picker.saved, status: picker.status,
-          notice: picker.notice,
-        }
-      : undefined;
+    const pickView =
+      !approval && picker
+        ? {
+            title: picker.title,
+            items: picker.items,
+            selected: picker.selected,
+            hint: picker.hint,
+            searchable: picker.searchable,
+            filter: picker.filter,
+            saved: picker.saved,
+            status: picker.status,
+            notice: picker.notice,
+          }
+        : undefined;
     const promptView = !approval && !pickView && prompt ? { req: prompt.req, state: prompt.state } : undefined;
     const approvalKey = approval
       ? `a\u0000${approval.question}\u0000${approval.tool}\u0000${approval.alwaysable}\u0000${approval.selected}`
@@ -1048,16 +1272,89 @@ export function createTerm(o: {
     const contextKey = context ? `${context.used}/${context.limit}` : "";
     const tasksKey = tasks ? `${tasks.done}/${tasks.total}` : "";
     const planKey = plan ? "1" : "0";
-    if (!(memo && memo.text === ed.text && memo.cursor === ed.cursor && memo.ask === askText && memo.cols === cols && memo.rows === rows && memo.busy === busy && memo.frame === frame && memo.activity === activity && memo.effort === effort && memo.branch === branch && memo.context === contextKey && memo.plan === planKey && memo.tasks === tasksKey && memo.approval === approvalKey)) {
-      const out = renderBar(ed, { cols, rows, busy, frame, model, cwd: o.cwd, ask: askText, home, activity, effort, branch, context, plan, tasks, approval, picker: pickView, prompt: promptView }, memo?.bar);
-      memo = { text: ed.text, cursor: ed.cursor, ask: askText, cols, rows, busy, frame, activity, effort, branch, context: contextKey, plan: planKey, tasks: tasksKey, approval: approvalKey, lines: out.lines, at: out.cursor, bar: out.memo };
+    if (
+      !(
+        memo &&
+        memo.text === ed.text &&
+        memo.cursor === ed.cursor &&
+        memo.ask === askText &&
+        memo.cols === cols &&
+        memo.rows === rows &&
+        memo.busy === busy &&
+        memo.frame === frame &&
+        memo.activity === activity &&
+        memo.effort === effort &&
+        memo.branch === branch &&
+        memo.context === contextKey &&
+        memo.plan === planKey &&
+        memo.tasks === tasksKey &&
+        memo.approval === approvalKey
+      )
+    ) {
+      const out = renderBar(
+        ed,
+        {
+          cols,
+          rows,
+          busy,
+          frame,
+          model,
+          cwd: o.cwd,
+          ask: askText,
+          home,
+          activity,
+          effort,
+          branch,
+          context,
+          plan,
+          tasks,
+          approval,
+          picker: pickView,
+          prompt: promptView,
+        },
+        memo?.bar,
+      );
+      memo = {
+        text: ed.text,
+        cursor: ed.cursor,
+        ask: askText,
+        cols,
+        rows,
+        busy,
+        frame,
+        activity,
+        effort,
+        branch,
+        context: contextKey,
+        plan: planKey,
+        tasks: tasksKey,
+        approval: approvalKey,
+        lines: out.lines,
+        at: out.cursor,
+        bar: out.memo,
+      };
     }
     const m = memo!;
     const activityInStatus = Boolean(busy && activity && !approval && !pickView && !promptView && rows < 6);
-    const lines = [...m.lines.slice(0, -1), statusLine({
-      cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
-      activity, activityInStatus, color, context, plan, tasks,
-    })];
+    const lines = [
+      ...m.lines.slice(0, -1),
+      statusLine({
+        cols,
+        frame,
+        model,
+        cwd: o.cwd,
+        home,
+        effort,
+        branch,
+        late: mode === "late",
+        activity,
+        activityInStatus,
+        color,
+        context,
+        plan,
+        tasks,
+      }),
+    ];
     return { lines, at: m.at, cols, rows };
   }
 
@@ -1114,12 +1411,25 @@ export function createTerm(o: {
     const { cols, rows } = size();
     const color = colorOn();
     const target = rows >= 6 ? 0 : drawnRows - 1;
-    const text = rows >= 6
-      ? theme.shimmer(clip(flat(clean(activity)), Math.max(1, cols - width(theme.ACTIVITY_MARK))), frame, color)
-      : statusLine({
-          cols, frame, model, cwd: o.cwd, home, effort, branch, late: mode === "late",
-          activity, activityInStatus: true, color, context, plan, tasks,
-        });
+    const text =
+      rows >= 6
+        ? theme.shimmer(clip(flat(clean(activity)), Math.max(1, cols - width(theme.ACTIVITY_MARK))), frame, color)
+        : statusLine({
+            cols,
+            frame,
+            model,
+            cwd: o.cwd,
+            home,
+            effort,
+            branch,
+            late: mode === "late",
+            activity,
+            activityInStatus: true,
+            color,
+            context,
+            plan,
+            tasks,
+          });
     let s = "";
     const delta = target - cur.row;
     if (delta < 0) s += `${ESC}${-delta}A`;
@@ -1139,7 +1449,10 @@ export function createTerm(o: {
     // The resize window owns the screen: the bar has already moved with the window and the wipe is still to come, so a row
     // written now lands where a row is about to be erased. Hold the whole call and replay it after the one redraw (§7c): a
     // queued string would arrive with the block/column state already changed by the calls that queued it.
-    if (resizeTimer) { resizePending.push(() => write(s)); return; }
+    if (resizeTimer) {
+      resizePending.push(() => write(s));
+      return;
+    }
     if (!s && !held) return;
     const h = held;
     held = "";
@@ -1153,30 +1466,43 @@ export function createTerm(o: {
     // A grapheme can be cut between two deltas (an emoji family, a flag, a base and its VS16): its tail waits for the rest, so
     // col counts the joined grapheme once. It is shown as soon as the next write does not extend it (see write("")).
     const tail = graphemes(s.length > 32 ? s.slice(-32) : s).at(-1)?.segment ?? "";
-    if (s.length > h.length && joinable(tail)) { // a held tail alone is a flush, not a hold (a second 👨 must still be held)
+    if (s.length > h.length && joinable(tail)) {
+      // a held tail alone is a flush, not a hold (a second 👨 must still be held)
       held = tail;
       s = s.slice(0, s.length - tail.length);
     }
     if (!s) return;
     const { cols } = size();
     let out = eraseSeq();
-    if (col >= cols) { // the previous line filled the row: break now, never leave a pending wrap
+    if (col >= cols) {
+      // the previous line filled the row: break now, never leave a pending wrap
       out += "\r\n";
       col = 0;
       if (s.startsWith("\n")) s = s.slice(1); // the break this newline would have made is already done
     }
     for (const part of s.split(SGR)) {
       if (!part) continue;
-      if (SGR.test(part)) { out += part; continue; } // colour takes no columns: counting it would wrap coloured lines early
+      if (SGR.test(part)) {
+        out += part;
+        continue;
+      } // colour takes no columns: counting it would wrap coloured lines early
       for (const g of SEG.segment(part)) {
-        if (g.segment === "\n") { out += "\r\n"; col = 0; continue; } // raw mode has no ONLCR: a line break needs its CR
-        if (g.segment === "\t") { // a tab jumps to the next stop, clamped at the last column; the count must follow
+        if (g.segment === "\n") {
+          out += "\r\n";
+          col = 0;
+          continue;
+        } // raw mode has no ONLCR: a line break needs its CR
+        if (g.segment === "\t") {
+          // a tab jumps to the next stop, clamped at the last column; the count must follow
           out += "\t";
           col = Math.min(cols - 1, (Math.floor(col / 8) + 1) * 8);
           continue;
         }
         const w = width(g.segment);
-        if (w > 0 && col + w > cols) { out += "\r\n"; col = 0; }
+        if (w > 0 && col + w > cols) {
+          out += "\r\n";
+          col = 0;
+        }
         out += g.segment;
         col += w;
       }
@@ -1192,16 +1518,24 @@ export function createTerm(o: {
   function submit(text: string, answer: boolean) {
     const s = { text, answer };
     const w = waiting.shift();
-    if (w) w(s); else queued.push(s);
+    if (w) w(s);
+    else queued.push(s);
   }
   // A submission already queued when stdin ended still runs: only an empty queue means there is nothing left to read.
   const next = (): Promise<Submission | undefined> =>
-    queued.length ? Promise.resolve(queued.shift()) : eof ? Promise.resolve(undefined) : new Promise((res) => waiting.push(res));
+    queued.length
+      ? Promise.resolve(queued.shift())
+      : eof
+        ? Promise.resolve(undefined)
+        : new Promise((res) => waiting.push(res));
 
   // Command output starts on a line of its own: a streamed answer may have ended mid-line ("Hello from the modelmodel: x"),
   // and a grapheme held back from the last delta is still part of that line.
   const writeLine = (s: string) => {
-    if (resizeTimer) { resizePending.push(() => writeLine(s)); return; } // the column it tests is settled at replay
+    if (resizeTimer) {
+      resizePending.push(() => writeLine(s));
+      return;
+    } // the column it tests is settled at replay
     if (col > 0 || held) write("\n");
     write(s);
   };
@@ -1210,12 +1544,21 @@ export function createTerm(o: {
   // screen. The blank row around a block is written on demand, so three rows in a row have one blank row between them.
   const block = (text: string, cont = false) => {
     if (closed) return;
-    if (resizeTimer) { resizePending.push(() => block(text, cont)); return; } // blockOpen and the width settle at replay
+    if (resizeTimer) {
+      resizePending.push(() => block(text, cont));
+      return;
+    } // blockOpen and the width settle at replay
     inBlock = true;
     if (cont && !blockOpen) cont = false;
     if (!cont) {
-      if (blockOpen) { blockOpen = false; write("\n"); } // one blank row between blocks
-      else { writeLine(""); write("\n"); } // end a partial line, then the blank row before the block
+      if (blockOpen) {
+        blockOpen = false;
+        write("\n");
+      } // one blank row between blocks
+      else {
+        writeLine("");
+        write("\n");
+      } // end a partial line, then the blank row before the block
     }
     const width = Math.max(1, size().cols - 2);
     for (const row of blockRows(text, width)) write(`  ${row}\n`);
@@ -1231,7 +1574,10 @@ export function createTerm(o: {
     choice = undefined;
     c.signal.removeEventListener("abort", c.onAbort);
     raw(`${ESC}?25h`);
-    if (stash) { ed = stash; stash = undefined; }
+    if (stash) {
+      ed = stash;
+      stash = undefined;
+    }
     c.resolve(a);
     draw();
   };
@@ -1242,9 +1588,16 @@ export function createTerm(o: {
     picker = undefined;
     const unsub = p.unsubscribe;
     p.unsubscribe = undefined;
-    if (unsub) { try { unsub(); } catch {} }
+    if (unsub) {
+      try {
+        unsub();
+      } catch {}
+    }
     raw(`${ESC}?25h`);
-    if (stash) { ed = stash; stash = undefined; }
+    if (stash) {
+      ed = stash;
+      stash = undefined;
+    }
     p.resolve(v);
     draw();
   };
@@ -1256,7 +1609,10 @@ export function createTerm(o: {
     if (!p) return;
     prompt = undefined;
     raw(`${ESC}?25h`);
-    if (stash) { ed = stash; stash = undefined; }
+    if (stash) {
+      ed = stash;
+      stash = undefined;
+    }
     p.resolve(v);
     draw();
   };
@@ -1312,16 +1668,44 @@ export function createTerm(o: {
   const press = (k: Key) => {
     if (choice) {
       const c = choice;
-      if (k.kind === "ctrlC") { resolveChoice("no"); o.onCtrlC(); return; } // abort the turn, deny the call
-      if (k.kind === "up") { c.selected = Math.max(0, c.selected - 1); draw(); return; }
-      if (k.kind === "down") { c.selected = Math.min(c.values.length - 1, c.selected + 1); draw(); return; }
-      if (k.kind === "enter") { resolveChoice(c.values[c.selected]!); return; }
+      if (k.kind === "ctrlC") {
+        resolveChoice("no");
+        o.onCtrlC();
+        return;
+      } // abort the turn, deny the call
+      if (k.kind === "up") {
+        c.selected = Math.max(0, c.selected - 1);
+        draw();
+        return;
+      }
+      if (k.kind === "down") {
+        c.selected = Math.min(c.values.length - 1, c.selected + 1);
+        draw();
+        return;
+      }
+      if (k.kind === "enter") {
+        resolveChoice(c.values[c.selected]!);
+        return;
+      }
       if (k.kind === "text") {
         for (const ch of k.text) {
-          if (ch === "\t") { c.selected = (c.selected + 1) % c.values.length; draw(); continue; }
-          if (ch === "1" || ch === "y" || ch === "Y") { resolveChoice("yes"); return; }
-          if (ch === "2" || ch === "n" || ch === "N") { resolveChoice("no"); return; }
-          if ((ch === "3" || ch === "a" || ch === "A") && c.alwaysable) { resolveChoice("always"); return; }
+          if (ch === "\t") {
+            c.selected = (c.selected + 1) % c.values.length;
+            draw();
+            continue;
+          }
+          if (ch === "1" || ch === "y" || ch === "Y") {
+            resolveChoice("yes");
+            return;
+          }
+          if (ch === "2" || ch === "n" || ch === "N") {
+            resolveChoice("no");
+            return;
+          }
+          if ((ch === "3" || ch === "a" || ch === "A") && c.alwaysable) {
+            resolveChoice("always");
+            return;
+          }
         }
       }
       return; // ctrlD, ctrlT, paste, delete, arrows left/right...: ignored, never an answer
@@ -1330,8 +1714,14 @@ export function createTerm(o: {
       const p = picker;
       const shown = pickMatches(p);
       const n = shown.length;
-      if (k.kind === "ctrlC") { resolvePicker(undefined); return; }
-      if (k.kind === "ctrlS") { void savePicked(); return; }
+      if (k.kind === "ctrlC") {
+        resolvePicker(undefined);
+        return;
+      }
+      if (k.kind === "ctrlS") {
+        void savePicked();
+        return;
+      }
       if (k.kind === "up" && n) {
         p.selected = p.selectionCleared || p.selected < 0 ? n - 1 : (p.selected - 1 + n) % n;
         p.selectionCleared = false;
@@ -1432,14 +1822,27 @@ export function createTerm(o: {
     if (prompt) {
       const r = promptEdit(prompt.state, k);
       prompt.state = r.state;
-      if (r.cancel) { resolvePrompt(undefined); return; }
-      if (r.submit !== undefined) { resolvePrompt(r.submit); return; }
+      if (r.cancel) {
+        resolvePrompt(undefined);
+        return;
+      }
+      if (r.submit !== undefined) {
+        resolvePrompt(r.submit);
+        return;
+      }
       draw();
       return;
     }
-    if (k.kind === "ctrlC") { o.onCtrlC(); return; }
-    if (k.kind === "ctrlT") { o.onCtrlT?.(); return; }
-    if (k.kind === "ctrlD") { // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
+    if (k.kind === "ctrlC") {
+      o.onCtrlC();
+      return;
+    }
+    if (k.kind === "ctrlT") {
+      o.onCtrlT?.();
+      return;
+    }
+    if (k.kind === "ctrlD") {
+      // only on an empty bar; while a turn runs it does nothing (Ctrl+C stops the turn)
       if (!ed.text && !busy) o.onExit();
       return;
     }
@@ -1464,7 +1867,10 @@ export function createTerm(o: {
     enterAt = 0;
     press({ kind: "enter" });
   };
-  const fireEnter = () => { flushEnter(); draw(); };
+  const fireEnter = () => {
+    flushEnter();
+    draw();
+  };
   // An unfinished escape sequence is open: keys mode only, where buf is the sequence, never a paste body.
   const escOpen = () => mode === "keys" && buf !== "";
   // An Enter with nothing behind it for ENTER_WAIT is a send; anything that arrives first turns it into a line break. Its
@@ -1478,10 +1884,19 @@ export function createTerm(o: {
     if (left <= 0) fireEnter();
     else enterTimer = setTimeout(fireEnter, left);
   };
-  const armEnter = () => { enterAt = performance.now(); waitEnter(); };
+  const armEnter = () => {
+    enterAt = performance.now();
+    waitEnter();
+  };
   // Silence ends a broken paste: keys again, so a terminal that never sends ESC[201~ cannot lock the bar. It only acts while the
   // scanner is still in discard, and every way out of discard clears the timer first.
-  const quietEnd = () => { quietTimer = undefined; notice = undefined; if (mode !== "discard") return; mode = "keys"; buf = ""; };
+  const quietEnd = () => {
+    quietTimer = undefined;
+    notice = undefined;
+    if (mode !== "discard") return;
+    mode = "keys";
+    buf = "";
+  };
   // A broken paste's body is text; up to 5 trailing bytes that could start ESC[201~ are not: they stay in buf for the marker.
   const cutPaste = (s: string) => {
     const n = markerTail(s);
@@ -1497,15 +1912,20 @@ export function createTerm(o: {
     quietTimer = stop(quietTimer);
     quietTimer = setTimeout(quietEnd, PASTE_QUIET);
   };
-  const armPaste = () => { pasteTimer = stop(pasteTimer); pasteTimer = setTimeout(staleEnd, PASTE_STALE); };
+  const armPaste = () => {
+    pasteTimer = stop(pasteTimer);
+    pasteTimer = setTimeout(staleEnd, PASTE_STALE);
+  };
   // An unfinished escape nobody completed: keys mode drops it; a late paste does too, except a lone ESC, which is the user's Esc and
   // ends the state. A held CR waits for its LF; a prefix that could still be the end marker waits for the marker.
   const escTimeout = () => {
     escTimer = undefined;
     if (mode !== "late") {
       buf = "";
-      if (choice) resolveChoice("no"); // a lone Esc while the selector is up denies the call
-      else if (picker) resolvePicker(undefined); // a lone Esc cancels the picker
+      if (choice)
+        resolveChoice("no"); // a lone Esc while the selector is up denies the call
+      else if (picker)
+        resolvePicker(undefined); // a lone Esc cancels the picker
       else if (prompt) resolvePrompt(undefined); // ...and a lone Esc cancels the inline prompt
       waitEnter();
       return;
@@ -1513,7 +1933,10 @@ export function createTerm(o: {
     if (!buf.startsWith("\x1b") || markerPrefix(buf)) return;
     const esc = buf === "\x1b";
     buf = "";
-    if (esc) { mode = "keys"; draw(); }
+    if (esc) {
+      mode = "keys";
+      draw();
+    }
   };
   // The escape timer in a late paste: a lone ESC is the Esc key, a held CR waits for its LF, a prefix that could still be the end
   // marker waits for it, and any other unfinished escape is dropped after KEY_WAIT, as in keys mode.
@@ -1561,7 +1984,8 @@ export function createTerm(o: {
     // escape is not that yet: it may complete to a key (input behind the Enter) or to nothing (not input at all).
     const moreInput = () => mode !== "keys";
     while (input) {
-      if (mode === "discard") { // what follows a broken paste: dropped, never keys, so a `/exit` line inside it cannot run
+      if (mode === "discard") {
+        // what follows a broken paste: dropped, never keys, so a `/exit` line inside it cannot run
         buf += input;
         const end = buf.indexOf(CLOSE); // its end marker can be split across two chunks too
         if (end >= 0) {
@@ -1574,20 +1998,25 @@ export function createTerm(o: {
           continue;
         }
         const keep = markerTail(buf); // bytes that could still become the end marker are not dropped yet
-        if (buf.length > keep && notice !== undefined) { writeLine(`${notice}\n`); notice = undefined; }
+        if (buf.length > keep && notice !== undefined) {
+          writeLine(`${notice}\n`);
+          notice = undefined;
+        }
         buf = buf.slice(buf.length - keep);
         quietTimer = stop(quietTimer);
         quietTimer = setTimeout(quietEnd, PASTE_QUIET); // quiet: keys again
         input = "";
         break;
       }
-      if (mode === "paste") { // an open paste is followed here, not re-scanned from its start, so a long one stays cheap
+      if (mode === "paste") {
+        // an open paste is followed here, not re-scanned from its start, so a long one stays cheap
         buf += input;
         const from = Math.max(0, scan - (CLOSE.length - 1)); // where it stopped last time, less a marker cut in two
         const end = buf.indexOf(CLOSE, from);
         if (end < 0) {
           scan = buf.length;
-          if (buf.length > PASTE_MAX) { // over the cap: the bytes so far are text, the rest belongs to the broken paste
+          if (buf.length > PASTE_MAX) {
+            // over the cap: the bytes so far are text, the rest belongs to the broken paste
             events.push(cutPaste(buf));
             toDiscard(PASTE_OVER);
           } else armPaste(); // every chunk pushes the deadline out: a real slow paste is never cut
@@ -1601,7 +2030,8 @@ export function createTerm(o: {
         buf = "";
         continue;
       }
-      if (mode === "late") { // a stale paste: what follows is pasted text until the end marker or a key a paste cannot contain
+      if (mode === "late") {
+        // a stale paste: what follows is pasted text until the end marker or a key a paste cannot contain
         const text = buf + input;
         buf = "";
         input = "";
@@ -1614,20 +2044,45 @@ export function createTerm(o: {
             stop = { kind: "key", at: i, key: { kind }, len: 1 };
             break;
           }
-          if (ch !== "\x1b") { run += ch; i++; continue; }
-          if (text.startsWith(CLOSE, i)) { stop = { kind: "marker", at: i, len: CLOSE.length }; break; }
+          if (ch !== "\x1b") {
+            run += ch;
+            i++;
+            continue;
+          }
+          if (text.startsWith(CLOSE, i)) {
+            stop = { kind: "marker", at: i, len: CLOSE.length };
+            break;
+          }
           const e = escape(text, i);
-          if (e.rest) { stop = { kind: "hold", at: i, hold: text.slice(i) }; break; }
-          if (e.key && ENDS.has(e.key.kind)) { stop = { kind: "key", at: i, key: e.key, len: e.len }; break; }
-          if (e.key?.kind === "paste") { run += e.key.text; i += e.len; continue; } // a nested paste's body is text too
+          if (e.rest) {
+            stop = { kind: "hold", at: i, hold: text.slice(i) };
+            break;
+          }
+          if (e.key && ENDS.has(e.key.kind)) {
+            stop = { kind: "key", at: i, key: e.key, len: e.len };
+            break;
+          }
+          if (e.key?.kind === "paste") {
+            run += e.key.text;
+            i += e.len;
+            continue;
+          } // a nested paste's body is text too
           if (e.key?.kind === "text") run += e.key.text; // Alt+Enter: a line break in the box, never a send
           i += e.len; // an escape that is not a key (an unknown one, SGR, ESC x): dropped, exactly as in keys mode
         }
         // A CR at the very end may get its LF in the next chunk: hold it, so CRLF stays one line break.
-        if (!stop && text.endsWith("\r") && run.endsWith("\r")) { run = run.slice(0, -1); stop = { kind: "hold", at: text.length - 1, hold: "\r" }; }
+        if (!stop && text.endsWith("\r") && run.endsWith("\r")) {
+          run = run.slice(0, -1);
+          stop = { kind: "hold", at: text.length - 1, hold: "\r" };
+        }
         if (run) events.push(pasted(run));
-        if (stop?.kind === "hold") { buf = stop.hold!; armLate(); break; } // the next chunk (or the escape timer) decides
-        if (stop) { // the marker or a key ends the state; the rest of this chunk is read as keys again
+        if (stop?.kind === "hold") {
+          buf = stop.hold!;
+          armLate();
+          break;
+        } // the next chunk (or the escape timer) decides
+        if (stop) {
+          // the marker or a key ends the state; the rest of this chunk is read as keys again
           mode = "keys";
           input = text.slice(stop.at + stop.len!);
           redraw = true;
@@ -1671,7 +2126,8 @@ export function createTerm(o: {
       // CR included): within the window that LF is its other half, not a key. After it, a lone LF is an Enter of its own. The
       // window is stamped after the draw, like the Enter's: drawing is not time with no input.
       crAtEnd = text.endsWith("\r");
-      if (r.rest) { // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
+      if (r.rest) {
+        // an unfinished escape sequence (ESC, ESC [, ESC O): dropped once nothing comes to complete it
         buf = r.rest;
         escTimer = setTimeout(escTimeout, KEY_WAIT);
       }
@@ -1688,7 +2144,10 @@ export function createTerm(o: {
         events.unshift(NL);
         enterTimer = stop(enterTimer);
         enterAt = 0;
-      } else { flushEnter(); flushed = true; } // a send changes the box even when this chunk produced no key
+      } else {
+        flushEnter();
+        flushed = true;
+      } // a send changes the box even when this chunk produced no key
     }
     let armed = false;
     let answered = false; // the selector resolved earlier in this chunk: keys behind the answer are not a draft submission
@@ -1698,7 +2157,8 @@ export function createTerm(o: {
       // thing the stream has held for 15 ms (an unfinished escape waits for its own resolution first). Either way the bar is
       // asked for a whole block, and the line break comes before whatever followed it.
       if (k.kind === "enter") {
-        if (choice || picker || prompt) { // the selector's/prompt's Enter confirms now; it is never a line break in a hidden draft
+        if (choice || picker || prompt) {
+          // the selector's/prompt's Enter confirms now; it is never a line break in a hidden draft
           press(k);
           answered = true;
           return;
@@ -1768,9 +2228,14 @@ export function createTerm(o: {
   const restore = () => {
     if (closed) return;
     resizeTimer = stop(resizeTimer); // a pending redraw never runs after the bar is gone
-    if (resizePending.length) { const q = resizePending; resizePending = []; for (const f of q) f(); } // the drag held them back: replay above the bar
+    if (resizePending.length) {
+      const q = resizePending;
+      resizePending = [];
+      for (const f of q) f();
+    } // the drag held them back: replay above the bar
     if (held) write(""); // a grapheme still waiting for its pair is the last piece of the line it was streamed on
-    if (choice) { // a bar closing while its selector waits must answer, or the approval promise never settles
+    if (choice) {
+      // a bar closing while its selector waits must answer, or the approval promise never settles
       const c = choice;
       choice = undefined;
       c.signal.removeEventListener("abort", c.onAbort);
@@ -1782,7 +2247,11 @@ export function createTerm(o: {
       picker = undefined;
       const unsub = p.unsubscribe;
       p.unsubscribe = undefined;
-      if (unsub) { try { unsub(); } catch {} }
+      if (unsub) {
+        try {
+          unsub();
+        } catch {}
+      }
       raw(`${ESC}?25h`);
       p.resolve(undefined);
     }
@@ -1805,13 +2274,20 @@ export function createTerm(o: {
     process.stdin.off("end", onEnd);
     process.stdout.off("resize", onResize);
     process.off("exit", restore);
-    try { process.stdin.setRawMode?.(false); } catch { /* the tty is already gone */ }
+    try {
+      process.stdin.setRawMode?.(false);
+    } catch {
+      /* the tty is already gone */
+    }
     // Wipe the transient inline bar so the shell prompt lands cleanly right below the last committed output.
     const wipe = eraseSeq();
     raw(`${wipe}${ESC}?2004l${ESC}?25h${col > 0 ? "\r\n" : ""}`);
   };
 
-  const spin = () => { frame++; drawStatus(); };
+  const spin = () => {
+    frame++;
+    drawStatus();
+  };
 
   // §7c interactive approval: stash the draft, hide the cursor, and consume every key until one of the contract's answers
   // resolves. Enter takes the highlighted choice; Esc, Ctrl+C and an abort all deny. `always` exists only when the tool may
@@ -1820,9 +2296,15 @@ export function createTerm(o: {
     new Promise((resolve) => {
       // A closed terminal or stdin EOF owns no input: the selector could never be answered, so fail closed before hiding
       // the cursor or stashing the draft. The second guard covers the flush re-entering a close.
-      if (closed || eof) { resolve("no"); return; }
+      if (closed || eof) {
+        resolve("no");
+        return;
+      }
       flushEnter(); // a pending Enter is the user's own send: a steer, never an answer
-      if (closed || eof) { resolve("no"); return; }
+      if (closed || eof) {
+        resolve("no");
+        return;
+      }
       if (prompt) resolvePrompt(undefined); // approval takes precedence over a prompt
       if (picker) resolvePicker(undefined); // approval takes precedence over a picker
       if (choice) resolveChoice("no"); // never two selectors at once
@@ -1830,7 +2312,16 @@ export function createTerm(o: {
       ed = state("", 0, ed.history);
       const values: Approval[] = req.alwaysable ? ["yes", "no", "always"] : ["yes", "no"];
       const onAbort = () => resolveChoice("no");
-      choice = { question: req.question, tool: req.tool, alwaysable: req.alwaysable, selected: 0, values, resolve, signal, onAbort };
+      choice = {
+        question: req.question,
+        tool: req.tool,
+        alwaysable: req.alwaysable,
+        selected: 0,
+        values,
+        resolve,
+        signal,
+        onAbort,
+      };
       signal.addEventListener("abort", onAbort, { once: true });
       raw(`${ESC}?25l`);
       if (signal.aborted) onAbort();
@@ -1839,9 +2330,15 @@ export function createTerm(o: {
   const pick = (req: PickRequest): Promise<string | undefined> =>
     new Promise((resolve) => {
       // EOF or a legacy ask() owns the input: there is nothing to open, and stashing the draft then would clobber it.
-      if (closed || choice || eof || askText !== undefined || prompt) { resolve(undefined); return; }
+      if (closed || choice || eof || askText !== undefined || prompt) {
+        resolve(undefined);
+        return;
+      }
       flushEnter();
-      if (closed || choice || eof || askText !== undefined || prompt) { resolve(undefined); return; }
+      if (closed || choice || eof || askText !== undefined || prompt) {
+        resolve(undefined);
+        return;
+      }
       if (picker) resolvePicker(undefined);
       stash = ed;
       ed = state("", 0, ed.history);
@@ -1900,7 +2397,9 @@ export function createTerm(o: {
             draw();
           });
           if (typeof unsub === "function") p.unsubscribe = unsub;
-        } catch { /* ignore subscriber setup failure */ }
+        } catch {
+          /* ignore subscriber setup failure */
+        }
       }
       raw(`${ESC}?25l`);
       draw();
@@ -1911,9 +2410,15 @@ export function createTerm(o: {
   // into, and a hidden cursor gives no idea where the next character lands (a masked value shows nothing else either).
   const promptLine = (req: PromptRequest): Promise<string | undefined> =>
     new Promise((resolve) => {
-      if (closed || eof || choice || askText !== undefined) { resolve(undefined); return; }
+      if (closed || eof || choice || askText !== undefined) {
+        resolve(undefined);
+        return;
+      }
       flushEnter();
-      if (closed || eof || choice || askText !== undefined) { resolve(undefined); return; }
+      if (closed || eof || choice || askText !== undefined) {
+        resolve(undefined);
+        return;
+      }
       if (prompt) resolvePrompt(undefined);
       if (picker) resolvePicker(undefined);
       stash = ed;
@@ -1926,8 +2431,12 @@ export function createTerm(o: {
     });
   const setBusy = (b: boolean) => {
     busy = b;
-    if (b && !timer) timer = setInterval(spin, 100); // at most 10 frames a second; nothing runs while idle
-    else if (!b && timer) { clearInterval(timer); timer = undefined; }
+    if (b && !timer)
+      timer = setInterval(spin, 100); // at most 10 frames a second; nothing runs while idle
+    else if (!b && timer) {
+      clearInterval(timer);
+      timer = undefined;
+    }
     if (!b) write(""); // a grapheme held for a delta that never came is shown at the end of the turn
     draw();
   };
@@ -1948,13 +2457,34 @@ export function createTerm(o: {
     // a submission already queued when stdin ended still runs: only an empty queue means there is nothing left to read
     read: next,
     setBusy,
-    setModel: (m: string) => { model = m; draw(); },
-    setActivity: (a?: string) => { activity = a || undefined; draw(); },
-    setEffort: (level: string) => { effort = level; draw(); },
-    setBranch: (b?: string) => { branch = b || undefined; draw(); },
-    setContext: (c?: { used: number; limit: number }) => { context = c; draw(); },
-    setPlan: (active: boolean) => { plan = active; draw(); },
-    setTasks: (t?: { done: number; total: number }) => { tasks = t; draw(); },
+    setModel: (m: string) => {
+      model = m;
+      draw();
+    },
+    setActivity: (a?: string) => {
+      activity = a || undefined;
+      draw();
+    },
+    setEffort: (level: string) => {
+      effort = level;
+      draw();
+    },
+    setBranch: (b?: string) => {
+      branch = b || undefined;
+      draw();
+    },
+    setContext: (c?: { used: number; limit: number }) => {
+      context = c;
+      draw();
+    },
+    setPlan: (active: boolean) => {
+      plan = active;
+      draw();
+    },
+    setTasks: (t?: { done: number; total: number }) => {
+      tasks = t;
+      draw();
+    },
     askChoice,
     pick,
     prompt: promptLine,
@@ -1962,8 +2492,13 @@ export function createTerm(o: {
     // Enter is the user's own send: it is applied first, so a steer never turns into an empty "no" for the question.
     ask: (q: string | undefined) => {
       if (q !== undefined) flushEnter(); // the user's own Enter, applied before the question: a steer, never an answer
-      if (q !== undefined && askText === undefined) { stash = ed; ed = state("", 0, ed.history); }
-      else if (q === undefined && stash) { ed = stash; stash = undefined; }
+      if (q !== undefined && askText === undefined) {
+        stash = ed;
+        ed = state("", 0, ed.history);
+      } else if (q === undefined && stash) {
+        ed = stash;
+        stash = undefined;
+      }
       askText = q;
       draw();
     },

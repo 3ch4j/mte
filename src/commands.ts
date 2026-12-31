@@ -355,7 +355,7 @@ export function createProviderCommands(ctx: CommandCtx) {
         ctx.print(`${warnSave(e)}\n`);
       }
       ctx.print(
-        `saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`,
+        `saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start xlr without --config to use it)\n`,
       );
       return;
     }
@@ -703,7 +703,7 @@ export function createProviderCommands(ctx: CommandCtx) {
         action = "discover";
         continue;
       }
-      const MANUAL_SENTINEL = "\0__mte_manual__";
+      const MANUAL_SENTINEL = "\0__xlr_manual__";
       const picked = await term.pick({
         title: `Select model (${clean(previewHost)}${clean(previewPath)})`,
         items: [
@@ -779,7 +779,7 @@ export function createProviderCommands(ctx: CommandCtx) {
     ctx.print(`${profileSaved(draft)}\n`);
     if (first && ctx.configOnly)
       ctx.print(
-        `saved provider "${clean(draft.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`,
+        `saved provider "${clean(draft.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start xlr without --config to use it)\n`,
       );
     else if (first) await applyProviderSwitch(draft);
   };
@@ -945,7 +945,7 @@ export function createProviderCommands(ctx: CommandCtx) {
     };
     if (!ctx.term) {
       ctx.print(
-        `add ${name}: the URL is required (set it in the TUI, or use the CLI: mte providers add ${name} --url <url> --key <key>)\n`,
+        `add ${name}: the URL is required (set it in the TUI, or use the CLI: xlr providers add ${name} --url <url> --key <key>)\n`,
       );
       return;
     }
@@ -967,7 +967,7 @@ export function createProviderCommands(ctx: CommandCtx) {
     ctx.print(`${profileSaved(profile)}\n`);
     if (first && ctx.configOnly)
       ctx.print(
-        `saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start mte without --config to use it)\n`,
+        `saved provider "${clean(profile.name)}" as active; this session keeps --config ${clean(ctx.envFile)} (start xlr without --config to use it)\n`,
       );
     else if (first) await applyProviderSwitch(profile);
   };
@@ -1002,7 +1002,7 @@ export function createProviderCommands(ctx: CommandCtx) {
       return;
     }
     if (!ctx.term) {
-      ctx.print(`edit ${clean(name)}: use the TUI form or the CLI (mte providers edit ${clean(name)} --url <url> …)\n`);
+      ctx.print(`edit ${clean(name)}: use the TUI form or the CLI (xlr providers edit ${clean(name)} --url <url> …)\n`);
       return;
     }
     const profile = await promptProfile(base, "edit");
@@ -2713,7 +2713,7 @@ export async function runSlashCommand(name: RouteCommandName, args: string, ctx:
         print("nothing to export (conversation is empty)\n");
         return;
       }
-      const targetRel = args || `mte-session-${(ctx.getSession()?.id ?? "current").slice(0, 8)}.md`;
+      const targetRel = args || `xlr-session-${(ctx.getSession()?.id ?? "current").slice(0, 8)}.md`;
       try {
         const real = realTargetIn(cwd, targetRel, ctx.protectedPaths);
         const md = formatSessionMarkdown(agent.messages, {

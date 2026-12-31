@@ -205,7 +205,7 @@ async function main() {
   let mode: "profile" | "env" = resolvedMode;
   const cfg: Config = loaded;
   if (ended) {
-    out(`config saved to ${envFile}; input ended, run mte again to start\n`);
+    out(`config saved to ${envFile}; input ended, run xlr again to start\n`);
     process.exit(0);
   }
 
@@ -384,7 +384,7 @@ async function main() {
     scope: "project" | "global";
   }): Promise<void> => {
     // Only auto-refresh trust hash when the project was ALREADY trusted before a user-approved project skill edit
-    // AND non-skill artifacts (.mte/mcp.json, .mte/tools/**) have not changed since trust was last confirmed.
+    // AND non-skill artifacts (.xlr/mcp.json, .xlr/tools/**) have not changed since trust was last confirmed.
     if (change?.scope === "project" && projectTrusted && trustedNonSkillHash !== undefined) {
       const currentNonSkill = await projectNonSkillTrustHash(cwd).catch(() => undefined);
       if (currentNonSkill === trustedNonSkillHash) {
@@ -983,7 +983,7 @@ async function main() {
       const pickerGen = snap.generation;
       const pickerProfile = activeProvider;
       const saved = await savedModel();
-      const MANUAL_SENTINEL = "\0__mte_manual__";
+      const MANUAL_SENTINEL = "\0__xlr_manual__";
       const buildItems = (models: readonly ModelInfo[]) => [
         ...models.map((m) => ({
           value: m.id,
@@ -1261,16 +1261,16 @@ async function main() {
   } catch {
     mcpConfigEnv = {};
   }
-  const projectMcpPath = join(cwd, ".mte", "mcp.json");
+  const projectMcpPath = join(cwd, ".xlr", "mcp.json");
   let hasProjectMcp = false;
   try {
-    const mteStat = lstatSync(join(cwd, ".mte"));
-    if (mteStat.isDirectory() && !mteStat.isSymbolicLink()) {
+    const xlrStat = lstatSync(join(cwd, ".xlr"));
+    if (xlrStat.isDirectory() && !xlrStat.isSymbolicLink()) {
       const st = lstatSync(projectMcpPath);
       if (st.isFile()) hasProjectMcp = true;
       else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
-    } else if (mteStat.isSymbolicLink()) {
-      startupWarnings.push(`project ${join(cwd, ".mte")} skipped: symlink`);
+    } else if (xlrStat.isSymbolicLink()) {
+      startupWarnings.push(`project ${join(cwd, ".xlr")} skipped: symlink`);
     }
   } catch {
     // missing project config is normal
@@ -1293,10 +1293,10 @@ async function main() {
       for (const f of desc.skillFiles) summaryLines.push(`  skill ${clean(f)}`);
       for (const w of desc.warnings) summaryLines.push(`  ⚠ ${clean(w)}`);
       if (summaryLines.length)
-        out(`Project .mte artifacts (hash ${desc.hash.slice(0, 12)}):\n${summaryLines.join("\n")}\n`);
+        out(`Project .xlr artifacts (hash ${desc.hash.slice(0, 12)}):\n${summaryLines.join("\n")}\n`);
       let ans = "no";
       try {
-        ans = (await ask("trust project .mte config/plugins/skills? [y/N] ", "no")).trim().toLowerCase();
+        ans = (await ask("trust project .xlr config/plugins/skills? [y/N] ", "no")).trim().toLowerCase();
       } catch {
         ans = "no";
       }
@@ -1309,10 +1309,10 @@ async function main() {
           startupWarnings.push(`could not save project trust: ${errText(e)}`);
         }
       } else {
-        startupWarnings.push("untrusted project .mte config/plugins/skills skipped (answer yes to trust)");
+        startupWarnings.push("untrusted project .xlr config/plugins/skills skipped (answer yes to trust)");
       }
     } else {
-      startupWarnings.push("untrusted project .mte config/plugins/skills skipped (run mte interactively to trust)");
+      startupWarnings.push("untrusted project .xlr config/plugins/skills skipped (run xlr interactively to trust)");
     }
   }
   await refreshLiveSkills();

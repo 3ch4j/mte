@@ -2,12 +2,21 @@
 // Levels (CLAUDE.md): L1 contract → L2 format/framing → L3 errors → L4 real-world edges.
 // Every network test uses a local `Bun.serve` fake; no real router is called.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { loadConfig, saveModelToEnv } from "../src/index.ts";
-import { createProvider, listModels, modelsUrl, type Message } from "../src/provider.ts";
+import { createProvider, listModels, type Message, modelsUrl } from "../src/provider.ts";
 import { initEditor, parseKeys, renderBar } from "../src/term.ts";
 import { testOn } from "./platform.ts";
 
@@ -29,9 +38,21 @@ beforeEach(() => {
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
 afterEach(() => {
-  for (const p of procs.splice(0)) { try { p.kill(); } catch {} }
-  for (const s of servers.splice(0)) { try { s.stop(true); } catch {} }
-  for (const d of [dir, cfgDir, isoHome]) { try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} }
+  for (const p of procs.splice(0)) {
+    try {
+      p.kill();
+    } catch {}
+  }
+  for (const s of servers.splice(0)) {
+    try {
+      s.stop(true);
+    } catch {}
+  }
+  for (const d of [dir, cfgDir, isoHome]) {
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch {}
+  }
 });
 
 const osEnv = () => {
@@ -40,7 +61,13 @@ const osEnv = () => {
   return env;
 };
 const writeCfg = (vars: Record<string, string>, file = join(cfgDir, ".env")) => {
-  writeFileSync(file, Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
+  writeFileSync(
+    file,
+    Object.entries(vars)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n") + "\n",
+    { mode: 0o600 },
+  );
   if (POSIX) chmodSync(file, 0o600);
   return file;
 };
@@ -68,42 +95,79 @@ function router(models: { id: string; owned_by?: string }[], o: { text?: string;
 // ---------- line mode: stdin/stdout pipes, the real entry point ----------
 function line(cfgFile: string, extraEnv: Record<string, string> = {}) {
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfgFile], {
-    cwd: dir, env: { ...osEnv(), NO_COLOR: "1", ...extraEnv }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd: dir,
+    env: { ...osEnv(), NO_COLOR: "1", ...extraEnv },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout as any) out += dec.decode(c); })();
-  (async () => { for await (const c of proc.stderr as any) out += dec.decode(c); })();
+  (async () => {
+    for await (const c of proc.stdout as any) out += dec.decode(c);
+  })();
+  (async () => {
+    for await (const c of proc.stderr as any) out += dec.decode(c);
+  })();
   const waitFor = async (re: RegExp, ms = 10_000) => {
-    for (const t0 = Date.now(); !re.test(out); await Bun.sleep(25)) if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output so far:\n${out}`);
+    for (const t0 = Date.now(); !re.test(out); await Bun.sleep(25))
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output so far:\n${out}`);
   };
   return {
-    proc, waitFor, get out() { return out; },
-    send: (s: string) => { proc.stdin.write(`${s}\n`); proc.stdin.flush(); },
-    exit: async () => { proc.stdin.write("/exit\n"); proc.stdin.flush(); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); },
+    proc,
+    waitFor,
+    get out() {
+      return out;
+    },
+    send: (s: string) => {
+      proc.stdin.write(`${s}\n`);
+      proc.stdin.flush();
+    },
+    exit: async () => {
+      proc.stdin.write("/exit\n");
+      proc.stdin.flush();
+      return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+    },
   };
 }
 
 // ---------- a real PTY: the real entry point under a terminal ----------
 function tty(cfgFile: string, o: { cols?: number; rows?: number } = {}) {
-  const cols = o.cols ?? 100, rows = o.rows ?? 24;
+  const cols = o.cols ?? 100,
+    rows = o.rows ?? 24;
   let raw = "";
   const dec = new TextDecoder();
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfgFile], {
-    cwd: dir, env: { ...osEnv(), NO_COLOR: "1", ...{} },
-    terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
+    cwd: dir,
+    env: { ...osEnv(), NO_COLOR: "1", ...{} },
+    terminal: {
+      cols,
+      rows,
+      data(_t: unknown, d: Uint8Array) {
+        raw += dec.decode(d, { stream: true });
+      },
+    },
   } as any);
   procs.push(proc);
   const t = (proc as any).terminal as { write(s: string): void };
-  const type = async (s: string) => { t.write(s); await Bun.sleep(45); };
+  const type = async (s: string) => {
+    t.write(s);
+    await Bun.sleep(45);
+  };
   const waitFor = async (pred: () => boolean, what: string, ms = 12_000) => {
-    for (const t0 = Date.now(); !pred(); await Bun.sleep(25)) if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}; raw:\n${plain(raw)}`);
+    for (const t0 = Date.now(); !pred(); await Bun.sleep(25))
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${what}; raw:\n${plain(raw)}`);
   };
   return {
-    proc, type, raw: () => raw,
+    proc,
+    type,
+    raw: () => raw,
     wait: (re: RegExp, ms?: number) => waitFor(() => re.test(raw), String(re), ms),
-    exit: async () => { await type("/exit\r"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); },
+    exit: async () => {
+      await type("/exit\r");
+      return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+    },
   };
 }
 
@@ -116,7 +180,9 @@ describe("L1 contract basics", () => {
     const url = serve((req) => {
       seen = req.headers;
       method = req.method;
-      return Response.json({ data: [{ id: "alpha", owned_by: "acme" }, { id: "beta" }, { owned_by: "no-id" }, { id: "" }] });
+      return Response.json({
+        data: [{ id: "alpha", owned_by: "acme" }, { id: "beta" }, { owned_by: "no-id" }, { id: "" }],
+      });
     });
     const models = await listModels({ baseUrl: url, apiKey: "sk-list" });
     expect(method).toBe("GET");
@@ -125,7 +191,10 @@ describe("L1 contract basics", () => {
     expect(models).toEqual([{ id: "alpha", ownedBy: "acme" }, { id: "beta" }]);
 
     let noKeyAuth: string | null = "unset";
-    const plainArray = serve((req) => { noKeyAuth = req.headers.get("authorization"); return Response.json([{ id: "one" }, { id: "two", owned_by: "x" }]); });
+    const plainArray = serve((req) => {
+      noKeyAuth = req.headers.get("authorization");
+      return Response.json([{ id: "one" }, { id: "two", owned_by: "x" }]);
+    });
     expect(await listModels({ baseUrl: plainArray })).toEqual([{ id: "one" }, { id: "two", ownedBy: "x" }]);
     expect(noKeyAuth).toBeNull(); // no key: no Authorization header at all
   });
@@ -140,19 +209,31 @@ describe("L1 contract basics", () => {
   test("--setup asks only three questions (URL, key, Tavily) and leaves no MODEL line behind", async () => {
     const file = join(cfgDir, "new.env");
     const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--setup", "--config", file], {
-      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      cwd: dir,
+      env: { ...osEnv(), NO_COLOR: "1" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
     });
     procs.push(proc);
     let out = "";
     const dec = new TextDecoder();
-    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c); })();
-    const wait = async (s: string) => { for (const t0 = Date.now(); !out.includes(s); await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error(`no ${s} in:\n${out}`); };
+    (async () => {
+      for await (const c of proc.stdout as any) out += dec.decode(c);
+    })();
+    const wait = async (s: string) => {
+      for (const t0 = Date.now(); !out.includes(s); await Bun.sleep(25))
+        if (Date.now() - t0 > 10_000) throw new Error(`no ${s} in:\n${out}`);
+    };
     await wait("OPENAI_BASE_URL");
-    proc.stdin.write("http://localhost:1/v1\n"); proc.stdin.flush();
+    proc.stdin.write("http://localhost:1/v1\n");
+    proc.stdin.flush();
     await wait("OPENAI_API_KEY");
-    proc.stdin.write("\n"); proc.stdin.flush();
+    proc.stdin.write("\n");
+    proc.stdin.flush();
     await wait("TAVILY_API_KEY");
-    proc.stdin.write("\n"); proc.stdin.flush();
+    proc.stdin.write("\n");
+    proc.stdin.flush();
     proc.stdin.end();
     expect(await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")])).toBe(0);
     expect(out).not.toContain("MODEL (");
@@ -194,7 +275,7 @@ describe("L1 contract basics", () => {
     const r = router([{ id: "fake-model" }]);
     const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "old-model" });
     const s = line(file);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     s.send("/model new-model");
     await s.waitFor(/model: new-model/);
     expect(parseEnv(readFileSync(file, "utf8")).MODEL).toBe("new-model");
@@ -230,13 +311,19 @@ describe("L2 format and framing", () => {
 
     const items = all.map((m) => ({ value: m.id, label: m.id }));
     const opts = { cols: 70, rows: 20, busy: false, frame: 0, model: "model-0", cwd: "/p" };
-    const unfiltered = renderBar(initEditor(), { ...opts, picker: { title: "Select model", items, selected: 499, searchable: true } });
+    const unfiltered = renderBar(initEditor(), {
+      ...opts,
+      picker: { title: "Select model", items, selected: 499, searchable: true },
+    });
     expect(unfiltered.lines.length).toBeLessThanOrEqual(18);
     const text = plain(unfiltered.lines.join("\n"));
     expect(text).toContain("Select model (500) · type to filter");
     expect(text).toContain("model-499");
 
-    const filtered = renderBar(initEditor(), { ...opts, picker: { title: "Select model", items, selected: 0, searchable: true, filter: "MODEL-499" } });
+    const filtered = renderBar(initEditor(), {
+      ...opts,
+      picker: { title: "Select model", items, selected: 0, searchable: true, filter: "MODEL-499" },
+    });
     expect(plain(filtered.lines.join("\n"))).toContain("Select model (1/500) · filter: MODEL-499");
     expect(plain(filtered.lines.join("\n"))).toContain("▸ model-499");
   });
@@ -251,7 +338,8 @@ describe("L2 format and framing", () => {
       if (u.searchParams.get("next_cursor") === "c2") {
         return Response.json({ data: [all[0], ...all.slice(120, 240)], has_more: true, last_id: "m239" });
       }
-      if (u.searchParams.get("after") === "m239") { // the alias an Anthropic-shaped router reads
+      if (u.searchParams.get("after") === "m239") {
+        // the alias an Anthropic-shaped router reads
         return Response.json({ data: all.slice(240), has_more: false });
       }
       return Response.json({ data: all.slice(0, 120), has_more: true, next_cursor: "c2" });
@@ -278,7 +366,10 @@ describe("L2 format and framing", () => {
       { value: "small-gamma", label: "Gamma Small" },
     ];
     const base = { cols: 60, rows: 12, busy: false, frame: 0, model: "m", cwd: "/p" };
-    const two = renderBar(initEditor(), { ...base, picker: { title: "Select model", items, selected: 0, searchable: true, filter: "LARGE beta" } });
+    const two = renderBar(initEditor(), {
+      ...base,
+      picker: { title: "Select model", items, selected: 0, searchable: true, filter: "LARGE beta" },
+    });
     const text = plain(two.lines.join("\n"));
     expect(text).toContain("Select model (1/3) · filter: LARGE beta");
     expect(text).toContain("▸ Beta Large");
@@ -293,7 +384,15 @@ describe("L2 format and framing", () => {
     const saved = process.env.NO_COLOR;
     delete process.env.NO_COLOR;
     try {
-      const color = renderBar(initEditor(), { cols: 40, rows: 12, busy: false, frame: 0, model: "", cwd: "/p", color: true });
+      const color = renderBar(initEditor(), {
+        cols: 40,
+        rows: 12,
+        busy: false,
+        frame: 0,
+        model: "",
+        cwd: "/p",
+        color: true,
+      });
       expect(color.lines.at(-1)).toContain("\x1b[38;5;220m(no model)"); // warn, not dim
     } finally {
       if (saved !== undefined) process.env.NO_COLOR = saved;
@@ -327,12 +426,18 @@ describe("L3 errors and recovery", () => {
   });
 
   test("the timeout uses connectTimeoutMs and clears", async () => {
-    const slow = serve(async () => { await Bun.sleep(300); return Response.json({ data: [] }); });
+    const slow = serve(async () => {
+      await Bun.sleep(300);
+      return Response.json({ data: [] });
+    });
     await expect(listModels({ baseUrl: slow, connectTimeoutMs: 40 })).rejects.toThrow(/timed out after 40ms/);
   });
 
   test("an AbortSignal cancels the list", async () => {
-    const slow = serve(async () => { await Bun.sleep(1_000); return Response.json({ data: [] }); });
+    const slow = serve(async () => {
+      await Bun.sleep(1_000);
+      return Response.json({ data: [] });
+    });
     const ctl = new AbortController();
     setTimeout(() => ctl.abort(), 30);
     await expect(listModels({ baseUrl: slow }, ctl.signal)).rejects.toThrow(/aborted/);
@@ -389,27 +494,37 @@ describe("L3 errors and recovery", () => {
 
   test("pagination to a same-origin URL still follows every page", async () => {
     const url = serve((req) => {
-      if (new URL(req.url).searchParams.get("page") === "2") return Response.json({ data: [{ id: "second" }], has_more: false });
+      if (new URL(req.url).searchParams.get("page") === "2")
+        return Response.json({ data: [{ id: "second" }], has_more: false });
       return Response.json({ data: [{ id: "first" }], has_more: true, next_page: "/v1/models?page=2" });
     });
     expect((await listModels({ baseUrl: url })).map((m) => m.id)).toEqual(["first", "second"]);
   });
 
-  testOn(["linux", "darwin"], "a read-only config: /model warns and leaves the file alone, the session keeps running", async () => {
-    const r = router([{ id: "fake-model" }]);
-    const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "old-model" });
-    const before = readFileSync(file, "utf8");
-    chmodSync(file, 0o444);
-    const s = line(file);
-    await s.waitFor(/mte · /);
-    s.send("/model new-model");
-    await s.waitFor(/could not save MODEL|read-only/);
-    expect(readFileSync(file, "utf8")).toBe(before);
-    s.send("hi"); // the session still works with the new model
-    await s.waitFor(/ok/);
-    s.send("/exit");
-    expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).toBe(0);
-  }, { timeout: 25_000, skip: isRoot, reason: "POSIX read-only mode bits; root bypasses them and Windows readonly attributes differ" });
+  testOn(
+    ["linux", "darwin"],
+    "a read-only config: /model warns and leaves the file alone, the session keeps running",
+    async () => {
+      const r = router([{ id: "fake-model" }]);
+      const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "old-model" });
+      const before = readFileSync(file, "utf8");
+      chmodSync(file, 0o444);
+      const s = line(file);
+      await s.waitFor(/xlr · /);
+      s.send("/model new-model");
+      await s.waitFor(/could not save MODEL|read-only/);
+      expect(readFileSync(file, "utf8")).toBe(before);
+      s.send("hi"); // the session still works with the new model
+      await s.waitFor(/ok/);
+      s.send("/exit");
+      expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).toBe(0);
+    },
+    {
+      timeout: 25_000,
+      skip: isRoot,
+      reason: "POSIX read-only mode bits; root bypasses them and Windows readonly attributes differ",
+    },
+  );
 
   test("a prompt without a model is refused before any chat request", async () => {
     const r = router([{ id: "fake-model" }]);
@@ -424,9 +539,15 @@ describe("L3 errors and recovery", () => {
 
   test("createProvider refuses an empty model before it sends anything", async () => {
     let calls = 0;
-    const url = serve(() => { calls++; return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } }); });
+    const url = serve(() => {
+      calls++;
+      return new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    });
     const p = createProvider({ baseUrl: url, apiKey: "", model: "" });
-    const run = async () => { for await (const _ of p([{ role: "user", content: "hi" }] as Message[], [], new AbortController().signal)) {} };
+    const run = async () => {
+      for await (const _ of p([{ role: "user", content: "hi" }] as Message[], [], new AbortController().signal)) {
+      }
+    };
     await expect(run()).rejects.toThrow("No model selected. Run /model to choose one.");
     expect(calls).toBe(0); // no request reached the router
   });
@@ -449,11 +570,9 @@ describe("L4 real-world edges", () => {
       return realWrite(dest, data, opts);
     };
     try {
-      expect(await Promise.all([
-        saveModelToEnv(file, "m1"),
-        saveModelToEnv(file, "m2"),
-        saveModelToEnv(file, "m3"),
-      ])).toEqual([undefined, undefined, undefined]);
+      expect(
+        await Promise.all([saveModelToEnv(file, "m1"), saveModelToEnv(file, "m2"), saveModelToEnv(file, "m3")]),
+      ).toEqual([undefined, undefined, undefined]);
     } finally {
       (Bun as any).write = realWrite;
     }
@@ -470,7 +589,7 @@ describe("L4 real-world edges", () => {
     const r = router([{ id: "alpha-model" }, { id: "beta-model" }, { id: "gamma-model" }], { text: "chat-ok" });
     const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "" });
     const s = tty(file);
-    await s.wait(/mte · /);
+    await s.wait(/xlr · /);
     await s.wait(/Select model \(3\) · type to filter/);
     await s.type("gam");
     await s.wait(/Select model \(1\/3\) · filter: gam/);
@@ -574,7 +693,7 @@ describe("L4 real-world edges", () => {
 
     const file = writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "fake" });
     const l = line(file);
-    await l.waitFor(/mte · /);
+    await l.waitFor(/xlr · /);
     l.send("/model");
     await l.waitFor(/use \/model <name> to select/);
     expect(l.out).not.toContain("\x1b[31m");
@@ -585,14 +704,20 @@ describe("L4 real-world edges", () => {
   test("/model when the list endpoint fails: one line, the manual hint, and the current model is kept", async () => {
     let models = 0;
     const url = serve((req) => {
-      if (new URL(req.url).pathname.endsWith("/models")) { models++; return new Response("nope", { status: 500 }); }
-      return new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "still-ok" } }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        models++;
+        return new Response("nope", { status: 500 });
+      }
+      return new Response(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "still-ok" } }] })}\n\ndata: [DONE]\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
     });
     // CONTEXT_WINDOW is pinned so this test sees exactly the one /models request its own command makes: the flex-context
     // startup lookup (covered by test/context-flex.test.ts) is out of scope here.
     const file = writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "keep-me", CONTEXT_WINDOW: "32000" });
     const s = line(file);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     s.send("/model");
     await s.waitFor(/model list failed: HTTP 500/);
     await s.waitFor(/\(current: keep-me\)/);
@@ -609,11 +734,21 @@ describe("L4 real-world edges", () => {
     const gate = new Promise<void>((r) => (open = r));
     const url = serve(async (req) => {
       const u = new URL(req.url);
-      if (req.method === "GET" && u.pathname.endsWith("/models")) return Response.json({ data: [{ id: "old-model" }, { id: "new-model" }] });
+      if (req.method === "GET" && u.pathname.endsWith("/models"))
+        return Response.json({ data: [{ id: "old-model" }, { id: "new-model" }] });
       await req.json();
       const body = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "finished" } }] })}\n\ndata: [DONE]\n\n`;
       const enc = new TextEncoder();
-      return new Response(new ReadableStream({ async start(c) { await gate; c.enqueue(enc.encode(body)); c.close(); } }), { headers: { "content-type": "text/event-stream" } });
+      return new Response(
+        new ReadableStream({
+          async start(c) {
+            await gate;
+            c.enqueue(enc.encode(body));
+            c.close();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
     });
     const file = writeCfg({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "old-model" });
     const s = tty(file);
@@ -632,7 +767,7 @@ describe("L4 real-world edges", () => {
     const all = Array.from({ length: 40 }, (_, i) => ({ id: `m-${i}` }));
     const r = router(all);
     const s = line(writeCfg({ OPENAI_BASE_URL: r.url, OPENAI_API_KEY: "", MODEL: "m-0" }));
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     s.send("/model");
     await s.waitFor(/use \/model <name> to select/);
     expect(s.out).toContain("model: m-0");

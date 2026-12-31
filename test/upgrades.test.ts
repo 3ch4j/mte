@@ -5,8 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseCliFlags } from "../src/print.ts";
 import { createSession, listSessions, resolveSessionTarget } from "../src/session.ts";
-import { tools, type Tool } from "../src/tools/index.ts";
-import { completeSlashCommand, formatHelp, formatSessionMarkdown, formatStatus, formatToolStart, routeInput } from "../src/ui.ts";
+import { type Tool, tools } from "../src/tools/index.ts";
+import {
+  completeSlashCommand,
+  formatHelp,
+  formatSessionMarkdown,
+  formatStatus,
+  formatToolStart,
+  routeInput,
+} from "../src/ui.ts";
 
 const ENTRY = join(import.meta.dir, "..", "src", "index.ts");
 
@@ -16,16 +23,18 @@ let home: string;
 let servers: ReturnType<typeof Bun.serve>[] = [];
 
 beforeEach(() => {
-  cwd = realpathSync(mkdtempSync(join(tmpdir(), "mte-upg-cwd-")));
-  outside = realpathSync(mkdtempSync(join(tmpdir(), "mte-upg-out-")));
-  home = realpathSync(mkdtempSync(join(tmpdir(), "mte-upg-home-")));
+  cwd = realpathSync(mkdtempSync(join(tmpdir(), "xlr-upg-cwd-")));
+  outside = realpathSync(mkdtempSync(join(tmpdir(), "xlr-upg-out-")));
+  home = realpathSync(mkdtempSync(join(tmpdir(), "xlr-upg-home-")));
   servers = [];
 });
 
 afterEach(() => {
   for (const s of servers) s.stop(true);
   for (const d of [cwd, outside, home]) {
-    try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch {}
   }
 });
 
@@ -40,9 +49,23 @@ const put = (rel: string, body: string | Uint8Array) => {
   writeFileSync(p, body);
   return p;
 };
-const runTool = (name: string, args: Record<string, unknown>, opts: { protectedPaths?: string[]; signal?: AbortSignal } = {}) =>
-  tool(name).run(args, { cwd, signal: opts.signal ?? new AbortController().signal, protectedPaths: opts.protectedPaths });
-const fail = (p: Promise<unknown>) => p.then(() => { throw new Error("expected rejection"); }, (e: Error) => e);
+const runTool = (
+  name: string,
+  args: Record<string, unknown>,
+  opts: { protectedPaths?: string[]; signal?: AbortSignal } = {},
+) =>
+  tool(name).run(args, {
+    cwd,
+    signal: opts.signal ?? new AbortController().signal,
+    protectedPaths: opts.protectedPaths,
+  });
+const fail = (p: Promise<unknown>) =>
+  p.then(
+    () => {
+      throw new Error("expected rejection");
+    },
+    (e: Error) => e,
+  );
 const gitInit = () => {
   Bun.spawnSync(["git", "init"], { cwd, stdout: "ignore", stderr: "ignore" });
   Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd });
@@ -65,8 +88,14 @@ function fakeRouter(replies: string[]) {
       const stream = new ReadableStream({
         start(c) {
           c.enqueue(enc.encode(`data: ${JSON.stringify({ id: "c1", choices: [{ delta: { content: text } }] })}\n\n`));
-          c.enqueue(enc.encode(`data: ${JSON.stringify({ id: "c1", choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`));
-          c.enqueue(enc.encode(`data: ${JSON.stringify({ id: "c1", choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })}\n\n`));
+          c.enqueue(
+            enc.encode(`data: ${JSON.stringify({ id: "c1", choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`),
+          );
+          c.enqueue(
+            enc.encode(
+              `data: ${JSON.stringify({ id: "c1", choices: [], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })}\n\n`,
+            ),
+          );
           c.enqueue(enc.encode("data: [DONE]\n\n"));
           c.close();
         },
@@ -79,7 +108,7 @@ function fakeRouter(replies: string[]) {
 }
 
 function writeConfig(url: string) {
-  const envFile = join(home, "mte.env");
+  const envFile = join(home, "xlr.env");
   writeFileSync(envFile, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=sk-test-12345678\nMODEL=m-1\n`, { mode: 0o600 });
   return envFile;
 }
@@ -87,13 +116,21 @@ function writeConfig(url: string) {
 async function runReplLines(envFile: string, commands: string[], extraArgs: string[] = []) {
   const env = { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1", NO_TUI: "1" };
   const p = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, ...extraArgs], {
-    cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   let stdout = "";
   const reader = p.stdout.getReader();
   const dec = new TextDecoder();
   let waiters: (() => void)[] = [];
-  const notify = () => { const w = waiters; waiters = []; for (const f of w) f(); };
+  const notify = () => {
+    const w = waiters;
+    waiters = [];
+    for (const f of w) f();
+  };
   const reading = (async () => {
     try {
       for (;;) {
@@ -110,10 +147,7 @@ async function runReplLines(envFile: string, commands: string[], extraArgs: stri
   const waitForPrompt = async (minPrompts: number) => {
     const deadline = Date.now() + 15_000;
     while (stdout.split("› ").length - 1 < minPrompts && Date.now() < deadline) {
-      await Promise.race([
-        new Promise<void>((r) => waiters.push(r)),
-        Bun.sleep(50),
-      ]);
+      await Promise.race([new Promise<void>((r) => waiters.push(r)), Bun.sleep(50)]);
     }
   };
   for (let i = 0; i < commands.length; i++) {
@@ -122,51 +156,54 @@ async function runReplLines(envFile: string, commands: string[], extraArgs: stri
     p.stdin.flush();
   }
   p.stdin.end();
-  const [stderr, code] = await Promise.all([
-    new Response(p.stderr).text(),
-    p.exited,
-    reading,
-  ]);
+  const [stderr, code] = await Promise.all([new Response(p.stderr).text(), p.exited, reading]);
   return { stdout, stderr, code };
 }
 
 describe("L1 edit.replace_all", () => {
   test("replaces multiple non-overlapping occurrences and reports count", async () => {
     put("a.txt", "foo bar foo baz foo\n");
-    expect(await runTool("edit", { path: "a.txt", old_string: "foo", new_string: "QUX", replace_all: true }))
-      .toBe("edited a.txt (3 replacements)");
+    expect(await runTool("edit", { path: "a.txt", old_string: "foo", new_string: "QUX", replace_all: true })).toBe(
+      "edited a.txt (3 replacements)",
+    );
     expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("QUX bar QUX baz QUX\n");
   });
 
   test("single match with replace_all returns 'edited <path>' without count", async () => {
     put("a.txt", "alpha beta\n");
-    expect(await runTool("edit", { path: "a.txt", old_string: "beta", new_string: "BETA", replace_all: true }))
-      .toBe("edited a.txt");
+    expect(await runTool("edit", { path: "a.txt", old_string: "beta", new_string: "BETA", replace_all: true })).toBe(
+      "edited a.txt",
+    );
     expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("alpha BETA\n");
   });
 
   test("treats $& literally in replace_all and still rejects non-unique when replace_all is false", async () => {
     put("a.txt", "x y x\n");
-    expect((await fail(runTool("edit", { path: "a.txt", old_string: "x", new_string: "z" }))).message)
-      .toBe("old_string matches more than once in a.txt; include more surrounding text to make it unique");
+    expect((await fail(runTool("edit", { path: "a.txt", old_string: "x", new_string: "z" }))).message).toBe(
+      "old_string matches more than once in a.txt; include more surrounding text to make it unique",
+    );
     await runTool("edit", { path: "a.txt", old_string: "x", new_string: "$&!", replace_all: true });
     expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("$&! y $&!\n");
   });
 
   test("errors cleanly when not found or replace_all is not a boolean", async () => {
     put("a.txt", "hello\n");
-    expect((await fail(runTool("edit", { path: "a.txt", old_string: "nope", new_string: "y", replace_all: true }))).message)
-      .toBe("old_string not found in a.txt (read the file and match its exact text, line endings included)");
-    expect((await fail(runTool("edit", { path: "a.txt", old_string: "hello", new_string: "y", replace_all: "yes" }))).message)
-      .toBe('argument "replace_all" must be a boolean');
+    expect(
+      (await fail(runTool("edit", { path: "a.txt", old_string: "nope", new_string: "y", replace_all: true }))).message,
+    ).toBe("old_string not found in a.txt (read the file and match its exact text, line endings included)");
+    expect(
+      (await fail(runTool("edit", { path: "a.txt", old_string: "hello", new_string: "y", replace_all: "yes" })))
+        .message,
+    ).toBe('argument "replace_all" must be a boolean');
   });
 });
 
 describe("L1 read binary guard", () => {
   test("rejects binary files containing NUL bytes in first 8 KiB", async () => {
     put("bin.dat", new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
-    expect((await fail(runTool("read", { path: "bin.dat" }))).message)
-      .toBe("binary file cannot be read as text: bin.dat (7 bytes)");
+    expect((await fail(runTool("read", { path: "bin.dat" }))).message).toBe(
+      "binary file cannot be read as text: bin.dat (7 bytes)",
+    );
   });
 
   test("still reads UTF-8, emoji, and empty files normally", async () => {
@@ -189,26 +226,44 @@ describe("L2 search ignore_case, glob, and context", () => {
     put("src/a.ts", "TARGET\n");
     put("src/b.py", "TARGET\n");
     put("other/c.ts", "TARGET\n");
-    expect(await runTool("search", { pattern: "TARGET", glob: "*.ts" })).toBe("other/c.ts:1:TARGET\nroot.ts:1:TARGET\nsrc/a.ts:1:TARGET");
+    expect(await runTool("search", { pattern: "TARGET", glob: "*.ts" })).toBe(
+      "other/c.ts:1:TARGET\nroot.ts:1:TARGET\nsrc/a.ts:1:TARGET",
+    );
     expect(await runTool("search", { pattern: "TARGET", path: "src", glob: "*.ts" })).toBe("src/a.ts:1:TARGET");
   });
 
   test("context emits surrounding lines and '--' hunk separator, without leaking protected files", async () => {
     put("a.txt", "l1\nMATCH1\nl3\nl4\nl5\nl6\nMATCH2\nl8\n");
     const secret = put("secret.txt", "x\nMATCH_SECRET\ny\n");
-    const out = await runTool("search", { pattern: "MATCH", context: 1 }, { protectedPaths: [realpathSync.native(secret)] });
+    const out = await runTool(
+      "search",
+      { pattern: "MATCH", context: 1 },
+      { protectedPaths: [realpathSync.native(secret)] },
+    );
     expect(out).toBe("a.txt:1:l1\na.txt:2:MATCH1\na.txt:3:l3\n--\na.txt:6:l6\na.txt:7:MATCH2\na.txt:8:l8");
     expect(out).not.toContain("secret");
   });
 
   test("validates ignore_case, context bounds, and glob boundaries", async () => {
     put("a.txt", "hi\n");
-    expect((await fail(runTool("search", { pattern: "hi", ignore_case: 1 }))).message).toBe('argument "ignore_case" must be a boolean');
-    expect((await fail(runTool("search", { pattern: "hi", context: 11 }))).message).toBe('argument "context" must be an integer between 0 and 10');
-    expect((await fail(runTool("search", { pattern: "hi", context: -1 }))).message).toBe('argument "context" must be an integer between 0 and 10');
-    expect((await fail(runTool("search", { pattern: "hi", glob: "../**" }))).message).toBe("glob must stay inside the working directory: ../**");
-    expect((await fail(runTool("search", { pattern: "hi", glob: "/etc/*" }))).message).toBe("glob must stay inside the working directory: /etc/*");
-    expect((await fail(runTool("search", { pattern: "hi", path: "a.txt", glob: "*.txt" }))).message).toBe("glob can only be used with a directory path");
+    expect((await fail(runTool("search", { pattern: "hi", ignore_case: 1 }))).message).toBe(
+      'argument "ignore_case" must be a boolean',
+    );
+    expect((await fail(runTool("search", { pattern: "hi", context: 11 }))).message).toBe(
+      'argument "context" must be an integer between 0 and 10',
+    );
+    expect((await fail(runTool("search", { pattern: "hi", context: -1 }))).message).toBe(
+      'argument "context" must be an integer between 0 and 10',
+    );
+    expect((await fail(runTool("search", { pattern: "hi", glob: "../**" }))).message).toBe(
+      "glob must stay inside the working directory: ../**",
+    );
+    expect((await fail(runTool("search", { pattern: "hi", glob: "/etc/*" }))).message).toBe(
+      "glob must stay inside the working directory: /etc/*",
+    );
+    expect((await fail(runTool("search", { pattern: "hi", path: "a.txt", glob: "*.txt" }))).message).toBe(
+      "glob can only be used with a directory path",
+    );
   });
 });
 
@@ -220,8 +275,9 @@ describe("L2 glob .gitignore support", () => {
     put("node_modules/pkg/index.js", "");
     put("debug.log", "");
     expect(await runTool("glob", { pattern: "**/*" })).toBe("src/app.ts");
-    expect(await runTool("glob", { pattern: "**/*", include_ignored: true }))
-      .toBe("debug.log\nnode_modules/pkg/index.js\nsrc/app.ts");
+    expect(await runTool("glob", { pattern: "**/*", include_ignored: true })).toBe(
+      "debug.log\nnode_modules/pkg/index.js\nsrc/app.ts",
+    );
   });
 
   test("drops protected files and escaping symlinks inside a git repo", async () => {
@@ -234,8 +290,9 @@ describe("L2 glob .gitignore support", () => {
   });
 
   test("rejects non-boolean include_ignored", async () => {
-    expect((await fail(runTool("glob", { pattern: "*", include_ignored: "true" }))).message)
-      .toBe('argument "include_ignored" must be a boolean');
+    expect((await fail(runTool("glob", { pattern: "*", include_ignored: "true" }))).message).toBe(
+      'argument "include_ignored" must be a boolean',
+    );
   });
 });
 
@@ -244,10 +301,16 @@ describe("L3 CLI session continuation (-c / -r)", () => {
     expect(parseCliFlags(["-c"]).continue).toBe(true);
     expect(parseCliFlags(["--continue"]).continue).toBe(true);
     expect(parseCliFlags(["-r", "abc123"]).resume).toBe("abc123");
-    expect(parseCliFlags(["--resume", "abc123", "-p", "hi"])).toMatchObject({ resume: "abc123", print: true, positionals: ["hi"] });
+    expect(parseCliFlags(["--resume", "abc123", "-p", "hi"])).toMatchObject({
+      resume: "abc123",
+      print: true,
+      positionals: ["hi"],
+    });
     expect(() => parseCliFlags(["-c", "-r", "abc"])).toThrow("--continue cannot be combined with --resume");
     expect(() => parseCliFlags(["-c", "--setup"])).toThrow("--continue/--resume cannot be combined with --setup");
-    expect(() => parseCliFlags(["-c", "-p", "--no-session", "hi"])).toThrow("--continue/--resume cannot be combined with --no-session");
+    expect(() => parseCliFlags(["-c", "-p", "--no-session", "hi"])).toThrow(
+      "--continue/--resume cannot be combined with --no-session",
+    );
     expect(() => parseCliFlags(["-r", "   "])).toThrow("Option '--resume' needs a session id");
   });
 
@@ -261,43 +324,72 @@ describe("L3 CLI session continuation (-c / -r)", () => {
     expect(latest.id).toBe(s2.id);
     const exact = await resolveSessionTarget(cwd, { resume: s1.id }, { home });
     expect(exact.id).toBe(s1.id);
-    await expect(resolveSessionTarget(cwd, { resume: "nonexistent" }, { home })).rejects.toThrow('no session matches "nonexistent"');
+    await expect(resolveSessionTarget(cwd, { resume: "nonexistent" }, { home })).rejects.toThrow(
+      'no session matches "nonexistent"',
+    );
   });
 
   test("headless -p -c continues previous session history", async () => {
     const router = fakeRouter(["hello from turn 1", "hello from turn 2"]);
     const envFile = writeConfig(router.url);
     const env = { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1", NO_TUI: "1" };
-    const p1 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "remember alpha"], { cwd, env, stdout: "pipe", stderr: "pipe" });
-    const [out1, err1, code1] = await Promise.all([new Response(p1.stdout).text(), new Response(p1.stderr).text(), p1.exited]);
+    const p1 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "remember alpha"], {
+      cwd,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out1, err1, code1] = await Promise.all([
+      new Response(p1.stdout).text(),
+      new Response(p1.stderr).text(),
+      p1.exited,
+    ]);
     expect(code1).toBe(0);
     expect(err1).toBe("");
     expect(out1.trim()).toBe("hello from turn 1");
 
-    const p2 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "-c", "what did I say?"], { cwd, env, stdout: "pipe", stderr: "pipe" });
-    const [out2, err2, code2] = await Promise.all([new Response(p2.stdout).text(), new Response(p2.stderr).text(), p2.exited]);
+    const p2 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "-c", "what did I say?"], {
+      cwd,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [out2, err2, code2] = await Promise.all([
+      new Response(p2.stdout).text(),
+      new Response(p2.stderr).text(),
+      p2.exited,
+    ]);
     expect(code2).toBe(0);
     expect(err2).toBe("");
     expect(out2.trim()).toBe("hello from turn 2");
     expect(router.reqs.length).toBe(2);
-    expect(router.reqs[1].messages.some((m: any) => m.role === "user" && m.content.includes("remember alpha"))).toBe(true);
-    expect(router.reqs[1].messages.some((m: any) => m.role === "assistant" && m.content === "hello from turn 1")).toBe(true);
+    expect(router.reqs[1].messages.some((m: any) => m.role === "user" && m.content.includes("remember alpha"))).toBe(
+      true,
+    );
+    expect(router.reqs[1].messages.some((m: any) => m.role === "assistant" && m.content === "hello from turn 1")).toBe(
+      true,
+    );
   });
 
   test("interactive -r <prefix> resumes session and prints /status and /help", async () => {
     const router = fakeRouter(["first reply"]);
     const envFile = writeConfig(router.url);
     const env = { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1", NO_TUI: "1" };
-    const p1 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "seed prompt"], { cwd, env, stdout: "pipe", stderr: "pipe" });
+    const p1 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "seed prompt"], {
+      cwd,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     expect(await p1.exited).toBe(0);
     const [saved] = await listSessions(cwd, { home });
     expect(saved).toBeDefined();
 
-    const { stdout: out2, stderr: err2, code: code2 } = await runReplLines(
-      envFile,
-      ["/status", "/help", "/exit"],
-      ["-r", saved!.id.slice(0, 8)],
-    );
+    const {
+      stdout: out2,
+      stderr: err2,
+      code: code2,
+    } = await runReplLines(envFile, ["/status", "/help", "/exit"], ["-r", saved!.id.slice(0, 8)]);
     expect(code2).toBe(0);
     expect(err2).toBe("");
     expect(out2).toContain(`resumed session ${saved!.id.slice(0, 8)}`);
@@ -356,8 +448,11 @@ describe("L4 REPL /help, /status, /diff, and KEY_ARG", () => {
   });
 
   test("KEY_ARG shows readable primary arguments for glob, memory, task, skill, and subagent", () => {
-    const mk = (name: string, args: Record<string, unknown>) =>
-      ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
+    const mk = (name: string, args: Record<string, unknown>) => ({
+      id: "c1",
+      type: "function" as const,
+      function: { name, arguments: JSON.stringify(args) },
+    });
     expect(formatToolStart(mk("glob", { pattern: "src/**/*.ts" }))).toContain("src/**/*.ts");
     expect(formatToolStart(mk("memory", { action: "recall" }))).toContain("recall");
     expect(formatToolStart(mk("task", { action: "update" }))).toContain("update");
@@ -408,7 +503,7 @@ describe("L4 /export and slash-command Tab completion", () => {
       ],
       { sessionId: "12345678-abcd", model: "m-1", cwd: "/proj", exportedAt: "2026-12-22" },
     );
-    expect(md).toContain("# mte Session");
+    expect(md).toContain("# xlr Session");
     expect(md).toContain("- Session: `12345678-abcd`");
     expect(md).toContain("## User\n\nhello");
     expect(md).toContain("### Tool call: `read`");
@@ -420,16 +515,21 @@ describe("L4 /export and slash-command Tab completion", () => {
     const envFile = writeConfig(router.url);
 
     // Empty conversation refuses cleanly
-    expect((await runReplLines(envFile, ["/export", "/exit"])).stdout).toContain("nothing to export (conversation is empty)");
+    expect((await runReplLines(envFile, ["/export", "/exit"])).stdout).toContain(
+      "nothing to export (conversation is empty)",
+    );
 
     // Seed a session via -p then resume and export
     const env = { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1", NO_TUI: "1" };
     const p1 = Bun.spawn(["bun", "--no-env-file", ENTRY, "--config", envFile, "-p", "hi export"], {
-      cwd, env, stdout: "pipe", stderr: "pipe",
+      cwd,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
     });
     expect(await p1.exited).toBe(0);
     const [saved] = await listSessions(cwd, { home });
-    const defaultName = `mte-session-${saved!.id.slice(0, 8)}.md`;
+    const defaultName = `xlr-session-${saved!.id.slice(0, 8)}.md`;
 
     const res = await runReplLines(
       envFile,

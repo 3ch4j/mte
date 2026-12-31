@@ -150,7 +150,7 @@ export const glob: Tool<string> = {
       } catch {
         return;
       } // a broken link is not a file to list
-      // A link that escapes cwd, or the mte config, is dropped silently: the list must not show or count protected paths.
+      // A link that escapes cwd, or the xlr config, is dropped silently: the list must not show or count protected paths.
       if (!isInside(root, real) || isProtectedReal(real, protectedPaths)) return;
       let rel = restrictedTarget
         ? relative(targetReal, full).replaceAll(sep, "/")

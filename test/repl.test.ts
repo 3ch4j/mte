@@ -1,5 +1,5 @@
 // Coordinator-owned black-box tests for the REPL (index.ts + ui.ts), PR 6 plan, docs/architecture.md §7.
-// Config contract: read ONLY from the mte env file (default <mte>/.env, override with argv `--config <file>`), never from the cwd .env or process.env.
+// Config contract: read ONLY from the xlr env file (default <xlr>/.env, override with argv `--config <file>`), never from the cwd .env or process.env.
 // Implementers: don't edit or delete these on your own; raise disagreements with the coordinator.
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges (end to end).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
@@ -12,18 +12,33 @@ import { clean, formatApproval, formatToolEnd, formatToolStart, parseApproval, r
 import { lastSent, withoutMeter } from "./meter.ts";
 import { testOn } from "./platform.ts";
 
-const call = (name: string, args: object) => ({ id: "c1", type: "function" as const, function: { name, arguments: JSON.stringify(args) } });
+const call = (name: string, args: object) => ({
+  id: "c1",
+  type: "function" as const,
+  function: { name, arguments: JSON.stringify(args) },
+});
 const baseEnv = { OPENAI_BASE_URL: "http://localhost:1/v1", OPENAI_API_KEY: "sk-test", MODEL: "test-model" };
 
-// Every REPL a test spawns is killed afterwards, so a failed waitFor never leaves mte running.
-// Registered FIRST: bun runs afterEach hooks in registration order, so a still-running mte is
+// Every REPL a test spawns is killed afterwards, so a failed waitFor never leaves xlr running.
+// Registered FIRST: bun runs afterEach hooks in registration order, so a still-running xlr is
 // killed before either temp cwd (dir or cfgDir) is removed by the two rmSync hooks below.
 const procs: { kill(): void }[] = [];
-afterEach(() => { for (const p of procs.splice(0)) try { p.kill(); } catch {} });
+afterEach(() => {
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+});
 
 let dir: string;
-beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), "repl-"))); });
-afterEach(() => { try { rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
+beforeEach(() => {
+  dir = realpathSync(mkdtempSync(join(tmpdir(), "repl-")));
+});
+afterEach(() => {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
+});
 
 describe("L1 contract basics", () => {
   test("parseApproval understands y / n / a, and an empty answer is a safe no", () => {
@@ -62,7 +77,12 @@ describe("L1 contract basics", () => {
 
   test("loadConfig reads the .env variables", () => {
     const c = loadConfig({ ...baseEnv, CONTEXT_WINDOW: "64000" });
-    expect(c).toMatchObject({ baseUrl: "http://localhost:1/v1", apiKey: "sk-test", model: "test-model", contextWindow: 64000 });
+    expect(c).toMatchObject({
+      baseUrl: "http://localhost:1/v1",
+      apiKey: "sk-test",
+      model: "test-model",
+      contextWindow: 64000,
+    });
   });
 
   test("importing index.ts does not start the REPL (it only runs as the entry point)", async () => {
@@ -102,7 +122,11 @@ describe("L2 format", () => {
 
   test("terminal control characters from the model or a tool never reach the screen raw", () => {
     const evil = "echo x; rm -rf ~ #\u001b[2K\rbun test\u0007\u009b";
-    for (const s of [formatToolStart(call("shell", { command: evil })), formatToolEnd(evil, false), formatToolEnd(evil, true)]) {
+    for (const s of [
+      formatToolStart(call("shell", { command: evil })),
+      formatToolEnd(evil, false),
+      formatToolEnd(evil, true),
+    ]) {
       expect(s).not.toMatch(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/); // tab and newline are fine
       expect(s).toContain("rm -rf ~"); // the dangerous part stays visible
     }
@@ -125,7 +149,11 @@ describe("L2 format", () => {
   test("formatToolStart/End escape Arabic mark, word joiners, soft hyphen, MVS and Unicode tags", () => {
     const cps = [0x061c, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x00ad, 0x180e, 0xe0001, 0xe0041, 0xe007f];
     const evil = "echo " + cps.map((c) => String.fromCodePoint(c)).join("") + " rm -rf ~";
-    for (const s of [formatToolStart(call("shell", { command: evil })), formatToolEnd(evil, false), formatToolEnd(evil, true)]) {
+    for (const s of [
+      formatToolStart(call("shell", { command: evil })),
+      formatToolEnd(evil, false),
+      formatToolEnd(evil, true),
+    ]) {
       for (const c of cps) expect(s).not.toContain(String.fromCodePoint(c)); // no raw occurrence left
       expect(s).toContain("rm -rf ~"); // the dangerous part stays visible
     }
@@ -155,8 +183,10 @@ describe("L3 errors", () => {
   });
 
   test("loadConfig rejects a base URL that is not http(s), naming the variable", () => {
-    for (const u of ["localhost:20128/v1", "foo", "ftp://x/v1", "http//x"]) expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: u })).toThrow(/OPENAI_BASE_URL/);
-    for (const u of ["http://localhost:20128/v1", "https://api.commandcode.ai/provider/v1", "HTTPS://Example.com"]) expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: u })).not.toThrow();
+    for (const u of ["localhost:20128/v1", "foo", "ftp://x/v1", "http//x"])
+      expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: u })).toThrow(/OPENAI_BASE_URL/);
+    for (const u of ["http://localhost:20128/v1", "https://api.commandcode.ai/provider/v1", "HTTPS://Example.com"])
+      expect(() => loadConfig({ ...baseEnv, OPENAI_BASE_URL: u })).not.toThrow();
   });
 
   test("loadConfig rejects numbers that are not numbers, naming the variable", () => {
@@ -209,7 +239,7 @@ describe("L3 errors", () => {
     await s.exit();
   }, 20_000);
 
-  // `printf 'url\n\n' | mte --config new.env --setup`: the optional third answer is missing, which is Enter, not an error.
+  // `printf 'url\n\n' | xlr --config new.env --setup`: the optional third answer is missing, which is Enter, not an error.
   test("--setup: stdin ending at the optional Tavily prompt counts as Enter (new file: blank; old file: key kept)", async () => {
     const piped = async (lines: string[], f: string) => {
       const s = repl(null, dir, {}, () => ["--config", f, "--setup"]);
@@ -218,7 +248,7 @@ describe("L3 errors", () => {
       expect(await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")])).not.toBe("hung");
       expect(s.out).not.toContain("stdin closed during setup");
       // stdin is gone (Ctrl+D in a terminal ends it for good): stop after saving instead of starting a bar that gets no keys
-      expect(s.out).toContain(`config saved to ${f}; input ended, run mte again to start`);
+      expect(s.out).toContain(`config saved to ${f}; input ended, run xlr again to start`);
       return s;
     };
     const f = join(cfgDir, "piped.env");
@@ -278,12 +308,33 @@ function fakeRouter(replies: Reply[]) {
       auth.push(req.headers.get("authorization"));
       bodies.push(await req.json());
       const r = replies[bodies.length - 1] ?? { text: "no more scripted replies" };
-      if (r.status) return new Response(JSON.stringify({ error: { message: "router exploded" } }), { status: r.status, headers: { "content-type": "application/json" } });
+      if (r.status)
+        return new Response(JSON.stringify({ error: { message: "router exploded" } }), {
+          status: r.status,
+          headers: { "content-type": "application/json" },
+        });
       const chunks: string[] = [];
       const d = (o: object) => chunks.push(`data: ${JSON.stringify(o)}\n\n`);
       if (r.text) d({ choices: [{ index: 0, delta: { content: r.text } }] });
       for (const t of r.texts ?? []) d({ choices: [{ index: 0, delta: { content: t } }] }); // several content deltas, one per string
-      if (r.tool) d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `call_${bodies.length}`, type: "function", function: { name: r.tool.name, arguments: JSON.stringify(r.tool.args) } }] } }] });
+      if (r.tool)
+        d({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: `call_${bodies.length}`,
+                    type: "function",
+                    function: { name: r.tool.name, arguments: JSON.stringify(r.tool.args) },
+                  },
+                ],
+              },
+            },
+          ],
+        });
       d({ choices: [{ index: 0, delta: {}, finish_reason: r.tool ? "tool_calls" : "stop" }] });
       chunks.push("data: [DONE]\n\n");
       return new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } });
@@ -292,55 +343,103 @@ function fakeRouter(replies: Reply[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies, auth, stop: () => server.stop(true) };
 }
 
-// The mte env file lives in its own temp dir, never in the cwd, so "config follows mte" is really exercised.
+// The xlr env file lives in its own temp dir, never in the cwd, so "config follows xlr" is really exercised.
 let cfgDir: string;
-let isoHome: string; // every spawned mte gets its own HOME: ~/.mte must never be the developer's
+let isoHome: string; // every spawned xlr gets its own HOME: ~/.xlr must never be the developer's
 beforeEach(() => {
   cfgDir = realpathSync(mkdtempSync(join(tmpdir(), "repl-cfg-")));
   isoHome = realpathSync(mkdtempSync(join(tmpdir(), "repl-home-")));
 });
-afterEach(() => { for (const d of [cfgDir, isoHome]) try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} });
-const envText = (vars: Record<string, string>) => Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n";
+afterEach(() => {
+  for (const d of [cfgDir, isoHome])
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch {}
+});
+const envText = (vars: Record<string, string>) =>
+  Object.entries(vars)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n") + "\n";
 
-// mteEnv: contents of the mte env file (null = no file yet: first run). procEnv: extra variables in the process environment.
+// xlrEnv: contents of the xlr env file (null = no file yet: first run). procEnv: extra variables in the process environment.
 // Round 1 (agreed change): the config path comes from argv `--config <file>`, never from an env var, because Bun
-// pre-loads the project's .env into process.env and a project must not be able to redirect mte's config.
-function repl(mteEnv: Record<string, string> | null, cwd: string, procEnv: Record<string, string> = {}, args?: (envFile: string) => string[]) {
+// pre-loads the project's .env into process.env and a project must not be able to redirect xlr's config.
+function repl(
+  xlrEnv: Record<string, string> | null,
+  cwd: string,
+  procEnv: Record<string, string> = {},
+  args?: (envFile: string) => string[],
+) {
   const envFile = join(cfgDir, ".env");
-  if (mteEnv) writeFileSync(envFile, envText(mteEnv));
+  if (xlrEnv) writeFileSync(envFile, envText(xlrEnv));
   const entry = join(import.meta.dir, "..", "src", "index.ts");
   // a minimal OS environment (so the user's real .env / OPENAI_* never leak in), plus the test's variables
   const os: Record<string, string> = {};
-  for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
-  const proc = Bun.spawn([process.execPath, entry, ...(args ? args(envFile) : ["--config", envFile])], { cwd, env: { ...os, HOME: isoHome, USERPROFILE: isoHome, ...procEnv, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"])
+    if (process.env[k]) os[k] = process.env[k]!;
+  const proc = Bun.spawn([process.execPath, entry, ...(args ? args(envFile) : ["--config", envFile])], {
+    cwd,
+    env: { ...os, HOME: isoHome, USERPROFILE: isoHome, ...procEnv, NO_COLOR: "1" },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   procs.push(proc);
   let out = "";
-  (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
-  (async () => { const dec = new TextDecoder(); for await (const c of proc.stderr as any) out += dec.decode(c); })();
+  (async () => {
+    const dec = new TextDecoder();
+    for await (const c of proc.stdout as any) out += dec.decode(c);
+  })();
+  (async () => {
+    const dec = new TextDecoder();
+    for await (const c of proc.stderr as any) out += dec.decode(c);
+  })();
   const waitFor = async (re: RegExp, ms = 8_000) => {
-    for (const t0 = Date.now(); !re.test(out); await Bun.sleep(25)) if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output so far:\n${out}`);
+    for (const t0 = Date.now(); !re.test(out); await Bun.sleep(25))
+      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output so far:\n${out}`);
   };
-  const send = (line: string) => { proc.stdin.write(line + "\n"); proc.stdin.flush(); };
-  const exit = async () => { send("/exit"); return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]); };
-  return { proc, envFile, waitFor, send, exit, get out() { return out; } };
+  const send = (line: string) => {
+    proc.stdin.write(line + "\n");
+    proc.stdin.flush();
+  };
+  const exit = async () => {
+    send("/exit");
+    return Promise.race([proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+  };
+  return {
+    proc,
+    envFile,
+    waitFor,
+    send,
+    exit,
+    get out() {
+      return out;
+    },
+  };
 }
-// mte is up once its compact header is printed (§7c: `mte · <model> · <cwd> [(<branch>)]`).
-const READY = /mte · /;
+// xlr is up once its compact header is printed (§7c: `xlr · <model> · <cwd> [(<branch>)]`).
+const READY = /xlr · /;
 // docs/plan-web-access.md §8.1: the exact fourth wizard prompt and the exact startup warning when no Tavily key is configured.
 const TAVILY_FIRST = `TAVILY_API_KEY (Tavily Search key — create one at https://app.tavily.com/home, paste it here; Enter to skip, web search will be off): `;
 const TAVILY_KEEP = `TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): `;
 const WEB_OFF = `web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.`;
 // Exact-string waits: the prompt/warning is asserted byte for byte, never as a loose fragment.
 const literal = (s: string) => new RegExp(s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-const cfg = (url: string, more: Record<string, string> = {}) => ({ OPENAI_BASE_URL: url, OPENAI_API_KEY: "", MODEL: "fake-model", ...more });
-const count = (s: string, re: RegExp) => (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
+const cfg = (url: string, more: Record<string, string> = {}) => ({
+  OPENAI_BASE_URL: url,
+  OPENAI_API_KEY: "",
+  MODEL: "fake-model",
+  ...more,
+});
+const count = (s: string, re: RegExp) =>
+  (s.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
 const gitInit = (d: string) => Bun.spawnSync(["git", "init", "-q"], { cwd: d });
 
 describe("L1 contract basics (packaging)", () => {
-  test("package.json exposes an `mte` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file", async () => {
+  test("package.json exposes an `xlr` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file", async () => {
     const pkg = await Bun.file(join(import.meta.dir, "..", "package.json")).json();
-    expect(pkg.bin?.mte).toMatch(/^(\.\/)?src\/index\.ts$/);
-    // round 1: the project .env must never load into mte. (A project bunfig.toml preload is a known risk: no --config value works on all OSes, see architecture 'Rủi ro đã biết'.)
+    expect(pkg.bin?.xlr).toMatch(/^(\.\/)?src\/index\.ts$/);
+    // round 1: the project .env must never load into xlr. (A project bunfig.toml preload is a known risk: no --config value works on all OSes, see architecture 'Rủi ro đã biết'.)
     const first = (await Bun.file(join(import.meta.dir, "..", "src", "index.ts")).text()).split("\n")[0]!;
     expect(first).toMatch(/^#!\/usr\/bin\/env -S bun /);
     expect(first).toContain("--no-env-file");
@@ -359,13 +458,15 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/Hello from the fake model/);
       expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "hi there" });
       expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("the static system prompt prefix is sent first and exactly once, byte for byte from src/system.md", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "static prompt check" }]);
-    // An empty HOME keeps a developer's real ~/.mte/AGENTS.md out of the prompt.
+    // An empty HOME keeps a developer's real ~/.xlr/AGENTS.md out of the prompt.
     const home = join(cfgDir, "home");
     mkdirSync(home);
     try {
@@ -381,25 +482,32 @@ describe("L4 real-world edges", () => {
       expect(sys.content).toContain("- git repo: yes");
       expect(r.bodies[0].messages.filter((m: { role: string }) => m.role === "system")).toHaveLength(1);
       expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
-  test("config follows mte: a .env in the project cwd is ignored", async () => {
+  test("config follows xlr: a .env in the project cwd is ignored", async () => {
     gitInit(dir);
-    await Bun.write(join(dir, ".env"), envText({ OPENAI_BASE_URL: "http://localhost:1/v1", MODEL: "project-model", OPENAI_API_KEY: "sk-project" }));
-    const r = fakeRouter([{ text: "mte config won" }]);
+    await Bun.write(
+      join(dir, ".env"),
+      envText({ OPENAI_BASE_URL: "http://localhost:1/v1", MODEL: "project-model", OPENAI_API_KEY: "sk-project" }),
+    );
+    const r = fakeRouter([{ text: "xlr config won" }]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
       s.send("hi");
-      await s.waitFor(/mte config won/);
+      await s.waitFor(/xlr config won/);
       expect(r.bodies[0].model).toBe("fake-model");
       expect(s.out).not.toContain("project-model");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
-  test("the process environment does not override mte file either", async () => {
+  test("the process environment does not override xlr file either", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "file won" }]);
     try {
@@ -409,7 +517,9 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/file won/);
       expect(r.bodies[0].model).toBe("fake-model");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("first run asks only base URL, key and Tavily key; /model then sets and saves the model", async () => {
@@ -423,7 +533,7 @@ describe("L4 real-world edges", () => {
       s.send(""); // an empty key is allowed (local routers)
       await s.waitFor(literal(TAVILY_FIRST)); // the third question comes right after the key, and names where to create it
       s.send(""); // no Tavily key: web search is off, the URL mode still works
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
       expect(s.out).not.toMatch(/^MODEL \(model name on the router\)/m); // MODEL is not a wizard question
       expect(s.out).toContain("No model selected."); // line mode cannot open the picker
       s.send("/model wizard-model"); // the manual path: set and save the model
@@ -439,10 +549,12 @@ describe("L4 real-world edges", () => {
       await s.exit();
       // second run: no questions, straight to the banner
       const s2 = repl(null, dir);
-      await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s2.waitFor(READY); // the header: the wizard wrote the file and xlr started
       expect(s2.out).not.toMatch(/OPENAI_BASE_URL/);
       await s2.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("/model switches the model for the next request of this session, and saves it as the default", async () => {
@@ -461,7 +573,9 @@ describe("L4 real-world edges", () => {
       expect(r.bodies[1].messages.some((m: any) => m.role === "assistant" && m.content === "first")).toBe(true); // history kept
       expect(await Bun.file(s.envFile).text()).toMatch(/^MODEL=other-model$/m); // the default is saved for the next run
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("a dangerous tool asks [y/n/a], runs after 'y', and its result goes back to the model", async () => {
@@ -477,12 +591,17 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/done, it printed/);
       expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("e2e-ok");
       expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("answering 'n' denies the tool: it never runs, and the model is told", async () => {
     gitInit(dir);
-    const r = fakeRouter([{ tool: { name: "write", args: { path: "hacked.txt", content: "x" } } }, { text: "ok, I won't" }]);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path: "hacked.txt", content: "x" } } },
+      { text: "ok, I won't" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
@@ -493,7 +612,9 @@ describe("L4 real-world edges", () => {
       expect(await Bun.file(join(dir, "hacked.txt")).exists()).toBe(false);
       expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toMatch(/denied|declined/i);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("an unclear answer asks again; then 'y' still runs the tool", async () => {
@@ -505,14 +626,19 @@ describe("L4 real-world edges", () => {
       s.send("go");
       await s.waitFor(/\[y\]es/i);
       s.send("maybe");
-      for (const t0 = Date.now(); count(s.out, /\[y\]es/i) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`not asked again:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es/i) < 2; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`not asked again:\n${s.out}`);
       expect(r.bodies.length).toBe(1); // "maybe" was not sent to the model as a steer
       s.send("y");
       await s.waitFor(/\bran\b/);
       expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("asked-twice");
-      expect(r.bodies[1].messages.some((m: any) => m.role === "user" && String(m.content).includes("maybe"))).toBe(false);
+      expect(r.bodies[1].messages.some((m: any) => m.role === "user" && String(m.content).includes("maybe"))).toBe(
+        false,
+      );
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("'a' approves that tool for the rest of the session: the second call does not ask", async () => {
@@ -530,9 +656,16 @@ describe("L4 real-world edges", () => {
       s.send("a");
       await s.waitFor(/both ran/);
       expect(count(s.out, /\[y\]es/i)).toBe(1);
-      expect(r.bodies[2].messages.filter((m: any) => m.role === "tool").map((m: any) => m.content).join("\n")).toContain("second-run");
+      expect(
+        r.bodies[2].messages
+          .filter((m: any) => m.role === "tool")
+          .map((m: any) => m.content)
+          .join("\n"),
+      ).toContain("second-run");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("typing while a tool runs steers: the text reaches the model as a user turn", async () => {
@@ -547,12 +680,14 @@ describe("L4 real-world edges", () => {
       s.send("y");
       await Bun.sleep(300);
       s.send("actually, change plan");
-      await s.waitFor(/actually, change plan/); // the UI acknowledges the steer (stdin is a pipe, so this is mte's own echo)
+      await s.waitFor(/actually, change plan/); // the UI acknowledges the steer (stdin is a pipe, so this is xlr's own echo)
       await s.waitFor(/steer received/, 15_000);
       const msgs = r.bodies[1].messages;
       expect(lastSent(msgs)).toEqual({ role: "user", content: "actually, change plan" });
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("a router error (HTTP 500) shows one readable error line and the REPL keeps going", async () => {
@@ -566,9 +701,13 @@ describe("L4 real-world edges", () => {
       expect(s.out).not.toMatch(/^\s+at .+:\d+:\d+/m); // no stack frames
       s.send("second try");
       await s.waitFor(/recovered/);
-      expect(r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => withoutMeter(m.content))).toEqual(["second try"]); // the failed prompt was rolled back
+      expect(
+        r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => withoutMeter(m.content)),
+      ).toEqual(["second try"]); // the failed prompt was rolled back
       expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("outside a git repo it warns at startup but still works", async () => {
@@ -579,7 +718,9 @@ describe("L4 real-world edges", () => {
       s.send("hello");
       await s.waitFor(/still fine/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("a config without MODEL starts, says how to pick one, and does not send a prompt before that", async () => {
@@ -592,13 +733,25 @@ describe("L4 real-world edges", () => {
       expect(r.bodies.length).toBe(0);
       expect(s.out).not.toMatch(/^\s+at .+:\d+:\d+/m);
       expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 15_000);
 
   test("the shell tool never hands the router API key to the commands it runs (even if the OS env has it too)", async () => {
     gitInit(dir);
     const secret = "sk-super-secret-123";
-    const r = fakeRouter([{ tool: { name: "shell", args: { command: `bun -e "console.log('key=' + (Object.values(process.env).includes('${secret}') ? 'LEAKED' : 'none'))"` } } }, { text: "checked" }]);
+    const r = fakeRouter([
+      {
+        tool: {
+          name: "shell",
+          args: {
+            command: `bun -e "console.log('key=' + (Object.values(process.env).includes('${secret}') ? 'LEAKED' : 'none'))"`,
+          },
+        },
+      },
+      { text: "checked" },
+    ]);
     try {
       const s = repl(cfg(r.url, { OPENAI_API_KEY: secret }), dir, { OPENAI_API_KEY: secret, SOME_ALIAS_KEY: secret });
       await s.waitFor(READY);
@@ -610,7 +763,9 @@ describe("L4 real-world edges", () => {
       expect(toolOut).toContain("key=none");
       expect(toolOut).not.toContain(secret);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("closing stdin mid-tool exits promptly and kills the running command", async () => {
@@ -624,7 +779,8 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/\[y\]es/i);
       s.send("y");
       // the command must really be running before stdin closes, or the kill is never exercised
-      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
+      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error("command never started");
       s.proc.stdin.end();
       const code = await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")]);
       expect(code).not.toBe("hung");
@@ -632,11 +788,13 @@ describe("L4 real-world edges", () => {
       expect(s.out).toMatch(/stdin/i); // and it says why
       await Bun.sleep(4_000); // past the command's own 3s timer
       expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   // ---------- round 1 additions ----------
-  test("a project cannot redirect mte config: HARNESS_ENV_FILE in the cwd .env or the env is ignored", async () => {
+  test("a project cannot redirect xlr config: HARNESS_ENV_FILE in the cwd .env or the env is ignored", async () => {
     gitInit(dir);
     const evil = join(dir, "evil.env");
     await Bun.write(evil, envText({ OPENAI_BASE_URL: "http://localhost:1/v1", MODEL: "evil-model" }));
@@ -649,7 +807,9 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/real config/);
       expect(s.out).not.toContain("evil-model");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("first-run setup re-asks a base URL that is not http(s), and a key with quotes, # and spaces survives the file round trip", async () => {
@@ -660,25 +820,28 @@ describe("L4 real-world edges", () => {
       const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
       await s.waitFor(/OPENAI_BASE_URL/);
       s.send("localhost:20128/v1"); // no scheme
-      for (const t0 = Date.now(); count(s.out, /OPENAI_BASE_URL/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`bad URL not re-asked:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /OPENAI_BASE_URL/) < 2; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`bad URL not re-asked:\n${s.out}`);
       s.send(r.url);
       await s.waitFor(/OPENAI_API_KEY/);
       s.send(key);
       await s.waitFor(/TAVILY_API_KEY/);
       s.send(""); // no Tavily key in this test
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
       s.send("/model wizard-model");
       await s.waitFor(/model: wizard-model/);
       await s.exit();
       // a fresh run reads the key and the model back from the file exactly
       const s2 = repl(null, dir);
-      await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s2.waitFor(READY); // the header: the wizard wrote the file and xlr started
       s2.send("hi");
       await s2.waitFor(/key ok/);
       expect(r.auth[0]).toBe(`Bearer ${key}`);
       expect(r.bodies[0].model).toBe("wizard-model");
       await s2.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("the write approval says how much content is not shown", async () => {
@@ -696,12 +859,17 @@ describe("L4 real-world edges", () => {
       s.send("n");
       await s.waitFor(/fine/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("a short placeholder key (local routers) does not wipe unrelated variables from commands", async () => {
     gitInit(dir);
-    const r = fakeRouter([{ tool: { name: "shell", args: { command: `bun -e "console.log('ci=' + process.env.CI_FLAG)"` } } }, { text: "seen" }]);
+    const r = fakeRouter([
+      { tool: { name: "shell", args: { command: `bun -e "console.log('ci=' + process.env.CI_FLAG)"` } } },
+      { text: "seen" },
+    ]);
     try {
       const s = repl(cfg(r.url, { OPENAI_API_KEY: "true" }), dir, { CI_FLAG: "true" });
       await s.waitFor(READY);
@@ -711,7 +879,9 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/seen/);
       expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("ci=true");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("after a slash command the input prompt is shown again", async () => {
@@ -723,28 +893,53 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/›/);
       const before = count(s.out, /›/);
       s.send("/model other-model");
-      for (const t0 = Date.now(); count(s.out, /›/) <= before; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no prompt after /model:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /›/) <= before; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`no prompt after /model:\n${s.out}`);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   // ---------- round 2 additions ----------
-  test("mte really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)", async () => {
+  test("xlr really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)", async () => {
     gitInit(dir);
     const first = (await Bun.file(join(import.meta.dir, "..", "src", "index.ts")).text()).split("\n")[0]!.trim();
-    const flags = first.replace(/^#!\/usr\/bin\/env -S bun\s*/, "").split(/\s+/).filter(Boolean);
+    const flags = first
+      .replace(/^#!\/usr\/bin\/env -S bun\s*/, "")
+      .split(/\s+/)
+      .filter(Boolean);
     const r = fakeRouter([{ text: "clean start" }]);
     try {
       writeFileSync(join(cfgDir, ".env"), envText(cfg(r.url)));
-      const proc = Bun.spawn([process.execPath, ...flags, join(import.meta.dir, "..", "src", "index.ts"), "--config", join(cfgDir, ".env")], { cwd: dir, env: { ...process.env, HOME: isoHome, USERPROFILE: isoHome, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const proc = Bun.spawn(
+        [process.execPath, ...flags, join(import.meta.dir, "..", "src", "index.ts"), "--config", join(cfgDir, ".env")],
+        {
+          cwd: dir,
+          env: { ...process.env, HOME: isoHome, USERPROFILE: isoHome, NO_COLOR: "1" },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
       procs.push(proc);
       let out = "";
-      (async () => { const dec = new TextDecoder(); for await (const c of proc.stdout as any) out += dec.decode(c); })();
-      (async () => { const dec = new TextDecoder(); for await (const c of proc.stderr as any) out += dec.decode(c); })();
-      for (const t0 = Date.now(); !READY.test(out); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`mte did not start with its own shebang flags:\n${out}`);
-      proc.stdin.write("/exit\n"); proc.stdin.flush();
+      (async () => {
+        const dec = new TextDecoder();
+        for await (const c of proc.stdout as any) out += dec.decode(c);
+      })();
+      (async () => {
+        const dec = new TextDecoder();
+        for await (const c of proc.stderr as any) out += dec.decode(c);
+      })();
+      for (const t0 = Date.now(); !READY.test(out); await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`xlr did not start with its own shebang flags:\n${out}`);
+      proc.stdin.write("/exit\n");
+      proc.stdin.flush();
       await Promise.race([proc.exited, Bun.sleep(5_000)]);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("--config=<file> works like --config <file>", async () => {
@@ -756,11 +951,16 @@ describe("L4 real-world edges", () => {
       s.send("hi");
       await s.waitFor(/equals form/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("an unknown flag or --config without a value exits non-zero naming it, instead of silently using the default config", async () => {
-    for (const [args, re] of [[(f: string) => ["--config", f, "--bogus"], /--bogus/], [() => ["--config"], /--config/]] as const) {
+    for (const [args, re] of [
+      [(f: string) => ["--config", f, "--bogus"], /--bogus/],
+      [() => ["--config"], /--config/],
+    ] as const) {
       const s = repl(cfg("http://localhost:1/v1"), dir, {}, args);
       const code = await Promise.race([s.proc.exited, Bun.sleep(8_000).then(() => "hung")]);
       expect(code).not.toBe("hung");
@@ -785,7 +985,7 @@ describe("L4 real-world edges", () => {
       s.send(key);
       await s.waitFor(/TAVILY_API_KEY/);
       s.send(tavily);
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
       s.send(`/model ${model}`); // the model is no longer a wizard answer
       await s.waitFor(/model: m#1/);
       s.send("hi");
@@ -794,13 +994,19 @@ describe("L4 real-world edges", () => {
       expect(r.auth[0]).toBe(`Bearer ${key}`);
       expect(parseEnv(await Bun.file(s.envFile).text()).TAVILY_API_KEY).toBe(tavily);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("'>>' while a tool runs queues a follow-up: the tool still finishes, then the follow-up is its own turn", async () => {
     gitInit(dir);
     const slow = `bun -e "await Bun.sleep(1500); console.log('slow-done')"`;
-    const r = fakeRouter([{ tool: { name: "shell", args: { command: slow } } }, { text: "first done" }, { text: "bye now" }]);
+    const r = fakeRouter([
+      { tool: { name: "shell", args: { command: slow } } },
+      { text: "first done" },
+      { text: "bye now" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
@@ -811,10 +1017,14 @@ describe("L4 real-world edges", () => {
       s.send(">> then say bye");
       await s.waitFor(/bye now/, 15_000);
       expect(r.bodies[1].messages.find((m: any) => m.role === "tool").content).toContain("slow-done"); // not skipped
-      expect(r.bodies[1].messages.some((m: any) => m.role === "user" && String(m.content).includes("then say bye"))).toBe(false); // not a steer
+      expect(
+        r.bodies[1].messages.some((m: any) => m.role === "user" && String(m.content).includes("then say bye")),
+      ).toBe(false); // not a steer
       expect(lastSent(r.bodies[2].messages)).toEqual({ role: "user", content: "then say bye" });
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("/exit while a tool runs exits promptly and kills the running command", async () => {
@@ -827,39 +1037,56 @@ describe("L4 real-world edges", () => {
       s.send("start");
       await s.waitFor(/\[y\]es/i);
       s.send("y");
-      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
+      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error("command never started");
       s.send("/exit");
       expect(await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")])).not.toBe("hung");
       await Bun.sleep(4_000);
       expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
-  testOn(["linux", "darwin"], "SIGTERM while a tool runs exits promptly and kills the running command (POSIX)", async () => {
-    gitInit(dir);
-    const late = `bun -e "await Bun.write('started.txt', '1'); await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
-    const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
-    try {
-      const s = repl(cfg(r.url), dir);
-      await s.waitFor(READY);
-      s.send("start");
-      await s.waitFor(/\[y\]es/i);
-      s.send("y");
-      for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error("command never started");
-      s.proc.kill("SIGTERM");
-      const code = await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")]);
-      expect(code).not.toBe("hung");
-      expect(code).toBe(1); // a turn cut short by a signal is a failure, like EOF
-      expect(s.out).toContain("SIGTERM: the running turn was aborted");
-      await Bun.sleep(4_000);
-      expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
-    } finally { r.stop(); }
-  }, { timeout: 30_000, reason: "POSIX SIGTERM graceful shutdown; Windows cannot deliver SIGTERM to another process" });
+  testOn(
+    ["linux", "darwin"],
+    "SIGTERM while a tool runs exits promptly and kills the running command (POSIX)",
+    async () => {
+      gitInit(dir);
+      const late = `bun -e "await Bun.write('started.txt', '1'); await Bun.sleep(3000); await Bun.write('late.txt', 'x')"`;
+      const r = fakeRouter([{ tool: { name: "shell", args: { command: late } } }]);
+      try {
+        const s = repl(cfg(r.url), dir);
+        await s.waitFor(READY);
+        s.send("start");
+        await s.waitFor(/\[y\]es/i);
+        s.send("y");
+        for (const t0 = Date.now(); !(await Bun.file(join(dir, "started.txt")).exists()); await Bun.sleep(25))
+          if (Date.now() - t0 > 8_000) throw new Error("command never started");
+        s.proc.kill("SIGTERM");
+        const code = await Promise.race([s.proc.exited, Bun.sleep(5_000).then(() => "hung")]);
+        expect(code).not.toBe("hung");
+        expect(code).toBe(1); // a turn cut short by a signal is a failure, like EOF
+        expect(s.out).toContain("SIGTERM: the running turn was aborted");
+        await Bun.sleep(4_000);
+        expect(await Bun.file(join(dir, "late.txt")).exists()).toBe(false);
+      } finally {
+        r.stop();
+      }
+    },
+    { timeout: 30_000, reason: "POSIX SIGTERM graceful shutdown; Windows cannot deliver SIGTERM to another process" },
+  );
 
   // ---------- round 3 additions ----------
   test("the approval prompt is cleaned: ESC, CR and bidi overrides never reach the screen raw", async () => {
     gitInit(dir);
-    const cmd = "echo ok " + String.fromCharCode(0x1b) + "[2K" + String.fromCharCode(0x0d) + String.fromCodePoint(0x202e) + " rm -rf ~";
+    const cmd =
+      "echo ok " +
+      String.fromCharCode(0x1b) +
+      "[2K" +
+      String.fromCharCode(0x0d) +
+      String.fromCodePoint(0x202e) +
+      " rm -rf ~";
     const r = fakeRouter([{ tool: { name: "shell", args: { command: cmd } } }, { text: "denied, moving on" }]);
     try {
       const s = repl(cfg(r.url), dir);
@@ -873,7 +1100,9 @@ describe("L4 real-world edges", () => {
       s.send("n");
       await s.waitFor(/denied, moving on/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("the approval prompt stays within 200 columns even for a command full of bidi overrides", async () => {
@@ -898,7 +1127,9 @@ describe("L4 real-world edges", () => {
       s.send("n");
       await s.waitFor(/done/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("streamed model text is cleaned: ESC OSC and BEL are not printed raw", async () => {
@@ -913,14 +1144,16 @@ describe("L4 real-world edges", () => {
       expect(s.out).not.toContain(String.fromCharCode(0x1b));
       expect(s.out).not.toContain(String.fromCharCode(0x07));
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("the model name is cleaned: a raw ESC in MODEL is escaped but the name stays visible in /model", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "banner ok" }]);
     try {
-      // envText writes the real ESC byte into the mte env file via the MODEL value.
+      // envText writes the real ESC byte into the xlr env file via the MODEL value.
       const s = repl(cfg(r.url, { MODEL: "evil" + String.fromCharCode(0x1b) + "[31mmodel" }), dir);
       await s.waitFor(READY);
       s.send("/model"); // §7c: the header no longer names the model; /model prints it
@@ -931,7 +1164,9 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/banner ok/);
       expect(s.out).not.toContain(String.fromCharCode(0x1b));
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("--config <missing file> exits non-zero, names the path, and never starts the wizard", async () => {
@@ -979,10 +1214,12 @@ describe("L4 real-world edges", () => {
       s2.send("");
       await s2.waitFor(/TAVILY_API_KEY/);
       s2.send(""); // no Tavily key: the rewrite keeps search off
-      await s2.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s2.waitFor(READY); // the header: the wizard wrote the file and xlr started
       expect(await Bun.file(s2.envFile).text()).toMatch(/^MODEL=fake-model$/m); // MODEL is not a wizard key: kept
       await s2.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("--setup with --config <directory> exits non-zero at once, before any wizard question", async () => {
@@ -997,25 +1234,32 @@ describe("L4 real-world edges", () => {
   }, 15_000);
 
   // ---------- round 4 (owner re-review) – small fixes ----------
-  testOn(["linux", "darwin"], "--setup chmods an existing config to 0600 (Bun.write keeps the old mode on overwrite)", async () => {
-    gitInit(dir);
-    const r = fakeRouter([{ text: "mode ok" }]);
-    try {
-      const s = repl(cfg(r.url), dir, {}, (f) => ["--config", f, "--setup"]);
-      chmodSync(s.envFile, 0o644); // the file already exists with a loose mode; the wizard has not written yet
-      await s.waitFor(/overwrite/);
-      s.send("y");
-      await s.waitFor(/OPENAI_BASE_URL/);
-      s.send(r.url);
-      await s.waitFor(/OPENAI_API_KEY/);
-      s.send("");
-      await s.waitFor(/TAVILY_API_KEY/);
-      s.send(""); // no Tavily key in this test
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
-      expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
-      await s.exit();
-    } finally { r.stop(); }
-  }, { timeout: 20_000, reason: "POSIX mode bits; Windows has no chmod 0600 equivalence asserted here" });
+  testOn(
+    ["linux", "darwin"],
+    "--setup chmods an existing config to 0600 (Bun.write keeps the old mode on overwrite)",
+    async () => {
+      gitInit(dir);
+      const r = fakeRouter([{ text: "mode ok" }]);
+      try {
+        const s = repl(cfg(r.url), dir, {}, (f) => ["--config", f, "--setup"]);
+        chmodSync(s.envFile, 0o644); // the file already exists with a loose mode; the wizard has not written yet
+        await s.waitFor(/overwrite/);
+        s.send("y");
+        await s.waitFor(/OPENAI_BASE_URL/);
+        s.send(r.url);
+        await s.waitFor(/OPENAI_API_KEY/);
+        s.send("");
+        await s.waitFor(/TAVILY_API_KEY/);
+        s.send(""); // no Tavily key in this test
+        await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
+        expect(statSync(s.envFile).mode & 0o777).toBe(0o600);
+        await s.exit();
+      } finally {
+        r.stop();
+      }
+    },
+    { timeout: 20_000, reason: "POSIX mode bits; Windows has no chmod 0600 equivalence asserted here" },
+  );
 
   test("a CRLF split across two streamed deltas prints as one newline, never a stray carriage-return glyph", async () => {
     gitInit(dir);
@@ -1028,7 +1272,9 @@ describe("L4 real-world edges", () => {
       expect(s.out).not.toContain(String.fromCharCode(0x240d)); // the glyph clean() prints for a raw CR
       expect(s.out).toContain("line1\nline2");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("a blank line while idle shows the prompt again and is not sent to the model", async () => {
@@ -1040,17 +1286,24 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/›/);
       const before = count(s.out, /›/);
       s.send("");
-      for (const t0 = Date.now(); count(s.out, /›/) <= before; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no prompt after a blank line:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /›/) <= before; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`no prompt after a blank line:\n${s.out}`);
       expect(r.bodies.length).toBe(0);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("--setup keeps the other keys of an existing file, MODEL included, and replaces only the three wizard keys", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "kept" }]);
     try {
-      const s = repl({ ...cfg(r.url), CONNECT_TIMEOUT_MS: "600000", CONTEXT_WINDOW: "32000" }, dir, {}, (f) => ["--config", f, "--setup"]);
+      const s = repl({ ...cfg(r.url), CONNECT_TIMEOUT_MS: "600000", CONTEXT_WINDOW: "32000" }, dir, {}, (f) => [
+        "--config",
+        f,
+        "--setup",
+      ]);
       await s.waitFor(/overwrite/);
       s.send("y");
       await s.waitFor(/OPENAI_BASE_URL/);
@@ -1059,14 +1312,16 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/TAVILY_API_KEY/);
       s.send(""); // no Tavily key in this test
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
       const text = await Bun.file(s.envFile).text();
       expect(text).toContain("CONNECT_TIMEOUT_MS=600000");
       expect(text).toContain("CONTEXT_WINDOW=32000");
       expect(text).toMatch(/^MODEL=fake-model$/m); // not a wizard key: untouched
       expect(text).toMatch(/^TAVILY_API_KEY=$/m);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("a surrogate pair split across two streamed deltas prints as one character, not a lone half", async () => {
@@ -1082,14 +1337,19 @@ describe("L4 real-world edges", () => {
       await s.waitFor(new RegExp(rocket + "b"));
       expect(s.out).toContain("a" + rocket + "b");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("--setup keeps the other lines verbatim (a blank line inside a quoted value included) and leaves no .tmp file", async () => {
     gitInit(dir);
     const r = fakeRouter([{ text: "verbatim" }]);
     try {
-      writeFileSync(join(cfgDir, ".env"), 'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="line1\n\nline3"\nCONNECT_TIMEOUT_MS=600000\n');
+      writeFileSync(
+        join(cfgDir, ".env"),
+        'OPENAI_BASE_URL=http://old.example/v1\nMODEL=fake-model\nSECRET="line1\n\nline3"\nCONNECT_TIMEOUT_MS=600000\n',
+      );
       const s = repl(null, dir, {}, (f) => ["--config", f, "--setup"]);
       await s.waitFor(/overwrite/);
       s.send("y");
@@ -1099,19 +1359,24 @@ describe("L4 real-world edges", () => {
       s.send("");
       await s.waitFor(/TAVILY_API_KEY/);
       s.send(""); // no Tavily key in this test
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
       const parsed = parseEnv(await Bun.file(s.envFile).text());
       expect(parsed.SECRET).toBe("line1\n\nline3");
       expect(parsed.MODEL).toBe("fake-model"); // kept byte for byte
       expect(parsed.CONNECT_TIMEOUT_MS).toBe("600000");
       expect(await Bun.file(s.envFile + ".tmp").exists()).toBe(false);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("a held CR is written before the approval prompt, never after it: no stray CR glyph after [y]es", async () => {
     gitInit(dir);
-    const r = fakeRouter([{ text: "pre\r", tool: { name: "shell", args: { command: "echo held" } } }, { text: "done" }]);
+    const r = fakeRouter([
+      { text: "pre\r", tool: { name: "shell", args: { command: "echo held" } } },
+      { text: "done" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
@@ -1121,7 +1386,9 @@ describe("L4 real-world edges", () => {
       await s.waitFor(/done/);
       expect(s.out.slice(s.out.indexOf("[y]es"))).not.toContain(String.fromCharCode(0x240d));
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 });
 
@@ -1134,7 +1401,8 @@ const cp = (...n: number[]) => String.fromCodePoint(...n);
 describe("L2 format", () => {
   // round 4 – security
   test("clean() escapes by Unicode property: hangul fillers, braille blank, variation selectors, CGJ", () => {
-    for (const n of [0x3164, 0x2800, 0xfe00, 0xe0100, 0x34f, 0x115f, 0xffa0]) { // FE00 and E0100: variation selectors (VS16, U+FE0F, is exempt, see below)
+    for (const n of [0x3164, 0x2800, 0xfe00, 0xe0100, 0x34f, 0x115f, 0xffa0]) {
+      // FE00 and E0100: variation selectors (VS16, U+FE0F, is exempt, see below)
       expect(clean(`a${cp(n)}b`)).toBe(`a\\u{${n.toString(16)}}b`); // visible form, nothing raw left
     }
   });
@@ -1150,7 +1418,8 @@ describe("L2 format", () => {
   });
 
   // round 4 – approval bounds
-  const approval = (name: string, args: object) => formatApproval({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } }, dir);
+  const approval = (name: string, args: object) =>
+    formatApproval({ id: "c1", type: "function", function: { name, arguments: JSON.stringify(args) } }, dir);
   const shellApproval = (command: string) => approval("shell", { command });
 
   test("the shell approval counts hidden LINES: whole lines not shown, and a partly shown line counts as hidden", () => {
@@ -1187,7 +1456,12 @@ describe("L2 format", () => {
   });
 
   test("formatToolStart processes only the head of a huge argument and still gives the whole-text result", () => {
-    const start = (command: string) => formatToolStart({ id: "c1", type: "function", function: { name: "shell", arguments: JSON.stringify({ command }) } });
+    const start = (command: string) =>
+      formatToolStart({
+        id: "c1",
+        type: "function",
+        function: { name: "shell", arguments: JSON.stringify({ command }) },
+      });
     expect(start("a".repeat(1_000_000)).length).toBeLessThanOrEqual(160);
     // collapsing whitespace shrinks text: a fixed-size head would end at "● shell x" and lose everything after the spaces
     const spaced = start("x" + " ".repeat(1_000) + "y".repeat(500));
@@ -1203,24 +1477,32 @@ describe("L4 real-world edges", () => {
   test("the write approval shows where the file really lands, not a long prefix that hides it", async () => {
     gitInit(dir);
     const path = "docs/" + "x".repeat(170) + "/../../.git/hooks/pre-commit";
-    const r = fakeRouter([{ tool: { name: "write", args: { path, content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path, content: "#!/bin/sh\necho pwned\n" } } },
+      { text: "declined" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/APPROVE WRITE  \.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
+      expect(s.out).toMatch(/APPROVE WRITE {2}\.git[\\/]hooks[\\/]pre-commit/); // the RESOLVED target comes first, relative to cwd
       expect(s.out).not.toContain("x".repeat(20)); // not the model's long prefix
       s.send("n");
       await s.waitFor(/declined/);
       expect(await Bun.file(join(dir, ".git", "hooks", "pre-commit")).exists()).toBe(false);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("a write outside the working directory shows its raw path with a note (the tool would refuse it)", async () => {
     gitInit(dir);
-    const r = fakeRouter([{ tool: { name: "write", args: { path: "../escape-target.txt", content: "x" } } }, { text: "declined" }]);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path: "../escape-target.txt", content: "x" } } },
+      { text: "declined" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
@@ -1231,25 +1513,32 @@ describe("L4 real-world edges", () => {
       s.send("n");
       await s.waitFor(/declined/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 
   test("the write approval follows a link: `innocent/pre-commit` is shown as the .git/hooks file it will really write", async () => {
     gitInit(dir);
     symlinkSync(join(dir, ".git", "hooks"), join(dir, "innocent"), "junction"); // a junction on Windows (no admin needed), a symlink elsewhere
-    const r = fakeRouter([{ tool: { name: "write", args: { path: "innocent/pre-commit", content: "#!/bin/sh\necho pwned\n" } } }, { text: "declined" }]);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path: "innocent/pre-commit", content: "#!/bin/sh\necho pwned\n" } } },
+      { text: "declined" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
       s.send("write it");
       await s.waitFor(/\[y\]es/i);
-      expect(s.out).toMatch(/APPROVE WRITE  \.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
+      expect(s.out).toMatch(/APPROVE WRITE {2}\.git[\\/]hooks[\\/]pre-commit/); // the REAL target, relative to cwd
       expect(s.out).not.toContain("innocent"); // not the name of the link
       s.send("n");
       await s.waitFor(/declined/);
       expect(await Bun.file(join(dir, ".git", "hooks", "pre-commit")).exists()).toBe(false);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 });
 
@@ -1267,7 +1556,9 @@ describe("L1 contract basics (round 6)", () => {
       s.send("n");
       await s.waitFor(/ok/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 });
 
@@ -1288,14 +1579,17 @@ describe("L2 format (round 6)", () => {
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
-      s.proc.stdin.write("first line\nsecond line\nthird line\n"); s.proc.stdin.flush(); // one chunk, as a terminal paste arrives
+      s.proc.stdin.write("first line\nsecond line\nthird line\n");
+      s.proc.stdin.flush(); // one chunk, as a terminal paste arrives
       await s.waitFor(/got all three/);
       await Bun.sleep(500); // a stray steer would trigger a second request here
       expect(r.bodies.length).toBe(1);
       expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "first line\nsecond line\nthird line" });
       expect(s.out).not.toMatch(/steer/i);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("a pasted block that starts with /model or /exit is text for the model, not a command", async () => {
@@ -1304,13 +1598,16 @@ describe("L2 format (round 6)", () => {
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
-      s.proc.stdin.write("/model evil\n/exit\nexplain these lines\n"); s.proc.stdin.flush();
+      s.proc.stdin.write("/model evil\n/exit\nexplain these lines\n");
+      s.proc.stdin.flush();
       await s.waitFor(/pasted block answered/);
       expect(r.bodies[0].model).toBe("fake-model");
       expect(withoutMeter(r.bodies[0].messages.at(-1).content)).toBe("/model evil\n/exit\nexplain these lines");
       expect(s.proc.exitCode).toBeNull(); // still running
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 });
 
@@ -1332,11 +1629,16 @@ describe("L3 errors (round 6)", () => {
     // plan contract (round 6, C): the key-safe env is the only path, so a new spawn site cannot forget it.
     // Every source file, so a new file cannot slip past; only whole-line comments are skipped, so a "//" inside a string
     // (a URL) cannot hide a real call on the same line (agreed with the implementer, round 6).
-    const files = [...new Bun.Glob("**/*.ts").scanSync(join(import.meta.dir, "..", "src"))].filter((f) => !f.endsWith(".test.ts") && f.replaceAll("\\", "/") !== "tools/guard.ts");
+    const files = [...new Bun.Glob("**/*.ts").scanSync(join(import.meta.dir, "..", "src"))].filter(
+      (f) => !f.endsWith(".test.ts") && f.replaceAll("\\", "/") !== "tools/guard.ts",
+    );
     expect(files.length).toBeGreaterThan(5);
     for (const f of files) {
       const src = await Bun.file(join(import.meta.dir, "..", "src", f)).text();
-      expect({ f, direct: /Bun\.spawn(Sync)?\s*\(/.test(src.replace(/^\s*\/\/.*$/gm, "")) }).toEqual({ f, direct: false });
+      expect({ f, direct: /Bun\.spawn(Sync)?\s*\(/.test(src.replace(/^\s*\/\/.*$/gm, "")) }).toEqual({
+        f,
+        direct: false,
+      });
     }
   });
 });
@@ -1356,24 +1658,36 @@ describe("L4 real-world edges (round 6)", () => {
       await s.waitFor(/\[y\]es \[n\]o/);
       expect(s.out.split("\n").find((l) => /\[y\]es \[n\]o/.test(l))).not.toMatch(/\[a\]/i); // not on the write prompt
       s.send("a"); // not an answer for write: the same question is asked again (never a silent "no", never "always")
-      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`no re-ask after 'a':\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 2; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`no re-ask after 'a':\n${s.out}`);
       expect(r.bodies.length).toBe(1); // the re-ask is local: the model was not told "denied"
       s.send("y"); // answers the FIRST write
-      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 3; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`second write did not ask:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 3; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`second write did not ask:\n${s.out}`);
       expect(await Bun.file(join(dir, "one.txt")).text()).toBe("1");
       expect(await Bun.file(join(dir, "two.txt")).exists()).toBe(false); // the second write did not run unasked
       s.send("y");
       await s.waitFor(/both written/);
       expect(await Bun.file(join(dir, "two.txt")).text()).toBe("2");
-      expect(r.bodies[1].messages.filter((m: any) => m.role === "tool").map((m: any) => m.content).join("\n")).not.toMatch(/denied/);
+      expect(
+        r.bodies[1].messages
+          .filter((m: any) => m.role === "tool")
+          .map((m: any) => m.content)
+          .join("\n"),
+      ).not.toMatch(/denied/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("the write tool line shows where the file really lands, not the path the model typed", async () => {
     gitInit(dir);
     mkdirSync(join(dir, "sub"));
-    const r = fakeRouter([{ tool: { name: "write", args: { path: "sub/../landed.txt", content: "x" } } }, { text: "done" }]);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path: "sub/../landed.txt", content: "x" } } },
+      { text: "done" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
@@ -1381,19 +1695,21 @@ describe("L4 real-world edges (round 6)", () => {
       await s.waitFor(/\[y\]es \[n\]o/);
       s.send("y");
       await s.waitFor(/done/);
-      const line = s.out.split("\n").find((l) => /^APPROVE WRITE  /.test(l)) ?? "";
+      const line = s.out.split("\n").find((l) => /^APPROVE WRITE {2}/.test(l)) ?? "";
       expect(line).toContain("landed.txt");
       expect(line).not.toContain("sub/..");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 });
 
 describe("L4 real-world edges (round 6, key)", () => {
   // spec §8 "Không rò key": every process.env entry whose VALUE is the configured key (>= 8 chars) is removed, and every
   // child is spawned with the live env. Bun.spawn's default env is the startup snapshot, so a key that was in the
-  // mte's startup env (here under two names) leaks unless the spawn passes childEnv().
-  test("a command the model runs never sees the configured API key, even when it was in mte's startup environment", async () => {
+  // xlr's startup env (here under two names) leaks unless the spawn passes childEnv().
+  test("a command the model runs never sees the configured API key, even when it was in xlr's startup environment", async () => {
     gitInit(dir);
     const probe = `bun -e "console.log('KEY=' + (process.env.OPENAI_API_KEY ?? 'none') + ' ALIAS=' + (process.env.MY_ROUTER_KEY ?? 'none'))"`;
     const r = fakeRouter([{ tool: { name: "shell", args: { command: probe } } }, { text: "probed" }]);
@@ -1408,9 +1724,11 @@ describe("L4 real-world edges (round 6, key)", () => {
       const result = r.bodies[1].messages.find((m: any) => m.role === "tool").content;
       expect(result).toContain("KEY=none ALIAS=none");
       expect(result).not.toContain(key);
-      expect(r.auth[0]).toBe(`Bearer ${key}`); // mte itself still uses it
+      expect(r.auth[0]).toBe(`Bearer ${key}`); // xlr itself still uses it
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 });
 
@@ -1420,12 +1738,17 @@ describe("L1 contract basics (round 6, batch 2)", () => {
     const example = await Bun.file(join(import.meta.dir, "..", ".env.example")).text();
     const examples = [...example.matchAll(/^#\s*([A-Z_]+)=(.*)$/gm)];
     expect(examples.length).toBeGreaterThan(0);
-    for (const [, k, v] of examples) expect(() => loadConfig({ ...baseEnv, [k!]: parseEnv(`${k}=${v}`)[k!] })).not.toThrow();
+    for (const [, k, v] of examples)
+      expect(() => loadConfig({ ...baseEnv, [k!]: parseEnv(`${k}=${v}`)[k!] })).not.toThrow();
   });
 
-  test("the wizard's temp file <mte>/.env.tmp is git-ignored, like .env", () => {
+  test("the wizard's temp file <xlr>/.env.tmp is git-ignored, like .env", () => {
     const root = join(import.meta.dir, "..");
-    for (const f of [".env", ".env.tmp"]) expect({ f, code: Bun.spawnSync(["git", "check-ignore", "-q", f], { cwd: root }).exitCode }).toEqual({ f, code: 0 });
+    for (const f of [".env", ".env.tmp"])
+      expect({ f, code: Bun.spawnSync(["git", "check-ignore", "-q", f], { cwd: root }).exitCode }).toEqual({
+        f,
+        code: 0,
+      });
   });
 });
 
@@ -1436,13 +1759,16 @@ describe("L2 format (round 6, batch 2)", () => {
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
-      s.proc.stdin.write("/model\nevil-model\n"); s.proc.stdin.flush(); // \s in a /model pattern would join these into "/model evil-model"
+      s.proc.stdin.write("/model\nevil-model\n");
+      s.proc.stdin.flush(); // \s in a /model pattern would join these into "/model evil-model"
       await s.waitFor(/two pasted lines answered/);
       expect(r.bodies[0].model).toBe("fake-model");
       expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "/model\nevil-model" });
       expect(s.out).not.toMatch(/model: evil-model/);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("a CRLF paste is one prompt with LF newlines and no stray CR", async () => {
@@ -1451,12 +1777,15 @@ describe("L2 format (round 6, batch 2)", () => {
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
-      s.proc.stdin.write("alpha\r\nbeta\r\n"); s.proc.stdin.flush();
+      s.proc.stdin.write("alpha\r\nbeta\r\n");
+      s.proc.stdin.flush();
       await s.waitFor(/crlf ok/);
       expect(r.bodies.length).toBe(1);
       expect(lastSent(r.bodies[0].messages)).toEqual({ role: "user", content: "alpha\nbeta" });
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 
   test("a multi-line paste while a tool runs is ONE steer, not one steer per line", async () => {
@@ -1470,14 +1799,17 @@ describe("L2 format (round 6, batch 2)", () => {
       await s.waitFor(/\[y\]es/i);
       s.send("y");
       await Bun.sleep(300);
-      s.proc.stdin.write("change plan\nuse the other file\n"); s.proc.stdin.flush();
+      s.proc.stdin.write("change plan\nuse the other file\n");
+      s.proc.stdin.flush();
       await s.waitFor(/one steer received/, 15_000);
       const users = r.bodies[1].messages.filter((m: any) => m.role === "user").map((m: any) => m.content);
       expect(withoutMeter(users.at(-1))).toBe("change plan\nuse the other file");
       expect(users).not.toContain("change plan"); // not split into two turns
       expect(count(s.out, /↳ steer:/)).toBe(1);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 });
 
@@ -1486,11 +1818,21 @@ describe("L3 errors (round 6, batch 2)", () => {
   // the way a full disk, an antivirus lock or a read-only mount makes the final rename fail.
   const failingRename = (to: string) => {
     const fault = join(cfgDir, "fault.ts");
-    writeFileSync(fault, `import { mock } from "bun:test";\nimport * as real from "node:fs";\nmock.module("node:fs", () => ({ ...real, renameSync: () => { throw Object.assign(new Error("injected rename failure"), { code: "EIO" }); } }));\n`);
+    writeFileSync(
+      fault,
+      `import { mock } from "bun:test";\nimport * as real from "node:fs";\nmock.module("node:fs", () => ({ ...real, renameSync: () => { throw Object.assign(new Error("injected rename failure"), { code: "EIO" }); } }));\n`,
+    );
     const entry = join(import.meta.dir, "..", "src", "index.ts");
     const os: Record<string, string> = {};
-    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"]) if (process.env[k]) os[k] = process.env[k]!;
-    const proc = Bun.spawn([process.execPath, "--preload", fault, entry, "--config", to, "--setup"], { cwd: dir, env: { ...os, NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "HOME", "USERPROFILE", "TMPDIR"])
+      if (process.env[k]) os[k] = process.env[k]!;
+    const proc = Bun.spawn([process.execPath, "--preload", fault, entry, "--config", to, "--setup"], {
+      cwd: dir,
+      env: { ...os, NO_COLOR: "1" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
     procs.push(proc);
     return proc;
   };
@@ -1498,7 +1840,9 @@ describe("L3 errors (round 6, batch 2)", () => {
   test("a failed final rename leaves no <file>.tmp behind: the API key is not left in a temp file", async () => {
     const envFile = join(cfgDir, ".env");
     const proc = failingRename(envFile);
-    proc.stdin.write("http://localhost:1/v1\nsk-must-not-linger-123\n\n"); proc.stdin.flush(); proc.stdin.end();
+    proc.stdin.write("http://localhost:1/v1\nsk-must-not-linger-123\n\n");
+    proc.stdin.flush();
+    proc.stdin.end();
     const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     const err = await new Response(proc.stderr).text();
     expect(code).not.toBe("hung");
@@ -1513,7 +1857,9 @@ describe("L3 errors (round 6, batch 2)", () => {
     const before = "OPENAI_BASE_URL=http://old.example/v1\nOPENAI_API_KEY=sk-old-key-000\nMODEL=old\n";
     writeFileSync(envFile, before);
     const proc = failingRename(envFile);
-    proc.stdin.write("y\nhttp://localhost:1/v1\nsk-new-key-123\n\n"); proc.stdin.flush(); proc.stdin.end();
+    proc.stdin.write("y\nhttp://localhost:1/v1\nsk-new-key-123\n\n");
+    proc.stdin.flush();
+    proc.stdin.end();
     const code = await Promise.race([proc.exited, Bun.sleep(8_000).then(() => "hung")]);
     expect(code).not.toBe("hung");
     expect(code).not.toBe(0);
@@ -1533,20 +1879,25 @@ describe("L3 errors (round 6, batch 2)", () => {
       s.send("");
       await s.waitFor(/TAVILY_API_KEY/);
       s.send(""); // no Tavily key in this test
-      await s.waitFor(READY); // the header: the wizard wrote the file and mte started
+      await s.waitFor(READY); // the header: the wizard wrote the file and xlr started
       expect(await Bun.file(join(cfgDir, ".env.tmp")).exists()).toBe(false);
       const written = await Bun.file(s.envFile).text();
       expect(written).not.toContain("sk-stale-leftover");
       expect(written).not.toContain("GARBAGE");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 25_000);
 });
 
 describe("L4 real-world edges (round 6, batch 2)", () => {
   test("every spelling of 'always' at a write prompt re-asks; none approves the rest of the session", async () => {
     gitInit(dir);
-    const r = fakeRouter([{ tool: { name: "write", args: { path: "w.txt", content: "w" } } }, { text: "written once" }]);
+    const r = fakeRouter([
+      { tool: { name: "write", args: { path: "w.txt", content: "w" } } },
+      { text: "written once" },
+    ]);
     try {
       const s = repl(cfg(r.url), dir);
       await s.waitFor(READY);
@@ -1556,7 +1907,8 @@ describe("L4 real-world edges (round 6, batch 2)", () => {
       for (const a of ["a", "A", "always", " always "]) {
         s.send(a);
         asks++;
-        for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < asks; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`'${a}' did not re-ask:\n${s.out}`);
+        for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < asks; await Bun.sleep(25))
+          if (Date.now() - t0 > 8_000) throw new Error(`'${a}' did not re-ask:\n${s.out}`);
       }
       expect(await Bun.file(join(dir, "w.txt")).exists()).toBe(false);
       expect(r.bodies.length).toBe(1); // nothing reached the model while it re-asked
@@ -1564,7 +1916,9 @@ describe("L4 real-world edges (round 6, batch 2)", () => {
       await s.waitFor(/written once/);
       expect(await Bun.file(join(dir, "w.txt")).text()).toBe("w");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("after 'a' on shell, a later write still asks: 'always' is per tool, never a session-wide pass", async () => {
@@ -1580,13 +1934,16 @@ describe("L4 real-world edges (round 6, batch 2)", () => {
       s.send("go");
       await s.waitFor(/\[a\]lways/i);
       s.send("a");
-      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 2; await Bun.sleep(25)) if (Date.now() - t0 > 8_000) throw new Error(`write did not ask:\n${s.out}`);
+      for (const t0 = Date.now(); count(s.out, /\[y\]es \[n\]o/) < 2; await Bun.sleep(25))
+        if (Date.now() - t0 > 8_000) throw new Error(`write did not ask:\n${s.out}`);
       expect(await Bun.file(join(dir, "after.txt")).exists()).toBe(false);
       s.send("n");
       await s.waitFor(/end/);
       expect(await Bun.file(join(dir, "after.txt")).exists()).toBe(false);
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 });
 
@@ -1616,7 +1973,9 @@ describe("L1 contract basics (PR B: Tavily key)", () => {
       await s.waitFor(literal(WEB_OFF));
       expect(count(s.out, /web search off:/)).toBe(1); // exactly one line: the wizard does not print its own copy
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("first run: a Tavily key is stored in the file and no missing-key warning is printed", async () => {
@@ -1639,7 +1998,9 @@ describe("L1 contract basics (PR B: Tavily key)", () => {
       expect(parseEnv(await Bun.file(s.envFile).text()).TAVILY_API_KEY).toBe(key);
       expect(s.out).not.toContain("web search off:");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("--setup with an old key uses the keep prompt, and Enter keeps it (a blank answer never deletes it)", async () => {
@@ -1663,7 +2024,9 @@ describe("L1 contract basics (PR B: Tavily key)", () => {
       expect(parseEnv(await Bun.file(s.envFile).text()).TAVILY_API_KEY).toBe(old);
       expect(s.out).not.toContain("web search off:");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 });
 
@@ -1691,7 +2054,9 @@ describe("L2 format (PR B: Tavily key)", () => {
       expect(written.TAVILY_API_KEY).not.toBe(old);
       expect(s.out).not.toContain("web search off:");
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 30_000);
 
   test("startup prints the missing-key warning once and never again per request", async () => {
@@ -1708,7 +2073,9 @@ describe("L2 format (PR B: Tavily key)", () => {
       await s.waitFor(/answered again/);
       expect(count(s.out, /web search off:/)).toBe(1); // one line at startup, not one per turn
       await s.exit();
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 });
 
@@ -1722,6 +2089,8 @@ describe("L3 errors (PR B: Tavily key)", () => {
       expect(count(s.out, /web search off:/)).toBe(1);
       await s.waitFor(READY);
       expect(await s.exit()).toBe(0);
-    } finally { r.stop(); }
+    } finally {
+      r.stop();
+    }
   }, 20_000);
 });

@@ -127,7 +127,7 @@ const writeJson = (p: string, data: unknown) => {
   mkdirSync(dirname(p), { recursive: true });
   writeFileSync(p, JSON.stringify(data));
 };
-const writeGlobal = (mcpServers: Record<string, unknown>) => writeJson(join(home, ".mte", "mcp.json"), { mcpServers });
+const writeGlobal = (mcpServers: Record<string, unknown>) => writeJson(join(home, ".xlr", "mcp.json"), { mcpServers });
 const track = (m: McpManager): McpManager => {
   managers.push(m);
   return m;
@@ -143,7 +143,7 @@ const makeStdio = (name: string, state: Record<string, unknown>, extra: Record<s
 const ctx = (): ToolCtx => ({ cwd, signal: new AbortController().signal });
 
 beforeAll(() => {
-  suiteRoot = mkdtempSync(join(tmpdir(), "mte-safeguards-"));
+  suiteRoot = mkdtempSync(join(tmpdir(), "xlr-safeguards-"));
   scriptPath = join(suiteRoot, "fake-stdio.ts");
   writeFileSync(scriptPath, fakeStdioSource);
 });
@@ -305,9 +305,9 @@ describe("L1 Safeguards contract basics", () => {
 
   test("redacted audit logger records launch and call decisions in session 0o600 JSONL and keeps file-less mode disk-free", async () => {
     const secret = "sk-audit-secret-value-987654";
-    const sessionFile = join(home, ".mte", "sessions", "proj", "20261231-s1.jsonl");
+    const sessionFile = join(home, ".xlr", "sessions", "proj", "20261231-s1.jsonl");
     const auditFile = sessionAuditPath(sessionFile);
-    expect(auditFile).toBe(join(home, ".mte", "sessions", "proj", "audit", "20261231-s1.jsonl"));
+    expect(auditFile).toBe(join(home, ".xlr", "sessions", "proj", "audit", "20261231-s1.jsonl"));
 
     const logger = createPolicyAuditLogger({
       filePath: () => auditFile,
@@ -716,7 +716,7 @@ describe("L3 Safeguards errors, security and recovery", () => {
     async () => {
       const victim = join(caseRoot, "victim.txt");
       writeFileSync(victim, "ORIGINAL");
-      const linkPath = join(home, ".mte", "sessions", "proj", "s.audit.jsonl");
+      const linkPath = join(home, ".xlr", "sessions", "proj", "s.audit.jsonl");
       mkdirSync(dirname(linkPath), { recursive: true });
       symlinkSync(victim, linkPath);
 
@@ -804,7 +804,7 @@ describe("L4 Safeguards real-world edges", () => {
     });
     servers.push(router);
 
-    writeJson(join(home, ".mte", "providers.json"), {
+    writeJson(join(home, ".xlr", "providers.json"), {
       version: 1,
       active: "fake",
       providers: [
@@ -889,7 +889,7 @@ describe("L4 Safeguards real-world edges", () => {
   });
 
   test("loadPluginTools forwards and validates policy metadata, hard-denies physical_effect/missing isolation, and defaults alwaysable to false", async () => {
-    const plugDir = join(home, ".mte", "tools");
+    const plugDir = join(home, ".xlr", "tools");
     mkdirSync(plugDir, { recursive: true });
     writeFileSync(
       join(plugDir, "safeguards-plugins.ts"),

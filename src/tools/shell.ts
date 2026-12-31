@@ -1594,11 +1594,11 @@ export const shell: Tool<string> = {
     // Refused before any spawn: a deletion command must never run, even if the user picked [a]lways for shell.
     const hit = findDeleteCommand(command);
     if (hit)
-      throw new Error(`blocked: file deletion is forbidden in mte (${hit}). Ask the user to delete files manually.`);
+      throw new Error(`blocked: file deletion is forbidden in xlr (${hit}). Ask the user to delete files manually.`);
     const deviceHit = findDeviceCommand(command);
     if (deviceHit)
       throw new Error(
-        `blocked by policy: hardware/device/flashing access is disabled in mte (${deviceHit}). Pending separate safety review.`,
+        `blocked by policy: hardware/device/flashing access is disabled in xlr (${deviceHit}). Pending separate safety review.`,
       );
     // Models send 0 to mean "no limit"; anything but a positive number falls back to the default.
     const secs = typeof args.timeout === "number" && args.timeout > 0 ? Math.min(args.timeout, MAX_SECS) : 120;
@@ -1606,7 +1606,7 @@ export const shell: Tool<string> = {
     // shortcut: a descendant that escapes the tree (`start /b`, `server &`, setsid) keeps running and may hold the pipes; run() then waits GRACE_MS and returns what it has (a success if the command itself exited). Upgrade by tracking such children (job object / cgroup).
     // POSIX: own process group so one SIGKILL reaches every descendant. Windows: `taskkill /T` walks the tree.
     const posix = process.platform !== "win32";
-    // If the mte config lives inside cwd (or a protected `.env*` exists in cwd or any ancestor), Bun would auto-load it
+    // If the xlr config lives inside cwd (or a protected `.env*` exists in cwd or any ancestor), Bun would auto-load it
     // into the child, exposing the key. Disable env-file loading in that case only.
     const configInside = hasProtectedEnvFileAbove(cwd, protectedPaths);
     const noEnv = configInside ? { BUN_OPTIONS: stripBunEnvFileFlags(process.env.BUN_OPTIONS) } : undefined;

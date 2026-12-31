@@ -1,7 +1,7 @@
 // Pure model metadata parsing, discovery URL validation, effort option helpers, and display formatting.
 // See docs/plan-flex-providers.md. Imports only from reasoning.ts and providers.ts (no I/O, no global state).
 import { DEFAULT_PROTOCOL, isValidProviderName, type Protocol } from "./providers.ts";
-import { EFFORTS, LEVELS, isObj, type Effort, type Level } from "./reasoning.ts";
+import { EFFORTS, type Effort, isObj, LEVELS, type Level } from "./reasoning.ts";
 
 export type ModelInfo = {
   id: string;
@@ -36,8 +36,7 @@ export type DiscoveryErrorInfo = {
 
 const LEVEL_SET: ReadonlySet<string> = new Set(LEVELS);
 const isLevel = (v: unknown): v is Level => typeof v === "string" && LEVEL_SET.has(v);
-const isPositiveSafeInt = (v: unknown): v is number =>
-  typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+const isPositiveSafeInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
 
 // Strip OSC, CSI, 2-byte ESC, C0/C1 controls, Unicode line/paragraph separators, bidi/format controls, and braille blank.
 // Collapse whitespace runs to a single space and trim.
@@ -86,14 +85,14 @@ const RECOGNIZED_ENDPOINTS = ["/chat/completions", "/responses", "/messages", "/
 
 export type DiscoveryUrlResult =
   | {
-    ok: true;
-    baseUrl: string;
-    catalogUrl: string;
-    host: string;
-    catalogPath: string;
-    origin: string;
-    strippedEndpoint?: (typeof RECOGNIZED_ENDPOINTS)[number];
-  }
+      ok: true;
+      baseUrl: string;
+      catalogUrl: string;
+      host: string;
+      catalogPath: string;
+      origin: string;
+      strippedEndpoint?: (typeof RECOGNIZED_ENDPOINTS)[number];
+    }
   | { ok: false; error: string };
 
 // Validate a custom provider URL for discovery:
@@ -211,9 +210,7 @@ export function parseModelMetadata(
   const ownedBy = typeof item.owned_by === "string" && item.owned_by ? item.owned_by : undefined;
   const contextWindow = extractContextWindow(item);
   const displayName = firstCleanString(
-    protocol === "gemini"
-      ? [item.display_name, item.displayName]
-      : [item.display_name, item.displayName, item.name],
+    protocol === "gemini" ? [item.display_name, item.displayName] : [item.display_name, item.displayName, item.name],
   );
   const maxOutputTokens = firstPositiveSafeInt([
     item.max_output_tokens,
@@ -237,16 +234,17 @@ export function parseModelMetadata(
     };
   }
 
-  let maxReasoningTokens = firstPositiveSafeInt([
+  const maxReasoningTokens = firstPositiveSafeInt([
     item.max_reasoning_tokens,
     isObj(item.reasoning) ? item.reasoning.max_tokens : undefined,
   ]);
 
-  const rawEfforts = Array.isArray(item.supported_reasoning_efforts) && item.supported_reasoning_efforts.length > 0
-    ? item.supported_reasoning_efforts
-    : Array.isArray(item.reasoning_efforts) && item.reasoning_efforts.length > 0
-      ? item.reasoning_efforts
-      : undefined;
+  const rawEfforts =
+    Array.isArray(item.supported_reasoning_efforts) && item.supported_reasoning_efforts.length > 0
+      ? item.supported_reasoning_efforts
+      : Array.isArray(item.reasoning_efforts) && item.reasoning_efforts.length > 0
+        ? item.reasoning_efforts
+        : undefined;
 
   const explicitMax = isLevel(item.max_reasoning_effort) ? item.max_reasoning_effort : undefined;
 
@@ -291,14 +289,15 @@ export function parseModelMetadata(
   if (explicitMax && explicitMax !== "none") hasPositiveEffortEvidence = true;
 
   const hasSupportedReasoningParam =
-    Array.isArray(item.supported_parameters)
-    && item.supported_parameters.some((p) => p === "reasoning" || p === "reasoning_effort");
+    Array.isArray(item.supported_parameters) &&
+    item.supported_parameters.some((p) => p === "reasoning" || p === "reasoning_effort");
 
-  const thinking: boolean | undefined = explicitThinking === true
-    ? true
-    : (hasPositiveEffortEvidence || maxReasoningTokens !== undefined || hasSupportedReasoningParam)
+  const thinking: boolean | undefined =
+    explicitThinking === true
       ? true
-      : undefined;
+      : hasPositiveEffortEvidence || maxReasoningTokens !== undefined || hasSupportedReasoningParam
+        ? true
+        : undefined;
 
   return {
     ...(ownedBy && { ownedBy }),
@@ -387,7 +386,7 @@ export function effortWarningFor(level: Effort, model?: ModelInfo): string | und
   return undefined;
 }
 
-// Human-readable mapping note where native wire values differ from the MTE level label.
+// Human-readable mapping note where native wire values differ from the XLR level label.
 export function nativeMappedEffortLabel(protocol: Protocol, level: Effort): string | undefined {
   if (level === "default") return undefined;
   if (protocol === "anthropic") {

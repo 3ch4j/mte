@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "../src/provider.ts";
 import { clampMaxTurns, runSubagent, type SubagentOpts } from "../src/subagent.ts";
 import type { TaskBridge, TaskItem } from "../src/tasks.ts";
@@ -66,7 +66,7 @@ const ctx = (extra: Partial<ToolCtx> = {}): ToolCtx => ({
 });
 
 async function tempDir(): Promise<string> {
-  return mkdtemp(join(tmpdir(), "mte-subagent-"));
+  return mkdtemp(join(tmpdir(), "xlr-subagent-"));
 }
 
 const allActiveTools = (): Tool[] => [
@@ -111,10 +111,7 @@ describe("L1 contract basics", () => {
     expect(await subagent.run({ task: "  find files  " }, hookCtx)).toBe("ok");
     expect(seen[0]).toMatchObject({ profile: "research", task: "find files", max_turns: 20 });
 
-    await subagent.run(
-      { profile: "worker", task: "do", context: "ctx", model: " m ", max_turns: 2.9 },
-      hookCtx,
-    );
+    await subagent.run({ profile: "worker", task: "do", context: "ctx", model: " m ", max_turns: 2.9 }, hookCtx);
     expect(seen[1]).toEqual({ profile: "worker", task: "do", context: "ctx", model: "m", max_turns: 2 });
 
     await subagent.run({ task: "t", max_turns: 0 }, hookCtx);
@@ -167,14 +164,14 @@ describe("L1 contract basics", () => {
       expect(approves).toBe(0);
       expect(result).toBe("[subagent:research · 2 turns]\nThe file says hello.");
 
-      expect(events.map((e) => e.type)).toEqual([
-        "subagent_start",
-        "subagent_tool",
-        "subagent_tool",
-        "subagent_end",
-      ]);
+      expect(events.map((e) => e.type)).toEqual(["subagent_start", "subagent_tool", "subagent_tool", "subagent_end"]);
       expect(events.some((e) => e.type === "text")).toBe(false);
-      expect(events[0]).toMatchObject({ type: "subagent_start", profile: "research", model: "active-model", task: "read a.txt and report" });
+      expect(events[0]).toMatchObject({
+        type: "subagent_start",
+        profile: "research",
+        model: "active-model",
+        task: "read a.txt and report",
+      });
       expect(events[1]).toMatchObject({ type: "subagent_tool", phase: "start", call: { id: "c1" } });
       expect(events[2]).toMatchObject({ type: "subagent_tool", phase: "end", call: { id: "c1" } });
       expect(events[3]).toMatchObject({ type: "subagent_end", profile: "research", turns: 2 });
@@ -362,7 +359,12 @@ describe("L1 contract basics", () => {
       const ran: string[] = [];
       const planAgent = createAgent({
         provider: scripted([
-          { calls: [call("w1", "subagent", { profile: "worker", task: "do" }), call("r1", "subagent", { profile: "research", task: "look" })] },
+          {
+            calls: [
+              call("w1", "subagent", { profile: "worker", task: "do" }),
+              call("r1", "subagent", { profile: "research", task: "look" }),
+            ],
+          },
           { content: "finished" },
         ]),
         tools: [subagent],
@@ -442,11 +444,7 @@ describe("L2 format, framing and bounds", () => {
         context: "background info",
         cwd: dir,
         tools: [stub("read")],
-        providerFor: () =>
-          scripted(
-            [{ calls: [call("c1", "read", {})] }, { content: "ok" }],
-            captures,
-          ),
+        providerFor: () => scripted([{ calls: [call("c1", "read", {})] }, { content: "ok" }], captures),
         model: "m",
       });
       const user = captures[0]!.messages.find((m) => m.role === "user") as { content: string };

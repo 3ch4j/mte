@@ -3,16 +3,26 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createProvider as realCreateProvider, type Provider } from "../../src/provider.ts";
-import { loadProbes, resolveJudgeTarget, resolveTargets } from "./config.ts";
-import { diffReports, judgeQualitative, redact, redactSecrets } from "./scoring.ts";
-import { suiteByName } from "./scenarios.ts";
-import {
-  EVAL_SCHEMA_VERSION, SESSION_REPLAY_SUITE, SYNTHETIC_SUITES,
-  type EvalCliOptions, type EvalReport, type EvalTarget, type ProviderStats, type Probe, type Sandbox, type SuiteContext,
-  type SuiteName, type SuiteResult, type TargetRunResult,
-} from "./types.ts";
 import type { Message, ToolSchema } from "../../src/provider.ts";
+import { type Provider, createProvider as realCreateProvider } from "../../src/provider.ts";
+import { loadProbes, resolveJudgeTarget, resolveTargets } from "./config.ts";
+import { suiteByName } from "./scenarios.ts";
+import { diffReports, judgeQualitative, redact, redactSecrets } from "./scoring.ts";
+import {
+  EVAL_SCHEMA_VERSION,
+  type EvalCliOptions,
+  type EvalReport,
+  type EvalTarget,
+  type Probe,
+  type ProviderStats,
+  type Sandbox,
+  SESSION_REPLAY_SUITE,
+  type SuiteContext,
+  type SuiteName,
+  type SuiteResult,
+  SYNTHETIC_SUITES,
+  type TargetRunResult,
+} from "./types.ts";
 
 // Wrap one provider and count calls, latency and the router's usage records. Each call is one async-generator run.
 export function instrumentProvider(provider: Provider): { provider: Provider; stats: ProviderStats } {
@@ -37,7 +47,8 @@ export function instrumentProvider(provider: Provider): { provider: Provider; st
           stats.completionTokens.push(usage.completion_tokens);
           if (usage.cached_tokens !== undefined) {
             stats.cachedTokens.push(usage.cached_tokens);
-            if (usage.prompt_tokens > 0) stats.cacheHitRates.push(Math.min(1, Math.max(0, usage.cached_tokens / usage.prompt_tokens)));
+            if (usage.prompt_tokens > 0)
+              stats.cacheHitRates.push(Math.min(1, Math.max(0, usage.cached_tokens / usage.prompt_tokens)));
           }
         }
         yield ev;
@@ -54,10 +65,10 @@ export function instrumentProvider(provider: Provider): { provider: Provider; st
   return { provider: instrumented, stats };
 }
 
-// Fresh temp root + HOME + cwd per suite. Memory/session code writes `$HOME/.mte/...` and `<cwd>/AGENTS.md` only, so the
-// user's real `~/.mte` is never reachable from a suite.
+// Fresh temp root + HOME + cwd per suite. Memory/session code writes `$HOME/.xlr/...` and `<cwd>/AGENTS.md` only, so the
+// user's real `~/.xlr` is never reachable from a suite.
 export async function createSandbox(root?: string): Promise<Sandbox> {
-  const dir = await mkdtemp(join(root ?? tmpdir(), "mte-eval-"));
+  const dir = await mkdtemp(join(root ?? tmpdir(), "xlr-eval-"));
   const home = join(dir, "home");
   const cwd = join(dir, "project");
   await mkdir(home, { recursive: true });
@@ -197,7 +208,8 @@ async function pool<T, R>(items: readonly T[], limit: number, run: (item: T) => 
   return results;
 }
 
-const suiteNamesOf = (opts: EvalCliOptions): SuiteName[] => (opts.suites.length ? [...opts.suites] : [...SYNTHETIC_SUITES]);
+const suiteNamesOf = (opts: EvalCliOptions): SuiteName[] =>
+  opts.suites.length ? [...opts.suites] : [...SYNTHETIC_SUITES];
 
 // Gate evaluation: a failed baseline diff (only when requested) and any target below --min-score.
 export function evaluateGates(report: EvalReport, opts: EvalCliOptions): { passed: boolean; failures: string[] } {
@@ -211,7 +223,8 @@ export function evaluateGates(report: EvalReport, opts: EvalCliOptions): { passe
   }
   if (opts.minScore !== undefined) {
     for (const target of report.targets) {
-      if (target.score < opts.minScore) failures.push(`target ${target.id} score ${target.score.toFixed(3)} is below --min-score ${opts.minScore}`);
+      if (target.score < opts.minScore)
+        failures.push(`target ${target.id} score ${target.score.toFixed(3)} is below --min-score ${opts.minScore}`);
     }
   }
   return { passed: failures.length === 0, failures };
@@ -231,10 +244,13 @@ export async function readEvalReport(path: string): Promise<EvalReport> {
   } catch {
     throw new Error(`invalid baseline file ${path}: not valid JSON`);
   }
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`invalid baseline file ${path}: expected a JSON object`);
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw))
+    throw new Error(`invalid baseline file ${path}: expected a JSON object`);
   const report = raw as Partial<EvalReport>;
   if (report.schemaVersion !== EVAL_SCHEMA_VERSION) {
-    throw new Error(`invalid baseline file ${path}: unsupported schemaVersion ${JSON.stringify(report.schemaVersion)} (expected ${EVAL_SCHEMA_VERSION})`);
+    throw new Error(
+      `invalid baseline file ${path}: unsupported schemaVersion ${JSON.stringify(report.schemaVersion)} (expected ${EVAL_SCHEMA_VERSION})`,
+    );
   }
   if (!Array.isArray(report.targets)) throw new Error(`invalid baseline file ${path}: targets must be an array`);
   for (const [i, target] of report.targets.entries()) {
@@ -247,10 +263,12 @@ export async function readEvalReport(path: string): Promise<EvalReport> {
     }
     for (const [j, suite] of suites.entries()) {
       const where = `invalid baseline file ${path}: targets[${i}].suites[${j}]`;
-      if (suite === null || typeof suite !== "object" || Array.isArray(suite)) throw new Error(`${where} is not an object`);
+      if (suite === null || typeof suite !== "object" || Array.isArray(suite))
+        throw new Error(`${where} is not an object`);
       const entry = suite as { suite?: unknown; score?: unknown; invariants?: unknown };
       if (typeof entry.suite !== "string") throw new Error(`${where} has no string suite name`);
-      if (typeof entry.score !== "number" || !Number.isFinite(entry.score)) throw new Error(`${where} has no finite numeric score`);
+      if (typeof entry.score !== "number" || !Number.isFinite(entry.score))
+        throw new Error(`${where} has no finite numeric score`);
       if (!Array.isArray(entry.invariants)) throw new Error(`${where}.invariants must be an array`);
     }
   }
@@ -258,24 +276,27 @@ export async function readEvalReport(path: string): Promise<EvalReport> {
 }
 
 function validateOptions(opts: EvalCliOptions) {
-  if (!Number.isInteger(opts.concurrency) || opts.concurrency < 1) throw new Error("--concurrency must be an integer >= 1");
-  if (!Number.isFinite(opts.tolerance) || opts.tolerance < 0 || opts.tolerance > 1) throw new Error("--tolerance must be between 0 and 1");
+  if (!Number.isInteger(opts.concurrency) || opts.concurrency < 1)
+    throw new Error("--concurrency must be an integer >= 1");
+  if (!Number.isFinite(opts.tolerance) || opts.tolerance < 0 || opts.tolerance > 1)
+    throw new Error("--tolerance must be between 0 and 1");
   if (opts.minScore !== undefined && (!Number.isFinite(opts.minScore) || opts.minScore < 0 || opts.minScore > 1)) {
     throw new Error("--min-score must be between 0 and 1");
   }
   const names = suiteNamesOf(opts);
-  if (names.includes(SESSION_REPLAY_SUITE) && !opts.session) throw new Error('suite "session-replay" requires --session <path.jsonl>');
+  if (names.includes(SESSION_REPLAY_SUITE) && !opts.session)
+    throw new Error('suite "session-replay" requires --session <path.jsonl>');
 }
 
 // Run every target × suite, diff the baseline (when set), gate and assemble a schema v2 report.
 export async function runEval(opts: EvalCliOptions, deps: RunnerDeps = {}): Promise<EvalReport> {
   validateOptions(opts);
   // Targets, the judge and custom probes resolve exactly like the CLI does when the caller does not inject them.
-  const targets = deps.targets ?? await resolveTargets(opts);
+  const targets = deps.targets ?? (await resolveTargets(opts));
   if (!targets.length) throw new Error("no eval targets resolved");
   const noModel = targets.find((t) => !t.model.trim() || !t.cfg.model.trim());
   if (noModel) throw new Error(`no model selected for target "${noModel.id}": pass --model <id> before any request`);
-  const judgeTarget = opts.judge ? deps.judgeTarget ?? await resolveJudgeTarget(opts, targets[0]!) : undefined;
+  const judgeTarget = opts.judge ? (deps.judgeTarget ?? (await resolveJudgeTarget(opts, targets[0]!))) : undefined;
   const createProvider = deps.createProvider ?? ((target: EvalTarget) => realCreateProvider(target.cfg));
   const createJudgeProvider = deps.createJudgeProvider ?? ((target: EvalTarget) => realCreateProvider(target.cfg));
   const now = deps.now ?? (() => new Date());
@@ -311,15 +332,48 @@ export async function runEval(opts: EvalCliOptions, deps: RunnerDeps = {}): Prom
     schemaVersion: EVAL_SCHEMA_VERSION,
     generatedAt: now().toISOString(),
     options: { suites: suiteNames, concurrency: opts.concurrency, tolerance: opts.tolerance, judge: opts.judge },
-    ...(judgeTarget ? { judge: { model: judgeTarget.model, ...(judgeTarget.profile !== undefined ? { profile: judgeTarget.profile } : {}) } } : {}),
+    ...(judgeTarget
+      ? {
+          judge: {
+            model: judgeTarget.model,
+            ...(judgeTarget.profile !== undefined ? { profile: judgeTarget.profile } : {}),
+          },
+        }
+      : {}),
     targets: targetResults,
-    ...(baseline ? { baseline: diffReports({ schemaVersion: EVAL_SCHEMA_VERSION, generatedAt: "", options: { suites: suiteNames, concurrency: opts.concurrency, tolerance: opts.tolerance, judge: opts.judge }, targets: targetResults, gates: { failOnRegression: false, passed: true, failures: [] } }, baseline, opts.tolerance) } : {}),
-    gates: { ...(opts.minScore !== undefined ? { minScore: opts.minScore } : {}), failOnRegression: opts.failOnRegression, passed: true, failures: [] },
+    ...(baseline
+      ? {
+          baseline: diffReports(
+            {
+              schemaVersion: EVAL_SCHEMA_VERSION,
+              generatedAt: "",
+              options: {
+                suites: suiteNames,
+                concurrency: opts.concurrency,
+                tolerance: opts.tolerance,
+                judge: opts.judge,
+              },
+              targets: targetResults,
+              gates: { failOnRegression: false, passed: true, failures: [] },
+            },
+            baseline,
+            opts.tolerance,
+          ),
+        }
+      : {}),
+    gates: {
+      ...(opts.minScore !== undefined ? { minScore: opts.minScore } : {}),
+      failOnRegression: opts.failOnRegression,
+      passed: true,
+      failures: [],
+    },
   };
   const gates = evaluateGates(report, opts);
   report.gates.passed = gates.passed;
   report.gates.failures = gates.failures;
   // The report boundary scrubs every resolved key: a caller that serializes the report itself is safe too.
-  const secrets = [...targets, ...(judgeTarget ? [judgeTarget] : [])].map((t) => t.cfg.apiKey).filter((k) => k.length > 0);
+  const secrets = [...targets, ...(judgeTarget ? [judgeTarget] : [])]
+    .map((t) => t.cfg.apiKey)
+    .filter((k) => k.length > 0);
   return redactSecrets(report, secrets) as EvalReport;
 }

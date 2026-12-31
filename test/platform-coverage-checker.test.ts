@@ -75,7 +75,7 @@ afterEach(() => {
   }
 });
 function newRoot(): string {
-  const root = mkdtempSync(join(tmpdir(), "mte-cov-"));
+  const root = mkdtempSync(join(tmpdir(), "xlr-cov-"));
   roots.push(root);
   return root;
 }

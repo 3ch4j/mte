@@ -1,11 +1,11 @@
-// Sharded memory v2, kept outside the project: ~/.mte/memory/<encoded-cwd>/ (project) and ~/.mte/memory/_global/.
+// Sharded memory v2, kept outside the project: ~/.xlr/memory/<encoded-cwd>/ (project) and ~/.xlr/memory/_global/.
 // See docs/architecture.md §5 and docs/plan-memory-v2.md §3.1. index.md is the only shard injected into the system prompt;
 // topic shards are read, searched, recalled and curated through the memory tool or the REPL commands.
 import { chmod, mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
-import { cutAt, isInside, realTarget, replaceFile } from "./tools/guard.ts";
+import { dirname, join, resolve } from "node:path";
 import { encodeProjectPath } from "./session.ts";
+import { cutAt, isInside, realTarget, replaceFile } from "./tools/guard.ts";
 
 export const MAX_INDEX_CHARS = 2_000;
 export const MAX_SHARD_CHARS = 16_000;
@@ -44,11 +44,11 @@ export type MemoryDistillResult = {
 };
 
 export function memoryDir(cwd: string, home?: string): string {
-  return join(home ?? homedir(), ".mte", "memory", encodeProjectPath(cwd));
+  return join(home ?? homedir(), ".xlr", "memory", encodeProjectPath(cwd));
 }
 
 export function globalMemoryDir(home?: string): string {
-  return join(home ?? homedir(), ".mte", "memory", GLOBAL_DIR_NAME);
+  return join(home ?? homedir(), ".xlr", "memory", GLOBAL_DIR_NAME);
 }
 
 export function isValidTopic(topic: string): boolean {
@@ -68,7 +68,8 @@ function dirFor(cwd: string, scope: MemoryScope, home?: string): string {
 // Every memory path is judged as the real target it lands on (guard.ts realTarget: links followed, a dangling link
 // refused), so a link inside the memory directory can never move a read or write outside it, in either scope.
 function shardPath(cwd: string, topic: string, scope: MemoryScope, home?: string): string {
-  if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
+  if (!isValidTopic(topic))
+    throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const dir = dirFor(cwd, scope, home);
   const realDir = realTarget(dir);
   const real = realTarget(join(dir, `${topic}.md`));
@@ -194,10 +195,7 @@ async function scanShards(cwd: string, home: string | undefined, scope: MemorySc
   return out;
 }
 
-export async function listShards(
-  cwd: string,
-  opts: { home?: string; scope?: MemoryScope } = {},
-): Promise<ShardInfo[]> {
+export async function listShards(cwd: string, opts: { home?: string; scope?: MemoryScope } = {}): Promise<ShardInfo[]> {
   const scans = await scanShards(cwd, opts.home, opts.scope ?? "project");
   // Exact legacy shape: an extra `scope`/`entries` key would break existing deep-equality assertions.
   return scans.map((s) => ({ topic: s.topic, lines: s.lines, chars: s.chars, summary: s.summary }));
@@ -339,14 +337,21 @@ export async function appendMemoryNote(
   const body = norm(note).trim();
   if (!body) throw new Error("memory note is empty");
   return withDirLock(dirFor(cwd, scope, opts.home), async () => {
-    const existing = await Bun.file(real).text().catch((e) => {
-      if (isEnoent(e)) return "";
-      throw e;
-    });
+    const existing = await Bun.file(real)
+      .text()
+      .catch((e) => {
+        if (isEnoent(e)) return "";
+        throw e;
+      });
     const normExisting = norm(existing);
     const key = body.toLowerCase();
     const entryBodies = logicalEntries(normExisting.split("\n")).map((e) =>
-      e.lines.join("\n").replace(/^[-*]\s+/, "").replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "").trim().toLowerCase(),
+      e.lines
+        .join("\n")
+        .replace(/^[-*]\s+/, "")
+        .replace(/^\[\d{4}-\d{2}-\d{2}\]\s*/, "")
+        .trim()
+        .toLowerCase(),
     );
     if (entryBodies.includes(key)) {
       // The scope is echoed only when the caller asked for one explicitly: existing assertions expect the legacy shape.
@@ -379,10 +384,12 @@ export async function writeShard(
 }
 
 async function readShardForEdit(cwd: string, topic: string, scope: MemoryScope, home?: string): Promise<string> {
-  return Bun.file(shardPath(cwd, topic, scope, home)).text().catch((e) => {
-    if (isEnoent(e)) throw new Error(`no memory shard "${topic}"`);
-    throw e;
-  });
+  return Bun.file(shardPath(cwd, topic, scope, home))
+    .text()
+    .catch((e) => {
+      if (isEnoent(e)) throw new Error(`no memory shard "${topic}"`);
+      throw e;
+    });
 }
 
 // Whole-entry, case-sensitive substring match. 0 or > 1 matches throw before anything is written, so a typo can never
@@ -395,7 +402,9 @@ function exactlyOne(entries: readonly LogicalEntry[], match: string, topic: stri
   const hits = matchingEntries(entries, match);
   if (hits.length === 0) throw new Error(`no matching memory note in "${topic}"`);
   if (hits.length > 1) {
-    throw new Error(`ambiguous memory match in "${topic}" (${hits.length} notes match); provide a more specific substring`);
+    throw new Error(
+      `ambiguous memory match in "${topic}" (${hits.length} notes match); provide a more specific substring`,
+    );
   }
   return hits[0]!;
 }
@@ -407,7 +416,8 @@ export async function updateMemoryNote(
   replacement: string,
   opts: { home?: string; now?: Date; scope?: MemoryScope } = {},
 ): Promise<{ topic: string; scope: MemoryScope; updated: boolean }> {
-  if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
+  if (!isValidTopic(topic))
+    throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const scope = opts.scope ?? "project";
   // The shard text is normalized to LF before matching, so a CRLF `match` must be normalized too or it never hits.
   const needle = norm(match).trim();
@@ -436,7 +446,8 @@ export async function deleteMemoryNote(
   match: string,
   opts: { home?: string; scope?: MemoryScope } = {},
 ): Promise<{ topic: string; scope: MemoryScope; deleted: boolean; shardRemoved?: boolean }> {
-  if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
+  if (!isValidTopic(topic))
+    throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const scope = opts.scope ?? "project";
   // Same normalization as updateMemoryNote: the shard is matched as LF text, so a CRLF `match` is normalized first.
   const needle = norm(match).trim();
@@ -469,7 +480,8 @@ export async function consolidateShard(
   content: string,
   opts: { home?: string; scope?: MemoryScope } = {},
 ): Promise<{ topic: string; scope: MemoryScope; chars: number; lines: number }> {
-  if (!isValidTopic(topic)) throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
+  if (!isValidTopic(topic))
+    throw new Error(`invalid memory topic "${topic}" (lowercase letters, digits, dashes; not "index")`);
   const scope = opts.scope ?? "project";
   let body = norm(content).trim();
   if (!body) throw new Error("consolidated shard content is empty");
@@ -495,9 +507,8 @@ async function rebuildMemoryIndexLocked(cwd: string, home: string | undefined, s
   let out = "";
   for (const s of shards) {
     const base = `- \`${s.topic}\` (${s.lines} line${s.lines === 1 ? "" : "s"}): ${s.summary || "(no summary)"}`;
-    const meta = s.entries > 0
-      ? ` · ${s.entries} note${s.entries === 1 ? "" : "s"}${s.latest ? ` · ${s.latest}` : ""}`
-      : "";
+    const meta =
+      s.entries > 0 ? ` · ${s.entries} note${s.entries === 1 ? "" : "s"}${s.latest ? ` · ${s.latest}` : ""}` : "";
     // A single row may not grow past the cap just because its metadata is long: the prefix alone still fits.
     const row = meta && (base + meta).length <= MAX_INDEX_CHARS ? `${base}${meta}` : base;
     const next = out === "" ? row : `${out}\n${row}`;
@@ -558,10 +569,27 @@ export async function searchMemory(
 }
 
 const STOP_WORDS = new Set([
-  "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "not", "but", "use", "using",
+  "the",
+  "and",
+  "for",
+  "with",
+  "that",
+  "this",
+  "from",
+  "are",
+  "was",
+  "were",
+  "not",
+  "but",
+  "use",
+  "using",
 ]);
 
-const rawTokens = (text: string): string[] => text.toLowerCase().match(/[\p{L}\p{N}]+/gu)?.filter((t) => t.length >= 2) ?? [];
+const rawTokens = (text: string): string[] =>
+  text
+    .toLowerCase()
+    .match(/[\p{L}\p{N}]+/gu)
+    ?.filter((t) => t.length >= 2) ?? [];
 
 // Stop words are noise in a ranking, but a query made only of stop words must still work: fall back to the raw tokens.
 function contentTokens(text: string): string[] {

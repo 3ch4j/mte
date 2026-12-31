@@ -4,7 +4,7 @@
 //
 // Every measurement uses a local loopback fake HTTP/SSE server, a temporary
 // HOME/USERPROFILE, an explicit temporary config file, and `--no-env-file`.
-// It never reads ~/.mte, a project .env, or any real provider endpoint.
+// It never reads ~/.xlr, a project .env, or any real provider endpoint.
 //
 // Usage:
 //   bun --no-env-file scripts/bench-baseline.ts [--runs N] [--entry <path>] [--json] [--out <path>]
@@ -1112,7 +1112,7 @@ type Sandbox = {
 };
 
 function createSandbox(): Sandbox {
-  const root = mkdtempSync(join(tmpdir(), "mte-bench-baseline-"));
+  const root = mkdtempSync(join(tmpdir(), "xlr-bench-baseline-"));
   const home = join(root, "home");
   const cwd = join(root, "work");
   const configPath = join(root, "bench.env");

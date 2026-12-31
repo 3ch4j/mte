@@ -171,7 +171,7 @@ export function transportOf(cfg: { idleTimeoutMs?: number; connectTimeoutMs?: nu
 }
 
 // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad tool
-// schema answer 400 too). So the hint names only what mte itself ADDED to this request, as a POSSIBLE cause, and
+// schema answer 400 too). So the hint names only what xlr itself ADDED to this request, as a POSSIBLE cause, and
 // offers the command that really removes each thing it names: `/thinking default` drops the level field, but only
 // `/thinking none` stops the DeepSeek placeholder — at `default` it is still sent when the request has tools, so the
 // level-only hint must not promise that `default` sends no field under `deepseek` with tools.
@@ -195,7 +195,7 @@ function reasoningHint(format: Format, level: Effort | undefined, placeholder: b
 export const clip = (s: string, n = 500) => (s.length > n ? s.slice(0, n) + "…" : s);
 
 // The key travels in a header, and a router may echo it back: a 401 body, a non-SSE 200 page, an SSE `error` event, a proxy
-// rejecting the URL. Every error text mte builds from router/transport prose passes through this, so the key never reaches
+// rejecting the URL. Every error text xlr builds from router/transport prose passes through this, so the key never reaches
 // `err.message`, `err.body`, the CLI or a spilled log. An empty key is left alone (`"".split` would explode) and the key is
 // opaque. Short secrets (< 8 chars) keep the standalone TOKEN_CHAR rule so a 1-char test key never corrupts words like
 // `deepseek`; longer secrets (>= 8 chars) are replaced unconditionally, including URL-encoded and JSON-escaped forms.
@@ -497,7 +497,7 @@ export const redactSecret = (
   return scanRedact(text, patterns, marker).output;
 };
 
-// One piece of a sanitized string plus whether mte/provider redaction generated it. Generated replacement spans are
+// One piece of a sanitized string plus whether xlr/provider redaction generated it. Generated replacement spans are
 // carried alongside an error message so a later redaction pass can match the original literal text without matching
 // across a generated span (and without exposing the unsanitized input).
 export type SanitizedSegment = {
@@ -506,7 +506,7 @@ export type SanitizedSegment = {
   firstIsTokenChar?: boolean;
   lastIsTokenChar?: boolean;
 };
-const SEGMENTS_KEY = Symbol.for("mte.sanitizedSegments");
+const SEGMENTS_KEY = Symbol.for("xlr.sanitizedSegments");
 
 export const segmentsText = (segments: readonly SanitizedSegment[]): string => segments.map((s) => s.text).join("");
 
@@ -613,8 +613,8 @@ function isUnsupportedReasoningFieldError(err: unknown, sentTopLevelReasoning = 
   );
 }
 
-// An HTTP failure from the router. `message` is what the CLI shows (clipped body + mte's hint); `status` and `body` keep
-// what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint mte appended: the
+// An HTTP failure from the router. `message` is what the CLI shows (clipped body + xlr's hint); `status` and `body` keep
+// what the ROUTER answered, so a recovery classifier reads the router's own words and never the hint xlr appended: the
 // hint names `reasoning`/`thinking` by design and would otherwise turn every unrelated 400 into a reasoning rejection.
 export const httpError = (
   status: number,
@@ -640,7 +640,7 @@ export const httpError = (
   return err;
 };
 
-// A native 400 hint names only what mte ADDED for that protocol, and stays silent at `default`/unset (nothing was added).
+// A native 400 hint names only what xlr ADDED for that protocol, and stays silent at `default`/unset (nothing was added).
 export function nativeReasoningHint(protocol: NativeProtocol, level: Effort | undefined): string {
   if (!level || level === "default") return "";
   const drop = "try /thinking default to send no field";
@@ -741,7 +741,7 @@ export function parseExtraHeaders(
 }
 
 // Shallow merge, in place, so `null` can DELETE a default (stream_options, max_tokens, max_output_tokens, generationConfig...).
-// Owned keys are skipped even when a direct caller bypassed validation: the protocol keys stay mte's.
+// Owned keys are skipped even when a direct caller bypassed validation: the protocol keys stay xlr's.
 export function applyExtraBody(
   body: Record<string, unknown>,
   extraBody: Record<string, unknown> | undefined,
@@ -754,7 +754,7 @@ export function applyExtraBody(
   }
 }
 
-// Names only, never values: a 400 may be caused by a setting mte did not add for the user, and an API key or prompt fragment
+// Names only, never values: a 400 may be caused by a setting xlr did not add for the user, and an API key or prompt fragment
 // can live in either place. Silent when nothing was set, and called only for a 400.
 export function extraSettingsHint(
   extraBody: Record<string, unknown> | undefined,
@@ -1051,7 +1051,7 @@ export function extractContextWindow(item: unknown): number | undefined {
   return undefined;
 }
 
-// Whether a GET /models item can be used with the OpenAI-compatible `POST /chat/completions` endpoint mte speaks. A router
+// Whether a GET /models item can be used with the OpenAI-compatible `POST /chat/completions` endpoint xlr speaks. A router
 // that sends no `supported_endpoints` (most of them), a non-array value, or an empty array restricts nothing, so the item is
 // compatible. A router that lists its endpoints is compatible only when one of them is `/chat/completions`: Command Code
 // advertises `["/messages"]` for Claude and `["/chat/completions", "/responses"]` for its chat models, and offering a
@@ -1645,7 +1645,7 @@ async function* streamChatCompletions(
   // Whether a placeholder is really in this body, for the 400 hint (tools alone insert nothing).
   const placeholder = insertsPlaceholder(messages, format, level, hasTools);
   // Any 400 can reach here, and its body usually does not name the field that was rejected (context overflow and a bad
-  // tool schema answer 400 too). The hint names only what mte itself ADDED to this request, as a POSSIBLE cause; it
+  // tool schema answer 400 too). The hint names only what xlr itself ADDED to this request, as a POSSIBLE cause; it
   // stays silent when nothing was added (level unset/`default` and no placeholder).
   const sseOpts = {
     url: completionsUrl(cfg.baseUrl),
