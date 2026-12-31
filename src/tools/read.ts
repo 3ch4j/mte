@@ -1,3 +1,4 @@
+import { PrivacySafeError } from "../privacy.ts";
 import { cutAt, int, MAX_RESULT, realTargetIn, str, type Tool } from "./guard.ts";
 
 const MAX_LINES = 2000;
@@ -20,10 +21,61 @@ export const read: Tool<string> = {
     },
     required: ["path"],
   },
-  async run(args, { cwd, protectedPaths, allowedReadDirs }) {
+  async run(args, { cwd, protectedPaths, allowedReadDirs, privacy }) {
     const offset = int(args, "offset", 1);
     const limit = int(args, "limit", MAX_LINES);
     const path = str(args, "path");
+
+    if (privacy) {
+      const aliasInput = privacy.isAlias(path);
+      const classification = aliasInput ? "restricted" : privacy.classifyPath(path, cwd);
+      if (classification === "unknown") {
+        throw new PrivacySafeError(
+          "PRIVACY_CLASSIFICATION_UNKNOWN",
+          "path classification is unknown; refusing to read",
+        );
+      }
+      if (classification === "restricted" || aliasInput) {
+        privacy.freezePersistenceBeforeRestricted();
+        const granted = privacy.resolveLocalAlias(path, { cwd, requireProcessingGrant: true });
+        if (!granted.ok) throw new PrivacySafeError(granted.code, granted.message);
+        const alias = granted.alias ?? privacy.aliasForPath(granted.realPath);
+        let real: string;
+        try {
+          real = realTargetIn(cwd, granted.realPath, protectedPaths, { allowedDirs: allowedReadDirs });
+        } catch {
+          throw new PrivacySafeError("TOOL_EXEC_ERROR", `cannot read restricted file: ${alias}`, { source: "read" });
+        }
+        const file = Bun.file(real);
+        try {
+          const st = await file.stat();
+          if (!st.isFile()) throw new PrivacySafeError("TOOL_EXEC_ERROR", `not a file: ${alias}`, { source: "read" });
+          const probeBytes = await file.slice(0, 8192).bytes();
+          for (let i = 0; i < probeBytes.length; i++) {
+            if (probeBytes[i] === 0) {
+              throw new PrivacySafeError("TOOL_EXEC_ERROR", `binary file cannot be read as text: ${alias}`, {
+                source: "read",
+              });
+            }
+          }
+          if (st.size > MAX_READ_FILE_BYTES) {
+            throw new PrivacySafeError(
+              "TOOL_EXEC_ERROR",
+              `file is too large to read as text: ${alias} (max ${MAX_READ_FILE_BYTES} bytes)`,
+              { source: "read" },
+            );
+          }
+          const bytes = await file.bytes();
+          const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+          const sanitized = privacy.sanitizeRestrictedOutput(text, { alias, source: "read" });
+          return sanitized.text;
+        } catch (e) {
+          if (e instanceof PrivacySafeError) throw e;
+          throw new PrivacySafeError("TOOL_EXEC_ERROR", `cannot read restricted file: ${alias}`, { source: "read" });
+        }
+      }
+    }
+
     const real = realTargetIn(cwd, path, protectedPaths, { allowedDirs: allowedReadDirs }); // refuses the mte config before reading it
     const file = Bun.file(real);
     const st = await file.stat().catch((e: any) => {

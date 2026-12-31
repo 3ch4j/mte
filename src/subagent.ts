@@ -2,10 +2,24 @@
 // One call runs ONE child agent (research or worker) to completion and returns its final report; no parallel fan-out.
 import { lstat } from "node:fs/promises";
 import { join } from "node:path";
-import { createAgent, errText, type Agent, type AgentEvent, type Approval } from "./agent.ts";
+import { type Agent, type AgentEvent, type Approval, createAgent, errText } from "./agent.ts";
+import {
+  type DestinationFingerprint,
+  formatSafeErrorForModel,
+  type PrivacyController,
+  PrivacySafeError,
+} from "./privacy.ts";
 import type { Message, Provider, ToolCall, Usage } from "./provider.ts";
 import type { TaskBridge } from "./tasks.ts";
-import { clip, ensurePrivateDir, isInside, MAX_RESULT, realTarget, writePrivateFile, type Tool } from "./tools/guard.ts";
+import {
+  clip,
+  ensurePrivateDir,
+  isInside,
+  MAX_RESULT,
+  realTarget,
+  type Tool,
+  writePrivateFile,
+} from "./tools/guard.ts";
 
 export type SubagentProfile = "research" | "worker";
 export type SubagentStatus = "done" | "error" | "aborted";
@@ -56,6 +70,8 @@ export type SubagentOpts = {
   approve?: (call: ToolCall, tool: Tool, signal: AbortSignal) => Promise<Approval>;
   onEvent?: (e: AgentEvent) => void;
   id?: string;
+  privacy?: PrivacyController;
+  getDestinationForModel?: (model: string) => DestinationFingerprint | undefined;
 };
 
 const nonEmpty = (v: unknown): string | undefined => {
@@ -138,6 +154,15 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
   if (typeof opts.providerFor !== "function") throw new Error("subagent runner requires providerFor");
   if (!Array.isArray(opts.tools)) throw new Error("subagent runner requires a tools list");
 
+  const childDest = opts.getDestinationForModel?.(model);
+  if (opts.privacy && (opts.privacy.isTainted() || opts.privacy.isPrivacyMode())) {
+    const gate = opts.privacy.checkBeforeSend(childDest, { purpose: "subagent" });
+    if (!gate.allowed) {
+      throw new PrivacySafeError("PRIVACY_SUBAGENT_MISMATCH", gate.message);
+    }
+  }
+  const safeErrText = (e: unknown) => (opts.privacy?.isGuarded() ? formatSafeErrorForModel(e) : errText(e));
+
   const id = opts.id ?? crypto.randomUUID().slice(0, 8);
   const emit = (e: AgentEvent) => {
     try {
@@ -191,10 +216,7 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
         ? opts.tools.filter((t) => toolNames.has(t.name)).map(researchTool)
         : opts.tools.filter((t) => t.name !== "subagent");
 
-    const childEnv =
-      opts.home !== undefined
-        ? { ...(opts.env ?? {}), HOME: opts.env?.HOME ?? opts.home }
-        : opts.env;
+    const childEnv = opts.home !== undefined ? { ...(opts.env ?? {}), HOME: opts.env?.HOME ?? opts.home } : opts.env;
 
     const childErrors: string[] = [];
     child = createAgent({
@@ -208,6 +230,8 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
       ...(opts.tasks !== undefined && { tasks: opts.tasks }),
       ...(opts.onSkillsChanged !== undefined && { onSkillsChanged: opts.onSkillsChanged }),
       ...(opts.allowProjectSkills !== undefined && { allowProjectSkills: opts.allowProjectSkills }),
+      ...(opts.privacy !== undefined && { privacy: opts.privacy }),
+      ...(opts.getDestinationForModel !== undefined && { getDestination: () => childDest }),
       readOnlyMode: profile === "research" ? () => true : () => Boolean(opts.readOnlyMode?.()),
       approve:
         profile === "research"
@@ -227,7 +251,7 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
         } else if (ev.type === "usage") {
           addUsage(ev.usage);
         } else if (ev.type === "error") {
-          childErrors.push(errText(ev.error));
+          childErrors.push(safeErrText(ev.error));
         }
       },
     });
@@ -279,15 +303,16 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
     }
 
     const prefix = `[subagent:${profile} · ${turns} turn${turns === 1 ? "" : "s"}]\n`;
-    return clip(prefix + finalText, MAX_RESULT);
+    const scrubbed = opts.privacy?.isGuarded() ? opts.privacy.scrubText(finalText) : finalText;
+    return clip(prefix + scrubbed, MAX_RESULT);
   } catch (e) {
-    const message = errText(e);
+    const message = safeErrText(e);
     if (parentSignal?.aborted || status === "aborted") {
       status = "aborted";
       outcomeError = "aborted";
       throw new Error(`subagent ${profile} aborted`);
     }
-    if (status === "error" && outcomeError) throw e instanceof Error ? e : new Error(outcomeError);
+    if (status === "error" && outcomeError) throw new Error(outcomeError);
     const failure = message.startsWith(`subagent ${profile} `) ? message : `subagent ${profile} failed: ${message}`;
     status = "error";
     outcomeError = failure;
@@ -295,16 +320,17 @@ export async function runSubagent(opts: SubagentOpts): Promise<string> {
   } finally {
     if (listener) parentSignal?.removeEventListener("abort", listener);
     const messages = child?.messages ?? [];
-    await writeTranscript(opts.liveDir, id, {
-      id,
-      profile,
-      model,
-      task,
-      turns,
-      usage: usageSnapshot(),
-      status,
-      messages,
-    });
+    if (!opts.privacy || opts.privacy.canPersist("subagent"))
+      await writeTranscript(opts.liveDir, id, {
+        id,
+        profile,
+        model,
+        task,
+        turns,
+        usage: usageSnapshot(),
+        status,
+        messages,
+      });
     emit({
       type: "subagent_end",
       id,

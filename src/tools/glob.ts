@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { relative, resolve, sep } from "node:path";
+import { PrivacySafeError } from "../privacy.ts";
 import {
   gitEnv,
   int,
@@ -63,7 +64,7 @@ export const glob: Tool<string> = {
     },
     required: ["pattern"],
   },
-  async run(args, { cwd, signal, protectedPaths }) {
+  async run(args, { cwd, signal, protectedPaths, privacy }) {
     const pattern = str(args, "pattern");
     if (!pattern.trim()) throw new Error("pattern is empty");
     // A pattern cannot climb out of the tree: the scan root is inside cwd, and an absolute pattern would be read
@@ -85,15 +86,55 @@ export const glob: Tool<string> = {
       throw new Error(`argument "include_ignored" must be a boolean`);
     }
     const includeIgnored = args.include_ignored === true;
-    const where = args.path == null ? "." : str(args, "path");
-    const targetReal = realTargetIn(cwd, where, protectedPaths); // canonical path, refuses outside cwd or protected config
-    const st = await stat(targetReal).catch((e: unknown) => {
-      if (typeof e === "object" && e !== null && "code" in e && e.code === "ENOENT") {
-        throw new Error(`directory not found: ${where}`);
+    const rawWhere = args.path == null ? "." : str(args, "path");
+    let where = rawWhere;
+    let restrictedTarget = false;
+    let restrictedAlias: string | undefined;
+    if (privacy && args.path != null) {
+      const aliasInput = privacy.isAlias(rawWhere);
+      const classification = aliasInput ? "restricted" : privacy.classifyPath(rawWhere, cwd);
+      if (classification === "unknown") {
+        throw new PrivacySafeError(
+          "PRIVACY_CLASSIFICATION_UNKNOWN",
+          "path classification is unknown; refusing to list",
+        );
       }
-      throw e;
-    });
-    if (!st.isDirectory()) throw new Error(`not a directory: ${where}`);
+      if (classification === "restricted" || aliasInput) {
+        privacy.freezePersistenceBeforeRestricted();
+        const res = privacy.resolveLocalAlias(rawWhere, { cwd, requireProcessingGrant: true });
+        if (!res.ok) throw new PrivacySafeError(res.code, res.message);
+        restrictedTarget = true;
+        restrictedAlias = res.alias ?? privacy.aliasForPath(res.realPath);
+        where = res.realPath;
+      }
+    }
+    let targetReal: string;
+    let st: Awaited<ReturnType<typeof stat>>;
+    if (restrictedTarget) {
+      // A restricted path is not inside the standard workspace tree guard: derive its real target from the alias.
+      try {
+        targetReal = realpathSync.native(where);
+      } catch {
+        throw new PrivacySafeError("TOOL_EXEC_ERROR", `cannot list restricted directory: ${restrictedAlias}`);
+      }
+      try {
+        st = await stat(targetReal);
+      } catch {
+        throw new PrivacySafeError("TOOL_EXEC_ERROR", `directory not found: ${restrictedAlias}`, { source: "glob" });
+      }
+      if (!st.isDirectory()) {
+        throw new PrivacySafeError("TOOL_EXEC_ERROR", `not a directory: ${restrictedAlias}`);
+      }
+    } else {
+      targetReal = realTargetIn(cwd, where, protectedPaths); // canonical path, refuses outside cwd or protected config
+      st = await stat(targetReal).catch((e: unknown) => {
+        if (typeof e === "object" && e !== null && "code" in e && e.code === "ENOENT") {
+          throw new Error(`directory not found: ${where}`);
+        }
+        throw e;
+      });
+      if (!st.isDirectory()) throw new Error(`not a directory: ${where}`);
+    }
     signal.throwIfAborted();
 
     const root = realpathSync.native(cwd);
@@ -111,7 +152,12 @@ export const glob: Tool<string> = {
       } // a broken link is not a file to list
       // A link that escapes cwd, or the mte config, is dropped silently: the list must not show or count protected paths.
       if (!isInside(root, real) || isProtectedReal(real, protectedPaths)) return;
-      const rel = relative(root, full).replaceAll(sep, "/");
+      let rel = restrictedTarget
+        ? relative(targetReal, full).replaceAll(sep, "/")
+        : relative(root, full).replaceAll(sep, "/");
+      if (privacy && (restrictedTarget || privacy.classifyPath(real, cwd) !== "standard")) {
+        rel = privacy.aliasForPath(real);
+      }
       if (seen.has(rel)) return;
       seen.add(rel);
       results.push(rel);

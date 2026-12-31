@@ -1,5 +1,6 @@
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
+import { PrivacySafeError } from "../privacy.ts";
 import {
   cutAt,
   foldPath,
@@ -40,7 +41,7 @@ export const search: Tool<string> = {
     },
     required: ["pattern"],
   },
-  async run(args, { cwd, signal, protectedPaths }) {
+  async run(args, { cwd, signal, protectedPaths, privacy }) {
     const pattern = str(args, "pattern");
     if (args.ignore_case !== undefined && args.ignore_case !== null && typeof args.ignore_case !== "boolean") {
       throw new Error(`argument "ignore_case" must be a boolean`);
@@ -69,9 +70,32 @@ export const search: Tool<string> = {
       globSpec = norm.includes("/") ? norm : `**/${norm}`;
     }
     if (signal.aborted) throw new Error("search aborted"); // same message as an abort mid-flight
+    const searchPathArg: string | undefined = args.path == null ? undefined : str(args, "path");
+    let resolvedPath: string | undefined;
+    let restrictedScope = false;
+    if (privacy && searchPathArg !== undefined) {
+      const rawPath = searchPathArg;
+      const aliasInput = privacy.isAlias(rawPath);
+      const classification = aliasInput ? "restricted" : privacy.classifyPath(rawPath, cwd);
+      if (classification === "unknown") {
+        throw new PrivacySafeError(
+          "PRIVACY_CLASSIFICATION_UNKNOWN",
+          "path classification is unknown; refusing to search",
+        );
+      }
+      if (classification === "restricted" || aliasInput) {
+        privacy.freezePersistenceBeforeRestricted();
+        const res = privacy.resolveLocalAlias(rawPath, { cwd, requireProcessingGrant: true });
+        if (!res.ok) throw new PrivacySafeError(res.code, res.message);
+        restrictedScope = true;
+        resolvedPath = res.realPath;
+      }
+    }
     // --no-index rejects absolute pathspecs, so pass the path relative to cwd; literal, so `[id].txt` is not a glob.
     const root = realpathSync.native(cwd);
-    const resolvedPath = args.path == null ? undefined : realTargetIn(cwd, str(args, "path"), protectedPaths); // canonical path, refuses config
+    if (searchPathArg !== undefined && resolvedPath === undefined) {
+      resolvedPath = realTargetIn(cwd, searchPathArg, protectedPaths); // canonical path, refuses config
+    }
     const where = resolvedPath === undefined ? "." : relative(root, resolvedPath).replaceAll(sep, "/") || ".";
     let pathspec: string;
     if (globSpec !== undefined) {
@@ -114,17 +138,33 @@ export const search: Tool<string> = {
         const plain = resolve(root, f);
         try {
           const realPath = realpathSync.native(plain);
-          v = isProtectedReal(realPath, protectedPaths)
-            ? "protected"
-            : foldPath(realPath) === foldPath(plain)
-              ? "ok"
-              : "link";
+          const restricted = privacy !== undefined && privacy.classifyPath(realPath, cwd) !== "standard";
+          if (restricted) {
+            if (!restrictedScope) v = "protected";
+            else v = foldPath(realPath) === foldPath(plain) ? "ok" : "link";
+          } else {
+            v = isProtectedReal(realPath, protectedPaths)
+              ? "protected"
+              : foldPath(realPath) === foldPath(plain)
+                ? "ok"
+                : "link";
+          }
         } catch {
           v = "link";
         }
         checked.set(f, v);
       }
       return v;
+    };
+    const restrictedAliasFor = (f: string): string | undefined => {
+      if (!privacy || !restrictedScope) return undefined;
+      const plain = resolve(root, f);
+      try {
+        const realPath = realpathSync.native(plain);
+        return privacy.classifyPath(realPath, cwd) !== "standard" ? privacy.aliasForPath(realPath) : undefined;
+      } catch {
+        return undefined;
+      }
     };
     const hits: string[] = [];
     let skipped = 0;
@@ -144,7 +184,24 @@ export const search: Tool<string> = {
         skipped++;
         return;
       }
-      const line = rec.replace(/\r$/, "").replaceAll("\0", ":");
+      let line = rec.replace(/\r$/, "").replaceAll("\0", ":");
+      const alias = restrictedAliasFor(rec.slice(0, i));
+      if (alias && privacy) {
+        const rawFile = rec.slice(0, i);
+        const parts = rec.split("\0");
+        const lineNo = Number(parts[1] ?? "1");
+        let safeLine = "";
+        try {
+          const rawText = readFileSync(realpathSync.native(resolve(root, rawFile)), "utf8");
+          const sanitized = privacy.sanitizeRestrictedOutput(rawText, { alias });
+          const safeLines = sanitized.text.split(/\r?\n/);
+          safeLine = safeLines[Math.max(0, lineNo - 1)] ?? "";
+          if (!safeLine) safeLine = sanitized.text;
+        } catch {
+          safeLine = privacy.sanitizeRestrictedOutput(parts.slice(2).join("\0"), { alias }).text;
+        }
+        line = `${alias}:${lineNo}:${safeLine}`;
+      }
       const sepCost = pendingSep ? 3 : 0; // "--\n"
       if (size + sepCost + line.length + 1 > MAX_OUT)
         cut = true; // one broad pattern can match hundreds of MB; never buffer it all

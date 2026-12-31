@@ -1,12 +1,19 @@
 // Append-only session tree JSONL + shadow-index git snapshots. See docs/plan-memory-context.md §5.2.
 // Sessions live outside the project (`~/.mte/sessions/<encoded-cwd>/`), never inside cwd: git status stays clean.
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, unlink, writeFile, appendFile } from "node:fs/promises";
+
 import { realpathSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { appendFile, chmod, lstat, mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Message, Usage } from "./provider.ts";
-import { validateTaskList, type TaskItem } from "./tasks.ts";
+import { type TaskItem, validateTaskList } from "./tasks.ts";
 import { cutAt, gitEnv, isInside, realTarget, safeGitArgs, spawnTool } from "./tools/guard.ts";
+
+export type SessionPrivacyMetadata = {
+  restricted: boolean;
+  destinationId?: string;
+  destinationHash?: string;
+};
 
 export type GitSnapshot = {
   head: string; // 40-char commit SHA, or "" for an unborn HEAD
@@ -15,12 +22,42 @@ export type GitSnapshot = {
 };
 
 export type SessionEntry =
-  | { id: string; parentId: null; ts: string; type: "session"; version: 1; cwd: string; model: string; git?: { head: string; branch?: string } }
+  | {
+      id: string;
+      parentId: null;
+      ts: string;
+      type: "session";
+      version: 1;
+      cwd: string;
+      model: string;
+      git?: { head: string; branch?: string };
+      privacy?: SessionPrivacyMetadata;
+    }
   | { id: string; parentId: string; ts: string; type: "message"; message: Message; usage?: Usage }
   | { id: string; parentId: string; ts: string; type: "checkpoint"; turn: number; git?: GitSnapshot }
-  | { id: string; parentId: string; ts: string; type: "compaction"; summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }
-  | { id: string; parentId: string; ts: string; type: "transcript"; messages: Message[]; tokensBefore: number; tokensAfter: number; summary?: string }
+  | {
+      id: string;
+      parentId: string;
+      ts: string;
+      type: "compaction";
+      summary: string;
+      firstKeptEntryId: string | null;
+      tokensBefore: number;
+      tokensAfter: number;
+      chunks?: number;
+    }
+  | {
+      id: string;
+      parentId: string;
+      ts: string;
+      type: "transcript";
+      messages: Message[];
+      tokensBefore: number;
+      tokensAfter: number;
+      summary?: string;
+    }
   | { id: string; parentId: string; ts: string; type: "tasks"; tasks: TaskItem[] }
+  | { id: string; parentId: string; ts: string; type: "privacy"; privacy: SessionPrivacyMetadata }
   | { id: string; parentId: string; ts: string; type: "head"; targetId: string; reason: "undo" | "resume" | "tree" };
 
 export type TreeNode = {
@@ -44,13 +81,28 @@ export type SessionStore = {
   entries(): readonly SessionEntry[];
   appendMessage(message: Message, usage?: Usage): Promise<SessionEntry>;
   appendCheckpoint(turn: number, git?: GitSnapshot): Promise<SessionEntry>;
-  appendCompaction(data: { summary: string; firstKeptEntryId: string | null; tokensBefore: number; tokensAfter: number; chunks?: number }): Promise<SessionEntry>;
-  appendTranscript(data: { messages: Message[]; tokensBefore: number; tokensAfter: number; summary?: string }): Promise<SessionEntry>;
+  appendCompaction(data: {
+    summary: string;
+    firstKeptEntryId: string | null;
+    tokensBefore: number;
+    tokensAfter: number;
+    chunks?: number;
+  }): Promise<SessionEntry>;
+  appendTranscript(data: {
+    messages: Message[];
+    tokensBefore: number;
+    tokensAfter: number;
+    summary?: string;
+  }): Promise<SessionEntry>;
   appendTasks(tasks: TaskItem[]): Promise<SessionEntry>;
+  appendPrivacy(meta: SessionPrivacyMetadata): Promise<SessionEntry>;
   moveHead(targetId: string, reason: "undo" | "resume" | "tree"): Promise<SessionEntry>;
+  setCanWrite?(canWrite: () => boolean): void;
   activeLineage(): SessionEntry[];
   activeTasks(): TaskItem[];
-  lastTurnCheckpoint(): { checkpoint: Extract<SessionEntry, { type: "checkpoint" }>; parentBeforeTurn: string } | undefined;
+  lastTurnCheckpoint():
+    | { checkpoint: Extract<SessionEntry, { type: "checkpoint" }>; parentBeforeTurn: string }
+    | undefined;
 };
 
 export type SessionSummary = {
@@ -78,12 +130,13 @@ export function encodeProjectPath(cwd: string): string {
   } catch {
     normalized = resolve(cwd);
   }
-  const slug = (normalized.split(/[\\/]/).filter(Boolean).at(-1) ?? "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 32)
-    .replace(/-+$/, "") || "project";
+  const slug =
+    (normalized.split(/[\\/]/).filter(Boolean).at(-1) ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32)
+      .replace(/-+$/, "") || "project";
   const hash = new Bun.CryptoHasher("sha256").update(normalized).digest("hex").slice(0, 12);
   return `${slug}-${hash}`;
 }
@@ -102,23 +155,47 @@ const leafOf = (entries: readonly SessionEntry[]): string => {
   return last.type === "head" ? last.targetId : last.id;
 };
 
-function makeStore(path: string, cwd: string, initial: SessionEntry[]): SessionStore {
+// Privacy metadata may only carry the safe fields from docs/plan-data-privacy.md §3.1 — never raw markers or grants.
+const sanitizePrivacyMetadata = (raw: unknown): SessionPrivacyMetadata | undefined => {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const o = raw as Record<string, unknown>;
+  if (typeof o.restricted !== "boolean") return undefined;
+  if (o.destinationId !== undefined && typeof o.destinationId !== "string") return undefined;
+  if (o.destinationHash !== undefined && typeof o.destinationHash !== "string") return undefined;
+  return {
+    restricted: o.restricted,
+    ...(o.destinationId !== undefined && { destinationId: o.destinationId }),
+    ...(o.destinationHash !== undefined && { destinationHash: o.destinationHash }),
+  };
+};
+
+function makeStore(path: string, cwd: string, initial: SessionEntry[], initialCanWrite?: () => boolean): SessionStore {
   const list = [...initial];
   const header = initial[0] as Extract<SessionEntry, { type: "session" }>;
   const byId = new Map(list.map((e) => [e.id, e]));
   let queue: Promise<void> = Promise.resolve();
+  let canWrite = initialCanWrite ?? (() => true);
 
   // Every append computes its id/parentId INSIDE the queue: two concurrent appends then form a chain, never a fork,
-  // and the file can never contain an interleaved line.
+  // and the file can never contain an interleaved line. Once persistence is frozen, appends no-op without writing.
   const appendOf = (make: (parentId: string, id: string, ts: string) => SessionEntry): Promise<SessionEntry> => {
     const p = queue.then(async () => {
       const entry = make(leafOf(list), newId(), new Date().toISOString());
-      await appendFile(path, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      if (!canWrite()) return entry; // persistence frozen: never write restricted data to disk
+      try {
+        await appendFile(path, JSON.stringify(entry) + "\n", { mode: 0o600 });
+      } catch (e) {
+        if (canWrite()) throw e;
+        return entry;
+      }
       list.push(entry);
       byId.set(entry.id, entry);
       return entry;
     });
-    queue = p.then(() => undefined, () => undefined);
+    queue = p.then(
+      () => undefined,
+      () => undefined,
+    );
     return p;
   };
 
@@ -142,16 +219,25 @@ function makeStore(path: string, cwd: string, initial: SessionEntry[]): SessionS
     cwd,
     leafId: () => leafOf(list),
     entries: () => list,
-    appendMessage: (message, usage) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "message", message, ...(usage && { usage }) })),
-    appendCheckpoint: (turn, git) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "checkpoint", turn, ...(git && { git }) })),
+    appendMessage: (message, usage) =>
+      appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "message", message, ...(usage && { usage }) })),
+    appendCheckpoint: (turn, git) =>
+      appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "checkpoint", turn, ...(git && { git }) })),
     appendCompaction: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "compaction", ...data })),
     appendTranscript: (data) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "transcript", ...data })),
     appendTasks: (tasks) => appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "tasks", tasks })),
+    appendPrivacy: (meta) => {
+      const safe = sanitizePrivacyMetadata(meta) ?? { restricted: true };
+      return appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "privacy", privacy: safe }));
+    },
     moveHead: (targetId, reason) => {
       const target = byId.get(targetId);
       if (!target) throw new Error(`cannot move head: no entry "${targetId}" in this session`);
       if (target.type === "head") throw new Error(`cannot move head: entry "${targetId}" is a head marker`);
       return appendOf((parentId, id, ts) => ({ id, parentId, ts, type: "head", targetId, reason }));
+    },
+    setCanWrite: (fn) => {
+      canWrite = fn;
     },
     activeLineage: lineage,
     activeTasks() {
@@ -181,6 +267,8 @@ export async function createSession(opts: {
   home?: string;
   git?: { head: string; branch?: string };
   now?: Date;
+  privacy?: SessionPrivacyMetadata;
+  canWrite?: () => boolean;
 }): Promise<SessionStore> {
   const home = opts.home ?? homedir();
   const now = opts.now ?? new Date();
@@ -198,9 +286,10 @@ export async function createSession(opts: {
     cwd: opts.cwd,
     model: opts.model,
     ...(opts.git && { git: opts.git }),
+    ...(opts.privacy && { privacy: sanitizePrivacyMetadata(opts.privacy) ?? { restricted: true } }),
   };
   await writeFile(path, JSON.stringify(header) + "\n", { mode: 0o600, flag: "wx" });
-  return makeStore(path, opts.cwd, [header]);
+  return makeStore(path, opts.cwd, [header], opts.canWrite);
 }
 
 const invalid = (why: string) => new Error(`invalid session file: ${why}`);
@@ -209,14 +298,15 @@ const GIT_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/i;
 
 const isValidSessionId = (id: string): boolean => id !== "." && id !== ".." && SAFE_SESSION_ID_RE.test(id);
 const isValidGitTreeSha = (sha: unknown): sha is string => typeof sha === "string" && GIT_SHA_RE.test(sha);
-const isValidGitHeadSha = (sha: unknown): sha is string => sha === "" || (typeof sha === "string" && GIT_SHA_RE.test(sha));
+const isValidGitHeadSha = (sha: unknown): sha is string =>
+  sha === "" || (typeof sha === "string" && GIT_SHA_RE.test(sha));
 
 const isEntry = (v: unknown): v is SessionEntry => {
   if (v === null || typeof v !== "object" || !("id" in v) || !("ts" in v) || !("type" in v)) return false;
   return typeof v.id === "string" && typeof v.ts === "string" && typeof v.type === "string";
 };
 
-export async function loadSession(filePath: string): Promise<SessionStore> {
+export async function loadSession(filePath: string, opts: { canWrite?: () => boolean } = {}): Promise<SessionStore> {
   const text = await Bun.file(filePath).text();
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();
@@ -237,18 +327,38 @@ export async function loadSession(filePath: string): Promise<SessionStore> {
     }
     if (!isEntry(parsed)) throw invalid(`line ${i + 1} is not a session entry`);
     if (i === 0) {
-      if (parsed.type !== "session" || parsed.parentId !== null || typeof parsed.cwd !== "string" || typeof parsed.model !== "string" || parsed.version !== 1) {
+      if (
+        parsed.type !== "session" ||
+        parsed.parentId !== null ||
+        typeof parsed.cwd !== "string" ||
+        typeof parsed.model !== "string" ||
+        parsed.version !== 1
+      ) {
         throw invalid("line 1 is not a valid session header");
       }
       if (!isValidSessionId(parsed.id)) {
         throw invalid(`line 1 has invalid session id ${JSON.stringify(parsed.id)}`);
       }
+      if (parsed.privacy !== undefined) {
+        const safe = sanitizePrivacyMetadata(parsed.privacy);
+        if (!safe) throw invalid(`line 1 has invalid privacy metadata`);
+        (parsed as Extract<SessionEntry, { type: "session" }>).privacy = safe;
+      }
+    } else if (parsed.type === "privacy") {
+      const safe = sanitizePrivacyMetadata(parsed.privacy);
+      if (!safe) throw invalid(`line ${i + 1} has invalid privacy metadata`);
+      (parsed as Extract<SessionEntry, { type: "privacy" }>).privacy = safe;
     } else if (parsed.type === "message" && (typeof parsed.message !== "object" || parsed.message === null)) {
       throw invalid(`line ${i + 1} has no message`);
     } else if (parsed.type === "transcript" && !Array.isArray(parsed.messages)) {
       throw invalid(`line ${i + 1} has invalid transcript`);
     } else if (parsed.type === "checkpoint" && parsed.git !== undefined) {
-      if (parsed.git === null || typeof parsed.git !== "object" || !isValidGitTreeSha(parsed.git.tree) || !isValidGitHeadSha(parsed.git.head)) {
+      if (
+        parsed.git === null ||
+        typeof parsed.git !== "object" ||
+        !isValidGitTreeSha(parsed.git.tree) ||
+        !isValidGitHeadSha(parsed.git.head)
+      ) {
         throw invalid(`line ${i + 1} has invalid git checkpoint SHA`);
       }
     }
@@ -256,7 +366,7 @@ export async function loadSession(filePath: string): Promise<SessionStore> {
   }
   if (!entries.length || entries[0]!.type !== "session") throw invalid("missing header");
   const header = entries[0] as Extract<SessionEntry, { type: "session" }>;
-  return makeStore(filePath, header.cwd, entries);
+  return makeStore(filePath, header.cwd, entries, opts.canWrite);
 }
 
 // Merge adjacent user turns (strict Mistral/Gemma/vLLM templates reject two) and drop an assistant(tool_calls) whose
@@ -270,7 +380,8 @@ function sanitizeMessages(messages: readonly Message[]): Message[] {
     if (m.role === "assistant" && m.tool_calls?.length) {
       let j = i + 1;
       const results: Extract<Message, { role: "tool" }>[] = [];
-      while (j < messages.length && messages[j]!.role === "tool") results.push(messages[j++] as Extract<Message, { role: "tool" }>);
+      while (j < messages.length && messages[j]!.role === "tool")
+        results.push(messages[j++] as Extract<Message, { role: "tool" }>);
       const ids = new Set(m.tool_calls.map((c) => c.id));
       const answered = new Set(results.map((r) => r.tool_call_id));
       if (results.every((r) => ids.has(r.tool_call_id)) && m.tool_calls.every((c) => answered.has(c.id))) {
@@ -281,16 +392,21 @@ function sanitizeMessages(messages: readonly Message[]): Message[] {
       continue;
     }
     const last = out.at(-1);
-    if (m.role === "user" && last?.role === "user") out[out.length - 1] = { role: "user", content: `${last.content}\n\n${m.content}` };
+    if (m.role === "user" && last?.role === "user")
+      out[out.length - 1] = { role: "user", content: `${last.content}\n\n${m.content}` };
     else out.push(m);
   }
   return out;
 }
 
-export function buildSessionContext(entries: readonly SessionEntry[], leafId?: string): {
+export function buildSessionContext(
+  entries: readonly SessionEntry[],
+  leafId?: string,
+): {
   messages: Message[];
   latestSummary?: string;
   lastUsage?: Usage;
+  privacy?: SessionPrivacyMetadata;
 } {
   const byId = new Map(entries.map((e) => [e.id, e]));
   const chain: SessionEntry[] = [];
@@ -316,20 +432,22 @@ export function buildSessionContext(entries: readonly SessionEntry[], leafId?: s
   }
   if (snapshotIdx >= 0 && chain[snapshotIdx]!.type === "transcript") {
     const snap = chain[snapshotIdx] as Extract<SessionEntry, { type: "transcript" }>;
-    const after = chain.slice(snapshotIdx + 1).filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
+    const after = chain
+      .slice(snapshotIdx + 1)
+      .filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
     const first = snap.messages[0];
-    const fallbackSummary = first?.role === "user" && first.content.startsWith(SUMMARY_HEADER)
-      ? first.content.slice(SUMMARY_HEADER.length).trim()
-      : "";
-    const summaryText = typeof snap.summary === "string" && snap.summary.trim()
-      ? snap.summary.trim()
-      : fallbackSummary;
+    const fallbackSummary =
+      first?.role === "user" && first.content.startsWith(SUMMARY_HEADER)
+        ? first.content.slice(SUMMARY_HEADER.length).trim()
+        : "";
+    const summaryText = typeof snap.summary === "string" && snap.summary.trim() ? snap.summary.trim() : fallbackSummary;
     let lastUsage: Usage | undefined;
     for (const e of after) if (e.usage) lastUsage = e.usage;
     return {
       messages: sanitizeMessages([...snap.messages, ...after.map((e) => e.message)]),
       ...(summaryText ? { latestSummary: summaryText } : {}),
       ...(lastUsage && { lastUsage }),
+      ...privacyOf(chain),
     };
   }
   const compactionIdx = snapshotIdx;
@@ -346,12 +464,31 @@ export function buildSessionContext(entries: readonly SessionEntry[], leafId?: s
     if (at >= 0) selected = chain.slice(at);
   }
   const body = selected.filter((e): e is Extract<SessionEntry, { type: "message" }> => e.type === "message");
-  const messages = latestSummary === undefined
-    ? sanitizeMessages(body.map((e) => e.message))
-    : sanitizeMessages([{ role: "user", content: formatCompactionMessage(latestSummary) }, ...body.map((e) => e.message)]);
+  const messages =
+    latestSummary === undefined
+      ? sanitizeMessages(body.map((e) => e.message))
+      : sanitizeMessages([
+          { role: "user", content: formatCompactionMessage(latestSummary) },
+          ...body.map((e) => e.message),
+        ]);
   let lastUsage: Usage | undefined;
   for (const e of body) if (e.usage) lastUsage = e.usage;
-  return { messages, ...(latestSummary === undefined ? {} : { latestSummary }), ...(lastUsage && { lastUsage }) };
+  return {
+    messages,
+    ...(latestSummary === undefined ? {} : { latestSummary }),
+    ...(lastUsage && { lastUsage }),
+    ...privacyOf(chain),
+  };
+}
+
+// Latest privacy metadata along the active lineage: a later `privacy` entry overrides the header's metadata.
+function privacyOf(chain: readonly SessionEntry[]): { privacy?: SessionPrivacyMetadata } {
+  let privacy: SessionPrivacyMetadata | undefined;
+  for (const e of chain) {
+    if (e.type === "session" && e.privacy) privacy = sanitizePrivacyMetadata(e.privacy);
+    else if (e.type === "privacy") privacy = sanitizePrivacyMetadata(e.privacy);
+  }
+  return privacy ? { privacy } : {};
 }
 
 type NonHeadEntry = Exclude<SessionEntry, { type: "head" }>;
@@ -393,6 +530,8 @@ const treeEntryLabel = (entry: NonHeadEntry): string => {
       const done = list.filter((t) => t?.status === "done").length;
       return `tasks (${done}/${list.length})`;
     }
+    case "privacy":
+      return `privacy (${entry.privacy.restricted ? "restricted" : "standard"})`;
   }
 };
 
@@ -467,7 +606,10 @@ export function buildSessionTree(entries: readonly SessionEntry[], activeLeafId?
   return out;
 }
 
-export async function listSessions(cwd: string, opts: { home?: string; limit?: number } = {}): Promise<SessionSummary[]> {
+export async function listSessions(
+  cwd: string,
+  opts: { home?: string; limit?: number } = {},
+): Promise<SessionSummary[]> {
   const dir = sessionDir(cwd, opts.home ?? homedir());
   let names: string[];
   try {
@@ -537,12 +679,7 @@ export async function resolveSessionTarget(
   return matches[0]!;
 }
 
-async function git(
-  cwd: string,
-  args: string[],
-  env?: Record<string, string | undefined>,
-  opts?: { stdin?: string },
-) {
+async function git(cwd: string, args: string[], env?: Record<string, string | undefined>, opts?: { stdin?: string }) {
   const stdinOpt = opts?.stdin !== undefined ? new TextEncoder().encode(opts.stdin) : "ignore";
   const p = spawnTool(["git", ...safeGitArgs(args)], {
     cwd,
@@ -551,7 +688,11 @@ async function git(
     stderr: "pipe",
     env: { ...gitEnv(), ...env },
   });
-  const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(p.stdout).text(),
+    new Response(p.stderr).text(),
+    p.exited,
+  ]);
   return { code, stdout, stderr };
 }
 
@@ -559,10 +700,15 @@ async function git(
 // (never executes filters) and disable them via GIT_CONFIG_COUNT / GIT_CONFIG_KEY_i / GIT_CONFIG_VALUE_i so names
 // containing `=` work safely and required=true filters (e.g. Git LFS) do not abort snapshot/restore.
 async function filterDisableEnv(cwd: string): Promise<Record<string, string>> {
-  const r = await git(cwd, ["config", "--includes", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"]);
-  const keys = r.code === 0 && r.stdout
-    ? [...new Set(r.stdout.split("\0").filter(Boolean))]
-    : [];
+  const r = await git(cwd, [
+    "config",
+    "--includes",
+    "-z",
+    "--name-only",
+    "--get-regexp",
+    "^filter\\..*\\.(clean|smudge|process|required)$",
+  ]);
+  const keys = r.code === 0 && r.stdout ? [...new Set(r.stdout.split("\0").filter(Boolean))] : [];
   const env: Record<string, string> = {
     GIT_ATTR_NOSYSTEM: "1",
     GIT_CONFIG_COUNT: String(keys.length),
@@ -592,8 +738,20 @@ async function repoRootAndRel(cwd: string): Promise<{ root: string; relCwd: stri
     if (r.code !== 0) return undefined;
     const rawTop = r.stdout.trim();
     if (!rawTop) return undefined;
-    const root = (() => { try { return realpathSync.native(rawTop); } catch { return resolve(rawTop); } })();
-    const realCwd = (() => { try { return realpathSync.native(cwd); } catch { return resolve(cwd); } })();
+    const root = (() => {
+      try {
+        return realpathSync.native(rawTop);
+      } catch {
+        return resolve(rawTop);
+      }
+    })();
+    const realCwd = (() => {
+      try {
+        return realpathSync.native(cwd);
+      } catch {
+        return resolve(cwd);
+      }
+    })();
     const relCwd = relative(root, realCwd).replaceAll(sep, "/").replace(/\/+$/, "");
     if (relCwd === ".." || relCwd.startsWith("../")) return undefined;
     return { root, relCwd };
@@ -627,7 +785,24 @@ async function withShadowIndex<T>(fn: (idx: string) => Promise<T>): Promise<T> {
   }
 }
 
-export async function captureGitSnapshot(cwd: string): Promise<GitSnapshot | undefined> {
+export async function captureGitSnapshot(
+  cwd: string,
+  opts: { shouldSkip?: () => Promise<{ allowed: boolean; message?: string }>; onWarning?: (msg: string) => void } = {},
+): Promise<GitSnapshot | undefined> {
+  // Privacy check runs BEFORE any staging/index work (including untracked files): a denied snapshot must never hash
+  // restricted contents into .git/objects. The warning explains the /undo restore limitation.
+  if (opts.shouldSkip) {
+    let gate: { allowed: boolean; message?: string };
+    try {
+      gate = await opts.shouldSkip();
+    } catch (e) {
+      gate = { allowed: false, message: e instanceof Error ? e.message : String(e) };
+    }
+    if (!gate.allowed) {
+      opts.onWarning?.(gate.message ?? "Git snapshot skipped for privacy; /undo restore is limited in this session.");
+      return undefined;
+    }
+  }
   if (!(await isWorkTree(cwd))) return undefined;
   const scope = await repoRootAndRel(cwd);
   const { head, branch } = await headInfo(cwd);
@@ -672,7 +847,13 @@ export async function restoreGitSnapshot(
   const scope = await repoRootAndRel(cwd);
   if (!scope) return { ok: false, restored: 0, removed: 0, reason: "could not determine git repository root" };
   const { root, relCwd } = scope;
-  const realCwd = (() => { try { return realpathSync.native(cwd); } catch { return resolve(cwd); } })();
+  const realCwd = (() => {
+    try {
+      return realpathSync.native(cwd);
+    } catch {
+      return resolve(cwd);
+    }
+  })();
   const now = await headInfo(cwd);
   // Compared on the value, empty included: an unborn HEAD captured as "" must still refuse when a commit appeared since.
   if (now.head !== snapshot.head && !opts.force) {
@@ -680,7 +861,8 @@ export async function restoreGitSnapshot(
       ok: false,
       restored: 0,
       removed: 0,
-      reason: "git HEAD changed since checkpoint (external commits or branch switch); chat turn undone, files left untouched",
+      reason:
+        "git HEAD changed since checkpoint (external commits or branch switch); chat turn undone, files left untouched",
     };
   }
   if (!isValidGitTreeSha(snapshot.tree)) {
@@ -692,7 +874,8 @@ export async function restoreGitSnapshot(
 
   const curFilesRaw = await treeFiles(root, current.tree, relCwd || undefined);
   const targetFilesRaw = await treeFiles(root, snapshot.tree, relCwd || undefined);
-  if (!curFilesRaw || !targetFilesRaw) return { ok: false, restored: 0, removed: 0, reason: "could not read a git tree" };
+  if (!curFilesRaw || !targetFilesRaw)
+    return { ok: false, restored: 0, removed: 0, reason: "could not read a git tree" };
   const curFiles = curFilesRaw.filter((f) => inScopePrefix(f, relCwd));
   const targetFiles = targetFilesRaw.filter((f) => inScopePrefix(f, relCwd));
   const target = new Set(targetFiles);
@@ -710,7 +893,8 @@ export async function restoreGitSnapshot(
       await unlink(abs);
       removed++;
     } catch (e) {
-      if (!isEnoent(e)) return { ok: false, restored: 0, removed, reason: `could not remove ${file}: ${firstLine(String(e))}` };
+      if (!isEnoent(e))
+        return { ok: false, restored: 0, removed, reason: `could not remove ${file}: ${firstLine(String(e))}` };
     }
   }
 
@@ -720,7 +904,8 @@ export async function restoreGitSnapshot(
     ? ["diff-tree", "-r", "-z", "--name-only", current.tree, snapshot.tree, "--", `:(literal)${relCwd}`]
     : ["diff-tree", "-r", "-z", "--name-only", current.tree, snapshot.tree];
   const changed = await git(root, diffArgs);
-  if (changed.code === 0) restored = changed.stdout.split("\0").filter((f) => f && inScopePrefix(f, relCwd) && target.has(f)).length;
+  if (changed.code === 0)
+    restored = changed.stdout.split("\0").filter((f) => f && inScopePrefix(f, relCwd) && target.has(f)).length;
 
   const filterEnv = await filterDisableEnv(root);
   return withShadowIndex(async (idx) => {
@@ -728,15 +913,18 @@ export async function restoreGitSnapshot(
     // HEAD, the stash, or any .gitignore'd file (those are in neither tree).
     const env = { ...filterEnv, GIT_INDEX_FILE: idx };
     const read = await git(root, ["read-tree", snapshot.tree], env);
-    if (read.code !== 0) return { ok: false, restored: 0, removed, reason: `git read-tree failed: ${firstLine(read.stderr)}` };
+    if (read.code !== 0)
+      return { ok: false, restored: 0, removed, reason: `git read-tree failed: ${firstLine(read.stderr)}` };
     if (relCwd) {
       const co = targetFiles.length
         ? await git(root, ["checkout-index", "-f", "-z", "--stdin"], env, { stdin: targetFiles.join("\0") })
         : { code: 0, stdout: "", stderr: "" };
-      if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
+      if (co.code !== 0)
+        return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
     } else {
       const co = await git(root, ["checkout-index", "-a", "-f"], env);
-      if (co.code !== 0) return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
+      if (co.code !== 0)
+        return { ok: false, restored: 0, removed, reason: `git checkout-index failed: ${firstLine(co.stderr)}` };
     }
     return { ok: true, restored, removed };
   });

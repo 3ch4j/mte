@@ -1,3 +1,4 @@
+import { PrivacySafeError } from "../privacy.ts";
 import { exactRealPath, foldPath, isInside, realTarget, realTargetIn, replaceFile, str, type Tool } from "./guard.ts";
 
 export const edit: Tool<string> = {
@@ -22,8 +23,8 @@ export const edit: Tool<string> = {
     },
     required: ["path", "old_string", "new_string"],
   },
-  async run(args, { cwd, signal, protectedPaths, allowedWritePaths }) {
-    const path = str(args, "path");
+  async run(args, { cwd, signal, protectedPaths, allowedWritePaths, privacy }) {
+    const rawPath = str(args, "path");
     const oldS = str(args, "old_string");
     const newS = str(args, "new_string");
     if (args.replace_all !== undefined && args.replace_all !== null && typeof args.replace_all !== "boolean") {
@@ -35,6 +36,36 @@ export const edit: Tool<string> = {
     if (!newS.isWellFormed()) throw new Error(`argument "new_string" is not valid UTF-16 text`);
     if (oldS === "") throw new Error(`argument "old_string" must not be empty`);
     if (oldS === newS) throw new Error(`old_string and new_string are identical; nothing to change`);
+
+    let path = rawPath;
+    if (privacy) {
+      const aliasInput = privacy.isAlias(rawPath);
+      const classification = aliasInput ? "restricted" : privacy.classifyPath(rawPath, cwd);
+      if (classification === "unknown") {
+        throw new PrivacySafeError(
+          "PRIVACY_CLASSIFICATION_UNKNOWN",
+          "path classification is unknown; refusing to edit",
+        );
+      }
+      if (classification === "restricted" || aliasInput) {
+        privacy.freezePersistenceBeforeRestricted();
+        const res = privacy.resolveLocalAlias(rawPath, { cwd, requireProcessingGrant: true });
+        if (!res.ok) throw new PrivacySafeError(res.code, res.message);
+        if (!privacy.grants().processing || !privacy.canPersist("workspace_write")) {
+          throw new PrivacySafeError(
+            "PRIVACY_PERSISTENCE_DENIED",
+            "restricted workspace writes require local processing and persistence grants",
+          );
+        }
+        path = res.realPath;
+      } else if (privacy.isTainted() && !privacy.canPersist("workspace_write")) {
+        throw new PrivacySafeError(
+          "PRIVACY_PERSISTENCE_DENIED",
+          "workspace writes are blocked while restricted persistence is not granted",
+        );
+      }
+    }
+
     // Read and write the one real target that was judged (links already followed, config refused); not the lexical path,
     // which the OS would resolve through links again.
     const real = realTargetIn(cwd, path, protectedPaths, { allowedPaths: allowedWritePaths });

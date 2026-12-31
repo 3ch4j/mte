@@ -13,6 +13,7 @@ import {
   searchMemory,
   updateMemoryNote,
 } from "../memory.ts";
+import { PrivacySafeError } from "../privacy.ts";
 import { int, str, type Tool } from "./guard.ts";
 
 const ACTIONS = ["list", "read", "save", "update", "delete", "consolidate", "search", "recall"] as const;
@@ -55,11 +56,21 @@ export const memory: Tool<string> = {
     },
     required: ["action"],
   },
-  async run(args, { cwd, env }) {
+  async run(args, { cwd, env, privacy }) {
     const home = env?.HOME ?? env?.USERPROFILE; // tests and unusual deployments may point memory elsewhere
     const action = str(args, "action");
     if (!(ACTIONS as readonly string[]).includes(action)) {
       throw new Error(`argument "action" must be one of: ${ACTIONS.join(", ")}`);
+    }
+    if (
+      privacy &&
+      (action === "save" || action === "update" || action === "delete" || action === "consolidate") &&
+      !privacy.canPersist("memory")
+    ) {
+      throw new PrivacySafeError(
+        "PRIVACY_PERSISTENCE_DENIED",
+        "memory writes are blocked while persistence is not granted",
+      );
     }
     const rawScope = args.scope;
     if (rawScope != null && (typeof rawScope !== "string" || !(SCOPES as readonly string[]).includes(rawScope))) {

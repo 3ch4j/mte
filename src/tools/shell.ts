@@ -1,3 +1,4 @@
+import { PrivacySafeError } from "../privacy.ts";
 import { cutAt, hasProtectedEnvFileAbove, spawnTool, str, stripBunEnvFileFlags, type Tool } from "./guard.ts";
 
 const MAX_SECS = 2_147_483; // setTimeout overflows above 2^31-1 ms and fires at once
@@ -1032,7 +1033,11 @@ export const shell: Tool<string> = {
     },
     required: ["command"],
   },
-  async run(args, { cwd, signal, protectedPaths }) {
+  async run(args, { cwd, signal, protectedPaths, privacy }) {
+    if (privacy) {
+      const g = privacy.canUseShell();
+      if (!g.allowed) throw new PrivacySafeError(g.code, g.message);
+    }
     const command = str(args, "command");
     if (!command.trim()) throw new Error("command is empty");
     // Refused before any spawn: a deletion command must never run, even if the user picked [a]lways for shell.
