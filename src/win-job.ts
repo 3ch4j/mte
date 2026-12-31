@@ -64,7 +64,7 @@ const SECURITY_ATTRIBUTES_INHERIT_OFFSET = 16;
 
 // ---------- kernel32 FFI backend ----------
 
-type Kernel32Symbols = {
+export type Kernel32Symbols = {
   CreateJobObjectW(sa: Uint8Array, name: null): bigint;
   SetInformationJobObject(job: bigint, infoClass: number, info: Uint8Array, length: number): number;
   OpenProcess(access: number, inherit: number, pid: number): bigint;
@@ -83,6 +83,25 @@ type Kernel32Symbols = {
   GetLastError(): number;
 };
 
+export const KERNEL32_JOB_FFI_SCHEMA = {
+  CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u64 },
+  SetInformationJobObject: {
+    args: [FFIType.u64, FFIType.i32, FFIType.ptr, FFIType.u32],
+    returns: FFIType.i32,
+  },
+  OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.u64 },
+  GetExitCodeProcess: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  AssignProcessToJobObject: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
+  IsProcessInJob: { args: [FFIType.u64, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+  QueryInformationJobObject: {
+    args: [FFIType.u64, FFIType.i32, FFIType.ptr, FFIType.u32, FFIType.ptr],
+    returns: FFIType.i32,
+  },
+  TerminateJobObject: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
+  CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+  GetLastError: { args: [], returns: FFIType.u32 },
+} as const;
+
 let kernel32Symbols: Kernel32Symbols | undefined;
 
 function getKernel32Symbols(): Kernel32Symbols {
@@ -90,24 +109,7 @@ function getKernel32Symbols(): Kernel32Symbols {
     throw new Error("Windows Job Object backend is only available on win32");
   }
   if (kernel32Symbols) return kernel32Symbols;
-  const lib = dlopen("kernel32.dll", {
-    CreateJobObjectW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.u64 },
-    SetInformationJobObject: {
-      args: [FFIType.u64, FFIType.i32, FFIType.buffer, FFIType.u32],
-      returns: FFIType.i32,
-    },
-    OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.u64 },
-    GetExitCodeProcess: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
-    AssignProcessToJobObject: { args: [FFIType.u64, FFIType.u64], returns: FFIType.i32 },
-    IsProcessInJob: { args: [FFIType.u64, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
-    QueryInformationJobObject: {
-      args: [FFIType.u64, FFIType.i32, FFIType.buffer, FFIType.u32, FFIType.ptr],
-      returns: FFIType.i32,
-    },
-    TerminateJobObject: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
-    CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
-    GetLastError: { args: [], returns: FFIType.u32 },
-  });
+  const lib = dlopen("kernel32.dll", KERNEL32_JOB_FFI_SCHEMA);
   const symbols = lib.symbols as unknown as Kernel32Symbols;
   kernel32Symbols = symbols;
   return symbols;
@@ -132,12 +134,7 @@ function closeHandleRaw(symbols: Kernel32Symbols, handle: bigint): boolean {
   return symbols.CloseHandle(handle) !== 0;
 }
 
-export function createKernel32JobBackend(): WindowsJobBackend {
-  if (process.platform !== "win32") {
-    throw new Error("Windows Job Object backend is only available on win32");
-  }
-  const symbols = getKernel32Symbols();
-
+export function createJobBackendFromSymbols(symbols: Kernel32Symbols): WindowsJobBackend {
   const createJob = (): bigint => {
     const sa = new Uint8Array(SECURITY_ATTRIBUTES_SIZE);
     const saView = new DataView(sa.buffer);
@@ -237,6 +234,13 @@ export function createKernel32JobBackend(): WindowsJobBackend {
   return { createJob, assignAndVerify, queryActiveProcesses, terminateJob, closeHandle };
 }
 
+export function createKernel32JobBackend(): WindowsJobBackend {
+  if (process.platform !== "win32") {
+    throw new Error("Windows Job Object backend is only available on win32");
+  }
+  return createJobBackendFromSymbols(getKernel32Symbols());
+}
+
 // ---------- shim environment ----------
 
 const SHIM_ENV_ALLOWLIST = ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "PATH"] as const;
@@ -283,7 +287,7 @@ function createJobHandle(backend: WindowsJobBackend, rawHandle: bigint): Windows
     const waitMs = Math.max(0, Math.floor(opts?.waitMs ?? 0));
     const deadline = Date.now() + waitMs;
     while (jobHandle !== 0n && Date.now() < deadline) {
-      let active = 1;
+      let active: number;
       try {
         active = backend.queryActiveProcesses(jobHandle);
       } catch {
@@ -585,7 +589,7 @@ export async function launchWindowsSupervisedStdio(
       }
     }
     cleanupConfig();
-    let masked = message;
+    let masked: string;
     try {
       masked = mask(message);
     } catch {

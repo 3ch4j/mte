@@ -19825,5 +19825,22 @@
       "win32"
     ],
     "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp fail-closed errors and recovery > createJobBackendFromSymbols enforces Win32 struct flags, non-inheritable handles, offset 40, and all fail-closed checks",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/windows-mcp-cleanup.test.ts",
+    "title": "L3 windows mcp native crash recovery > createKernel32JobBackend loads real kernel32.dll ABI, queries active processes, and fails closed on invalid PID",
+    "os": [
+      "win32"
+    ],
+    "reason": "Requires real Win32 kernel32.dll FFI ABI load"
   }
 ]

@@ -20,7 +20,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMcpManager, type McpManager } from "../src/mcp.ts";
 import { createDefaultHostIsolationProbe } from "../src/policy.ts";
-import { buildShimEnv, type WindowsJobBackend } from "../src/win-job.ts";
+import {
+  buildShimEnv,
+  createJobBackendFromSymbols,
+  createKernel32JobBackend,
+  KERNEL32_JOB_FFI_SCHEMA,
+  type Kernel32Symbols,
+  type WindowsJobBackend,
+} from "../src/win-job.ts";
 import { testOn } from "./platform.ts";
 
 const REPO_ROOT = join(import.meta.dir, "..");
@@ -965,6 +972,170 @@ describe("L3 windows mcp fail-closed errors and recovery", () => {
     const [abortJob] = [...fakeAbort.jobs.values()];
     expect(abortJob!.closeCount).toBe(1);
   });
+
+  test("createJobBackendFromSymbols enforces Win32 struct flags, non-inheritable handles, offset 40, and all fail-closed checks", async () => {
+    const { FFIType } = await import("bun:ffi");
+    // Ensure FFI schema never uses invalid FFIType.buffer (which Bun rejects with "invalid ABI type").
+    for (const [name, spec] of Object.entries(KERNEL32_JOB_FFI_SCHEMA)) {
+      for (const argType of spec.args) {
+        expect({ name, argType }).not.toEqual({ name, argType: FFIType.buffer });
+      }
+      expect({ name, ret: spec.returns }).not.toEqual({ name, ret: FFIType.buffer });
+    }
+
+    const makeMockSymbols = (overrides: Partial<Kernel32Symbols> = {}) => {
+      const closed: bigint[] = [];
+      let capturedSaInherit = -1;
+      let capturedSaLength = -1;
+      let capturedLimitFlags = -1;
+      let capturedLimitClass = -1;
+      let capturedLimitSize = -1;
+      let openInherit = -1;
+      const symbols: Kernel32Symbols = {
+        CreateJobObjectW(sa, _name) {
+          const v = new DataView(sa.buffer, sa.byteOffset, sa.byteLength);
+          capturedSaLength = v.getUint32(0, true);
+          capturedSaInherit = v.getUint32(16, true);
+          return 0x100n;
+        },
+        SetInformationJobObject(_job, infoClass, info, length) {
+          capturedLimitClass = infoClass;
+          capturedLimitSize = length;
+          capturedLimitFlags = new DataView(info.buffer, info.byteOffset, info.byteLength).getUint32(16, true);
+          return 1;
+        },
+        OpenProcess(_access, inherit, _pid) {
+          openInherit = inherit;
+          return 0x200n;
+        },
+        GetExitCodeProcess(_hProc, exitCodeBuf) {
+          new DataView(exitCodeBuf.buffer, exitCodeBuf.byteOffset, exitCodeBuf.byteLength).setUint32(0, 259, true);
+          return 1;
+        },
+        AssignProcessToJobObject() {
+          return 1;
+        },
+        IsProcessInJob(_hProc, _job, inJobBuf) {
+          new DataView(inJobBuf.buffer, inJobBuf.byteOffset, inJobBuf.byteLength).setUint32(0, 1, true);
+          return 1;
+        },
+        QueryInformationJobObject(_job, infoClass, info, _len, _ret) {
+          expect(infoClass).toBe(1);
+          const v = new DataView(info.buffer, info.byteOffset, info.byteLength);
+          // Write a trap value at offset 24 and the real ActiveProcesses at x64 offset 40.
+          v.setUint32(24, 999, true);
+          v.setUint32(40, 3, true);
+          return 1;
+        },
+        TerminateJobObject() {
+          return 1;
+        },
+        CloseHandle(handle) {
+          closed.push(handle);
+          return 1;
+        },
+        GetLastError() {
+          return 5;
+        },
+        ...overrides,
+      };
+      return {
+        symbols,
+        closed,
+        state: () => ({
+          capturedSaLength,
+          capturedSaInherit,
+          capturedLimitFlags,
+          capturedLimitClass,
+          capturedLimitSize,
+          openInherit,
+        }),
+      };
+    };
+
+    // Happy path + exact struct layout/flags verification
+    const okMock = makeMockSymbols();
+    const okBackend = createJobBackendFromSymbols(okMock.symbols);
+    const job = okBackend.createJob();
+    expect(job).toBe(0x100n);
+    const st = okMock.state();
+    expect(st.capturedSaLength).toBe(24);
+    expect(st.capturedSaInherit).toBe(0); // non-inheritable
+    expect(st.capturedLimitClass).toBe(9);
+    expect(st.capturedLimitSize).toBe(144);
+    expect(st.capturedLimitFlags).toBe(0x2000); // KILL_ON_JOB_CLOSE ONLY (no BREAKAWAY_OK / SILENT_BREAKAWAY_OK)
+    okBackend.assignAndVerify(job, 4242, { isStillAlive: () => true });
+    expect(okMock.state().openInherit).toBe(0);
+    expect(okMock.closed).toEqual([0x200n]); // hProc closed in finally
+    expect(okBackend.queryActiveProcesses(job)).toBe(3); // reads offset 40, not 24
+    okBackend.terminateJob(job, 1);
+    okBackend.closeHandle(job);
+    expect(okMock.closed).toEqual([0x200n, 0x100n]);
+
+    // SetInformationJobObject failure must close job handle and throw
+    const setFail = makeMockSymbols({ SetInformationJobObject: () => 0 });
+    expect(() => createJobBackendFromSymbols(setFail.symbols).createJob()).toThrow(/SetInformationJobObject failed.*5/);
+    expect(setFail.closed).toEqual([0x100n]);
+
+    // assignAndVerify: pre-check dead process never calls OpenProcess
+    let openCalled = false;
+    const preDead = makeMockSymbols({
+      OpenProcess: () => {
+        openCalled = true;
+        return 0x200n;
+      },
+    });
+    expect(() =>
+      createJobBackendFromSymbols(preDead.symbols).assignAndVerify(0x100n, 4242, { isStillAlive: () => false }),
+    ).toThrow(/no longer alive/);
+    expect(openCalled).toBe(false);
+
+    // assignAndVerify: GetExitCodeProcess !== STILL_ACTIVE closes hProc and throws
+    const exitedMock = makeMockSymbols({
+      GetExitCodeProcess(_h, buf) {
+        new DataView(buf.buffer, buf.byteOffset, buf.byteLength).setUint32(0, 0, true);
+        return 1;
+      },
+    });
+    expect(() => createJobBackendFromSymbols(exitedMock.symbols).assignAndVerify(0x100n, 4242)).toThrow(/not active/);
+    expect(exitedMock.closed).toEqual([0x200n]);
+
+    // assignAndVerify: post-OpenProcess liveness drop closes hProc and throws
+    let calls = 0;
+    const postDead = makeMockSymbols();
+    expect(() =>
+      createJobBackendFromSymbols(postDead.symbols).assignAndVerify(0x100n, 4242, {
+        isStillAlive: () => ++calls === 1,
+      }),
+    ).toThrow(/exited before job assignment/);
+    expect(postDead.closed).toEqual([0x200n]);
+
+    // assignAndVerify: AssignProcessToJobObject failure closes hProc and throws
+    const assignFail = makeMockSymbols({ AssignProcessToJobObject: () => 0 });
+    expect(() => createJobBackendFromSymbols(assignFail.symbols).assignAndVerify(0x100n, 4242)).toThrow(
+      /AssignProcessToJobObject.*5/,
+    );
+    expect(assignFail.closed).toEqual([0x200n]);
+
+    // assignAndVerify: IsProcessInJob returns true but writes inJob = 0 -> MUST close hProc and throw
+    const notInJob = makeMockSymbols({
+      IsProcessInJob(_h, _j, buf) {
+        new DataView(buf.buffer, buf.byteOffset, buf.byteLength).setUint32(0, 0, true);
+        return 1;
+      },
+    });
+    expect(() => createJobBackendFromSymbols(notInJob.symbols).assignAndVerify(0x100n, 4242)).toThrow(
+      /IsProcessInJob verification failed/,
+    );
+    expect(notInJob.closed).toEqual([0x200n]);
+
+    // assignAndVerify: IsProcessInJob API call fails (0) -> MUST close hProc and throw
+    const inJobApiFail = makeMockSymbols({ IsProcessInJob: () => 0 });
+    expect(() => createJobBackendFromSymbols(inJobApiFail.symbols).assignAndVerify(0x100n, 4242)).toThrow(
+      /IsProcessInJob.*5/,
+    );
+    expect(inJobApiFail.closed).toEqual([0x200n]);
+  });
 });
 
 // ============================================================================
@@ -1312,6 +1483,24 @@ describe("L3 windows mcp native crash recovery", () => {
       expect(await waitFor(() => tryAcquireExclusivePath(lockPath), 5_000)).toBe(true);
     },
     { timeout: 20_000, reason: "Requires real Win32 kernel32 Job Object and exclusive file lock" },
+  );
+
+  testOn(
+    ["win32"],
+    "createKernel32JobBackend loads real kernel32.dll ABI, queries active processes, and fails closed on invalid PID",
+    () => {
+      const backend = createKernel32JobBackend();
+      const job = backend.createJob();
+      try {
+        expect(job).not.toBe(0n);
+        expect(backend.queryActiveProcesses(job)).toBe(0);
+        expect(() => backend.assignAndVerify(job, -1)).toThrow(/invalid pid/i);
+        expect(() => backend.assignAndVerify(job, 4, { isStillAlive: () => false })).toThrow(/no longer alive/i);
+      } finally {
+        backend.closeHandle(job);
+      }
+    },
+    { timeout: 10_000, reason: "Requires real Win32 kernel32.dll FFI ABI load" },
   );
 });
 
