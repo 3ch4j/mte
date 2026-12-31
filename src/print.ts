@@ -678,10 +678,6 @@ export async function runPrintMode(o: {
     }
     return formatNdjsonEvent(ev, evSecrets);
   };
-  const sanitizeOut = (s: string): string => {
-    if (!privacy?.isGuarded()) return s;
-    return privacy.scrubText(s);
-  };
 
   const emitPlain = (chunk: string) => {
     if (!chunk) return;

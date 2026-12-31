@@ -29,7 +29,6 @@ import {
   MAX_RESULT,
   type StructuredToolBlock,
   type StructuredToolResult,
-  spawnTool,
   stripBunEnvFileFlags,
   type Tool,
   type ToolCtx,
@@ -37,6 +36,7 @@ import {
   writePrivateFile,
 } from "./tools/guard.ts";
 import { BUILTIN_TOOL_NAMES } from "./tools/index.ts";
+import { launchWindowsSupervisedStdio, type WindowsJobBackend, type WindowsSupervisedProcess } from "./win-job.ts";
 
 // ---------- public types ----------
 
@@ -228,6 +228,8 @@ export type McpManagerOpts = {
   lookup?: (host: string) => Promise<string[]>;
   isolationProbe?: HostIsolationProbe;
   audit?: PolicyAuditSink;
+  winJobBackend?: WindowsJobBackend;
+  forceWindowsJob?: boolean;
 };
 
 export type McpRemoteTool = {
@@ -259,6 +261,8 @@ export type McpConnectOpts = {
   lookup?: (host: string) => Promise<string[]>;
   isolationProbe?: HostIsolationProbe;
   audit?: PolicyAuditSink;
+  winJobBackend?: WindowsJobBackend;
+  forceWindowsJob?: boolean;
 };
 
 export type McpRequestOpts = { timeoutMs?: number; signal?: AbortSignal };
@@ -1471,15 +1475,22 @@ type Pending = {
 
 // ---------- stdio transport ----------
 
-function createStdioTransport(
+async function createStdioTransport(
   serverName: string,
   config: McpServerConfig,
   baseCwd: string,
   secrets: string[],
   protectedPaths?: readonly string[],
   onNotification?: (method: string, params: unknown) => void,
-  safeErrors = false,
-): InternalTransport {
+  opts: {
+    safeErrors?: boolean;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    winJobBackend?: WindowsJobBackend;
+    forceWindowsJob?: boolean;
+  } = {},
+): Promise<InternalTransport> {
+  const safeErrors = opts.safeErrors === true;
   const command = config.command ?? "";
   const args = config.args ?? [];
   const cwd = config.cwd ?? baseCwd;
@@ -1517,20 +1528,40 @@ function createStdioTransport(
     hasProtectedEnvFileAbove(cwd, protectedPaths) || hasProtectedEnvFileAbove(baseCwd, protectedPaths);
 
   let proc: Bun.PipedSubprocess;
+  let supervised: WindowsSupervisedProcess | undefined;
   try {
     const env = buildStdioEnv(process.env, config.env, { configInside });
-    proc = Bun.spawn<"pipe", "pipe", "pipe">([command, ...args], {
-      cwd,
-      env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      detached: posix,
-    });
-  } catch {
-    throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `failed to start MCP server "${serverName}"`, {
-      reason: "spawn_failed",
-    });
+    if (!posix || opts.forceWindowsJob === true) {
+      supervised = await launchWindowsSupervisedStdio({
+        command,
+        args,
+        cwd,
+        env,
+        serverName,
+        timeoutMs: opts.timeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS,
+        signal: opts.signal,
+        maskFn,
+        backend: opts.winJobBackend,
+        force: opts.forceWindowsJob,
+      });
+      proc = supervised.proc;
+    } else {
+      proc = Bun.spawn<"pipe", "pipe", "pipe">([command, ...args], {
+        cwd,
+        env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: true,
+      });
+    }
+  } catch (e) {
+    if (safeErrors) {
+      throw transportSafeError("MCP_TRANSPORT_ERROR", serverName, `failed to start MCP server "${serverName}"`, {
+        reason: "spawn_failed",
+      });
+    }
+    throw new Error(maskFn(`failed to start MCP server "${serverName}": ${errText(e)}`));
   }
 
   const rejectAll = (reason: Error) => {
@@ -1705,7 +1736,10 @@ function createStdioTransport(
     exited = true;
     exitError = exitReason(code);
     rejectAll(exitError);
-    if (!closed) reportFatal(exitError);
+    if (!closed) {
+      reportFatal(exitError);
+      if (supervised) void close();
+    }
   });
   onExit.catch(() => {});
 
@@ -1781,42 +1815,40 @@ function createStdioTransport(
       } catch {
         // stdin already gone
       }
-      const pid = proc.pid;
-      const signalTree = (sig: "SIGTERM" | "SIGKILL") => {
+      if (supervised) {
         try {
-          if (posix && pid) process.kill(-pid, sig);
-          else if (!posix && pid && sig === "SIGKILL") {
-            void spawnTool(["taskkill", "/T", "/F", "/PID", String(pid)], { stdout: "ignore", stderr: "ignore" })
-              .exited.then((c) => {
-                if (c && proc.exitCode === null) proc.kill();
-              })
-              .catch(() => {
-                try {
-                  proc.kill(sig);
-                } catch {}
-              });
-          } else proc.kill(sig);
+          await supervised.closeTree({ graceMs: 300, terminateWaitMs: 1500 });
         } catch {
-          try {
-            proc.kill(sig);
-          } catch {
-            // already gone
-          }
+          // best-effort cleanup; reader teardown below still runs
         }
-      };
-      try {
-        outReader.cancel().catch(() => {});
-        errReader.cancel().catch(() => {});
-      } catch {
-        // reader already closed
-      }
-      if (proc.exitCode === null) {
-        signalTree("SIGTERM");
-        await Promise.race([proc.exited, Bun.sleep(200)]);
-      }
-      if (proc.exitCode === null) {
-        signalTree("SIGKILL");
-        await Promise.race([proc.exited, Bun.sleep(500)]);
+      } else {
+        const pid = proc.pid;
+        const signalTree = (sig: "SIGTERM" | "SIGKILL") => {
+          try {
+            if (posix && pid) process.kill(-pid, sig);
+            else proc.kill(sig);
+          } catch {
+            try {
+              proc.kill(sig);
+            } catch {
+              // already gone
+            }
+          }
+        };
+        try {
+          outReader.cancel().catch(() => {});
+          errReader.cancel().catch(() => {});
+        } catch {
+          // reader already closed
+        }
+        if (proc.exitCode === null) {
+          signalTree("SIGTERM");
+          await Promise.race([proc.exited, Bun.sleep(200)]);
+        }
+        if (proc.exitCode === null) {
+          signalTree("SIGKILL");
+          await Promise.race([proc.exited, Bun.sleep(500)]);
+        }
       }
       try {
         outReader.cancel().catch(() => {});
@@ -2673,6 +2705,8 @@ type OpenConnectionOpts = {
   // Privacy-safe mode: never surface any child stderr, only safe codes/metadata.
   safeErrors?: boolean;
   lookup?: (host: string) => Promise<string[]>;
+  winJobBackend?: WindowsJobBackend;
+  forceWindowsJob?: boolean;
 };
 
 async function fetchToolList(
@@ -2737,14 +2771,20 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
   const transport =
     server.transport === "http"
       ? createHttpTransport(server.name, server.config, server.secrets, opts.lookup)
-      : createStdioTransport(
+      : await createStdioTransport(
           server.name,
           server.config,
           opts.cwd,
           server.secrets,
           opts.protectedPaths,
           opts.onNotification,
-          opts.safeErrors === true,
+          {
+            safeErrors: opts.safeErrors === true,
+            timeoutMs,
+            signal,
+            winJobBackend: opts.winJobBackend,
+            forceWindowsJob: opts.forceWindowsJob,
+          },
         );
   opts.onTransport?.(transport);
   const requestOpts = (): McpRequestOpts => ({ timeoutMs: remaining(), signal });
@@ -3111,6 +3151,8 @@ export async function connectMcpServer(
     onWarning: opts.onWarning,
     safeErrors: opts.safeErrors === true,
     lookup: opts.lookup,
+    winJobBackend: opts.winJobBackend,
+    forceWindowsJob: opts.forceWindowsJob,
   });
   const used = new Set<string>(BUILTIN_TOOL_NAMES);
   let built: { tools: Tool[]; meta: BuiltToolMeta[] };
@@ -3643,6 +3685,8 @@ export async function createMcpManager(opts: McpManagerOpts): Promise<McpManager
         onWarning: (w) => warn(w),
         safeErrors: opts.privacy !== undefined,
         lookup: opts.lookup,
+        winJobBackend: opts.winJobBackend,
+        forceWindowsJob: opts.forceWindowsJob,
       });
       if (closed || state.generation !== generation) {
         await conn.close().catch(() => {});

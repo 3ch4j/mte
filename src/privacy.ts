@@ -1,7 +1,7 @@
 // Core local privacy engine: policy loading, destination fingerprints, independent ephemeral grants,
 // in-RAM path aliasing, prompt/output sanitization, and safe error codes. Zero non-leaf dependencies.
 import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { canonicalPath, foldPath, isInside, isProtectedReal } from "./tools/guard.ts";
@@ -149,39 +149,42 @@ const parseSummaryPolicy = (raw: unknown): StructuredSummaryPolicy => {
 const readPolicyFileSafely = (filePath: string): { raw?: unknown; error?: string } | undefined => {
   const dir = dirname(filePath);
   try {
-    lstatSync(dir);
-    if (lstatSync(dir).isSymbolicLink())
+    const dirSt = lstatSync(dir);
+    if (dirSt.isSymbolicLink())
       return { error: `${basename(filePath)} ignored: policy directory must not be a symlink` };
   } catch (e: any) {
     if (e?.code === "ENOENT") {
-      // directory missing: file cannot exist
-      try {
-        lstatSync(filePath);
-      } catch (e2: any) {
-        if (e2?.code === "ENOENT") return undefined;
-      }
-    } else {
-      return { error: `policy directory unreadable` };
+      return undefined;
     }
+    return { error: `policy directory unreadable` };
   }
-  let st;
+  const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+  let fd: number;
   try {
-    st = lstatSync(filePath);
+    fd = openSync(filePath, constants.O_RDONLY | noFollow);
   } catch (e: any) {
     if (e?.code === "ENOENT") return undefined;
+    if (e?.code === "ELOOP") return { error: `policy file must not be a symlink` };
     return { error: `policy file unreadable` };
   }
-  if (st.isSymbolicLink()) return { error: `policy file must not be a symlink` };
-  if (!st.isFile()) return { error: `policy path is not a regular file` };
   try {
-    const text = readFileSync(filePath, "utf8");
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { error: `policy path is not a regular file` };
+    if (noFollow === 0 && lstatSync(filePath).isSymbolicLink()) {
+      return { error: `policy file must not be a symlink` };
+    }
+    const text = readFileSync(fd, "utf8");
     return { raw: JSON.parse(text) };
   } catch {
     return { error: `corrupt policy JSON; fails closed` };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {}
   }
 };
 
-const parsePolicyObject = (raw: unknown, failClosedLabel: string): PrivacyPolicy => {
+const parsePolicyObject = (raw: unknown, _failClosedLabel: string): PrivacyPolicy => {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { ...defaultPolicy(), privacyMode: true };
   }
@@ -189,7 +192,6 @@ const parsePolicyObject = (raw: unknown, failClosedLabel: string): PrivacyPolicy
   if (r.version !== undefined && r.version !== 1) {
     return { ...defaultPolicy(), privacyMode: true };
   }
-  const base = defaultPolicy();
   return {
     version: 1,
     privacyMode: r.privacyMode === true,
@@ -1088,7 +1090,13 @@ export class PrivacyController {
       if (this.classifyPath(real, base) !== "restricted") continue;
       const bn = basename(real);
       const rel = relative(this.#rootCwd, real);
-      if (text.includes(real) || text.includes(rel) || (bn.length >= 3 && text.includes(bn))) {
+      const relPosix = rel.replaceAll(sep, "/");
+      if (
+        text.includes(real) ||
+        text.includes(rel) ||
+        text.includes(relPosix) ||
+        (bn.length >= 3 && text.includes(bn))
+      ) {
         mentionedRules.add(real);
       }
     }
@@ -1126,8 +1134,10 @@ export class PrivacyController {
       const variants = new Set<string>([ref, judged.real, resolve(this.#rootCwd, ref)]);
       const relInRoot = relative(this.#rootCwd, judged.real);
       if (relInRoot && !relInRoot.startsWith("..")) {
+        const relPosix = relInRoot.replaceAll(sep, "/");
         variants.add(relInRoot);
-        variants.add(`./${relInRoot.replaceAll(sep, "/")}`);
+        variants.add(relPosix);
+        variants.add(`./${relPosix}`);
       }
       const bn = basename(judged.real);
       for (const v of [...variants].sort((a, b) => b.length - a.length)) {
@@ -1306,7 +1316,11 @@ export class PrivacyController {
       const alias = this.aliasForPath(original);
       const bn = basename(original);
       const rel = relative(this.#rootCwd, original);
-      if (rel && !rel.startsWith("..")) replacements.push({ needle: rel, alias });
+      if (rel && !rel.startsWith("..")) {
+        replacements.push({ needle: rel, alias });
+        const relPosix = rel.replaceAll(sep, "/");
+        if (relPosix !== rel) replacements.push({ needle: relPosix, alias });
+      }
       replacements.push({ needle: original, alias });
       if (bn && bn.length >= 3) replacements.push({ needle: bn, alias });
     }

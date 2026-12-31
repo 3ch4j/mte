@@ -209,6 +209,16 @@ export function spawnTool<
   return Bun.spawn<In, Out, Err>(cmd, { ...opts, env: { ...childEnv(), ...opts.env } });
 }
 
+// Spawn a child with an exact caller-constructed minimal environment (e.g. allowlisted MCP/shim env)
+// while keeping all Bun.spawn calls centralized in guard.ts.
+export function spawnExactEnv<
+  const In extends Bun.SpawnOptions.Writable = "ignore",
+  const Out extends Bun.SpawnOptions.Readable = "pipe",
+  const Err extends Bun.SpawnOptions.Readable = "inherit",
+>(cmd: string[], opts: Bun.SpawnOptions.SpawnOptions<In, Out, Err> & { env: Record<string, string | undefined> }) {
+  return Bun.spawn<In, Out, Err>(cmd, opts);
+}
+
 // Case-insensitive on non-Linux filesystems (macOS/Windows) so `.ENV` matches Bun's env-file loader.
 export const isEnvBasename = (p: string): boolean => {
   const b = process.platform === "linux" ? basename(p) : basename(p).toLowerCase();
@@ -419,9 +429,16 @@ export function realTargetIn(
 ): string {
   const abs = resolve(cwd, p);
   let real: string | undefined;
-  if (isInside(cwd, abs)) {
+  const realCwd = (() => {
+    try {
+      return realpathSync.native(cwd);
+    } catch {
+      return resolve(cwd);
+    }
+  })();
+  if (isInside(cwd, abs) || isInside(realCwd, abs)) {
     const target = realTarget(abs); // the real path is only looked up for a lexically inside path
-    if (isInside(realpathSync.native(cwd), target)) real = target;
+    if (isInside(realCwd, target)) real = target;
   }
   if (real === undefined && opts?.allowedDirs?.length) {
     // A read-only pane outside cwd (the session's .live/): reject a symlinked allowed dir, and require the real target

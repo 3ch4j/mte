@@ -311,14 +311,6 @@ function destinationForProfile(
   );
 }
 
-function safeErrorText(ctx: Pick<CommandCtx, "privacy">, e: unknown): string {
-  if (ctx.privacy?.isGuarded()) {
-    const safe = isPrivacySafeError(e) ? formatSafeErrorForModel(e) : ctx.privacy.scrubText(errText(e));
-    return clean(safe);
-  }
-  return clean(errText(e));
-}
-
 function formatPrivacyStatus(ctx: CommandCtx): string {
   const privacy = ctx.privacy;
   if (!privacy) return "privacy: unavailable\n";

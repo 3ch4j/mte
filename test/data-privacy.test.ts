@@ -16,9 +16,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentEvent, createAgent } from "../src/agent.ts";
-import { connectMcpServers, createMcpManager, type McpManager } from "../src/mcp.ts";
+import { createMcpManager, type McpManager } from "../src/mcp.ts";
 import { loadPluginTools } from "../src/plugins.ts";
-import { type CliFlags, runPrintMode } from "../src/print.ts";
+import type { CliFlags } from "../src/print.ts";
 import {
   computeDestinationFingerprint,
   createPrivacyController,
@@ -602,10 +602,6 @@ async function runPrintProcess(args: string[], opts: { cwd?: string; timeoutMs?:
     clearTimeout(timer);
   }
 }
-
-const writePolicy = (path: string, policy: Partial<PrivacyPolicy>) => {
-  writeJson(path, { ...makePolicy(), ...policy });
-};
 
 const allMarkersAbsentFromDir = (dir: string, where: string) => {
   expectNoForbidden(scanFiles(dir), where);
@@ -1336,7 +1332,6 @@ describe("L3 errors and recovery", () => {
     const pA = fakeProvider();
     pA.setTurnsAndReset([{ text: "ok" }]);
     const destA = destFor(pA.baseUrl);
-    const destB = destFor(pA.baseUrl, "model-b");
     const privacy = createPrivacyController({ cwd, policy: makePolicy() });
     privacy.grantProcessing();
     privacy.grantDisclosure(destA);
