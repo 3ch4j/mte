@@ -1086,7 +1086,7 @@ export function createWeb(opts: WebOptions = {}): Tool<string> {
         let addresses: string[];
         try {
           addresses = await race(resolve(host));
-        } catch (e) {
+        } catch {
           if (signal.aborted || ctl.signal.aborted) stop();
           throw new Error(`could not resolve host: ${host}`);
         }

@@ -228,11 +228,9 @@ export function sanitizeUrlForError(urlStr: string): string {
   if (!u) return urlStr;
   if (u.password) u.password = "***";
   if (u.username && u.username.length >= 8) u.username = "***";
-  let changed = false;
   for (const [k, v] of [...u.searchParams.entries()]) {
     if (SENSITIVE_QUERY_PARAM.test(k) && v) {
       u.searchParams.set(k, "[redacted]");
-      changed = true;
     }
   }
   return u.toString();

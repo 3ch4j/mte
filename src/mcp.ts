@@ -28,7 +28,6 @@ import {
   isInside,
   MAX_RESULT,
   type StructuredToolBlock,
-  type StructuredToolResult,
   stripBunEnvFileFlags,
   type Tool,
   type ToolCtx,

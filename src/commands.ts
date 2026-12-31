@@ -58,7 +58,6 @@ import {
 } from "./provider.ts";
 import {
   DEFAULT_PROTOCOL,
-  getActiveProvider,
   hostOf,
   isProtocol,
   isValidProviderName,
@@ -74,7 +73,6 @@ import {
   removeProvider,
   saveProviders,
   setActiveProvider,
-  setProviderModel,
   upsertProvider,
   validateProfile,
 } from "./providers.ts";
