@@ -1,17 +1,21 @@
 // Offline L1–L4 tests for the deterministic baseline benchmark harness.
 // Every test uses local loopback servers and temporary HOME/cwd fixtures only.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   BENCH_USAGE,
   type BenchReport,
   buildIsolatedEnv,
+  CANCELLATION_PARTIAL_TEXT,
   computeByteBreakdown,
   computeFixtureSha256,
+  DONE_MARKER_TEXT,
   EXPECTED_VISIBLE_TEXT,
   FENCED_CODE_BLOCK,
+  FENCED_CODE_CHUNK_PARTS,
+  FIXTURE_FINAL_TEXT,
   FIXTURE_IDS,
   FIXTURE_NOTE_TEXT,
   FIXTURE_PROMPT,
@@ -20,19 +24,40 @@ import {
   fixtureCorpus,
   fixtureDescriptors,
   formatHumanReport,
+  jsonStringContentBytes,
   LONG_NO_NEWLINE_PROSE,
+  LONG_PROSE_CHUNK_PARTS,
   metricStats,
   parseBenchArgs,
   percentile,
   REASONING_DELTAS,
   runBenchmark,
+  SSE_CHUNK_DELAY_MS,
+  SSE_FRAMING,
   splitSystemPrompt,
+  TOOL_ARGUMENT_FRAGMENTS,
+  TURN1_FINISH_REASON,
+  TURN2_FINISH_REASON,
+  UTF8_EMOJI_SPLIT_MARKER,
+  UTF8_EMOJI_SPLIT_OFFSET,
   UTF8_EMOJI_TEXT,
 } from "../scripts/bench-baseline.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const BENCH_SCRIPT = join(REPO_ROOT, "scripts", "bench-baseline.ts");
 const DUMMY_KEY = "bench-offline-dummy-key";
+
+function gitOutput(args: string[], cwd: string, env: Record<string, string | undefined> = process.env): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) throw new Error(new TextDecoder().decode(proc.stderr).trim() || "git failed");
+  return new TextDecoder().decode(proc.stdout).trim();
+}
 
 let tmpRoot = "";
 const spawned: ReturnType<typeof Bun.spawn>[] = [];
@@ -96,12 +121,20 @@ describe("L1 contract basics", () => {
     });
     expect(parseBenchArgs(["--help"]).ok).toBe(true);
 
+    const entry = join(REPO_ROOT, "src", "index.ts");
+    expect(parseBenchArgs(["--entry", entry, "--runs", "1"])).toEqual({
+      ok: true,
+      options: { runs: 1, entry, json: false },
+    });
+
     for (const argv of [
       ["--runs", "0"],
       ["--runs", "-1"],
       ["--runs", "abc"],
       ["--runs", "1.5"],
       ["--runs"],
+      ["--entry"],
+      ["--entry", join(tmpRoot, "missing-entry.ts")],
       ["--out"],
       ["--bogus"],
     ]) {
@@ -117,6 +150,9 @@ describe("L1 contract basics", () => {
     expect(report.schemaVersion).toBe(1);
     expect(report.kind).toBe("bench-baseline");
     expect(report.gitSha).toMatch(/^(?:[0-9a-f]{40}|unknown)$/);
+    expect(report.harnessGitSha).toMatch(/^(?:[0-9a-f]{40}|unknown)$/);
+    expect(report.gitSha).toBe(report.harnessGitSha);
+    expect(report.startupMethod).toBe("version-first-stdout-byte");
     expect(report.bunVersion).toBe(Bun.version);
     expect(report.os).toBe(process.platform);
     expect(report.arch).toBe(process.arch);
@@ -134,8 +170,11 @@ describe("L1 contract basics", () => {
       "coldStartupMs",
       "warmStartupMs",
       "requestSentMs",
-      "firstVisibleTextDeltaMs",
+      "providerWaitMs",
+      "visibleTextLagMs",
+      "firstStdoutByteMs",
       "firstPrintableOutputBytesMs",
+      "firstVisibleTextDeltaMs",
       "lastFlushMs",
     ] as const) {
       const stats = report.metrics[key];
@@ -144,6 +183,15 @@ describe("L1 contract basics", () => {
       expect(stats.unit).toBe("ms");
     }
     expect(report.metrics.warmStartupMs.p50).toBeLessThanOrEqual(report.metrics.warmStartupMs.p95!);
+    expect(report.metrics.providerWaitMs.p50).toBeGreaterThan(0);
+    expect(report.metrics.visibleTextLagMs.p50).toBeGreaterThanOrEqual(0);
+    const firstSample = report.samples[0]!;
+    expect(firstSample.startupMs).not.toBe(firstSample.requestSentMs);
+    expect(firstSample.providerFirstTextChunkSentAt).toBeLessThanOrEqual(firstSample.firstVisibleTextDeltaAt);
+    expect(firstSample.providerWaitMs).toBeGreaterThan(0);
+    expect(firstSample.visibleTextLagMs).toBeGreaterThanOrEqual(0);
+    expect(firstSample.firstStdoutByteMs).toBeGreaterThanOrEqual(firstSample.requestSentMs);
+    expect(firstSample.firstStdoutByteMs).toBe(firstSample.firstPrintableOutputBytesMs);
 
     expect(report.fixtures.map((fixture) => fixture.id)).toEqual([...FIXTURE_IDS]);
     for (const fixture of report.fixtures) {
@@ -156,10 +204,20 @@ describe("L1 contract basics", () => {
     expect(report.byteBreakdown.requestBodyBytes).toBeGreaterThan(0);
     expect(report.byteBreakdown.staticSystemInstructionsBytes).toBeGreaterThan(0);
     expect(report.byteBreakdown.dynamicContextBytes).toBeGreaterThan(0);
-    expect(report.byteBreakdown.dynamicContextIndexesBytes).toBe(report.byteBreakdown.dynamicContextBytes);
+    expect(report.byteBreakdown.dynamicIndexesBytes).toBe(0);
+    expect(report.byteBreakdown.dynamicContextIndexesBytes).toBe(0);
     expect(report.byteBreakdown.toolSchemasBytes).toBeGreaterThan(0);
     expect(report.byteBreakdown.toolResultsBytes).toBeGreaterThan(0);
     expect(report.byteBreakdown.toolResultCount).toBeGreaterThanOrEqual(1);
+    expect(report.requests).toHaveLength(2);
+    expect(report.byteBreakdown.requests).toEqual(report.requests);
+    expect(report.requests[0]?.request).toBe(1);
+    expect(report.requests[0]?.toolResultsBytes).toBe(0);
+    expect(report.requests[0]?.toolResultCount).toBe(0);
+    expect(report.requests[0]?.dynamicIndexesBytes).toBe(0);
+    expect(report.requests[1]?.request).toBe(2);
+    expect(report.requests[1]?.toolResultsBytes).toBeGreaterThan(0);
+    expect(report.requests[1]?.toolResultCount).toBeGreaterThanOrEqual(1);
 
     expect(report.usage).toEqual({
       known: false,
@@ -205,10 +263,54 @@ describe("L2 format and framing", () => {
       expect(item.bytes).toBeGreaterThan(0);
     }
 
+    const corpus = fixtureCorpus();
+    expect(corpus.finalText).toBe(FIXTURE_FINAL_TEXT);
+    expect(corpus.pacing).toEqual({ sseChunkDelayMs: SSE_CHUNK_DELAY_MS });
+    expect(corpus.splitting).toEqual({
+      longProseChunkParts: LONG_PROSE_CHUNK_PARTS,
+      fencedCodeChunkParts: FENCED_CODE_CHUNK_PARTS,
+      toolArgumentFragments: TOOL_ARGUMENT_FRAGMENTS,
+      utf8EmojiMarker: UTF8_EMOJI_SPLIT_MARKER,
+      utf8ByteCutOffset: UTF8_EMOJI_SPLIT_OFFSET,
+    });
+    expect(corpus.finishMarkers).toEqual({
+      turn1: { finishReason: TURN1_FINISH_REASON, doneMarker: true, doneMarkerText: DONE_MARKER_TEXT },
+      turn2: { finishReason: TURN2_FINISH_REASON, doneMarker: false, eof: true },
+    });
+    expect(corpus.sseFraming).toEqual({ ...SSE_FRAMING });
+    expect(corpus.eof).toEqual({ finishReason: TURN2_FINISH_REASON, doneMarker: false, close: "eof" });
+    expect(corpus.cancellation).toEqual({
+      trigger: "first-visible-text-delta",
+      signal: "SIGTERM",
+      partialText: CANCELLATION_PARTIAL_TEXT,
+      streamClose: false,
+    });
+
     expect(computeFixtureSha256()).toBe(FIXTURE_SHA256);
     expect(computeFixtureSha256(fixtureCorpus())).toBe(FIXTURE_SHA256);
-    const changed = computeFixtureSha256({ ...fixtureCorpus(), prompt: `${FIXTURE_PROMPT}-changed` });
-    expect(changed).not.toBe(FIXTURE_SHA256);
+    const variants: Record<string, unknown>[] = [
+      { ...corpus, prompt: `${FIXTURE_PROMPT}-changed` },
+      { ...corpus, finalText: `${FIXTURE_FINAL_TEXT}-changed` },
+      { ...corpus, pacing: { sseChunkDelayMs: SSE_CHUNK_DELAY_MS + 1 } },
+      {
+        ...corpus,
+        splitting: { ...(corpus.splitting as object), longProseChunkParts: LONG_PROSE_CHUNK_PARTS + 1 },
+      },
+      {
+        ...corpus,
+        splitting: { ...(corpus.splitting as object), utf8ByteCutOffset: UTF8_EMOJI_SPLIT_OFFSET + 1 },
+      },
+      {
+        ...corpus,
+        finishMarkers: {
+          turn1: { finishReason: TURN1_FINISH_REASON, doneMarker: false },
+          turn2: { finishReason: TURN2_FINISH_REASON, doneMarker: false, eof: true },
+        },
+      },
+      { ...corpus, sseFraming: { ...SSE_FRAMING, terminator: "\n" } },
+      { ...corpus, cancellation: { ...(corpus.cancellation as object), partialText: "changed" } },
+    ];
+    for (const variant of variants) expect(computeFixtureSha256(variant)).not.toBe(FIXTURE_SHA256);
   });
 
   test("protocol byte breakdown separates static system, dynamic context/indexes, tool schemas, and tool results as bytes", () => {
@@ -242,7 +344,9 @@ describe("L2 format and framing", () => {
     expect(breakdown.requestBodyBytes).toBe(Buffer.byteLength(JSON.stringify(body), "utf8"));
     expect(breakdown.staticSystemInstructionsBytes).toBeGreaterThan(0);
     expect(breakdown.dynamicContextBytes).toBeGreaterThan(0);
-    expect(breakdown.dynamicContextIndexesBytes).toBe(breakdown.dynamicContextBytes);
+    expect(breakdown.dynamicIndexesBytes).toBe(0);
+    expect(breakdown.dynamicContextIndexesBytes).toBe(0);
+    expect(breakdown.dynamicContextBytes).toBe(jsonStringContentBytes(dynamicPart));
     expect(breakdown.toolSchemasBytes).toBeGreaterThan(0);
     expect(breakdown.toolResultsBytes).toBeGreaterThan(0);
     expect(breakdown.toolSchemaCount).toBe(1);
@@ -252,6 +356,54 @@ describe("L2 format and framing", () => {
       breakdown.systemMessageBytes,
     );
     expect(Object.keys(breakdown)).not.toContain("tokens");
+
+    const noTools = computeByteBreakdown({
+      model: "fixture-model",
+      messages: [
+        { role: "system", content: system },
+        { role: "user", content: "hi" },
+      ],
+    });
+    expect(noTools.toolResultCount).toBe(0);
+    expect(noTools.toolResultsBytes).toBe(0);
+    expect(noTools.toolSchemasBytes).toBe(0);
+    expect(noTools.dynamicIndexesBytes).toBe(0);
+    expect(noTools.dynamicContextBytes).toBeGreaterThan(0);
+
+    const indexedSystem = [
+      "STATIC SYSTEM INSTRUCTIONS",
+      "",
+      "# Environment",
+      "",
+      "- cwd: /tmp/offline-fixture",
+      "",
+      "# Project Memory Index",
+      "",
+      "- memory shard one",
+      "",
+      "# Available Skills",
+      "",
+      "- skill one",
+      "",
+      "# Available MCP Servers",
+      "",
+      "- mcp one",
+    ].join("\n");
+    const indexed = computeByteBreakdown({
+      model: "fixture-model",
+      messages: [
+        { role: "system", content: indexedSystem },
+        { role: "user", content: "hi" },
+      ],
+    });
+    expect(indexed.staticSystemInstructionsBytes).toBeGreaterThan(0);
+    expect(indexed.dynamicContextBytes).toBeGreaterThan(0);
+    expect(indexed.dynamicIndexesBytes).toBeGreaterThan(0);
+    expect(indexed.dynamicContextIndexesBytes).toBe(indexed.dynamicIndexesBytes);
+    expect(indexed.dynamicContextBytes + indexed.dynamicIndexesBytes).toBe(
+      jsonStringContentBytes(splitSystemPrompt(indexedSystem).dynamicPart),
+    );
+
     expect(() => computeByteBreakdown("{not-json")).toThrow(/not valid JSON/);
     expect(() => computeByteBreakdown({ messages: [] }, -1)).not.toThrow(); // negative raw length is ignored
   });
@@ -268,6 +420,9 @@ describe("L2 format and framing", () => {
     const human = formatHumanReport(stdoutReport);
     expect(human).toContain("bench-baseline: git=");
     expect(human).toContain("coldStartupMs");
+    expect(human).toContain("providerWaitMs");
+    expect(human).toContain("visibleTextLagMs");
+    expect(human).toContain("firstStdoutByteMs");
     expect(human).toContain("usage unknown (null)");
     for (const sensitive of [LONG_NO_NEWLINE_PROSE, FIXTURE_NOTE_TEXT, DUMMY_KEY, UTF8_EMOJI_TEXT]) {
       expect(res.stdout).not.toContain(sensitive);
@@ -280,7 +435,15 @@ describe("L2 format and framing", () => {
 
 describe("L3 errors and recovery", () => {
   test("CLI invalid arguments exit 2 with usage and no stdout", async () => {
-    const cases = [["--runs", "0"], ["--runs", "abc"], ["--runs"], ["--out"], ["--unknown"]];
+    const cases = [
+      ["--runs", "0"],
+      ["--runs", "abc"],
+      ["--runs"],
+      ["--entry"],
+      ["--entry", join(tmpRoot, "missing-entry.ts")],
+      ["--out"],
+      ["--unknown"],
+    ];
     for (const args of cases) {
       const res = await runBenchCli(args);
       expect(res.exitCode, JSON.stringify(args)).toBe(2);
@@ -319,7 +482,7 @@ describe("L3 errors and recovery", () => {
 
     await expect(runBenchmark({ runs: 0 })).rejects.toThrow(/positive integer/);
     const missingEntry = join(tmpRoot, "does-not-exist.ts");
-    await expect(runBenchmark({ runs: 1, entry: missingEntry })).rejects.toThrow(/benchmark fixture|exited/);
+    await expect(runBenchmark({ runs: 1, entry: missingEntry })).rejects.toThrow(/entry file not found/);
 
     const missingOutParent = join(tmpRoot, "as-a-directory");
     mkdirSync(missingOutParent, { recursive: true });
@@ -372,6 +535,9 @@ describe("L4 real-world edges", () => {
     const report = JSON.parse(res.stdout) as BenchReport;
     expect(report.kind).toBe("bench-baseline");
     expect(report.scenarios.cancellation.ok).toBe(true);
+    expect(report.byteBreakdown.dynamicIndexesBytes).toBe(0);
+    expect(report.requests[0]?.toolResultsBytes).toBe(0);
+    expect(report.requests[1]?.toolResultsBytes).toBeGreaterThan(0);
     expect(JSON.stringify(report)).not.toContain(homeSecret);
     expect(JSON.stringify(report)).not.toContain(projectSecret);
     // The decoy files were not modified or consumed.
@@ -401,8 +567,18 @@ describe("L4 real-world edges", () => {
     expect(Object.values(report.usage).includes(0)).toBe(false);
 
     const sample = report.samples[0]!;
+    expect(sample.startupMs).toBeGreaterThan(0);
     expect(sample.requestSentMs).toBeGreaterThan(0);
-    expect(sample.firstPrintableOutputBytesMs).toBeGreaterThanOrEqual(sample.requestSentMs);
+    expect(sample.startupMs).not.toBe(sample.requestSentMs);
+    expect(sample.providerWaitMs).toBeGreaterThan(0);
+    expect(sample.visibleTextLagMs).toBeGreaterThanOrEqual(0);
+    expect(sample.providerFirstTextChunkSentAt).toBeLessThanOrEqual(sample.firstVisibleTextDeltaAt);
+    expect(sample.visibleTextLagMs).toBeCloseTo(
+      sample.firstVisibleTextDeltaAt - sample.providerFirstTextChunkSentAt,
+      2,
+    );
+    expect(sample.firstStdoutByteMs).toBeGreaterThanOrEqual(sample.requestSentMs);
+    expect(sample.firstStdoutByteMs).toBe(sample.firstPrintableOutputBytesMs);
     expect(sample.firstVisibleTextDeltaMs).toBeGreaterThanOrEqual(sample.requestSentMs);
     expect(sample.lastFlushMs).toBeGreaterThanOrEqual(sample.firstVisibleTextDeltaMs);
     expect(sample.events.reasoningDeltas).toBeGreaterThan(0);
@@ -412,11 +588,47 @@ describe("L4 real-world edges", () => {
     expect(report.metrics.warmStartupMs.count).toBe(0);
     expect(report.metrics.warmStartupMs.p50).toBeNull();
     expect(report.metrics.warmStartupMs.p95).toBeNull();
+    expect(report.metrics.providerWaitMs.p50).toBeGreaterThan(0);
+    expect(report.metrics.visibleTextLagMs.p50).toBeGreaterThanOrEqual(0);
+    expect(report.metrics.firstStdoutByteMs.p50).toBe(sample.firstStdoutByteMs);
 
     expect(report.byteBreakdown.unit).toBe("bytes");
+    expect(report.byteBreakdown.dynamicIndexesBytes).toBe(0);
     expect(report.byteBreakdown.toolResultsBytes).toBeGreaterThan(0);
+    expect(report.requests).toHaveLength(2);
+    expect(report.requests[0]?.toolResultsBytes).toBe(0);
+    expect(report.requests[1]?.toolResultsBytes).toBeGreaterThan(0);
     expect(JSON.stringify(report.byteBreakdown)).not.toContain("tokens");
     const detail = report.fixtures.find((fixture) => fixture.id === "utf8-emoji-split");
-    expect(detail?.bytes).toBe(Buffer.byteLength(UTF8_EMOJI_TEXT, "utf8"));
+    expect(detail?.bytes).toBeGreaterThanOrEqual(Buffer.byteLength(UTF8_EMOJI_TEXT, "utf8"));
   }, 30_000);
+
+  test("--entry targets a separate checkout and derives gitSha from that repository", async () => {
+    const target = join(tmpRoot, "target-checkout");
+    mkdirSync(join(target, "src"), { recursive: true });
+    cpSync(join(REPO_ROOT, "src"), join(target, "src"), { recursive: true });
+    cpSync(join(REPO_ROOT, "package.json"), join(target, "package.json"));
+    gitOutput(["init", "-q"], target);
+    gitOutput(["add", "-A"], target);
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Bench Test",
+      GIT_AUTHOR_EMAIL: "bench@example.invalid",
+      GIT_COMMITTER_NAME: "Bench Test",
+      GIT_COMMITTER_EMAIL: "bench@example.invalid",
+    };
+    gitOutput(["commit", "-q", "-m", "target checkout fixture"], target, gitEnv);
+    const targetSha = gitOutput(["rev-parse", "HEAD"], target);
+    const harnessSha = gitOutput(["rev-parse", "HEAD"], REPO_ROOT);
+
+    const res = await runBenchCli(["--entry", join(target, "src", "index.ts"), "--runs", "1", "--json"]);
+    expect(res.exitCode, res.stderr).toBe(0);
+    const report = JSON.parse(res.stdout) as BenchReport;
+    expect(report.gitSha).toBe(targetSha);
+    expect(report.harnessGitSha).toBe(harnessSha);
+    expect(report.gitSha).not.toBe(report.harnessGitSha);
+    expect(report.gitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(report.samples).toHaveLength(1);
+    expect(report.scenarios.cancellation.ok).toBe(true);
+  }, 60_000);
 });

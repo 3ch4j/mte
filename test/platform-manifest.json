@@ -20076,5 +20076,14 @@
       "darwin",
       "win32"
     ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L4 real-world edges > --entry targets a separate checkout and derives gitSha from that repository",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   }
 ]

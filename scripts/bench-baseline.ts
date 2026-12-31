@@ -7,11 +7,11 @@
 // It never reads ~/.mte, a project .env, or any real provider endpoint.
 //
 // Usage:
-//   bun --no-env-file scripts/bench-baseline.ts [--runs N] [--json] [--out <path>]
+//   bun --no-env-file scripts/bench-baseline.ts [--runs N] [--entry <path>] [--json] [--out <path>]
 //
 // Exit codes: 0 pass, 1 benchmark/runtime failure, 2 invalid arguments.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,6 +49,25 @@ export const FIXTURE_TOOL_CALL = {
   args: { path: FIXTURE_NOTE_FILE },
 } as const;
 export const FIXTURE_FINAL_TEXT = "fixture complete at EOF.";
+export const CANCELLATION_PARTIAL_TEXT = "partial before cancel";
+export const SSE_CHUNK_DELAY_MS = 2;
+export const LONG_PROSE_CHUNK_PARTS = 4;
+export const FENCED_CODE_CHUNK_PARTS = 2;
+export const TOOL_ARGUMENT_FRAGMENTS = 2;
+export const UTF8_EMOJI_SPLIT_MARKER = "🚀";
+export const UTF8_EMOJI_SPLIT_OFFSET = 2;
+export const DONE_MARKER_TEXT = "data: [DONE]\n\n";
+export const TURN1_FINISH_REASON = "tool_calls";
+export const TURN2_FINISH_REASON = "stop";
+export const SSE_FRAMING = {
+  prefix: "data: ",
+  terminator: "\n\n",
+  doneMarker: DONE_MARKER_TEXT,
+  chunkId: "chatcmpl-bench-fixture",
+  object: "chat.completion.chunk",
+  contentType: "text/event-stream; charset=utf-8",
+  cacheControl: "no-cache",
+} as const;
 
 export const FIXTURE_VISIBLE_CHUNKS = [
   LONG_NO_NEWLINE_PROSE,
@@ -58,12 +77,12 @@ export const FIXTURE_VISIBLE_CHUNKS = [
 ] as const;
 export const EXPECTED_VISIBLE_TEXT = FIXTURE_VISIBLE_CHUNKS.join("");
 
-const SSE_CHUNK_DELAY_MS = 2;
 const DEFAULT_ENTRY = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "index.ts");
 
 export const BENCH_USAGE = [
-  "usage: bun --no-env-file scripts/bench-baseline.ts [--runs N] [--json] [--out <path>]",
+  "usage: bun --no-env-file scripts/bench-baseline.ts [--runs N] [--entry <path>] [--json] [--out <path>]",
   "  --runs N      measured runs (positive integer, default 30)",
+  "  --entry <path>  target CLI entrypoint to measure (default: this checkout's src/index.ts)",
   "  --json        print the structured JSON report to stdout",
   "  --out <path>  write the structured JSON report to a file",
   "  --help        show this help text",
@@ -71,12 +90,21 @@ export const BENCH_USAGE = [
 
 export type BenchCliOptions = {
   runs: number;
+  entry?: string;
   json: boolean;
   out?: string;
   help?: boolean;
 };
 
 export type ParseBenchArgsResult = { ok: true; options: BenchCliOptions } | { ok: false; error: string };
+
+function isExistingFile(path: string): boolean {
+  try {
+    return existsSync(path) && statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
 
 export function parseBenchArgs(argv: readonly string[]): ParseBenchArgsResult {
   const options: BenchCliOptions = { runs: DEFAULT_RUNS, json: false };
@@ -95,6 +123,15 @@ export function parseBenchArgs(argv: readonly string[]): ParseBenchArgsResult {
         return { ok: false, error: `--runs must be a positive integer (got "${raw}")` };
       }
       options.runs = n;
+    } else if (arg === "--entry") {
+      const next = argv[++i];
+      if (next === undefined || next.trim() === "" || next.startsWith("-")) {
+        return { ok: false, error: "--entry requires a file path" };
+      }
+      if (!isExistingFile(resolve(next))) {
+        return { ok: false, error: `--entry file not found: ${next}` };
+      }
+      options.entry = next;
     } else if (arg === "--json") {
       options.json = true;
     } else if (arg === "--out") {
@@ -116,20 +153,51 @@ export function parseBenchArgs(argv: readonly string[]): ParseBenchArgsResult {
 
 const sha256Hex = (data: string | Uint8Array): string => createHash("sha256").update(data).digest("hex");
 
-// Fixed key order: the hash identifies the whole fixture corpus independent of runtime paths or timestamps.
+function fixtureSplitting(): Record<string, unknown> {
+  return {
+    longProseChunkParts: LONG_PROSE_CHUNK_PARTS,
+    fencedCodeChunkParts: FENCED_CODE_CHUNK_PARTS,
+    toolArgumentFragments: TOOL_ARGUMENT_FRAGMENTS,
+    utf8EmojiMarker: UTF8_EMOJI_SPLIT_MARKER,
+    utf8ByteCutOffset: UTF8_EMOJI_SPLIT_OFFSET,
+  };
+}
+
+function fixtureFinishMarkers(): Record<string, unknown> {
+  return {
+    turn1: { finishReason: TURN1_FINISH_REASON, doneMarker: true, doneMarkerText: DONE_MARKER_TEXT },
+    turn2: { finishReason: TURN2_FINISH_REASON, doneMarker: false, eof: true },
+  };
+}
+
+function fixtureSseFraming(): Record<string, unknown> {
+  return { ...SSE_FRAMING };
+}
+
+// Fixed key order: the hash identifies the whole fixture corpus and replay methodology independent of runtime paths or timestamps.
 export function fixtureCorpus(): Record<string, unknown> {
   return {
     version: FIXTURE_VERSION,
     prompt: FIXTURE_PROMPT,
     noteFile: FIXTURE_NOTE_FILE,
     noteText: FIXTURE_NOTE_TEXT,
+    finalText: FIXTURE_FINAL_TEXT,
     longNoNewlineProse: LONG_NO_NEWLINE_PROSE,
     utf8EmojiText: UTF8_EMOJI_TEXT,
     fencedCodeBlock: FENCED_CODE_BLOCK,
     reasoningDeltas: [...REASONING_DELTAS],
     toolCall: FIXTURE_TOOL_CALL,
-    eof: { finishReason: "stop", doneMarker: false },
-    cancellation: { trigger: "first-visible-text-delta", signal: "SIGTERM" },
+    pacing: { sseChunkDelayMs: SSE_CHUNK_DELAY_MS },
+    splitting: fixtureSplitting(),
+    finishMarkers: fixtureFinishMarkers(),
+    sseFraming: fixtureSseFraming(),
+    eof: { finishReason: TURN2_FINISH_REASON, doneMarker: false, close: "eof" },
+    cancellation: {
+      trigger: "first-visible-text-delta",
+      signal: "SIGTERM",
+      partialText: CANCELLATION_PARTIAL_TEXT,
+      streamClose: false,
+    },
   };
 }
 
@@ -167,21 +235,76 @@ function descriptor(id: string, description: string, payload: string): FixtureDe
 }
 
 export function fixtureDescriptors(): FixtureDescriptor[] {
+  const common = () => ({
+    pacing: { sseChunkDelayMs: SSE_CHUNK_DELAY_MS },
+    sseFraming: fixtureSseFraming(),
+  });
   return [
-    descriptor("long-no-newline-prose", "long prose streamed without a newline", LONG_NO_NEWLINE_PROSE),
-    descriptor("utf8-emoji-split", "UTF-8 and emoji SSE bytes split across byte boundaries", UTF8_EMOJI_TEXT),
-    descriptor("fenced-code-block", "markdown fenced code block streamed across deltas", FENCED_CODE_BLOCK),
-    descriptor("reasoning-deltas", "reasoning deltas before visible text", REASONING_DELTAS.join("")),
-    descriptor("tool-call", "tool call delta and tool result round trip", JSON.stringify(FIXTURE_TOOL_CALL)),
+    descriptor(
+      "long-no-newline-prose",
+      "long prose streamed without a newline",
+      JSON.stringify({
+        text: LONG_NO_NEWLINE_PROSE,
+        splitting: { longProseChunkParts: LONG_PROSE_CHUNK_PARTS },
+        ...common(),
+      }),
+    ),
+    descriptor(
+      "utf8-emoji-split",
+      "UTF-8 and emoji SSE bytes split across byte boundaries",
+      JSON.stringify({
+        text: UTF8_EMOJI_TEXT,
+        splitting: {
+          utf8EmojiMarker: UTF8_EMOJI_SPLIT_MARKER,
+          utf8ByteCutOffset: UTF8_EMOJI_SPLIT_OFFSET,
+        },
+        ...common(),
+      }),
+    ),
+    descriptor(
+      "fenced-code-block",
+      "markdown fenced code block streamed across deltas",
+      JSON.stringify({
+        text: FENCED_CODE_BLOCK,
+        splitting: { fencedCodeChunkParts: FENCED_CODE_CHUNK_PARTS },
+        ...common(),
+      }),
+    ),
+    descriptor(
+      "reasoning-deltas",
+      "reasoning deltas before visible text",
+      JSON.stringify({ deltas: [...REASONING_DELTAS], ...common() }),
+    ),
+    descriptor(
+      "tool-call",
+      "tool call delta and tool result round trip",
+      JSON.stringify({
+        call: FIXTURE_TOOL_CALL,
+        splitting: { toolArgumentFragments: TOOL_ARGUMENT_FRAGMENTS },
+        finishMarkers: fixtureFinishMarkers(),
+        ...common(),
+      }),
+    ),
     descriptor(
       "eof",
       "final stream closes at EOF after finish_reason without [DONE]",
-      JSON.stringify({ finishReason: "stop", doneMarker: false }),
+      JSON.stringify({
+        finalText: FIXTURE_FINAL_TEXT,
+        finishMarkers: fixtureFinishMarkers(),
+        eof: { finishReason: TURN2_FINISH_REASON, doneMarker: false, close: "eof" },
+        ...common(),
+      }),
     ),
     descriptor(
       "cancellation",
       "cancellation aborts a hung stream after the first visible text delta",
-      JSON.stringify({ trigger: "first-visible-text-delta", signal: "SIGTERM" }),
+      JSON.stringify({
+        trigger: "first-visible-text-delta",
+        signal: "SIGTERM",
+        partialText: CANCELLATION_PARTIAL_TEXT,
+        streamClose: false,
+        ...common(),
+      }),
     ),
   ];
 }
@@ -197,6 +320,7 @@ export type ByteBreakdown = {
   staticSystemInstructionsBytes: number;
   dynamicContextBytes: number;
   dynamicContextIndexesBytes: number;
+  dynamicIndexesBytes: number;
   toolSchemasBytes: number;
   toolResultsBytes: number;
   otherRequestFieldsBytes: number;
@@ -229,6 +353,33 @@ export function jsonStringContentBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), "utf8") - 2;
 }
 
+const INDEX_SECTION_HEADINGS = new Set(["Project Memory Index", "Available Skills", "Available MCP Servers"]);
+
+function splitDynamicContext(dynamicPart: string): { contextBytes: number; indexesBytes: number } {
+  const headingStarts: number[] = [];
+  const headings: string[] = [];
+  const lineRe = /(^|\n)(# [^\n]+)(?=\n|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = lineRe.exec(dynamicPart)) !== null) {
+    const prefix = match[1]!;
+    const heading = match[2]!;
+    headingStarts.push(match.index + prefix.length);
+    headings.push(heading.slice(2).trim());
+  }
+  if (headingStarts.length === 0) return { contextBytes: jsonStringContentBytes(dynamicPart), indexesBytes: 0 };
+  let contextBytes = 0;
+  let indexesBytes = 0;
+  if (headingStarts[0]! > 0) contextBytes += jsonStringContentBytes(dynamicPart.slice(0, headingStarts[0]!));
+  for (let i = 0; i < headingStarts.length; i++) {
+    const start = headingStarts[i]!;
+    const end = i + 1 < headingStarts.length ? headingStarts[i + 1]! : dynamicPart.length;
+    const sectionBytes = jsonStringContentBytes(dynamicPart.slice(start, end));
+    if (INDEX_SECTION_HEADINGS.has(headings[i]!)) indexesBytes += sectionBytes;
+    else contextBytes += sectionBytes;
+  }
+  return { contextBytes, indexesBytes };
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -259,13 +410,15 @@ export function computeByteBreakdown(input: unknown, rawByteLength?: number): By
     .map((message) => (isRecord(message) && typeof message.content === "string" ? message.content : ""))
     .join("\n\n");
   const { staticPart, dynamicPart } = splitSystemPrompt(systemText);
+  const dynamic = splitDynamicContext(dynamicPart);
 
   const messagesBytes = Buffer.byteLength(JSON.stringify(messages), "utf8");
-  const systemMessageBytes = Buffer.byteLength(JSON.stringify(systemMessages), "utf8");
+  const systemMessageBytes =
+    systemMessages.length === 0 ? 0 : Buffer.byteLength(JSON.stringify(systemMessages), "utf8");
   const toolSchemas = Array.isArray(body.tools) ? body.tools : [];
-  const toolSchemasBytes = Buffer.byteLength(JSON.stringify(toolSchemas), "utf8");
+  const toolSchemasBytes = toolSchemas.length === 0 ? 0 : Buffer.byteLength(JSON.stringify(toolSchemas), "utf8");
   const toolMessages = messages.filter((message) => isRecord(message) && message.role === "tool");
-  const toolResultsBytes = Buffer.byteLength(JSON.stringify(toolMessages), "utf8");
+  const toolResultsBytes = toolMessages.length === 0 ? 0 : Buffer.byteLength(JSON.stringify(toolMessages), "utf8");
   const accounted = messagesBytes + toolSchemasBytes;
 
   return {
@@ -275,8 +428,9 @@ export function computeByteBreakdown(input: unknown, rawByteLength?: number): By
     messagesBytes,
     systemMessageBytes,
     staticSystemInstructionsBytes: jsonStringContentBytes(staticPart),
-    dynamicContextBytes: jsonStringContentBytes(dynamicPart),
-    dynamicContextIndexesBytes: jsonStringContentBytes(dynamicPart),
+    dynamicContextBytes: dynamic.contextBytes,
+    dynamicContextIndexesBytes: dynamic.indexesBytes,
+    dynamicIndexesBytes: dynamic.indexesBytes,
     toolSchemasBytes,
     toolResultsBytes,
     otherRequestFieldsBytes: Math.max(0, rawBytes - accounted),
@@ -335,11 +489,19 @@ export type ProviderUsageReport = {
   totalTokens: number | null;
 };
 
+export type RequestBreakdown = ByteBreakdown & { request: number; requestIndex: number };
+
 export type BenchSample = {
   run: number;
   cold: boolean;
   startupMs: number;
   requestSentMs: number;
+  providerFirstTextChunkSentAt: number;
+  firstVisibleTextDeltaAt: number;
+  providerFirstTextChunkSentMs: number;
+  providerWaitMs: number;
+  visibleTextLagMs: number;
+  firstStdoutByteMs: number;
   firstPrintableOutputBytesMs: number;
   firstVisibleTextDeltaMs: number;
   lastFlushMs: number;
@@ -359,6 +521,8 @@ export type BenchReport = {
   schemaVersion: 1;
   kind: "bench-baseline";
   gitSha: string;
+  harnessGitSha: string;
+  startupMethod: "version-first-stdout-byte";
   bunVersion: string;
   os: string;
   arch: string;
@@ -370,12 +534,20 @@ export type BenchReport = {
     coldStartupMs: MetricStats;
     warmStartupMs: MetricStats;
     requestSentMs: MetricStats;
-    firstVisibleTextDeltaMs: MetricStats;
+    providerWaitMs: MetricStats;
+    visibleTextLagMs: MetricStats;
+    firstStdoutByteMs: MetricStats;
     firstPrintableOutputBytesMs: MetricStats;
+    firstVisibleTextDeltaMs: MetricStats;
     lastFlushMs: MetricStats;
   };
   samples: BenchSample[];
-  byteBreakdown: ByteBreakdown & { requestIndex: number; requestCount: number };
+  requests: RequestBreakdown[];
+  byteBreakdown: ByteBreakdown & {
+    requestIndex: number;
+    requestCount: number;
+    requests: RequestBreakdown[];
+  };
   usage: ProviderUsageReport;
   fixtures: FixtureDescriptor[];
   scenarios: {
@@ -409,25 +581,27 @@ export type RunBenchmarkOptions = {
 
 const encoder = new TextEncoder();
 
-type StreamUnit = Uint8Array[];
+type StreamUnitKind = "reasoning" | "text" | "tool" | "finish" | "done";
+type StreamUnit = { kind: StreamUnitKind; parts: Uint8Array[] };
 
-const sseJson = (payload: unknown): Uint8Array => encoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+const sseJson = (payload: unknown): Uint8Array =>
+  encoder.encode(`${SSE_FRAMING.prefix}${JSON.stringify(payload)}${SSE_FRAMING.terminator}`);
 const deltaChunk = (delta: Record<string, unknown>): Uint8Array =>
-  sseJson({ id: "chatcmpl-bench-fixture", object: "chat.completion.chunk", choices: [{ index: 0, delta }] });
+  sseJson({ id: SSE_FRAMING.chunkId, object: SSE_FRAMING.object, choices: [{ index: 0, delta }] });
 const finishChunk = (finishReason: string): Uint8Array =>
   sseJson({
-    id: "chatcmpl-bench-fixture",
-    object: "chat.completion.chunk",
+    id: SSE_FRAMING.chunkId,
+    object: SSE_FRAMING.object,
     choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
   });
-const DONE_MARKER = encoder.encode("data: [DONE]\n\n");
+const DONE_MARKER = encoder.encode(DONE_MARKER_TEXT);
 
 function splitUtf8EventAtEmoji(event: Uint8Array, emoji: string): [Uint8Array, Uint8Array] {
   const source = Buffer.from(event);
   const marker = Buffer.from(encoder.encode(emoji));
   const at = source.indexOf(marker);
   if (at < 0) return [event.slice(0, Math.floor(event.length / 2)), event.slice(Math.floor(event.length / 2))];
-  const cut = at + Math.min(2, Math.max(1, marker.length - 1)); // inside the 4-byte emoji sequence
+  const cut = at + Math.min(UTF8_EMOJI_SPLIT_OFFSET, Math.max(1, marker.length - 1));
   return [event.slice(0, cut), event.slice(cut)];
 }
 
@@ -441,46 +615,59 @@ function splitText(text: string, parts: number): string[] {
 function buildTurn1Units(): StreamUnit[] {
   const units: StreamUnit[] = [];
   // Reasoning deltas first: the NDJSON client emits these before any visible text.
-  for (const delta of REASONING_DELTAS) units.push([deltaChunk({ reasoning_content: delta })]);
+  for (const delta of REASONING_DELTAS)
+    units.push({ kind: "reasoning", parts: [deltaChunk({ reasoning_content: delta })] });
 
-  for (const part of splitText(FIXTURE_VISIBLE_CHUNKS[0], 4)) units.push([deltaChunk({ content: part })]);
+  for (const part of splitText(FIXTURE_VISIBLE_CHUNKS[0], LONG_PROSE_CHUNK_PARTS)) {
+    units.push({ kind: "text", parts: [deltaChunk({ content: part })] });
+  }
 
-  const fencedParts = splitText(FIXTURE_VISIBLE_CHUNKS[1], 2);
-  for (const part of fencedParts) units.push([deltaChunk({ content: part })]);
+  for (const part of splitText(FIXTURE_VISIBLE_CHUNKS[1], FENCED_CODE_CHUNK_PARTS)) {
+    units.push({ kind: "text", parts: [deltaChunk({ content: part })] });
+  }
 
   const utf8Event = deltaChunk({ content: FIXTURE_VISIBLE_CHUNKS[2] });
-  units.push(splitUtf8EventAtEmoji(utf8Event, "🚀"));
+  units.push({ kind: "text", parts: splitUtf8EventAtEmoji(utf8Event, UTF8_EMOJI_SPLIT_MARKER) });
 
   const argsJson = JSON.stringify(FIXTURE_TOOL_CALL.args);
-  units.push([
-    deltaChunk({
-      tool_calls: [
-        {
-          index: 0,
-          id: FIXTURE_TOOL_CALL.id,
-          type: "function",
-          function: { name: FIXTURE_TOOL_CALL.name, arguments: "" },
-        },
-      ],
-    }),
-  ]);
-  units.push([
-    deltaChunk({
-      tool_calls: [{ index: 0, function: { arguments: argsJson } }],
-    }),
-  ]);
-  units.push([finishChunk("tool_calls")]);
-  units.push([DONE_MARKER]);
+  units.push({
+    kind: "tool",
+    parts: [
+      deltaChunk({
+        tool_calls: [
+          {
+            index: 0,
+            id: FIXTURE_TOOL_CALL.id,
+            type: "function",
+            function: { name: FIXTURE_TOOL_CALL.name, arguments: "" },
+          },
+        ],
+      }),
+    ],
+  });
+  units.push({
+    kind: "tool",
+    parts: [
+      deltaChunk({
+        tool_calls: [{ index: 0, function: { arguments: argsJson } }],
+      }),
+    ],
+  });
+  units.push({ kind: "finish", parts: [finishChunk(TURN1_FINISH_REASON)] });
+  units.push({ kind: "done", parts: [DONE_MARKER] });
   return units;
 }
 
 function buildTurn2Units(): StreamUnit[] {
   // EOF fixture: finish_reason ends the stream; the response closes at EOF without a [DONE] marker.
-  return [[deltaChunk({ content: FIXTURE_VISIBLE_CHUNKS[3] })], [finishChunk("stop")]];
+  return [
+    { kind: "text", parts: [deltaChunk({ content: FIXTURE_VISIBLE_CHUNKS[3] })] },
+    { kind: "finish", parts: [finishChunk(TURN2_FINISH_REASON)] },
+  ];
 }
 
 function buildCancellationUnits(): StreamUnit[] {
-  return [[deltaChunk({ content: "partial before cancel" })]];
+  return [{ kind: "text", parts: [deltaChunk({ content: CANCELLATION_PARTIAL_TEXT })] }];
 }
 
 // ---------- local fake server ----------
@@ -495,6 +682,7 @@ type RequestSnapshot = {
 type BenchmarkRunCapture = {
   requests: RequestSnapshot[];
   turn2ClosedWithoutDone: boolean;
+  providerFirstTextChunkSentAt?: number;
 };
 
 type CancellationCapture = {
@@ -511,14 +699,19 @@ type ServerState = {
 
 function streamSseResponse(
   units: StreamUnit[],
-  opts: { close: boolean; delayMs?: number; onCancel?: () => void },
+  opts: { close: boolean; delayMs?: number; onTextSent?: () => void; onCancel?: () => void },
 ): Response {
   const delayMs = opts.delayMs ?? SSE_CHUNK_DELAY_MS;
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      let textSentReported = false;
       try {
         for (const unit of units) {
-          for (const part of unit) {
+          for (const part of unit.parts) {
+            if (unit.kind === "text" && !textSentReported) {
+              textSentReported = true;
+              opts.onTextSent?.();
+            }
             controller.enqueue(part);
             if (delayMs > 0) await Bun.sleep(delayMs);
           }
@@ -537,8 +730,8 @@ function streamSseResponse(
   return new Response(stream, {
     status: 200,
     headers: {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache",
+      "content-type": SSE_FRAMING.contentType,
+      "cache-control": SSE_FRAMING.cacheControl,
     },
   });
 }
@@ -612,6 +805,75 @@ function hasPrintableByte(chunk: Uint8Array): boolean {
     if ((byte >= 0x20 && byte <= 0x7e) || byte >= 0x80) return true;
   }
   return false;
+}
+
+async function measureVersionStartup(opts: {
+  entry: string;
+  cwd: string;
+  env: Record<string, string>;
+  timeoutMs: number;
+}): Promise<number> {
+  const startedAt = performance.now();
+  const proc = Bun.spawn([process.execPath, "--no-env-file", opts.entry, "--version"], {
+    cwd: opts.cwd,
+    env: opts.env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    safeKill(proc, "SIGKILL");
+  }, opts.timeoutMs);
+  let firstByteAt: number | undefined;
+  const stdoutTask = (async () => {
+    const reader = proc.stdout.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && firstByteAt === undefined && hasPrintableByte(value)) firstByteAt = performance.now();
+      }
+    } catch {
+      // ignore abrupt close after timeout
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+  })();
+  const stderrTask = (async () => {
+    const reader = proc.stderr.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) void value.byteLength;
+      }
+    } catch {
+      // ignore abrupt close after timeout
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+  })();
+  let exitCode = -1;
+  try {
+    exitCode = await proc.exited;
+  } finally {
+    clearTimeout(timer);
+  }
+  await Promise.all([stdoutTask, stderrTask]);
+  const finishedAt = performance.now();
+  if (timedOut) throw new Error("startup probe (--version) timed out");
+  if (exitCode !== 0) throw new Error(`startup probe (--version) exited with code ${exitCode}`);
+  return (firstByteAt ?? finishedAt) - startedAt;
 }
 
 function parseUsageEvent(event: unknown): ProviderUsageReport | undefined {
@@ -928,6 +1190,12 @@ async function runMeasuredRun(opts: {
   timeoutMs: number;
   state: ServerState;
 }): Promise<MeasuredRun> {
+  const startupMs = await measureVersionStartup({
+    entry: opts.entry,
+    cwd: opts.sandbox.cwd,
+    env: opts.env,
+    timeoutMs: opts.timeoutMs,
+  });
   const capture: BenchmarkRunCapture = { requests: [], turn2ClosedWithoutDone: false };
   opts.state.mode = "benchmark";
   opts.state.benchmarkRun = capture;
@@ -941,7 +1209,12 @@ async function runMeasuredRun(opts: {
     });
 
     const firstRequest = capture.requests[0];
-    if (!firstRequest || outcome.firstPrintableAt === undefined || outcome.firstTextAt === undefined) {
+    if (
+      !firstRequest ||
+      outcome.firstPrintableAt === undefined ||
+      outcome.firstTextAt === undefined ||
+      capture.providerFirstTextChunkSentAt === undefined
+    ) {
       throw new Error("benchmark fixture did not reach all measurement boundaries");
     }
     if (outcome.timedOut) throw new Error("benchmark fixture timed out");
@@ -959,23 +1232,37 @@ async function runMeasuredRun(opts: {
       throw new Error(`benchmark fixture expected 2 protocol requests, observed ${capture.requests.length}`);
     }
     if (!capture.turn2ClosedWithoutDone) throw new Error("benchmark fixture did not exercise the EOF case");
+    const firstBreakdown = capture.requests[0]!.breakdown;
+    if (firstBreakdown.toolResultsBytes !== 0 || firstBreakdown.toolResultCount !== 0) {
+      throw new Error("benchmark fixture first request unexpectedly carried tool results");
+    }
     const finalBreakdown = capture.requests[1]!.breakdown;
     if (finalBreakdown.toolResultsBytes <= 0 || finalBreakdown.toolResultCount <= 0) {
       throw new Error("benchmark fixture protocol request carried no tool result bytes");
     }
 
     const spawnStart = outcome.spawnStart;
+    const providerFirstTextChunkSentAt = capture.providerFirstTextChunkSentAt;
     const requestSentMs = firstRequest.receivedAt - spawnStart;
-    const firstPrintableOutputBytesMs = outcome.firstPrintableAt - spawnStart;
+    const providerFirstTextChunkSentMs = providerFirstTextChunkSentAt - spawnStart;
+    const providerWaitMs = providerFirstTextChunkSentAt - firstRequest.receivedAt;
+    const visibleTextLagMs = outcome.firstTextAt - providerFirstTextChunkSentAt;
+    const firstStdoutByteMs = outcome.firstPrintableAt - spawnStart;
     const firstVisibleTextDeltaMs = outcome.firstTextAt - spawnStart;
     const lastFlushMs = outcome.lastFlushAt - spawnStart;
 
     const sample: BenchSample = {
       run: opts.run,
       cold: opts.cold,
-      startupMs: roundMs(requestSentMs),
+      startupMs: roundMs(startupMs),
       requestSentMs: roundMs(requestSentMs),
-      firstPrintableOutputBytesMs: roundMs(firstPrintableOutputBytesMs),
+      providerFirstTextChunkSentAt: roundMs(providerFirstTextChunkSentAt),
+      firstVisibleTextDeltaAt: roundMs(outcome.firstTextAt),
+      providerFirstTextChunkSentMs: roundMs(providerFirstTextChunkSentMs),
+      providerWaitMs: roundMs(providerWaitMs),
+      visibleTextLagMs: roundMs(visibleTextLagMs),
+      firstStdoutByteMs: roundMs(firstStdoutByteMs),
+      firstPrintableOutputBytesMs: roundMs(firstStdoutByteMs),
       firstVisibleTextDeltaMs: roundMs(firstVisibleTextDeltaMs),
       lastFlushMs: roundMs(lastFlushMs),
       requestCount: capture.requests.length,
@@ -1008,6 +1295,9 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
   const runs = options.runs;
   if (!Number.isSafeInteger(runs) || runs < 1) throw new Error("runs must be a positive integer");
   const entry = resolve(options.entry ?? DEFAULT_ENTRY);
+  if (!isExistingFile(entry)) {
+    throw new Error(`entry file not found: ${entry}`);
+  }
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cancellationTimeoutMs = options.cancellationTimeoutMs ?? CANCELLATION_TIMEOUT_MS;
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1043,7 +1333,14 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
         }
         runState.requests.push(snapshot);
         if (snapshot.index === 0) {
-          return streamSseResponse(buildTurn1Units(), { close: true });
+          return streamSseResponse(buildTurn1Units(), {
+            close: true,
+            onTextSent: () => {
+              if (runState.providerFirstTextChunkSentAt === undefined) {
+                runState.providerFirstTextChunkSentAt = performance.now();
+              }
+            },
+          });
         }
         if (snapshot.index === 1) {
           runState.turn2ClosedWithoutDone = true;
@@ -1111,17 +1408,26 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
     const coldSamples = samples.filter((sample) => sample.cold).map((sample) => sample.startupMs);
     const warmSamples = samples.filter((sample) => !sample.cold).map((sample) => sample.startupMs);
     const requestSentSamples = samples.map((sample) => sample.requestSentMs);
+    const providerWaitSamples = samples.map((sample) => sample.providerWaitMs);
+    const visibleTextLagSamples = samples.map((sample) => sample.visibleTextLagMs);
+    const firstStdoutSamples = samples.map((sample) => sample.firstStdoutByteMs);
     const firstTextSamples = samples.map((sample) => sample.firstVisibleTextDeltaMs);
-    const firstPrintableSamples = samples.map((sample) => sample.firstPrintableOutputBytesMs);
     const lastFlushSamples = samples.map((sample) => sample.lastFlushMs);
 
     const finalRequest = lastBreakdowns[lastBreakdowns.length - 1]!;
+    const requestBreakdowns: RequestBreakdown[] = lastBreakdowns.map((request) => ({
+      ...request.breakdown,
+      request: request.index + 1,
+      requestIndex: request.index + 1,
+    }));
     const fixtureSha = computeFixtureSha256();
 
     return {
       schemaVersion: BENCH_SCHEMA_VERSION,
       kind: "bench-baseline",
-      gitSha: gitSha(repoRoot),
+      gitSha: gitSha(dirname(entry)),
+      harnessGitSha: gitSha(repoRoot),
+      startupMethod: "version-first-stdout-byte",
       bunVersion: Bun.version,
       os: platform(),
       arch: arch(),
@@ -1133,15 +1439,20 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
         coldStartupMs: metricStats(coldSamples),
         warmStartupMs: metricStats(warmSamples),
         requestSentMs: metricStats(requestSentSamples),
+        providerWaitMs: metricStats(providerWaitSamples),
+        visibleTextLagMs: metricStats(visibleTextLagSamples),
+        firstStdoutByteMs: metricStats(firstStdoutSamples),
+        firstPrintableOutputBytesMs: metricStats(firstStdoutSamples),
         firstVisibleTextDeltaMs: metricStats(firstTextSamples),
-        firstPrintableOutputBytesMs: metricStats(firstPrintableSamples),
         lastFlushMs: metricStats(lastFlushSamples),
       },
       samples,
+      requests: requestBreakdowns,
       byteBreakdown: {
         ...finalRequest.breakdown,
         requestIndex: finalRequest.index + 1,
         requestCount: lastBreakdowns.length,
+        requests: requestBreakdowns,
       },
       usage: lastUsage,
       fixtures: fixtureDescriptors(),
@@ -1327,14 +1638,16 @@ const fmtStats = (stats: MetricStats): string => {
 
 export function formatHumanReport(report: BenchReport, outPath?: string): string {
   const lines = [
-    `bench-baseline: git=${report.gitSha} bun=${report.bunVersion} ${report.os}/${report.arch} runs=${report.runs} fixture=${report.fixtureSha256}`,
+    `bench-baseline: git=${report.gitSha} harness=${report.harnessGitSha} bun=${report.bunVersion} ${report.os}/${report.arch} runs=${report.runs} fixture=${report.fixtureSha256}`,
     `bench-baseline: coldStartupMs ${fmtStats(report.metrics.coldStartupMs)}`,
     `bench-baseline: warmStartupMs ${fmtStats(report.metrics.warmStartupMs)}`,
     `bench-baseline: requestSentMs ${fmtStats(report.metrics.requestSentMs)}`,
+    `bench-baseline: providerWaitMs ${fmtStats(report.metrics.providerWaitMs)}`,
+    `bench-baseline: visibleTextLagMs ${fmtStats(report.metrics.visibleTextLagMs)}`,
+    `bench-baseline: firstStdoutByteMs ${fmtStats(report.metrics.firstStdoutByteMs)}`,
     `bench-baseline: firstVisibleTextDeltaMs ${fmtStats(report.metrics.firstVisibleTextDeltaMs)}`,
-    `bench-baseline: firstPrintableOutputBytesMs ${fmtStats(report.metrics.firstPrintableOutputBytesMs)}`,
     `bench-baseline: lastFlushMs ${fmtStats(report.metrics.lastFlushMs)}`,
-    `bench-baseline: bytes requestBody=${report.byteBreakdown.requestBodyBytes} staticSystemInstructions=${report.byteBreakdown.staticSystemInstructionsBytes} dynamicContext=${report.byteBreakdown.dynamicContextBytes} toolSchemas=${report.byteBreakdown.toolSchemasBytes} toolResults=${report.byteBreakdown.toolResultsBytes}`,
+    `bench-baseline: bytes requestBody=${report.byteBreakdown.requestBodyBytes} staticSystemInstructions=${report.byteBreakdown.staticSystemInstructionsBytes} dynamicContext=${report.byteBreakdown.dynamicContextBytes} dynamicIndexes=${report.byteBreakdown.dynamicIndexesBytes} toolSchemas=${report.byteBreakdown.toolSchemasBytes} toolResults=${report.byteBreakdown.toolResultsBytes}`,
     `bench-baseline: usage ${report.usage.known ? `prompt=${report.usage.promptTokens} completion=${report.usage.completionTokens} total=${report.usage.totalTokens}` : "unknown (null)"}`,
     `bench-baseline: cancellation ok=${report.scenarios.cancellation.ok} exit=${report.scenarios.cancellation.exitCode ?? "unknown"} elapsedMs=${report.scenarios.cancellation.elapsedMs}`,
   ];
@@ -1356,7 +1669,10 @@ if (import.meta.main) {
     process.exit(0);
   }
   try {
-    const report = await runBenchmark({ runs: options.runs });
+    const report = await runBenchmark({
+      runs: options.runs,
+      ...(options.entry !== undefined ? { entry: options.entry } : {}),
+    });
     const json = `${JSON.stringify(report, null, 2)}\n`;
     if (options.out) {
       const outPath = resolve(options.out);
