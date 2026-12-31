@@ -137,6 +137,7 @@ if (cfg.grandchildScript && cfg.lockPath && cfg.grandchildReadyPath) {
       stdin: "ignore",
       stdout: cfg.inheritPipes === false ? "ignore" : "inherit",
       stderr: cfg.inheritPipes === false ? "ignore" : "inherit",
+      detached: true,
     },
   );
   grandchildPid = gc.pid;
@@ -1416,6 +1417,7 @@ describe("L4 windows mcp native hung child and abrupt parent exit", () => {
       const gcReady = join(root, "crash-gc.json");
       const lockPath = join(root, "crash.lock");
       const parentReady = join(root, "parent-ready.json");
+      const killTrigger = join(root, "kill-parent.trigger");
 
       writeGlobalMcpConfig(home, {
         srv: {
@@ -1439,8 +1441,13 @@ describe("L4 windows mcp native hung child and abrupt parent exit", () => {
       writeFileSync(
         parentHarness,
         `
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
 import { createMcpManager } from ${JSON.stringify(MCP_MODULE_PATH)};
+const k32 = dlopen("kernel32.dll", {
+  GetCurrentProcess: { args: [], returns: FFIType.u64 },
+  TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
+});
 const mgr = await createMcpManager({ cwd: ${JSON.stringify(cwd)}, home: ${JSON.stringify(home)} });
 const res = await mgr.start("srv");
 if (!res.ok) {
@@ -1448,7 +1455,9 @@ if (!res.ok) {
   process.exit(2);
 }
 writeFileSync(${JSON.stringify(parentReady)}, JSON.stringify({ parentPid: process.pid }));
-setInterval(() => { void mgr; }, 60_000);
+while (!existsSync(${JSON.stringify(killTrigger)})) await Bun.sleep(15);
+// True abrupt single-process parent termination via Win32 TerminateProcess (no cleanup hooks, no external tree-kill).
+k32.symbols.TerminateProcess(k32.symbols.GetCurrentProcess(), 137);
 `,
       );
 
@@ -1470,11 +1479,12 @@ setInterval(() => { void mgr; }, 60_000);
         expect(isPidAlive(gInfo.pid)).toBe(true);
         expect(tryAcquireExclusivePath(lockPath)).toBe(false);
 
-        // Abruptly terminate parent (TerminateProcess on Windows) — no close() hook can run.
-        parentProc.kill("SIGKILL");
-        await parentProc.exited;
+        // Trigger self TerminateProcess(GetCurrentProcess(), 137) — only the parent exits abruptly.
+        writeFileSync(killTrigger, "now");
+        const exitCode = await parentProc.exited;
+        expect(exitCode).toBe(137);
 
-        // Kernel KILL_ON_JOB_CLOSE must terminate shim, server, and grandchild and release the file lock.
+        // Kernel KILL_ON_JOB_CLOSE must terminate shim, server, and detached grandchild and release the file lock.
         expect(await waitFor(() => !isPidAlive(sInfo.pid) && !isPidAlive(gInfo.pid), 5_000)).toBe(true);
         expect(await waitFor(() => tryAcquireExclusivePath(lockPath), 5_000)).toBe(true);
         expect(isPidAlive(bystander.pid)).toBe(true);

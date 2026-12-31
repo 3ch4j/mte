@@ -19775,48 +19775,55 @@
     "title": "L1 windows mcp native Job Object cleanup > normal close kills immediately-spawned grandchild holding exclusive file lock and pipes while bystander survives",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   },
   {
     "file": "test/windows-mcp-cleanup.test.ts",
     "title": "L1 windows mcp native Job Object cleanup > request timeout sends notifications/cancelled and keeps real server and grandchild alive",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   },
   {
     "file": "test/windows-mcp-cleanup.test.ts",
     "title": "L1 windows mcp native Job Object cleanup > reconnect kills previous server and grandchild, releases lock, and starts fresh generation",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   },
   {
     "file": "test/windows-mcp-cleanup.test.ts",
     "title": "L2 windows mcp native Unicode paths > native Job Object handles spaces and non-ASCII Unicode paths, cwd, and argv cleanly",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   },
   {
     "file": "test/windows-mcp-cleanup.test.ts",
     "title": "L4 windows mcp native hung child and abrupt parent exit > hung child ignoring stdin EOF is terminated with grandchild after grace window while bystander survives",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   },
   {
     "file": "test/windows-mcp-cleanup.test.ts",
     "title": "L4 windows mcp native hung child and abrupt parent exit > abrupt parent exit kills server and immediately-spawned grandchild via KILL_ON_JOB_CLOSE and releases lock while bystander survives",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   },
   {
     "file": "test/windows-mcp-cleanup.test.ts",
     "title": "L3 windows mcp native crash recovery > unexpected server crash kills lingering grandchild and releases its exclusive file lock",
     "os": [
       "win32"
-    ]
+    ],
+    "reason": "Requires real Win32 kernel32.dll Job Object (KILL_ON_JOB_CLOSE) and exclusive Windows file locks"
   }
 ]
