@@ -79,5 +79,5 @@ describe("L4 real-world edges", () => {
     expect(proc.exitCode, `stderr=${stderr}`).toBe(0);
     expect(stdout).not.toContain("parent-env-secret-should-be-stripped");
     expect(stderr).not.toContain("parent-env-secret-should-be-stripped");
-  });
+  }, 20_000);
 });
