@@ -27,8 +27,9 @@ and performance work begins only after PR 5, against the frozen baseline.
 | 1 | `chore/xlr-cleanup` | `4fd0f86` | Small cleanup only (C1–C3); no behavior changes. |
 | 2 | `refactor/xlr-baseline` | `b725056` | Offline deterministic baseline harness and 30-run parity baseline for `47cac43` vs `4fd0f86`. |
 | 3 | `docs/archive-cleanup` | `917496b` | Archive six unreferenced planning and incident documents. |
-| 4 | `feat/xlr-rebrand` + `scripts/migrate-mte-to-xlr.ts` | `a027ae1` | Breaking `mte` → `xlr` rename and standalone one-time migration script. |
-| 5 | `docs/xlr-readme` | this PR | Rewritten README, `CHANGELOG.md` `[Unreleased]`, active living docs sync, and this plan. |
+| 4a | `feat/xlr-rebrand` (migration script) | `a027ae1` | Standalone one-time `scripts/migrate-mte-to-xlr.ts` + temp-`HOME` tests (verified on local branch, pending merge). |
+| 4b | `feat/xlr-rebrand` (CLI/paths/tests) | `79f8802` | Breaking `mte` → `xlr`, `~/.xlr`, `<cwd>/.xlr`, `XLR_*` rename + post-rebrand 30-run baseline (`-35 B` static prompt delta only; verified on local branch, pending merge). |
+| 5 | `docs/xlr-readme` | this PR | Rewritten README, `CHANGELOG.md` `[Unreleased]`, active living docs sync, and this plan (pending owner approval & merge). |
 
 ### PR 1 — small cleanup (`chore/xlr-cleanup`, `4fd0f86`)
 
@@ -190,8 +191,8 @@ candidate.
 
 Start each branch from the last accepted main. Each item needs its own approved
 contract and tests before implementation; compare against the same baseline and
-the previous accepted slice. No permanent minimal-mode setting. Keep rename,
-data migration, and packaging separate until daily use validates results.
+the previous accepted slice. No permanent minimal-mode setting. Packaging/release
+remains separate until daily use validates results.
 
 1. `refactor/xlr-stream`: inspect `src/provider.ts`, adapters, `index.ts`,
    `md.ts`, and `term.ts`. If line buffering causes latency, prototype

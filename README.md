@@ -96,12 +96,12 @@ Safety properties of `--apply`:
 # Inspect the plan (default dry-run; writes nothing)
 bun --no-env-file scripts/migrate-mte-to-xlr.ts
 
-# Apply the default allowlist: sessions/, memory/, privacy.json
+# Choose one --apply command (migration is one-time; a second --apply refuses existing ~/.xlr):
+# Default allowlist only (sessions/, memory/, privacy.json):
 bun --no-env-file scripts/migrate-mte-to-xlr.ts --apply
 
-# Opt in to secrets or instructions separately if intended
-bun --no-env-file scripts/migrate-mte-to-xlr.ts --apply --include-providers
-bun --no-env-file scripts/migrate-mte-to-xlr.ts --apply --include-agents-md
+# Or opt in to providers.json (secrets) and/or AGENTS.md (instructions) in that single run:
+bun --no-env-file scripts/migrate-mte-to-xlr.ts --apply --include-providers --include-agents-md
 ```
 
 The script only migrates `~/.mte`; project-local `<cwd>/.mte/` directories are not scanned and must be reviewed and moved manually. Shell environment variables (`MTE_*`) also need to be renamed to `XLR_*` manually. The dry-run report never prints provider secret values.
