@@ -2,14 +2,32 @@
 // HOME, and no real network. Each test proves one recovery path, `/context cap`, the KV-cache-friendly prefix, and the
 // private `.live/` artifacts.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { encodeProjectPath } from "../src/session.ts";
 import { routeInput } from "../src/ui.ts";
 import { lastSent, withoutMeter } from "./meter.ts";
 
-type Body = { messages: { role: string; content: string | null; tool_calls?: unknown[]; reasoning?: string; reasoning_content?: string }[]; tools?: unknown[] };
+type Body = {
+  messages: {
+    role: string;
+    content: string | null;
+    tool_calls?: unknown[];
+    reasoning?: string;
+    reasoning_content?: string;
+  }[];
+  tools?: unknown[];
+};
 type Answer = {
   status?: number;
   body?: string;
@@ -28,7 +46,7 @@ const procs: { kill(): void }[] = [];
 const servers: { stop(force?: boolean): void }[] = [];
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-ctxres-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-ctxres-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -36,9 +54,17 @@ beforeEach(() => {
   Bun.spawnSync(["git", "init", "-q"], { cwd });
 });
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const s of servers.splice(0)) try { s.stop(true); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const s of servers.splice(0))
+    try {
+      s.stop(true);
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 // One SSE reply: text (or `huge` repeated text), an optional tool call, and optional echoed reasoning fields.
@@ -48,7 +74,24 @@ const sse = (a: Answer) => {
   const text = a.text ?? (a.huge ? "x".repeat(a.huge) : "");
   if (text) d({ choices: [{ index: 0, delta: { content: text } }] });
   if (a.reasoning) d({ choices: [{ index: 0, delta: { reasoning_content: a.reasoning } }] });
-  if (a.tool) d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: a.tool.name, arguments: JSON.stringify(a.tool.args) } }] } }] });
+  if (a.tool)
+    d({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_1",
+                type: "function",
+                function: { name: a.tool.name, arguments: JSON.stringify(a.tool.args) },
+              },
+            ],
+          },
+        },
+      ],
+    });
   d({ choices: [{ index: 0, delta: {}, finish_reason: a.tool ? "tool_calls" : "stop" }] });
   if (a.usage) d({ choices: [], usage: a.usage }); // a usage-only chunk carries the router's own count
   chunks.push("data: [DONE]\n\n");
@@ -72,19 +115,32 @@ function serve(handler: (body: Body, n: number) => Response) {
 }
 
 async function repl(url: string, extra: Record<string, string> = {}) {
-  const cfg = join(root, "mte.env");
-  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  const cfg = join(root, "xlr.env");
+  writeFileSync(
+    cfg,
+    `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n")}\n`,
+  );
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
-    cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   let err = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr) err += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr) err += dec.decode(c, { stream: true });
+  })();
   const both = () => `${out}${err}`;
   const waitFor = async (re: RegExp, ms = 15_000) => {
     for (const t0 = Date.now(); !re.test(both()); await Bun.sleep(20)) {
@@ -96,22 +152,33 @@ async function repl(url: string, extra: Record<string, string> = {}) {
   }
   const prompts = () => (out.match(/› /g) ?? []).length;
   let want = 0;
-  const send = (line: string) => { want = prompts() + 1; proc.stdin.write(`${line}\n`); proc.stdin.flush(); };
+  const send = (line: string) => {
+    want = prompts() + 1;
+    proc.stdin.write(`${line}\n`);
+    proc.stdin.flush();
+  };
   const idle = async (ms = 20_000) => {
     for (const t0 = Date.now(); prompts() < want; await Bun.sleep(20)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(`timed out waiting for the next prompt; stdout:\n${out}\nstderr:\n${err}`);
     }
   };
   const sendAnd = async (line: string, re: RegExp, ms = 15_000) => {
     const mark = both().length;
     send(line);
     for (const t0 = Date.now(); !re.test(both().slice(mark)); await Bun.sleep(20)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re} after "${line.slice(0, 30)}"; output:\n${both().slice(mark)}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(`timed out waiting for ${re} after "${line.slice(0, 30)}"; output:\n${both().slice(mark)}`);
     }
   };
   return {
-    send, sendAnd, waitFor, idle,
-    get out() { return both(); },
+    send,
+    sendAnd,
+    waitFor,
+    idle,
+    get out() {
+      return both();
+    },
     exit: async () => {
       send("/exit");
       return Promise.race([proc.exited, Bun.sleep(5_000).then(() => `hung; tail:\n${both().slice(-800)}`)]);
@@ -119,7 +186,7 @@ async function repl(url: string, extra: Record<string, string> = {}) {
   };
 }
 
-const liveDir = () => join(home, ".mte", "sessions", encodeProjectPath(cwd));
+const liveDir = () => join(home, ".xlr", "sessions", encodeProjectPath(cwd));
 const sessionLive = (): string => {
   const live = readdirSync(liveDir()).filter((n) => n.endsWith(".live"));
   if (live.length !== 1) throw new Error(`expected one .live dir, got ${JSON.stringify(live)}`);
@@ -161,7 +228,7 @@ describe("L3 context-resilience e2e: reactive recovery", () => {
     expect(archives).toEqual(["compact-001.json"]);
     const file = join(sessionLive(), "archives", "compact-001.json");
     expect(JSON.parse(readFileSync(file, "utf8"))).toBeInstanceOf(Array);
-    expect(readFileSync(file, "utf8")).toContain("\"one\"");
+    expect(readFileSync(file, "utf8")).toContain('"one"');
     if (POSIX) {
       expect(statSync(file).mode & 0o777).toBe(0o600);
       expect(statSync(join(sessionLive(), "archives")).mode & 0o777).toBe(0o700);
@@ -190,7 +257,8 @@ describe("L3 context-resilience e2e: reactive recovery", () => {
 
   test("a rate-limit answer with an overflow wording never compacts", async () => {
     const { url, bodies } = serve((_body, n) => {
-      if (n === 1) return new Response("rate limit exceeded; please reduce the length of the messages", { status: 429 });
+      if (n === 1)
+        return new Response("rate limit exceeded; please reduce the length of the messages", { status: 429 });
       return sse({ text: "never" });
     });
     const s = await repl(url, { MAX_RETRIES: "0" });
@@ -261,7 +329,11 @@ describe("L2 context-resilience e2e: spillover files and the cacheable prefix", 
 
   test("/context shows the active cap and cache rate, and cap <value|off|auto> changes it", async () => {
     const { url } = serve((_body, n) => {
-      if (n === 1) return sse({ text: "ok", usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 78 } } });
+      if (n === 1)
+        return sse({
+          text: "ok",
+          usage: { prompt_tokens: 100, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 78 } },
+        });
       return sse({ text: "ok" });
     });
     const s = await repl(url, { CONTEXT_WINDOW: "1000000" });
@@ -273,7 +345,10 @@ describe("L2 context-resilience e2e: spillover files and the cacheable prefix", 
     await s.sendAnd("/context cap off", /context cap: off/);
     await s.sendAnd("/context", /cap: off/);
     await s.sendAnd("/context cap auto", /context cap: 200k \(default\)/);
-    await s.sendAnd("/context cap 0", /context: invalid cap "0" \(use a positive integer, e\.g\. 200k, or "off"\/"auto"\)/);
+    await s.sendAnd(
+      "/context cap 0",
+      /context: invalid cap "0" \(use a positive integer, e\.g\. 200k, or "off"\/"auto"\)/,
+    );
     await s.sendAnd("/context", /cap: 200k \(default\)/); // the bad value changed nothing
     await s.sendAnd("/context cap", /context cap: 200k \(default\)/);
     expect(await s.exit()).toBe(0);
@@ -291,7 +366,13 @@ describe("L2 context-resilience e2e: spillover files and the cacheable prefix", 
     // The second request repeats the first one byte for byte, plus the new user turn: no pruned tool result in between.
     expect(bodies).toHaveLength(3);
     // The meter rides on the last message of each request and is not part of the history; strip it before comparing.
-    const history = (body: Body) => JSON.stringify(body.messages.map((m) => ({ ...m, ...(typeof m.content === "string" ? { content: withoutMeter(m.content) } : {}) })));
+    const history = (body: Body) =>
+      JSON.stringify(
+        body.messages.map((m) => ({
+          ...m,
+          ...(typeof m.content === "string" ? { content: withoutMeter(m.content) } : {}),
+        })),
+      );
     const first = history(bodies[1]!);
     const second = history(bodies[2]!);
     expect(first).not.toContain("[pruned:");

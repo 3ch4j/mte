@@ -1,10 +1,16 @@
 // Regression tests for the adversarial edge-case audit of PR #46 (feat/context-resilience, cdc8ae5). Three blocking bugs:
-// (1) `isReasoningRejectError` missed snake_case vendor field names, (2) mte's own 400 hint made every unrelated 400 look
+// (1) `isReasoningRejectError` missed snake_case vendor field names, (2) xlr's own 400 hint made every unrelated 400 look
 // like a reasoning rejection, and (3) a run whose history was compacted kept the unanswered prompt in the history.
 import { afterEach, describe, expect, test } from "bun:test";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
-import { compactMessages, estimateMessagesTokens, isContextOverflowError, isReasoningRejectError, stripReasoningFields } from "../src/context.ts";
-import { createProvider, type AssistantMessage, type Message, type Provider } from "../src/provider.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
+import {
+  compactMessages,
+  estimateMessagesTokens,
+  isContextOverflowError,
+  isReasoningRejectError,
+  stripReasoningFields,
+} from "../src/context.ts";
+import { type AssistantMessage, createProvider, type Message, type Provider } from "../src/provider.ts";
 
 const user = (content: string): Message => ({ role: "user", content });
 const assistant = (content: string): Message => ({ role: "assistant", content });
@@ -13,7 +19,13 @@ const occurrences = (messages: readonly Message[], text: string) =>
 
 describe("L1 regression: snake_case vendor field names are reasoning rejections", () => {
   // `\b` treats `_` as a word character, so the old `\breasoning\b` never matched any of these.
-  const FIELDS = ["thought_signature", "reasoning_details", "reasoning_content", "thinking_blocks", "encrypted_content"];
+  const FIELDS = [
+    "thought_signature",
+    "reasoning_details",
+    "reasoning_content",
+    "thinking_blocks",
+    "encrypted_content",
+  ];
 
   test("all five snake_case field names are recognized (HTTP 400 and the invalid_request_error code)", () => {
     for (const field of FIELDS) {
@@ -45,7 +57,7 @@ describe("L1 regression: snake_case vendor field names are reasoning rejections"
   });
 });
 
-describe("L3 regression: mte's 400 hint never poisons the classifier", () => {
+describe("L3 regression: xlr's 400 hint never poisons the classifier", () => {
   let server: ReturnType<typeof Bun.serve> | undefined;
   afterEach(() => {
     server?.stop(true);
@@ -72,18 +84,22 @@ describe("L3 regression: mte's 400 hint never poisons the classifier", () => {
       reasoning: "thought about it",
       reasoning_content: "thinking text",
       reasoning_details: [{ type: "reasoning.text", text: "detail" }],
-      tool_calls: [{
-        id: "c1",
-        type: "function",
-        function: { name: "read", arguments: '{"path":"a.ts"}' },
-        extra_content: { google: { thought_signature: "sig-1" } },
-      }],
+      tool_calls: [
+        {
+          id: "c1",
+          type: "function",
+          function: { name: "read", arguments: '{"path":"a.ts"}' },
+          extra_content: { google: { thought_signature: "sig-1" } },
+        },
+      ],
     },
     { role: "tool", tool_call_id: "c1", content: "file body" },
   ];
 
   test("an unrelated 400 makes ONE request and strips nothing, even at reasoningEffort high", async () => {
-    const body = JSON.stringify({ error: { message: "Invalid tool schema: bad parameter", type: "invalid_request_error" } });
+    const body = JSON.stringify({
+      error: { message: "Invalid tool schema: bad parameter", type: "invalid_request_error" },
+    });
     const srv = serve400(body);
     const provider = createProvider({ baseUrl: srv.url, apiKey: "k", model: "m", reasoningEffort: "high" });
     const errors: unknown[] = [];
@@ -121,7 +137,11 @@ describe("L3 regression: mte's 400 hint never poisons the classifier", () => {
 
   test("a real reasoning rejection still retries once and strips the vendor fields", async () => {
     // The positive control: the raw body (not the hint) names a snake_case reasoning field.
-    const srv = serve400(JSON.stringify({ error: { message: "Invalid thought_signature in function call", type: "invalid_request_error" } }));
+    const srv = serve400(
+      JSON.stringify({
+        error: { message: "Invalid thought_signature in function call", type: "invalid_request_error" },
+      }),
+    );
     const provider = createProvider({ baseUrl: srv.url, apiKey: "k", model: "m", reasoningEffort: "high" });
     const errors: unknown[] = [];
     let retries = 0;
@@ -155,7 +175,11 @@ describe("L3 regression: mte's 400 hint never poisons the classifier", () => {
   });
 
   test("the raw body still classifies an overflow, and the status/body are on the error", async () => {
-    const srv = serve400(JSON.stringify({ error: { message: "This model's maximum context length is 8192 tokens", type: "invalid_request_error" } }));
+    const srv = serve400(
+      JSON.stringify({
+        error: { message: "This model's maximum context length is 8192 tokens", type: "invalid_request_error" },
+      }),
+    );
     const provider = createProvider({ baseUrl: srv.url, apiKey: "k", model: "m", reasoningEffort: "high" });
     let err: unknown;
     try {
@@ -177,11 +201,23 @@ describe("L3 regression: a failed run retracts the unanswered prompt after a com
     yield { type: "text", delta: text };
     yield { type: "done", message: { role: "assistant", content: text }, finishReason: "stop" };
   };
-  const seed = (): Message[] => [user("old question"), assistant("old answer"), user("more old work"), assistant("more old answer")];
+  const seed = (): Message[] => [
+    user("old question"),
+    assistant("old answer"),
+    user("more old work"),
+    assistant("more old answer"),
+  ];
   // A tiny keepRecent makes the compaction cut at the prompt itself, so `assemble` fuses it into the summary message.
-  const compact = (provider = summaryProvider) =>
+  const compact =
+    (provider = summaryProvider) =>
     async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
-      const res = await compactMessages(messages, { provider, contextWindow: 8_000, keepRecentTokens: 1, signal, allowFallback: true });
+      const res = await compactMessages(messages, {
+        provider,
+        contextWindow: 8_000,
+        keepRecentTokens: 1,
+        signal,
+        allowFallback: true,
+      });
       if (res.skipped || (res.chunks === 0 && !res.fallback)) return;
       return res.messages;
     };
@@ -211,7 +247,9 @@ describe("L3 regression: a failed run retracts the unanswered prompt after a com
     // The summary block stays (the compaction really ran), the unanswered text does not.
     expect(agent.messages).toHaveLength(1);
     expect((agent.messages[0] as { role: string; content: string }).role).toBe("user");
-    expect((agent.messages[0] as { content: string }).content).toBe("[Context summary from earlier turns]\n\n## Goal & Invariants\n- distilled");
+    expect((agent.messages[0] as { content: string }).content).toBe(
+      "[Context summary from earlier turns]\n\n## Goal & Invariants\n- distilled",
+    );
     expect(occurrences(agent.messages, "the failing question")).toBe(0);
 
     await agent.prompt("the failing question");
@@ -247,7 +285,9 @@ describe("L3 regression: a failed run retracts the unanswered prompt after a com
     await agent.prompt("the failing question");
     expect(calls).toBe(2); // one retry, then the hook fails
     expect(agent.messages).toHaveLength(1);
-    expect((agent.messages[0] as { content: string }).content).toBe("[Context summary from earlier turns]\n\n## Goal & Invariants\n- distilled");
+    expect((agent.messages[0] as { content: string }).content).toBe(
+      "[Context summary from earlier turns]\n\n## Goal & Invariants\n- distilled",
+    );
     expect(occurrences(agent.messages, "the failing question")).toBe(0);
 
     await agent.prompt("the failing question");
@@ -258,7 +298,12 @@ describe("L3 regression: a failed run retracts the unanswered prompt after a com
     // A bigger older history so the (tiny) summary really shrinks the prompt: the cut lands on the user turn before the
     // prompt, so `assemble` fuses the summary with THAT message and the prompt stays a standalone last message.
     const big = (s: string) => `${s} ${"detail ".repeat(60)}`;
-    const largeSeed = (): Message[] => [user(big("old question")), assistant(big("old answer")), user(big("more old work")), assistant("more old answer")];
+    const largeSeed = (): Message[] => [
+      user(big("old question")),
+      assistant(big("old answer")),
+      user(big("more old work")),
+      assistant("more old answer"),
+    ];
     const provider: Provider = async function* () {
       throw new Error("HTTP 503: overloaded");
     };
@@ -271,7 +316,13 @@ describe("L3 regression: a failed run retracts the unanswered prompt after a com
       beforeModelCall: async (messages, signal) => {
         // Stop the backward token walk at the message before the prompt: the cut is a user boundary, not the prompt itself.
         const keepRecentTokens = estimateMessagesTokens(messages.slice(-2)) + 1;
-        const res = await compactMessages(messages, { provider: summaryProvider, contextWindow: 8_000, keepRecentTokens, signal, allowFallback: true });
+        const res = await compactMessages(messages, {
+          provider: summaryProvider,
+          contextWindow: 8_000,
+          keepRecentTokens,
+          signal,
+          allowFallback: true,
+        });
         if (res.skipped || (res.chunks === 0 && !res.fallback)) return;
         return res.messages;
       },
@@ -279,7 +330,9 @@ describe("L3 regression: a failed run retracts the unanswered prompt after a com
     agent.replaceMessages(largeSeed());
     await agent.prompt("the failing question");
     expect(occurrences(agent.messages, "the failing question")).toBe(0);
-    expect(String((agent.messages[0] as { content: string }).content)).toContain("[Context summary from earlier turns]");
+    expect(String((agent.messages[0] as { content: string }).content)).toContain(
+      "[Context summary from earlier turns]",
+    );
     expect(agent.messages.at(-1)).toEqual(assistant("more old answer")); // no run ends on the unanswered user turn
   });
 

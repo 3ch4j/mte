@@ -70,7 +70,7 @@ function vt(cols: number, rows: number) {
     else if (r < rows - 1) r++;
   };
   // A ZWJ joins the next glyph into the cell before it (one 👨‍👩 cluster is one 2-column cell), the width model §7b uses
-  // (Bun.stringWidth per grapheme). Without this the emulator drew a family as 4 columns and wrapped a line mte
+  // (Bun.stringWidth per grapheme). Without this the emulator drew a family as 4 columns and wrapped a line xlr
   // correctly sent as one row.
   let last: { r: number; c: number } | undefined,
     joinNext = false;
@@ -119,7 +119,7 @@ function vt(cols: number, rows: number) {
     if (priv) return;
     // SGR changes attributes only: like xterm and conhost, it keeps a pending wrap. ConPTY re-renders a full-width row as
     // text, an SGR, then the next row's text with no cursor move, relying on that wrap; cancelling it here drew the next
-    // row's first character over the last cell (the PR 10 Windows off-by-one was this emulator, not mte).
+    // row's first character over the last cell (the PR 10 Windows off-by-one was this emulator, not xlr).
     if (final === "m") return;
     wrap = false;
     switch (final) {
@@ -292,7 +292,7 @@ function fakeRouter(replies: Reply[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
-      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+      // flex-context: xlr asks for the router's model list in the background; this fake is a chat-only router.
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       bodies.push(await req.json());
       const rep = replies[bodies.length - 1] ?? { texts: ["no more scripted replies"] };
@@ -335,7 +335,7 @@ function fakeRouter(replies: Reply[]) {
   return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
 }
 
-// ---------- mte inside a pseudo-terminal ----------
+// ---------- xlr inside a pseudo-terminal ----------
 const procs: { kill(): void }[] = [];
 afterEach(() => {
   for (const p of procs.splice(0))
@@ -493,11 +493,11 @@ describe("L1 contract basics", () => {
     try {
       const s = tty(r.url);
       await ready(s);
-      await s.waitScreen(/^mte · /m); // the header is its own write after the first draw: wait for it, not just the idle bar
+      await s.waitScreen(/^xlr · /m); // the header is its own write after the first draw: wait for it, not just the idle bar
       let b = s.bar();
       expect(b.input.startsWith(">")).toBe(true);
       expect(b.status).toMatch(STATUS);
-      expect(s.lines().slice(0, b.top).join("\n")).toMatch(/^mte · /m); // the header is above the bar
+      expect(s.lines().slice(0, b.top).join("\n")).toMatch(/^xlr · /m); // the header is above the bar
       await s.type("hi" + ENTER);
       await s.waitScreen(/Hello from the model/);
       await ready(s);
@@ -723,7 +723,7 @@ describe("L3 errors", () => {
     const r = fakeRouter([{ texts: ["line mode answer"] }]);
     try {
       const s = tty(r.url, { env: { NO_TUI: "1" } });
-      await s.waitScreen(/^mte · /m);
+      await s.waitScreen(/^xlr · /m);
       await s.type("hi" + ENTER);
       await s.waitScreen(/line mode answer/);
       expect(s.lines().some((l) => STATUS.test(l))).toBe(false);
@@ -814,7 +814,7 @@ describe("L4 real-world edges", () => {
     }
   }, 30_000);
 
-  test("Ctrl+C mid-turn stops the turn and the bar goes back to idle; mte keeps running", async () => {
+  test("Ctrl+C mid-turn stops the turn and the bar goes back to idle; xlr keeps running", async () => {
     const slow = Array.from({ length: 200 }, (_, i) => `chunk ${i}\n`);
     const r = fakeRouter([{ texts: slow, delay: 50 }, { texts: ["after the stop"] }]);
     try {
@@ -834,7 +834,7 @@ describe("L4 real-world edges", () => {
     }
   }, 40_000);
 
-  test("Ctrl+D while the model runs is ignored: the turn finishes and mte stays up", async () => {
+  test("Ctrl+D while the model runs is ignored: the turn finishes and xlr stays up", async () => {
     const r = fakeRouter([{ texts: Array.from({ length: 30 }, (_, i) => `part ${i}\n`), delay: 40 }]);
     try {
       const s = tty(r.url);
@@ -992,7 +992,7 @@ describe("L4 real-world edges", () => {
     }
   }, 30_000);
 
-  test("mte turns bracketed paste on, so a real terminal wraps a paste in markers", async () => {
+  test("xlr turns bracketed paste on, so a real terminal wraps a paste in markers", async () => {
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
@@ -1125,7 +1125,7 @@ describe("L3 errors (review fixes)", () => {
     expect(rest).toContain("c".repeat(1000));
   });
 
-  // ConPTY parses bracketed paste in its own input layer and holds an unterminated one itself: mte never sees it
+  // ConPTY parses bracketed paste in its own input layer and holds an unterminated one itself: xlr never sees it
   testOn(
     ["linux", "darwin"],
     "[#13] in a real terminal, a paste whose end marker never comes stops holding the bar past 1 MiB: Ctrl+C works again",
@@ -1147,7 +1147,7 @@ describe("L3 errors (review fixes)", () => {
     {
       timeout: 60_000,
       reason:
-        "ConPTY holds an unterminated bracketed paste itself, so mte never sees the over-cap input; parseKeys unit tests cover the cap on all OSes",
+        "ConPTY holds an unterminated bracketed paste itself, so xlr never sees the over-cap input; parseKeys unit tests cover the cap on all OSes",
     },
   );
 
@@ -1169,7 +1169,7 @@ describe("L3 errors (review fixes)", () => {
     }
   }, 30_000);
 
-  test("[#6] a prompt typed the instant mte starts (before the bar is up) still reaches the model", async () => {
+  test("[#6] a prompt typed the instant xlr starts (before the bar is up) still reaches the model", async () => {
     const r = fakeRouter([{ texts: ["early ok"] }]);
     try {
       const s = tty(r.url);
@@ -1291,7 +1291,7 @@ describe("L4 real-world edges (review fixes)", () => {
       const envFile = join(cfgDir, ".env");
       writeFileSync(envFile, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
       const wrapper = join(cfgDir, "wrap.ts");
-      // a "shell" that prints a screenful, then hands the same terminal to mte
+      // a "shell" that prints a screenful, then hands the same terminal to xlr
       writeFileSync(
         wrapper,
         [
@@ -1340,7 +1340,7 @@ describe("L4 real-world edges (review fixes)", () => {
   test("[#2] a crash gives the terminal back BEFORE printing the stack: the stack stays readable, the bar is gone, exit 1", async () => {
     const r = fakeRouter([]);
     try {
-      // an uncaught exception from inside the running mte, injected with a preload (mte has no bug to trigger)
+      // an uncaught exception from inside the running xlr, injected with a preload (xlr has no bug to trigger)
       const boom = join(cfgDir, "boom.ts");
       writeFileSync(boom, `setTimeout(() => { throw new Error("boom-crash-marker"); }, 1500);\n`);
       const s = tty(r.url, { bunArgs: ["--preload", boom] });
@@ -1360,10 +1360,10 @@ describe("L4 real-world edges (review fixes)", () => {
     ["linux", "darwin"],
     "[#14] a grapheme cut across two deltas is counted once: a line that fits is not broken early (POSIX raw bytes)",
     async () => {
-      // ConPTY re-renders cells by its own width rules, mte's breaks are not visible
+      // ConPTY re-renders cells by its own width rules, xlr's breaks are not visible
       const cols = 40;
       // 34 x + a 2-person ZWJ family (2 columns) + "y" = 37 columns: one row. Counted per delta it would be
-      // 2 + 34 + 2 + 2 = 40, and mte would break the line before "y".
+      // 2 + 34 + 2 + 2 = 40, and xlr would break the line before "y".
       const r = fakeRouter([{ texts: ["x".repeat(34) + "👨‍", "👩", "y"] }]);
       try {
         const s = tty(r.url, { cols });
@@ -1493,7 +1493,7 @@ describe("L3 errors (Esc + control key)", () => {
 });
 
 describe("L4 real-world edges (Esc + control key)", () => {
-  test("a terminal that batches Esc and Ctrl+C into one write: idle mte still exits 0", async () => {
+  test("a terminal that batches Esc and Ctrl+C into one write: idle xlr still exits 0", async () => {
     const r = fakeRouter([]);
     try {
       const s = tty(r.url);
@@ -1679,7 +1679,7 @@ describe("L3 errors (review round 2)", () => {
     {
       timeout: 60_000,
       reason:
-        "ConPTY holds an unterminated bracketed paste itself, so mte never sees the over-cap input; parseKeys unit tests cover the cap on all OSes",
+        "ConPTY holds an unterminated bracketed paste itself, so xlr never sees the over-cap input; parseKeys unit tests cover the cap on all OSes",
     },
   );
 
@@ -1777,7 +1777,7 @@ describe("L4 real-world edges (review round 2)", () => {
         await s.type("go" + ENTER);
         await s.waitFor(() => idle(s) && s.raw().includes("👩"), "the answer and idle");
         await Bun.sleep(100);
-        expect(s.raw()).not.toMatch(/👩(\x1b\[[0-9;]*H)?\r\ny/); // counted twice, mte would break before "y"
+        expect(s.raw()).not.toMatch(/👩(\x1b\[[0-9;]*H)?\r\ny/); // counted twice, xlr would break before "y"
         expect(s.lines().find((l) => l.includes("xxxx")) ?? "").toContain("y");
         await s.type("/exit" + ENTER);
         expect(await s.exit()).toBe(0);

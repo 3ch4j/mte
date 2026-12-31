@@ -1,9 +1,9 @@
 // The context engine: token accounting, cache-friendly tool pruning, structured (and chunked) distillation.
 // See docs/plan-memory-context.md §5.4. Pure except the provider call in compactMessages.
 import type { AssistantMessage, Message, Provider, ToolCall, Usage } from "./provider.ts";
-import { cutAt } from "./tools/guard.ts";
 import { isRequestReasoningParamError } from "./reasoning.ts";
 import { formatCompactionMessage } from "./session.ts";
+import { cutAt } from "./tools/guard.ts";
 
 export const PRUNE_THRESHOLD = 0.6;
 export const PRUNE_TARGET = 0.5;
@@ -12,7 +12,7 @@ export const KEEP_RECENT_RATIO = 0.2;
 export const KEEP_RECENT_MAX = 20_000;
 export const CHUNK_BUDGET_RATIO = 0.45;
 export const MIN_TOOL_PRUNE_CHARS = 400;
-// The budget mte assumes when neither the config nor the router names one.
+// The budget xlr assumes when neither the config nor the router names one.
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
 // Compaction safety margin (plan-context-resilience §3.1): the answer and the next tool round must still fit.
 export const RESERVE_TOKENS = 16_384;
@@ -68,14 +68,18 @@ export type UsageFingerprint = { model?: string; systemHash?: string; toolsHash?
 // turns the cap off explicitly, and a positive safe integer is an explicit cap (`/context cap <value>`).
 export function effectiveCompactLimit(contextWindow: number, softCap?: number | null): number {
   const window = Number.isSafeInteger(contextWindow) && contextWindow >= 1 ? contextWindow : DEFAULT_CONTEXT_WINDOW;
-  const base = window <= RESERVE_TOKENS
-    ? Math.max(1, Math.floor(window * COMPACT_THRESHOLD))
-    : Math.max(1, Math.min(window - RESERVE_TOKENS, Math.floor(window * COMPACT_THRESHOLD)));
-  const cap = softCap === null
-    ? Number.POSITIVE_INFINITY
-    : typeof softCap === "number" && Number.isSafeInteger(softCap) && softCap >= 1
-      ? softCap
-      : window > SOFT_CAP_MIN_WINDOW ? DEFAULT_SOFT_CAP : Number.POSITIVE_INFINITY;
+  const base =
+    window <= RESERVE_TOKENS
+      ? Math.max(1, Math.floor(window * COMPACT_THRESHOLD))
+      : Math.max(1, Math.min(window - RESERVE_TOKENS, Math.floor(window * COMPACT_THRESHOLD)));
+  const cap =
+    softCap === null
+      ? Number.POSITIVE_INFINITY
+      : typeof softCap === "number" && Number.isSafeInteger(softCap) && softCap >= 1
+        ? softCap
+        : window > SOFT_CAP_MIN_WINDOW
+          ? DEFAULT_SOFT_CAP
+          : Number.POSITIVE_INFINITY;
   return Math.min(base, cap);
 }
 
@@ -136,7 +140,8 @@ export type ContextTracker = {
 };
 
 const sha256 = (s: string) => new Bun.CryptoHasher("sha256").update(s).digest("hex");
-const metaHashOf = (fp?: UsageFingerprint) => sha256(JSON.stringify([fp?.model ?? "", fp?.systemHash ?? "", fp?.toolsHash ?? ""]));
+const metaHashOf = (fp?: UsageFingerprint) =>
+  sha256(JSON.stringify([fp?.model ?? "", fp?.systemHash ?? "", fp?.toolsHash ?? ""]));
 const isPositiveInt = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1;
 
 export function createContextTracker(opts: { contextWindow: number; system?: string }): ContextTracker {
@@ -157,13 +162,18 @@ export function createContextTracker(opts: { contextWindow: number; system?: str
       // does a record made with the message-count overload (there is no prefix to compare).
       const metaOk = fp === undefined || !last || last.metaHash === undefined || last.metaHash === metaHashOf(fp);
       const countOk = Boolean(last && last.count <= messages.length);
-      const prefixOk = !last || last.prefixHash === undefined || (countOk && last.prefixHash === sha256(JSON.stringify(messages.slice(0, last.count))));
+      const prefixOk =
+        !last ||
+        last.prefixHash === undefined ||
+        (countOk && last.prefixHash === sha256(JSON.stringify(messages.slice(0, last.count))));
       if (last && countOk && prefixOk && metaOk) {
-        const used = last.usage.prompt_tokens + last.usage.completion_tokens + estimateMessagesTokens(messages.slice(last.count));
+        const used =
+          last.usage.prompt_tokens + last.usage.completion_tokens + estimateMessagesTokens(messages.slice(last.count));
         const cachedTokens = last.usage.cached_tokens;
-        const cacheHitRate = last.usage.prompt_tokens > 0 && last.usage.cached_tokens !== undefined
-          ? Math.min(1, last.usage.cached_tokens / last.usage.prompt_tokens)
-          : undefined;
+        const cacheHitRate =
+          last.usage.prompt_tokens > 0 && last.usage.cached_tokens !== undefined
+            ? Math.min(1, last.usage.cached_tokens / last.usage.prompt_tokens)
+            : undefined;
         return {
           used,
           limit,
@@ -274,10 +284,18 @@ export function findCutPoint(messages: readonly Message[], keepRecentTokens: num
     if (tokens >= keepRecentTokens) break;
   }
   let cut = 0;
-  for (let i = Math.min(target, messages.length - 1); i >= 1; i--) if (valid[i]) { cut = i; break; }
+  for (let i = Math.min(target, messages.length - 1); i >= 1; i--)
+    if (valid[i]) {
+      cut = i;
+      break;
+    }
   if (cut === 0) return NO_CUT;
   let turnStart = 0;
-  for (let j = cut; j >= 0; j--) if (messages[j]!.role === "user") { turnStart = j; break; }
+  for (let j = cut; j >= 0; j--)
+    if (messages[j]!.role === "user") {
+      turnStart = j;
+      break;
+    }
   // A split is only meaningful when a user message opens the turn: with a user-less history (or a leading tool message)
   // the turn start is not a request, and the fallback/rebuild path would orphan the first assistant's tool_call.
   const split = messages[cut]!.role !== "user" && turnStart < cut && messages[turnStart]?.role === "user";
@@ -292,15 +310,25 @@ export type PruneResult = {
 };
 
 const KEY_ARG: Record<string, string> = {
-  read: "path", write: "path", edit: "path", search: "pattern", glob: "pattern", shell: "command", web: "url", memory: "topic",
-  task: "action", skill: "name", subagent: "profile",
+  read: "path",
+  write: "path",
+  edit: "path",
+  search: "pattern",
+  glob: "pattern",
+  shell: "command",
+  web: "url",
+  memory: "topic",
+  task: "action",
+  skill: "name",
+  subagent: "profile",
 };
 
 function callArg(call: ToolCall): string {
   let args: Record<string, unknown> | undefined;
   try {
     const parsed: unknown = call.function.arguments.trim() ? JSON.parse(call.function.arguments) : {};
-    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed))
+      args = parsed as Record<string, unknown>;
   } catch {
     args = undefined; // broken JSON: the stub still names the tool
   }
@@ -340,7 +368,12 @@ const normalizedArgs = (call: ToolCall) => {
     if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
       const sort = (v: unknown): unknown => {
         if (Array.isArray(v)) return v.map(sort);
-        if (v !== null && typeof v === "object") return Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, x]) => [k, sort(x)]));
+        if (v !== null && typeof v === "object")
+          return Object.fromEntries(
+            Object.entries(v)
+              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+              .map(([k, x]) => [k, sort(x)]),
+          );
         return v;
       };
       return JSON.stringify(sort(parsed));
@@ -354,7 +387,8 @@ export function pruneToolResults(
   opts: { contextWindow: number; system?: string; targetTokens?: number; keepRecentTokens?: number },
 ): PruneResult {
   const target = opts.targetTokens ?? Math.floor(opts.contextWindow * PRUNE_TARGET);
-  const keepRecent = opts.keepRecentTokens ?? Math.min(KEEP_RECENT_MAX, Math.floor(opts.contextWindow * KEEP_RECENT_RATIO));
+  const keepRecent =
+    opts.keepRecentTokens ?? Math.min(KEEP_RECENT_MAX, Math.floor(opts.contextWindow * KEEP_RECENT_RATIO));
   const tokensBefore = estimateMessagesTokens(messages, opts.system);
   const out = [...messages];
   if (tokensBefore <= target) return { messages: out, prunedCount: 0, tokensBefore, tokensAfter: tokensBefore };
@@ -398,7 +432,8 @@ export function pruneToolResults(
     if (!call || (call.function.name !== "write" && call.function.name !== "edit")) continue;
     try {
       const parsed: unknown = call.function.arguments.trim() ? JSON.parse(call.function.arguments) : null;
-      if (parsed !== null && typeof parsed === "object" && "path" in parsed && typeof parsed.path === "string") lastWrite.set(parsed.path, i);
+      if (parsed !== null && typeof parsed === "object" && "path" in parsed && typeof parsed.path === "string")
+        lastWrite.set(parsed.path, i);
     } catch {}
   }
   for (let i = 0; i < messages.length && estimateNow > target; i++) {
@@ -408,7 +443,14 @@ export function pruneToolResults(
     if (call?.function.name !== "read") continue;
     try {
       const parsed: unknown = call.function.arguments.trim() ? JSON.parse(call.function.arguments) : null;
-      if (parsed !== null && typeof parsed === "object" && "path" in parsed && typeof parsed.path === "string" && (lastWrite.get(parsed.path) ?? -1) > i) pruneAt(i);
+      if (
+        parsed !== null &&
+        typeof parsed === "object" &&
+        "path" in parsed &&
+        typeof parsed.path === "string" &&
+        (lastWrite.get(parsed.path) ?? -1) > i
+      )
+        pruneAt(i);
     } catch {}
   }
 
@@ -453,19 +495,21 @@ function distillSystem(previousSummary: string | undefined, focus: string | unde
     "Be concise and factual: no fluff, no preamble. Preserve exact file paths, symbols, commands, error messages, line ranges and user constraints.",
     "For ## Durable Memory Updates emit only high-signal durable facts (decisions, gotchas, architecture, preferences) as `- ADD [topic] <note>`, `- ADD [global:topic] <note>`, `- SUPERSEDE [topic] <old> => <new>`, `- SUPERSEDE [global:topic] <old> => <new>`, or `- none` when nothing durable changed.",
   ];
-  if (merge) parts.push("Merge the summaries. Keep every still-valid invariant, decision and fact; drop only obsolete duplicates.");
+  if (merge)
+    parts.push(
+      "Merge the summaries. Keep every still-valid invariant, decision and fact; drop only obsolete duplicates.",
+    );
   if (focus) parts.push(`Focus: prioritize information about "${focus}" while keeping the six sections above.`);
-  if (previousSummary) parts.push(`Previous summary (incremental merge: keep still-valid invariants/decisions, drop obsolete items):\n\n${previousSummary}`);
+  if (previousSummary)
+    parts.push(
+      `Previous summary (incremental merge: keep still-valid invariants/decisions, drop obsolete items):\n\n${previousSummary}`,
+    );
   return parts.join("\n\n");
 }
 
 // The earlier steps of ONE still-running user turn (plan-context-resilience §3.1). The five-section format is for a whole
 // session; this slice ends mid-turn, so the model must not invent what came after it.
-export const SPLIT_FORMAT = [
-  "## Original Request",
-  "## Early Progress",
-  "## Context Needed to Continue",
-].join("\n");
+export const SPLIT_FORMAT = ["## Original Request", "## Early Progress", "## Context Needed to Continue"].join("\n");
 
 // The block a split-turn summary adds for this turn's earlier steps. Its own marker keeps the five prior-turns sections
 // and these steps apart; a repeat split must replace it, never append another one.
@@ -481,9 +525,8 @@ function liftPriorSummary(
 ): { messages: readonly Message[]; prior: string } | undefined {
   const mid = `\n\n${SPLIT_HEADER}\n`;
   const at = previousSummary.indexOf(mid);
-  const prior = at >= 0
-    ? previousSummary.slice(0, at)
-    : previousSummary.startsWith(`${SPLIT_HEADER}\n`) ? "" : previousSummary;
+  const prior =
+    at >= 0 ? previousSummary.slice(0, at) : previousSummary.startsWith(`${SPLIT_HEADER}\n`) ? "" : previousSummary;
   const first = prefix[0];
   if (first?.role !== "user") return undefined;
   const head = formatCompactionMessage(prior);
@@ -499,7 +542,10 @@ function splitSystem(focus: string | undefined, merge: boolean): string {
     `Output EXACTLY these three markdown sections and nothing else:\n${SPLIT_FORMAT}`,
     "Be concise and factual: no fluff, no preamble. Preserve exact file paths, symbols, commands, error messages, line ranges, decisions and user constraints, and state the pending work. Never infer or mention anything that happened after these steps.",
   ];
-  if (merge) parts.push("Merge the summaries. Keep every still-valid decision, constraint and fact; drop only obsolete duplicates.");
+  if (merge)
+    parts.push(
+      "Merge the summaries. Keep every still-valid decision, constraint and fact; drop only obsolete duplicates.",
+    );
   if (focus) parts.push(`Focus: prioritize information about "${focus}" while keeping the three sections above.`);
   return parts.join("\n\n");
 }
@@ -516,16 +562,18 @@ function transcript(messages: readonly Message[]): string {
   return parts.join("\n\n");
 }
 
-async function distill(
-  provider: Provider,
-  system: string,
-  input: string,
-  signal: AbortSignal,
-): Promise<string> {
+async function distill(provider: Provider, system: string, input: string, signal: AbortSignal): Promise<string> {
   signal.throwIfAborted();
   let text = "";
   let done: AssistantMessage | undefined;
-  for await (const ev of provider([{ role: "system", content: system }, { role: "user", content: input }], [], signal)) {
+  for await (const ev of provider(
+    [
+      { role: "system", content: system },
+      { role: "user", content: input },
+    ],
+    [],
+    signal,
+  )) {
     if (ev.type === "text") text += ev.delta;
     else if (ev.type === "done") done = ev.message;
   }
@@ -539,7 +587,9 @@ async function distill(
 function pruneEverything(messages: readonly Message[]): Message[] {
   const calls = callsById(messages);
   return messages.map((m) =>
-    m.role === "tool" ? { role: "tool", tool_call_id: m.tool_call_id, content: stubFor(calls.get(m.tool_call_id), m.content) } : m,
+    m.role === "tool"
+      ? { role: "tool", tool_call_id: m.tool_call_id, content: stubFor(calls.get(m.tool_call_id), m.content) }
+      : m,
   );
 }
 
@@ -599,13 +649,28 @@ function chunkOlder(messages: readonly Message[], budget: number): Message[][] {
   return chunks;
 }
 
-function assemble(summary: string, kept: readonly Message[], cut: number, tokensBefore: number, system: string | undefined, chunks: number): CompactResult {
+function assemble(
+  summary: string,
+  kept: readonly Message[],
+  cut: number,
+  tokensBefore: number,
+  system: string | undefined,
+  chunks: number,
+): CompactResult {
   const first = kept[0]!; // findCutPoint cuts at 1..messages.length-1, so the kept tail is never empty
   const head = { role: "user" as const, content: formatCompactionMessage(summary) };
-  const messages: Message[] = first.role === "user"
-    ? [{ role: "user", content: `${formatCompactionMessage(summary)}\n\n${first.content}` }, ...kept.slice(1)]
-    : [head, ...kept];
-  return { messages, summary, firstKeptIndex: cut, tokensBefore, tokensAfter: estimateMessagesTokens(messages, system), chunks };
+  const messages: Message[] =
+    first.role === "user"
+      ? [{ role: "user", content: `${formatCompactionMessage(summary)}\n\n${first.content}` }, ...kept.slice(1)]
+      : [head, ...kept];
+  return {
+    messages,
+    summary,
+    firstKeptIndex: cut,
+    tokensBefore,
+    tokensAfter: estimateMessagesTokens(messages, system),
+    chunks,
+  };
 }
 
 // One slice of history, distilled single-shot or as a map-reduce when it exceeds the chunk budget. `systemOf` picks the
@@ -621,7 +686,12 @@ async function distillSlice(
   }
   const parts = chunkOlder(messages, opts.chunkBudget);
   if (parts.length <= 1) {
-    const summary = await distill(provider, opts.systemOf(opts.mergeSingle), transcript(parts[0] ?? messages), opts.signal);
+    const summary = await distill(
+      provider,
+      opts.systemOf(opts.mergeSingle),
+      transcript(parts[0] ?? messages),
+      opts.signal,
+    );
     return { summary, chunks: 1 };
   }
   const maps: string[] = [];
@@ -647,7 +717,8 @@ export async function compactMessages(
     signal: AbortSignal;
   },
 ): Promise<CompactResult> {
-  const keepRecent = opts.keepRecentTokens ?? Math.min(KEEP_RECENT_MAX, Math.floor(opts.contextWindow * KEEP_RECENT_RATIO));
+  const keepRecent =
+    opts.keepRecentTokens ?? Math.min(KEEP_RECENT_MAX, Math.floor(opts.contextWindow * KEEP_RECENT_RATIO));
   const chunkBudget = Math.max(4_000, Math.floor(opts.contextWindow * CHUNK_BUDGET_RATIO));
   const tokensBefore = estimateMessagesTokens(messages, opts.system);
   const point = findCutPoint(messages, keepRecent);
@@ -678,23 +749,24 @@ export async function compactMessages(
       // routers) and waste a call; the prior summary is carried forward instead. A leading split summary already holds
       // this turn's earlier steps: carry its prior-turns part alone and keep the early-steps block in `prefix`, where the
       // slice below re-distils it with the new steps instead of stacking another `SPLIT_HEADER` block.
-      const lifted = history.length === 0 && opts.previousSummary ? liftPriorSummary(prefix, opts.previousSummary) : undefined;
+      const lifted =
+        history.length === 0 && opts.previousSummary ? liftPriorSummary(prefix, opts.previousSummary) : undefined;
       const older = history.length
         ? await distillSlice(opts.provider, history, {
-          chunkBudget,
-          signal: opts.signal,
-          systemOf: (merge) => distillSystem(opts.previousSummary, opts.focus, merge),
-          mergeSingle: Boolean(opts.previousSummary),
-        })
-        : { summary: lifted ? lifted.prior : opts.previousSummary ?? "", chunks: 0 };
+            chunkBudget,
+            signal: opts.signal,
+            systemOf: (merge) => distillSystem(opts.previousSummary, opts.focus, merge),
+            mergeSingle: Boolean(opts.previousSummary),
+          })
+        : { summary: lifted ? lifted.prior : (opts.previousSummary ?? ""), chunks: 0 };
       const earlySlice = lifted ? lifted.messages : prefix;
       const early = earlySlice.length
         ? await distillSlice(opts.provider, earlySlice, {
-          chunkBudget,
-          signal: opts.signal,
-          systemOf: (merge) => splitSystem(opts.focus, merge),
-          mergeSingle: false,
-        })
+            chunkBudget,
+            signal: opts.signal,
+            systemOf: (merge) => splitSystem(opts.focus, merge),
+            mergeSingle: false,
+          })
         : { summary: "", chunks: 0 }; // the lifted message was the whole prefix: no blank request to the router
       summary = [older.summary, early.summary ? `${SPLIT_HEADER}\n${early.summary}` : ""].filter(Boolean).join("\n\n");
       chunks = older.chunks + early.chunks;
@@ -752,8 +824,8 @@ export async function compactMessages(
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Reactive recovery (plan-context-resilience §3.1). A router can reject a request for two reasons mte can actually fix:
-// the prompt is over its window (compact and retry), or it does not accept the reasoning data mte echoed back from another
+// Reactive recovery (plan-context-resilience §3.1). A router can reject a request for two reasons xlr can actually fix:
+// the prompt is over its window (compact and retry), or it does not accept the reasoning data xlr echoed back from another
 // model (strip it and retry). Everything else is a real error. Both classifiers are pure and shaped for a single retry.
 
 // The provider's own errors are one line (`HTTP <status>: <body>`); a caller may also throw an object with a status/code.
@@ -766,13 +838,19 @@ function errInfo(err: unknown): ErrInfo {
   let code: string | undefined;
   const visit = (v: unknown, depth: number): void => {
     if (v == null || depth > 3) return;
-    if (typeof v === "string") { parts.push(v); return; }
+    if (typeof v === "string") {
+      parts.push(v);
+      return;
+    }
     if (typeof v === "number") {
       if (status === undefined && Number.isInteger(v) && v >= 100 && v <= 599) status = v;
       else parts.push(String(v));
       return;
     }
-    if (typeof v !== "object") { parts.push(String(v)); return; }
+    if (typeof v !== "object") {
+      parts.push(String(v));
+      return;
+    }
     const o = v as Record<string, unknown>;
     if (Array.isArray(o.sentReasoningParams)) {
       for (const p of o.sentReasoningParams) {
@@ -785,7 +863,7 @@ function errInfo(err: unknown): ErrInfo {
       const http = /HTTP\s+(\d{3})\b/i.exec(msg);
       if (http) status = Number(http[1]);
     }
-    // A raw router body wins over the message: provider.ts appends mte's own 400 hint to the message, and that hint names
+    // A raw router body wins over the message: provider.ts appends xlr's own 400 hint to the message, and that hint names
     // `reasoning`/`thinking` on purpose, so it must never take part in classification. An empty or whitespace-only body
     // is still the router's whole answer: the presence of `body` alone decides, so the hint-bearing message is dropped
     // rather than classified.
@@ -829,17 +907,19 @@ export function isContextOverflowError(err: unknown): boolean {
   return CONTEXT_OVERFLOW.test(text);
 }
 
-// The vendor data mte echoes is spelled with underscores (`thought_signature`, `reasoning_details`, `thinking_blocks`, …),
+// The vendor data xlr echoes is spelled with underscores (`thought_signature`, `reasoning_details`, `thinking_blocks`, …),
 // and `\b` counts `_` as a word character, so `\breasoning\b` never matches `reasoning_details`. The boundaries therefore
 // accept any non-alphanumeric character as a separator: spaces, punctuation and `_` all end a token.
-const REASONING_REJECT = /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought|thoughtSignature)(?=$|[^a-z0-9])/i;
-// Did the router refuse the request because of the reasoning fields mte echoed back (typically after a /model switch, when a
+const REASONING_REJECT =
+  /(?:^|[^a-z0-9])(?:reasoning|encrypted|thinking|signature|thought|thoughtSignature)(?=$|[^a-z0-9])/i;
+// Did the router refuse the request because of the reasoning fields xlr echoed back (typically after a /model switch, when a
 // model gets another model's signatures)? Only an HTTP 400/422 / invalid-request answer counts, and never a request-param error.
 export function isReasoningRejectError(err: unknown): boolean {
   const { text, status, code, sentReasoningParams } = errInfo(err);
   if (isRequestReasoningParamError(text, sentReasoningParams)) return false;
   // Some routers omit the HTTP status and only name the OpenAI error code, or spell it in the message body.
-  const invalidRequest = status === 400 || status === 422 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
+  const invalidRequest =
+    status === 400 || status === 422 || code === "invalid_request_error" || /invalid[_ ]request/i.test(text);
   if (!invalidRequest) return false;
   return REASONING_REJECT.test(text);
 }
@@ -851,7 +931,11 @@ export function stripReasoningFields(messages: readonly Message[]): { messages: 
   const out = messages.map((m): Message => {
     if (m.role !== "assistant") return m;
     const calls = m.tool_calls ?? [];
-    const hasReasoning = m.reasoning !== undefined || m.reasoning_content !== undefined || m.reasoning_details !== undefined || m.native_reasoning !== undefined;
+    const hasReasoning =
+      m.reasoning !== undefined ||
+      m.reasoning_content !== undefined ||
+      m.reasoning_details !== undefined ||
+      m.native_reasoning !== undefined;
     const hasExtra = calls.some((c) => c.extra_content !== undefined);
     if (!hasReasoning && !hasExtra) return m;
     strippedCount++;

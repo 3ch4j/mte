@@ -27,15 +27,15 @@ afterEach(() => {
 });
 
 const globalMemory = (h: string) => {
-  mkdirSync(join(h, ".mte"), { recursive: true });
-  return join(h, ".mte", "AGENTS.md");
+  mkdirSync(join(h, ".xlr"), { recursive: true });
+  return join(h, ".xlr", "AGENTS.md");
 };
 const projectMemory = (dir: string) => join(dir, "AGENTS.md");
 const NOW = new Date(2026, 11, 4, 10, 30, 0); // 2026-12-04 local time
 
 type Sent = { model?: string; messages: { role: string; content: string | null }[] };
 
-function spawnMte(opts: { cwd: string; home: string; envFile: string }) {
+function spawnXlr(opts: { cwd: string; home: string; envFile: string }) {
   const env: Record<string, string> = { NO_COLOR: "1", HOME: opts.home, USERPROFILE: opts.home };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR", "LANG"]) {
     if (process.env[k]) env[k] = process.env[k]!;
@@ -127,7 +127,7 @@ describe("L1 contract basics", () => {
     expect(await buildSystem(cwd, { home, now: NOW })).toContain("- git repo: yes");
   });
 
-  test("both ~/.mte/AGENTS.md and <cwd>/AGENTS.md are loaded, global before project", async () => {
+  test("both ~/.xlr/AGENTS.md and <cwd>/AGENTS.md are loaded, global before project", async () => {
     writeFileSync(globalMemory(home), "global prefs: be concise\n");
     writeFileSync(projectMemory(cwd), "project rules: bun only\n");
     const s = await buildSystem(cwd, { home, now: NOW });
@@ -151,7 +151,7 @@ describe("L1 end to end: index.ts sends dynamic system prompt", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(req) {
-        // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+        // flex-context: xlr asks for the router's model list in the background; this fake is a chat-only router.
         if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
         bodies.push((await req.json()) as Sent);
         const sse = [
@@ -166,9 +166,9 @@ describe("L1 end to end: index.ts sends dynamic system prompt", () => {
     writeFileSync(projectMemory(cwd), "PROJECT-MEMORY-MARK");
     const envFile = join(root, ".env");
     writeFileSync(envFile, `OPENAI_BASE_URL=http://localhost:${server.port}/v1\nOPENAI_API_KEY=\nMODEL=fake\n`);
-    const child = spawnMte({ cwd, home, envFile });
+    const child = spawnXlr({ cwd, home, envFile });
     try {
-      await child.waitFor(/mte · /);
+      await child.waitFor(/xlr · /);
       child.proc.stdin.write("hi\n");
       child.proc.stdin.flush();
       await child.waitFor(/ok from fake/);
@@ -179,7 +179,7 @@ describe("L1 end to end: index.ts sends dynamic system prompt", () => {
       const messages = bodies[0]!.messages;
       expect(messages.filter((m) => m.role === "system")).toHaveLength(1);
       const sys = messages[0]!.content ?? "";
-      expect(sys).toContain("You are `mte`");
+      expect(sys).toContain("You are `xlr`");
       expect(sys).toContain(`- cwd: ${cwd}`);
       expect(sys).toContain("GLOBAL-MEMORY-MARK");
       expect(sys).toContain("PROJECT-MEMORY-MARK");
@@ -252,16 +252,24 @@ describe("L3 errors and recovery", () => {
     await expect(buildSystem(cwd, { home, now: NOW })).rejects.toThrow(/cannot read .*AGENTS\.md/);
   });
 
-  testOn(["linux", "darwin"], "~/.mte as a regular file (ENOTDIR) throws rather than silently skipping", async () => {
-    writeFileSync(join(home, ".mte"), "not a directory");
-    await expect(buildSystem(cwd, { home, now: NOW })).rejects.toThrow(/cannot read .*AGENTS\.md/);
-  }, { reason: "ENOTDIR for a path through a regular file; Windows maps this to ENOENT and src readMemory treats ENOENT as absent" });
+  testOn(
+    ["linux", "darwin"],
+    "~/.xlr as a regular file (ENOTDIR) throws rather than silently skipping",
+    async () => {
+      writeFileSync(join(home, ".xlr"), "not a directory");
+      await expect(buildSystem(cwd, { home, now: NOW })).rejects.toThrow(/cannot read .*AGENTS\.md/);
+    },
+    {
+      reason:
+        "ENOTDIR for a path through a regular file; Windows maps this to ENOENT and src readMemory treats ENOENT as absent",
+    },
+  );
 
   test("real index.ts exits 1 with a single Error line when project AGENTS.md is unreadable", async () => {
     mkdirSync(projectMemory(cwd), { recursive: true });
     const envFile = join(root, ".env");
     writeFileSync(envFile, "OPENAI_BASE_URL=http://localhost:1/v1\nOPENAI_API_KEY=\nMODEL=fake\n");
-    const child = spawnMte({ cwd, home, envFile });
+    const child = spawnXlr({ cwd, home, envFile });
     try {
       const code = await child.proc.exited;
       await child.done();
@@ -309,11 +317,11 @@ describe("L4 real-world edges", () => {
     expect(new TextDecoder().decode(res.stdout).trim()).toBe("true");
   });
 
-  test("deduplicates AGENTS.md when cwd is ~/.mte", async () => {
-    const mteDir = join(home, ".mte");
-    mkdirSync(mteDir, { recursive: true });
-    writeFileSync(join(mteDir, "AGENTS.md"), "SHARED-PREF-ONCE\n");
-    const s = await buildSystem(mteDir, { home, now: NOW });
+  test("deduplicates AGENTS.md when cwd is ~/.xlr", async () => {
+    const xlrDir = join(home, ".xlr");
+    mkdirSync(xlrDir, { recursive: true });
+    writeFileSync(join(xlrDir, "AGENTS.md"), "SHARED-PREF-ONCE\n");
+    const s = await buildSystem(xlrDir, { home, now: NOW });
     expect(s).toContain("# AGENTS.md (global)\n\nSHARED-PREF-ONCE");
     expect(s).not.toContain("# AGENTS.md (project)");
     expect(s.split("SHARED-PREF-ONCE").length - 1).toBe(1);
@@ -325,7 +333,7 @@ describe("L4 real-world edges", () => {
     const server = Bun.serve({
       port: 0,
       async fetch(req) {
-        // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+        // flex-context: xlr asks for the router's model list in the background; this fake is a chat-only router.
         if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
         bodies.push((await req.json()) as Sent);
         turn++;
@@ -340,9 +348,9 @@ describe("L4 real-world edges", () => {
     writeFileSync(projectMemory(cwd), "KEEP-ME-STABLE");
     const envFile = join(root, ".env");
     writeFileSync(envFile, `OPENAI_BASE_URL=http://localhost:${server.port}/v1\nOPENAI_API_KEY=\nMODEL=fake-1\n`);
-    const child = spawnMte({ cwd, home, envFile });
+    const child = spawnXlr({ cwd, home, envFile });
     try {
-      await child.waitFor(/mte · /);
+      await child.waitFor(/xlr · /);
       child.proc.stdin.write("first\n");
       child.proc.stdin.flush();
       await child.waitFor(/reply-1/);

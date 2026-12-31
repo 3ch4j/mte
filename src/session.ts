@@ -1,5 +1,5 @@
 // Append-only session tree JSONL + shadow-index git snapshots. See docs/plan-memory-context.md §5.2.
-// Sessions live outside the project (`~/.mte/sessions/<encoded-cwd>/`), never inside cwd: git status stays clean.
+// Sessions live outside the project (`~/.xlr/sessions/<encoded-cwd>/`), never inside cwd: git status stays clean.
 
 import { realpathSync } from "node:fs";
 import { appendFile, chmod, lstat, mkdir, mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
@@ -141,7 +141,7 @@ export function encodeProjectPath(cwd: string): string {
   return `${slug}-${hash}`;
 }
 
-export const sessionDir = (cwd: string, home: string) => join(home, ".mte", "sessions", encodeProjectPath(cwd));
+export const sessionDir = (cwd: string, home: string) => join(home, ".xlr", "sessions", encodeProjectPath(cwd));
 
 const stamp = (d: Date) =>
   `${String(d.getFullYear()).padStart(4, "0")}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}` +
@@ -775,7 +775,7 @@ async function headInfo(cwd: string): Promise<{ head: string; branch?: string }>
 
 // Create a private 0o700 temp directory for GIT_INDEX_FILE so the index is never world-readable in shared /tmp.
 async function withShadowIndex<T>(fn: (idx: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(join(tmpdir(), "mte-idx-"));
+  const dir = await mkdtemp(join(tmpdir(), "xlr-idx-"));
   if (process.platform !== "win32") await chmod(dir, 0o700).catch(() => {});
   const idx = join(dir, "index"); // never pre-created: git rejects a 0-byte index
   try {

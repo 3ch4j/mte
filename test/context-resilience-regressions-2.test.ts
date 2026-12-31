@@ -2,12 +2,17 @@
 // bugs survived Fix 2 and Fix 3:
 // (1) a retry after a post-compaction failure absorbed the `[Context summary…]` message into `pendingUser`, so a second
 //     failure deleted the whole history (`[]`) and a retry success persisted the summary block as user text;
-// (2) an empty or whitespace-only HTTP 400 body fell back to `err.message`, whose mte-made `reasoningHint` made every such
+// (2) an empty or whitespace-only HTTP 400 body fell back to `err.message`, whose xlr-made `reasoningHint` made every such
 //     rejection look like a reasoning rejection.
 import { afterEach, describe, expect, test } from "bun:test";
 import { createAgent } from "../src/agent.ts";
-import { compactMessages, isContextOverflowError, isReasoningRejectError, stripReasoningFields } from "../src/context.ts";
-import { createProvider, type AssistantMessage, type Message, type Provider } from "../src/provider.ts";
+import {
+  compactMessages,
+  isContextOverflowError,
+  isReasoningRejectError,
+  stripReasoningFields,
+} from "../src/context.ts";
+import { type AssistantMessage, createProvider, type Message, type Provider } from "../src/provider.ts";
 import { buildSessionContext, type SessionEntry } from "../src/session.ts";
 
 const user = (content: string): Message => ({ role: "user", content });
@@ -15,7 +20,8 @@ const assistant = (content: string): Message => ({ role: "assistant", content })
 const SUMMARY = "[Context summary from earlier turns]\n\n## Goal & Invariants\n- distilled";
 const userTexts = (messages: readonly Message[]) => messages.flatMap((m) => (m.role === "user" ? [m.content] : []));
 const waitFor = async (cond: () => boolean, ms = 2_000) => {
-  for (const t0 = Date.now(); !cond(); await Bun.sleep(5)) if (Date.now() - t0 > ms) throw new Error("waitFor timed out");
+  for (const t0 = Date.now(); !cond(); await Bun.sleep(5))
+    if (Date.now() - t0 > ms) throw new Error("waitFor timed out");
 };
 
 // The QA router: any prompt it is asked to distil comes back as this small summary.
@@ -24,12 +30,24 @@ const summaryProvider: Provider = async function* () {
   yield { type: "text", delta: text };
   yield { type: "done", message: { role: "assistant", content: text }, finishReason: "stop" };
 };
-const seed = (): Message[] => [user("old question"), assistant("old answer"), user("more old work"), assistant("more old answer")];
+const seed = (): Message[] => [
+  user("old question"),
+  assistant("old answer"),
+  user("more old work"),
+  assistant("more old answer"),
+];
 // A tiny keepRecent makes the compaction cut at the prompt itself, so `assemble` fuses it into the summary message:
 // the exact shape the first failure leaves behind (`[Context summary…]\n\n<summary>\n\n<text>` -> `<summary block>`).
-const compact = (provider = summaryProvider) =>
+const compact =
+  (provider = summaryProvider) =>
   async (messages: Message[], signal: AbortSignal): Promise<Message[] | void> => {
-    const res = await compactMessages(messages, { provider, contextWindow: 8_000, keepRecentTokens: 1, signal, allowFallback: true });
+    const res = await compactMessages(messages, {
+      provider,
+      contextWindow: 8_000,
+      keepRecentTokens: 1,
+      signal,
+      allowFallback: true,
+    });
     if (res.skipped || (res.chunks === 0 && !res.fallback)) return;
     return res.messages;
   };
@@ -41,7 +59,14 @@ describe("L3 regression: the summary block survives repeated post-compaction fai
       providers.push(structuredClone(messages));
       throw new Error("HTTP 503: overloaded");
     };
-    const agent = createAgent({ provider, tools: [], cwd: "/tmp", approve: async () => "yes", onEvent: () => {}, beforeModelCall: compact() });
+    const agent = createAgent({
+      provider,
+      tools: [],
+      cwd: "/tmp",
+      approve: async () => "yes",
+      onEvent: () => {},
+      beforeModelCall: compact(),
+    });
     agent.replaceMessages(seed());
 
     await agent.prompt("the failing question");
@@ -79,7 +104,14 @@ describe("L3 regression: the summary block survives repeated post-compaction fai
       }
       throw new Error("HTTP 500: boom");
     };
-    const agent = createAgent({ provider, tools: [], cwd: "/tmp", approve: async () => "yes", onEvent: () => {}, beforeModelCall: compact() });
+    const agent = createAgent({
+      provider,
+      tools: [],
+      cwd: "/tmp",
+      approve: async () => "yes",
+      onEvent: () => {},
+      beforeModelCall: compact(),
+    });
     agent.replaceMessages(seed());
     await agent.prompt("first try");
     expect(agent.messages).toEqual([user(SUMMARY)]);
@@ -135,7 +167,16 @@ describe("L3 regression: a retry success persists the prompt text, never the sum
     const summaryText = "## Goal & Invariants\n- distilled";
     const entries: SessionEntry[] = [
       { id: "h", parentId: null, ts, type: "session", version: 1, cwd: "/tmp", model: "m" },
-      { id: "c1", parentId: "h", ts, type: "compaction", summary: summaryText, firstKeptEntryId: null, tokensBefore: 100, tokensAfter: 20 },
+      {
+        id: "c1",
+        parentId: "h",
+        ts,
+        type: "compaction",
+        summary: summaryText,
+        firstKeptEntryId: null,
+        tokensBefore: 100,
+        tokensAfter: 20,
+      },
       { id: "u1", parentId: "c1", ts, type: "message", message: persisted[0]! },
       { id: "a1", parentId: "u1", ts, type: "message", message: persisted[1]! },
     ];
@@ -191,7 +232,14 @@ describe("L3 regression: an empty submitted text is retracted like any other", (
       providers.push(structuredClone(messages));
       throw new Error("HTTP 503: overloaded");
     };
-    const agent = createAgent({ provider, tools: [], cwd: "/tmp", approve: async () => "yes", onEvent: () => {}, beforeModelCall: compact() });
+    const agent = createAgent({
+      provider,
+      tools: [],
+      cwd: "/tmp",
+      approve: async () => "yes",
+      onEvent: () => {},
+      beforeModelCall: compact(),
+    });
     agent.replaceMessages(seed());
 
     await agent.prompt("");
@@ -242,7 +290,7 @@ describe("L3 regression: an empty submitted text is retracted like any other", (
   });
 });
 
-describe("L3 regression: an empty 400 body must never classify mte's own hint", () => {
+describe("L3 regression: an empty 400 body must never classify xlr's own hint", () => {
   let server: ReturnType<typeof Bun.serve> | undefined;
   afterEach(() => {
     server?.stop(true);
@@ -260,10 +308,16 @@ describe("L3 regression: an empty 400 body must never classify mte's own hint", 
     });
     return { url: `http://localhost:${server.port}/v1`, requests: () => requests };
   };
-  const TOOLS = [{ type: "function" as const, function: { name: "read", description: "read a file", parameters: { type: "object", properties: {} } } }];
+  const TOOLS = [
+    {
+      type: "function" as const,
+      function: { name: "read", description: "read a file", parameters: { type: "object", properties: {} } },
+    },
+  ];
   // A deepseek-format request with tools and a non-default level inserts the placeholder AND sends the level, so the hint
   // names `reasoning` on every 400 — the exact trigger of the false positive.
-  const deepseekHigh = (url: string) => createProvider({ baseUrl: url, apiKey: "k", model: "m", reasoningFormat: "deepseek", reasoningEffort: "high" });
+  const deepseekHigh = (url: string) =>
+    createProvider({ baseUrl: url, apiKey: "k", model: "m", reasoningFormat: "deepseek", reasoningEffort: "high" });
   const seedWithVendorData = (): Message[] => [
     user("earlier"),
     {
@@ -272,12 +326,14 @@ describe("L3 regression: an empty 400 body must never classify mte's own hint", 
       reasoning: "thought about it",
       reasoning_content: "thinking text",
       reasoning_details: [{ type: "reasoning.text", text: "detail" }],
-      tool_calls: [{
-        id: "c1",
-        type: "function",
-        function: { name: "read", arguments: '{"path":"a.ts"}' },
-        extra_content: { google: { thought_signature: "sig-1" } },
-      }],
+      tool_calls: [
+        {
+          id: "c1",
+          type: "function",
+          function: { name: "read", arguments: '{"path":"a.ts"}' },
+          extra_content: { google: { thought_signature: "sig-1" } },
+        },
+      ],
     },
     { role: "tool", tool_call_id: "c1", content: "file body" },
   ];
@@ -340,7 +396,11 @@ describe("L3 regression: an empty 400 body must never classify mte's own hint", 
   });
 
   test("a non-empty body that names a reasoning field still retries once (positive control)", async () => {
-    const srv = serve400(JSON.stringify({ error: { message: "Invalid thought_signature in function call", type: "invalid_request_error" } }));
+    const srv = serve400(
+      JSON.stringify({
+        error: { message: "Invalid thought_signature in function call", type: "invalid_request_error" },
+      }),
+    );
     let retries = 0;
     const agent = createAgent({
       provider: deepseekHigh(srv.url),

@@ -1,4 +1,4 @@
-title = "mte secret scanning configuration"
+title = "xlr secret scanning configuration"
 
 [extend]
 useDefault = true

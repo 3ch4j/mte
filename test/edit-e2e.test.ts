@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withoutMeter } from "./meter.ts";
+
 setDefaultTimeout(30_000);
 
 const ROOT = process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`;
@@ -19,7 +20,7 @@ function fakeRouter(replies: Reply[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
-      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+      // flex-context: xlr asks for the router's model list in the background; this fake is a chat-only router.
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       bodies.push(await req.json());
       const rep = replies[n++] ?? { texts: ["no more scripted replies"] };
@@ -28,8 +29,25 @@ function fakeRouter(replies: Reply[]) {
       for (const t of rep.texts ?? []) d({ choices: [{ index: 0, delta: { content: t } }] });
       if (rep.tool) {
         // arguments split across chunks, as real routers stream them
-        const a = JSON.stringify(rep.tool.args), cut = Math.floor(a.length / 2);
-        d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: `call_${n}`, type: "function", function: { name: rep.tool.name, arguments: a.slice(0, cut) } }] } }] });
+        const a = JSON.stringify(rep.tool.args),
+          cut = Math.floor(a.length / 2);
+        d({
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: `call_${n}`,
+                    type: "function",
+                    function: { name: rep.tool.name, arguments: a.slice(0, cut) },
+                  },
+                ],
+              },
+            },
+          ],
+        });
         d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: a.slice(cut) } }] } }] });
       }
       d({ choices: [{ index: 0, delta: {}, finish_reason: rep.tool ? "tool_calls" : "stop" }] });
@@ -47,7 +65,13 @@ beforeEach(() => {
   isoHome = realpathSync(mkdtempSync(join(tmpdir(), "e2e-home-")));
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
-afterEach(() => { stop?.(); for (const d of [dir, cfgDir, isoHome]) try { rmSync(d, { recursive: true, force: true }); } catch {} });
+afterEach(() => {
+  stop?.();
+  for (const d of [dir, cfgDir, isoHome])
+    try {
+      rmSync(d, { recursive: true, force: true });
+    } catch {}
+});
 
 async function session(replies: Reply[], answers: string[]) {
   const r = fakeRouter(replies);
@@ -56,21 +80,36 @@ async function session(replies: Reply[], answers: string[]) {
   writeFileSync(cfg, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
   const env: Record<string, string> = { TERM: "xterm-256color", HOME: isoHome, USERPROFILE: isoHome };
   for (const k of ["PATH", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
-  const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfg], { cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "--config", cfg], {
+    cwd: dir,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   let out = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  const wait = async (s: string) => { for (const t0 = Date.now(); !out.includes(s); await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error(`no ${JSON.stringify(s)} in:\n${out}`); };
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  const wait = async (s: string) => {
+    for (const t0 = Date.now(); !out.includes(s); await Bun.sleep(25))
+      if (Date.now() - t0 > 10_000) throw new Error(`no ${JSON.stringify(s)} in:\n${out}`);
+  };
   proc.stdin.write("go\n");
   const count = (s: string) => out.split(s).length - 1;
   for (const [i, a] of answers.entries()) {
-    for (const t0 = Date.now(); count("Allow edit:") <= i; await Bun.sleep(25)) if (Date.now() - t0 > 10_000) throw new Error(`no question ${i + 1} in:\n${out}`);
+    for (const t0 = Date.now(); count("Allow edit:") <= i; await Bun.sleep(25))
+      if (Date.now() - t0 > 10_000) throw new Error(`no question ${i + 1} in:\n${out}`);
     proc.stdin.write(a + "\n");
   }
   await wait("done");
   proc.stdin.end();
   await proc.exited;
-  const toolMsgs = r.bodies.at(-1).messages.filter((m: any) => m.role === "tool").map((m: any) => withoutMeter(m.content));
+  const toolMsgs = r.bodies
+    .at(-1)
+    .messages.filter((m: any) => m.role === "tool")
+    .map((m: any) => withoutMeter(m.content));
   return { out, toolMsgs, bodies: r.bodies };
 }
 
@@ -78,7 +117,15 @@ describe("L4 real-world edges (e2e): edit through the real harness", () => {
   test("approve: block shown, file edited, tool result is edited <path>, edit is offered to the model", async () => {
     writeFileSync(join(dir, "app.ts"), "const count = 1;\nconsole.log(count);\n");
     const { out, toolMsgs, bodies } = await session(
-      [{ tool: { name: "edit", args: { path: "app.ts", old_string: "const count = 1;", new_string: "const count = 2;" } } }, { texts: ["done"] }],
+      [
+        {
+          tool: {
+            name: "edit",
+            args: { path: "app.ts", old_string: "const count = 1;", new_string: "const count = 2;" },
+          },
+        },
+        { texts: ["done"] },
+      ],
       ["y"],
     );
     expect(bodies[0].tools.map((t: any) => t.function.name)).toContain("edit");
@@ -112,7 +159,9 @@ describe("L4 real-world edges (e2e): edit through the real harness", () => {
       ],
       ["y", "y"],
     );
-    expect(toolMsgs[0]).toContain("old_string matches more than once in app.ts; include more surrounding text to make it unique");
+    expect(toolMsgs[0]).toContain(
+      "old_string matches more than once in app.ts; include more surrounding text to make it unique",
+    );
     expect(toolMsgs[1]).toBe("edited app.ts");
     expect(readFileSync(join(dir, "app.ts"), "utf8")).toBe("b\n");
   });

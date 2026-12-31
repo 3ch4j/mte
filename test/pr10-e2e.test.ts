@@ -304,7 +304,7 @@ function fakeRouter(replies: Reply[]) {
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
-      // flex-context: mte asks for the router's model list in the background; this fake is a chat-only router.
+      // flex-context: xlr asks for the router's model list in the background; this fake is a chat-only router.
       if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [] });
       await req.json();
       const rep = replies[n++] ?? { texts: ["no more scripted replies"] };
@@ -441,18 +441,18 @@ function tty(
     },
   };
 }
-const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/^mte · /m);
+const ready = (s: ReturnType<typeof tty>) => s.waitScreen(/^xlr · /m);
 const count = (hay: string, re: RegExp) =>
   (hay.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) ?? []).length;
 
 describe("L1 contract basics", () => {
-  test("header shows 'mte · fake-model · <cwd>'; inline borderless bar: > prompt, blank gap, status", async () => {
+  test("header shows 'xlr · fake-model · <cwd>'; inline borderless bar: > prompt, blank gap, status", async () => {
     const r = router([]);
     const s = tty(r.url);
     await ready(s);
     await s.waitScreen(/^fake-model · /m);
     const L = s.lines();
-    expect(L[0]).toMatch(/^mte · fake-model · /);
+    expect(L[0]).toMatch(/^xlr · fake-model · /);
     expect(s.text()).not.toMatch(/hello guys|localhost:/);
     expect(L[1]).toBe("");
     expect(L[2]).toBe(">");
@@ -653,7 +653,7 @@ describe("L3 errors and recovery", () => {
     await s.type("go\r");
     await s.waitFor(() => s.text().includes("Allow write: "), "the approval question");
     expect(s.text()).toContain("\\x1b[2Jb.txt"); // visible text, not a control sequence
-    expect(s.text()).toContain("mte · fake-model"); // an executed ED 2 would have wiped the header
+    expect(s.text()).toContain("xlr · fake-model"); // an executed ED 2 would have wiped the header
     if (POSIX) expect(s.raw()).not.toContain("\x1b[2J"); // ED 2 never reached the terminal
     await s.type("n");
   });
@@ -722,7 +722,7 @@ describe("L3 errors and recovery", () => {
     await wait("ok\n");
     proc.stdin.end();
     await proc.exited;
-    expect(out).toMatch(/^mte · fake-model · /);
+    expect(out).toMatch(/^xlr · fake-model · /);
     expect(out).toContain("\nAPPROVE SHELL\n  $ echo hi\n");
     expect(out).toContain("SHELL  $ echo hi");
     expect(out).toContain("  │ hi");
@@ -891,7 +891,7 @@ describe("L4 real-world edges", () => {
   test("not a git repo: the English warning", async () => {
     const r = router([]);
     const bare = realpathSync(mkdtempSync(join(tmpdir(), "pr10-nogit-")));
-    extraDirs.push(bare); // removed in afterEach, AFTER mte is killed (Windows keeps a running process's cwd busy)
+    extraDirs.push(bare); // removed in afterEach, AFTER xlr is killed (Windows keeps a running process's cwd busy)
     const s = tty(r.url, { cwd: bare });
     await ready(s);
     await s.waitFor(

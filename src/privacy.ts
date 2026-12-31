@@ -98,8 +98,8 @@ export const DEFAULT_DENIED_FIELDS: readonly string[] = [
   "full_name",
 ];
 
-export const privacyPolicyPath = (home?: string): string => join(home ?? homedir(), ".mte", "privacy.json");
-export const projectPrivacyPolicyPath = (cwd: string): string => join(cwd, ".mte", "privacy.json");
+export const privacyPolicyPath = (home?: string): string => join(home ?? homedir(), ".xlr", "privacy.json");
+export const projectPrivacyPolicyPath = (cwd: string): string => join(cwd, ".xlr", "privacy.json");
 
 const DEFAULT_SUMMARY: StructuredSummaryPolicy = {
   deniedFields: [...DEFAULT_DENIED_FIELDS],
@@ -145,7 +145,7 @@ const parseSummaryPolicy = (raw: unknown): StructuredSummaryPolicy => {
   };
 };
 
-// Reject symlinked `.mte` directory or symlinked policy file. Returns undefined when absent.
+// Reject symlinked `.xlr` directory or symlinked policy file. Returns undefined when absent.
 const readPolicyFileSafely = (filePath: string): { raw?: unknown; error?: string } | undefined => {
   const dir = dirname(filePath);
   try {

@@ -203,9 +203,9 @@ const writeJson = (path: string, value: unknown) => {
   writeFileSync(path, JSON.stringify(value));
 };
 const writeGlobal = (servers: Record<string, unknown>) =>
-  writeJson(join(home, ".mte", "mcp.json"), { mcpServers: servers });
+  writeJson(join(home, ".xlr", "mcp.json"), { mcpServers: servers });
 const writeProject = (servers: Record<string, unknown>) =>
-  writeJson(join(cwd, ".mte", "mcp.json"), { mcpServers: servers });
+  writeJson(join(cwd, ".xlr", "mcp.json"), { mcpServers: servers });
 
 const fakeServer = (name: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
   const statePath = join(caseRoot, `state-${++stateSeq}-${name.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
@@ -567,7 +567,7 @@ describe("L1 contract basics", () => {
     expect(init!.accept).toContain("text/event-stream");
     expect(init!.contentType).toBe("application/json");
     expect(init!.body.params.protocolVersion).toBe("2025-03-26");
-    expect(init!.body.params.clientInfo).toEqual({ name: "mte", version: "0.0.0" });
+    expect(init!.body.params.clientInfo).toEqual({ name: "xlr", version: "0.0.0" });
     expect(notif!.id).toBeUndefined();
     expect(notif!.body.method).toBe("notifications/initialized");
     expect(notif!.session).toBe("sess-123");
@@ -712,8 +712,8 @@ describe("L3 errors, security and recovery", () => {
     expect(missing.servers).toEqual([]);
     expect(missing.warnings).toEqual([]);
 
-    mkdirSync(join(home, ".mte"), { recursive: true });
-    writeFileSync(join(home, ".mte", "mcp.json"), "{ not json ");
+    mkdirSync(join(home, ".xlr"), { recursive: true });
+    writeFileSync(join(home, ".xlr", "mcp.json"), "{ not json ");
     const warnings: string[] = [];
     const invalid = await loadMcpConfig({ cwd, home, allowProject: false, onWarning: (w) => warnings.push(w) });
     expect(invalid.servers).toEqual([]);

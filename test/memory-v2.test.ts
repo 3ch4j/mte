@@ -4,14 +4,14 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  MAX_INDEX_CHARS,
-  MAX_SHARD_CHARS,
   appendMemoryNote,
   consolidateShard,
   deleteMemoryNote,
   distillMemoryFromSummary,
   globalMemoryDir,
   listShards,
+  MAX_INDEX_CHARS,
+  MAX_SHARD_CHARS,
   memoryDir,
   readCombinedMemoryIndex,
   readMemoryIndex,
@@ -37,7 +37,7 @@ let home: string;
 const ctx = () => ({ cwd, env: { HOME: home, USERPROFILE: home }, signal: new AbortController().signal });
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-memory-v2-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-memory-v2-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -45,18 +45,24 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 describe("L1 contract basics", () => {
   test("dual-scope storage: project and _global CRUD via memory.ts", async () => {
-    expect(globalMemoryDir(home)).toBe(join(home, ".mte", "memory", "_global"));
+    expect(globalMemoryDir(home)).toBe(join(home, ".xlr", "memory", "_global"));
     expect(globalMemoryDir(home)).not.toBe(memoryDir(cwd, home));
 
     // Save to both scopes
     const pSave = await appendMemoryNote(cwd, "decisions", "Use Bun.file for reads", { home, now: NOW });
     expect(pSave.added).toBe(true);
-    const gSave = await appendMemoryNote(cwd, "preferences", "Always run bun test before push", { home, now: NOW, scope: "global" });
+    const gSave = await appendMemoryNote(cwd, "preferences", "Always run bun test before push", {
+      home,
+      now: NOW,
+      scope: "global",
+    });
     expect(gSave.added).toBe(true);
 
     // Scopes are isolated
@@ -66,7 +72,10 @@ describe("L1 contract basics", () => {
     expect((await listShards(cwd, { home, scope: "global" })).map((s) => s.topic)).toEqual(["preferences"]);
 
     // Update note (refreshes date stamp)
-    const upd = await updateMemoryNote(cwd, "decisions", "Bun.file", "Use Bun.file for fast reads", { home, now: LATER });
+    const upd = await updateMemoryNote(cwd, "decisions", "Bun.file", "Use Bun.file for fast reads", {
+      home,
+      now: LATER,
+    });
     expect(upd).toEqual({ topic: "decisions", scope: "project", updated: true });
     const afterUpd = (await readShard(cwd, "decisions", { home }))!;
     expect(afterUpd).toContain("- [2026-12-10] Use Bun.file for fast reads");
@@ -88,7 +97,11 @@ describe("L1 contract basics", () => {
 
   test("searchMemory returns exact scope, topic, 1-based line number, and text", async () => {
     await appendMemoryNote(cwd, "gotchas", "Watch out for SSE trailing CRLF", { home, now: NOW });
-    await appendMemoryNote(cwd, "preferences", "Prefer SSE streaming over polling", { home, now: NOW, scope: "global" });
+    await appendMemoryNote(cwd, "preferences", "Prefer SSE streaming over polling", {
+      home,
+      now: NOW,
+      scope: "global",
+    });
 
     const hits = await searchMemory(cwd, "sse", { home });
     expect(hits.length).toBe(2);
@@ -103,9 +116,16 @@ describe("L1 contract basics", () => {
   });
 
   test("recallMemory ranks relevant entries across project and global scopes", async () => {
-    await appendMemoryNote(cwd, "architecture", "Shadow git index captures working tree snapshots for undo", { home, now: NOW });
+    await appendMemoryNote(cwd, "architecture", "Shadow git index captures working tree snapshots for undo", {
+      home,
+      now: NOW,
+    });
     await appendMemoryNote(cwd, "gotchas", "Bun.spawn inherits parent environment variables", { home, now: NOW });
-    await appendMemoryNote(cwd, "preferences", "Always verify git diff before squash merge", { home, now: LATER, scope: "global" });
+    await appendMemoryNote(cwd, "preferences", "Always verify git diff before squash merge", {
+      home,
+      now: LATER,
+      scope: "global",
+    });
 
     const hits = await recallMemory(cwd, "how does shadow git index undo work", { home });
     expect(hits.length).toBeGreaterThanOrEqual(1);
@@ -167,22 +187,35 @@ describe("L1 contract basics", () => {
 
   test("memory tool exposes all 8 actions and preserves backward-compatible outputs", async () => {
     expect(await memoryTool.run({ action: "list" }, ctx())).toBe("no memory shards yet");
-    expect(await memoryTool.run({ action: "save", topic: "decisions", note: "Keep it simple" }, ctx())).toBe("saved to memory/decisions.md");
-    expect(await memoryTool.run({ action: "save", scope: "global", topic: "prefs", note: "Use bun" }, ctx())).toBe("saved to memory/_global/prefs.md");
+    expect(await memoryTool.run({ action: "save", topic: "decisions", note: "Keep it simple" }, ctx())).toBe(
+      "saved to memory/decisions.md",
+    );
+    expect(await memoryTool.run({ action: "save", scope: "global", topic: "prefs", note: "Use bun" }, ctx())).toBe(
+      "saved to memory/_global/prefs.md",
+    );
 
     const listAll = await memoryTool.run({ action: "list" }, ctx());
     expect(listAll).toContain("decisions");
     expect(listAll).toContain("prefs");
     expect(listAll).toMatch(/global/i);
 
-    expect(await memoryTool.run({ action: "update", topic: "decisions", match: "Keep it simple", replacement: "Keep it simple and fast" }, ctx()))
-      .toBe("updated memory/decisions.md");
+    expect(
+      await memoryTool.run(
+        { action: "update", topic: "decisions", match: "Keep it simple", replacement: "Keep it simple and fast" },
+        ctx(),
+      ),
+    ).toBe("updated memory/decisions.md");
     expect(await memoryTool.run({ action: "search", query: "simple" }, ctx())).toContain("[project:decisions:");
     expect(await memoryTool.run({ action: "recall", query: "simple fast" }, ctx())).toContain("[project:decisions");
-    expect(await memoryTool.run({ action: "consolidate", topic: "decisions", content: "- [2026-12-09] Consolidated note" }, ctx()))
-      .toMatch(/^consolidated memory\/decisions\.md \(\d+ lines, \d+ chars\)$/);
-    expect(await memoryTool.run({ action: "delete", scope: "global", topic: "prefs", match: "Use bun" }, ctx()))
-      .toContain("memory/_global/prefs.md");
+    expect(
+      await memoryTool.run(
+        { action: "consolidate", topic: "decisions", content: "- [2026-12-09] Consolidated note" },
+        ctx(),
+      ),
+    ).toMatch(/^consolidated memory\/decisions\.md \(\d+ lines, \d+ chars\)$/);
+    expect(
+      await memoryTool.run({ action: "delete", scope: "global", topic: "prefs", match: "Use bun" }, ctx()),
+    ).toContain("memory/_global/prefs.md");
   });
 });
 
@@ -204,7 +237,10 @@ describe("L2 format and framing", () => {
       { home },
     );
 
-    await updateMemoryNote(cwd, "multi", "First line\r\n  continuation detail", "Replaced single line", { home, now: LATER });
+    await updateMemoryNote(cwd, "multi", "First line\r\n  continuation detail", "Replaced single line", {
+      home,
+      now: LATER,
+    });
     const afterUpdate = (await readShard(cwd, "multi", { home }))!;
     expect(afterUpdate).toContain("- [2026-12-10] Replaced single line");
     expect(afterUpdate).not.toContain("continuation detail");
@@ -248,13 +284,32 @@ describe("L2 format and framing", () => {
   test("routeInput parses extended /memory subcommands and keeps prose as user text", () => {
     expect(routeInput("/memory", false)).toEqual({ kind: "command", name: "memory", args: "" });
     expect(routeInput("/memory list", false)).toEqual({ kind: "command", name: "memory", args: "list" });
-    expect(routeInput("/memory read global:preferences", false)).toEqual({ kind: "command", name: "memory", args: "read global:preferences" });
-    expect(routeInput("/memory search shadow git", false)).toEqual({ kind: "command", name: "memory", args: "search shadow git" });
-    expect(routeInput("/memory recall how undo works", false)).toEqual({ kind: "command", name: "memory", args: "recall how undo works" });
-    expect(routeInput("/memory delete global:decisions old note", false)).toEqual({ kind: "command", name: "memory", args: "delete global:decisions old note" });
+    expect(routeInput("/memory read global:preferences", false)).toEqual({
+      kind: "command",
+      name: "memory",
+      args: "read global:preferences",
+    });
+    expect(routeInput("/memory search shadow git", false)).toEqual({
+      kind: "command",
+      name: "memory",
+      args: "search shadow git",
+    });
+    expect(routeInput("/memory recall how undo works", false)).toEqual({
+      kind: "command",
+      name: "memory",
+      args: "recall how undo works",
+    });
+    expect(routeInput("/memory delete global:decisions old note", false)).toEqual({
+      kind: "command",
+      name: "memory",
+      args: "delete global:decisions old note",
+    });
 
     // Prose starting with /memory must stay a prompt, never a command
-    expect(routeInput("/memory is full right now", false)).toEqual({ kind: "prompt", text: "/memory is full right now" });
+    expect(routeInput("/memory is full right now", false)).toEqual({
+      kind: "prompt",
+      text: "/memory is full right now",
+    });
     expect(routeInput("/memory read", false)).toEqual({ kind: "prompt", text: "/memory read" });
     expect(routeInput("/memory delete decisions", false)).toEqual({ kind: "prompt", text: "/memory delete decisions" });
   });
@@ -267,46 +322,63 @@ describe("L3 errors and recovery", () => {
     const before = await readShard(cwd, "decisions", { home });
 
     // Case-sensitive mismatch -> 0 matches
-    await expect(updateMemoryNote(cwd, "decisions", "alpha service", "new", { home })).rejects.toThrow(/no matching memory note/);
+    await expect(updateMemoryNote(cwd, "decisions", "alpha service", "new", { home })).rejects.toThrow(
+      /no matching memory note/,
+    );
     // Ambiguous (> 1 matches)
-    await expect(updateMemoryNote(cwd, "decisions", "Alpha", "new", { home })).rejects.toThrow(/ambiguous memory match/);
+    await expect(updateMemoryNote(cwd, "decisions", "Alpha", "new", { home })).rejects.toThrow(
+      /ambiguous memory match/,
+    );
     await expect(deleteMemoryNote(cwd, "decisions", "Alpha", { home })).rejects.toThrow(/ambiguous memory match/);
     // Missing shard
     await expect(updateMemoryNote(cwd, "missing", "x", "y", { home })).rejects.toThrow(/no memory shard "missing"/);
     // Empty inputs
     await expect(updateMemoryNote(cwd, "decisions", "   ", "y", { home })).rejects.toThrow(/memory match is empty/);
-    await expect(updateMemoryNote(cwd, "decisions", "8080", "   ", { home })).rejects.toThrow(/memory replacement is empty/);
+    await expect(updateMemoryNote(cwd, "decisions", "8080", "   ", { home })).rejects.toThrow(
+      /memory replacement is empty/,
+    );
 
     expect(await readShard(cwd, "decisions", { home })).toBe(before);
   });
 
   test("consolidateShard rejects empty content and > MAX_SHARD_CHARS (after auto-heading)", async () => {
-    await expect(consolidateShard(cwd, "decisions", "   \n  ", { home })).rejects.toThrow(/consolidated shard content is empty/);
+    await expect(consolidateShard(cwd, "decisions", "   \n  ", { home })).rejects.toThrow(
+      /consolidated shard content is empty/,
+    );
     const tooBig = "x".repeat(MAX_SHARD_CHARS - 5); // exceeds cap once `# decisions\n\n` + `\n` is added
     await expect(consolidateShard(cwd, "decisions", tooBig, { home })).rejects.toThrow(/is full/);
   });
 
   test("memory tool rejects scope:'all' on single-shard ops and invalid actions/scopes", async () => {
     for (const action of ["read", "save", "update", "delete", "consolidate"]) {
-      await expect(memoryTool.run({ action, scope: "all", topic: "decisions", note: "x", match: "x", replacement: "y", content: "z" }, ctx()))
-        .rejects.toThrow(/requires scope "project" or "global", not "all"/);
+      await expect(
+        memoryTool.run(
+          { action, scope: "all", topic: "decisions", note: "x", match: "x", replacement: "y", content: "z" },
+          ctx(),
+        ),
+      ).rejects.toThrow(/requires scope "project" or "global", not "all"/);
     }
     await expect(memoryTool.run({ action: "bogus" }, ctx())).rejects.toThrow(/argument "action" must be one of/);
     await expect(memoryTool.run({ action: "list", scope: "other" }, ctx())).rejects.toThrow(/argument "scope" must be/);
   });
 
-  testOn(["linux", "darwin"], "symlinks escaping _global memory directory are refused", async () => {
-    const outside = join(root, "secret.txt");
-    writeFileSync(outside, "TOP_SECRET");
-    const gdir = globalMemoryDir(home);
-    mkdirSync(gdir, { recursive: true });
-    symlinkSync(outside, join(gdir, "leak.md"));
+  testOn(
+    ["linux", "darwin"],
+    "symlinks escaping _global memory directory are refused",
+    async () => {
+      const outside = join(root, "secret.txt");
+      writeFileSync(outside, "TOP_SECRET");
+      const gdir = globalMemoryDir(home);
+      mkdirSync(gdir, { recursive: true });
+      symlinkSync(outside, join(gdir, "leak.md"));
 
-    await expect(readShard(cwd, "leak", { home, scope: "global" })).rejects.toThrow(/escapes/);
-    await expect(appendMemoryNote(cwd, "leak", "note", { home, scope: "global" })).rejects.toThrow(/escapes/);
-    expect((await listShards(cwd, { home, scope: "global" })).map((s) => s.topic)).not.toContain("leak");
-    expect(await searchMemory(cwd, "TOP_SECRET", { home, scope: "global" })).toEqual([]);
-  }, { reason: "file symlink shard; Windows file symlinks may need privilege" });
+      await expect(readShard(cwd, "leak", { home, scope: "global" })).rejects.toThrow(/escapes/);
+      await expect(appendMemoryNote(cwd, "leak", "note", { home, scope: "global" })).rejects.toThrow(/escapes/);
+      expect((await listShards(cwd, { home, scope: "global" })).map((s) => s.topic)).not.toContain("leak");
+      expect(await searchMemory(cwd, "TOP_SECRET", { home, scope: "global" })).toEqual([]);
+    },
+    { reason: "file symlink shard; Windows file symlinks may need privilege" },
+  );
 
   test("SUPERSEDE falls back to ADD on 0 matches/missing shard, skips on ambiguous (>1) matches, and handles ephemeral words in <old>", async () => {
     await appendMemoryNote(cwd, "decisions", "Cache v1 uses Map", { home, now: NOW });
@@ -402,13 +474,18 @@ describe("L4 real-world edges", () => {
     expect(await readMemoryIndex(cwd, { home })).toBeUndefined();
   });
 
-  testOn(["linux", "darwin"], "_global directory is 0o700 and shard/index files are 0o600", async () => {
-    await appendMemoryNote(cwd, "preferences", "Private global note", { home, now: NOW, scope: "global" });
-    const gdir = globalMemoryDir(home);
-    expect(statSync(gdir).mode & 0o777).toBe(0o700);
-    expect(statSync(join(gdir, "preferences.md")).mode & 0o777).toBe(0o600);
-    expect(statSync(join(gdir, "index.md")).mode & 0o777).toBe(0o600);
-  }, { reason: "POSIX mode bits; Windows ACLs are not asserted here" });
+  testOn(
+    ["linux", "darwin"],
+    "_global directory is 0o700 and shard/index files are 0o600",
+    async () => {
+      await appendMemoryNote(cwd, "preferences", "Private global note", { home, now: NOW, scope: "global" });
+      const gdir = globalMemoryDir(home);
+      expect(statSync(gdir).mode & 0o777).toBe(0o700);
+      expect(statSync(join(gdir, "preferences.md")).mode & 0o777).toBe(0o600);
+      expect(statSync(join(gdir, "index.md")).mode & 0o777).toBe(0o600);
+    },
+    { reason: "POSIX mode bits; Windows ACLs are not asserted here" },
+  );
 
   test("shard-full error during compaction flush does not abort other updates", async () => {
     await writeShard(cwd, "full", `# full\n\n- [2026-12-09] ${"a".repeat(MAX_SHARD_CHARS - 40)}\n`, { home });

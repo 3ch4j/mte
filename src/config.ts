@@ -6,10 +6,20 @@ import { dirname, join, resolve } from "node:path";
 import { parseEnv } from "node:util";
 import { errText } from "./agent.ts";
 import { DEFAULT_CONTEXT_WINDOW } from "./context.ts";
-import { parseExtraBody, parseExtraHeaders, type ModelInfo } from "./provider.ts";
+import { type ModelInfo, parseExtraBody, parseExtraHeaders } from "./provider.ts";
 import {
-  DEFAULT_PROTOCOL, PROTOCOLS, emptyStore, getActiveProvider, isProtocol, loadProviders, protocolOf,
-  providersPath, validateProfile, type Protocol, type ProviderProfile, type ProvidersStore,
+  DEFAULT_PROTOCOL,
+  emptyStore,
+  getActiveProvider,
+  isProtocol,
+  loadProviders,
+  PROTOCOLS,
+  type Protocol,
+  type ProviderProfile,
+  type ProvidersStore,
+  protocolOf,
+  providersPath,
+  validateProfile,
 } from "./providers.ts";
 import { DEFAULT_FORMAT, EFFORTS, FORMATS, isEffort, isFormat } from "./reasoning.ts";
 import type { RetryInfo } from "./retry.ts";
@@ -31,7 +41,9 @@ export function realOrResolve(p: string): string {
   return canonicalPath(p);
 }
 
-const defaultWrite = (s: string) => { void process.stdout.write(s); };
+const defaultWrite = (s: string) => {
+  void process.stdout.write(s);
+};
 const defaultDie = (e: unknown, where = ""): never => {
   console.error(`Error: ${clean(errText(e))}${where}`);
   process.exit(1);
@@ -79,7 +91,7 @@ export function loadConfig(env: Env, opts?: ConfigErrorOptions) {
 }
 
 // Everything that is NOT part of a provider profile. A provider profile supplies the router, the key and the reasoning format;
-// these settings still come from mte's own .env, or their defaults when the file does not exist (a profile alone is enough).
+// these settings still come from xlr's own .env, or their defaults when the file does not exist (a profile alone is enough).
 function settingsOf(env: Env, opts?: ConfigErrorOptions) {
   const safe = opts?.safeErrors === true;
   const int = (name: string, min: number) => {
@@ -176,22 +188,54 @@ export async function checkGit(cwd: string) {
   let why: string;
   // Resolve symlinks and clear inherited GIT_* overrides so a symlinked repo, mount boundary, or parent git hook env
   // never causes a false "not a git repository" warning.
-  const dir = (() => { try { return realpathSync.native(cwd); } catch { return cwd; } })();
+  const dir = (() => {
+    try {
+      return realpathSync.native(cwd);
+    } catch {
+      return cwd;
+    }
+  })();
   const env = gitEnv();
   try {
-    const p = spawnTool(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
-    const [stdout, stderr, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    const p = spawnTool(["git", ...safeGitArgs(["rev-parse", "--is-inside-work-tree"])], {
+      cwd: dir,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+    });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(p.stdout).text(),
+      new Response(p.stderr).text(),
+      p.exited,
+    ]);
     if (code === 0 && stdout.trim() === "true") {
       // The branch names the checkout in the status row. A detached HEAD (or an old git without the
       // subcommand) has no current branch: fall back to symbolic-ref (unborn branch on old git), never an empty "()".
       let branch: string | undefined;
       try {
-        const b = spawnTool(["git", ...safeGitArgs(["branch", "--show-current"])], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
+        const b = spawnTool(["git", ...safeGitArgs(["branch", "--show-current"])], {
+          cwd: dir,
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+          env,
+        });
         const [bo, , bc] = await Promise.all([new Response(b.stdout).text(), new Response(b.stderr).text(), b.exited]);
         if (bc === 0) branch = bo.trim() || undefined;
         if (!branch) {
-          const s = spawnTool(["git", ...safeGitArgs(["symbolic-ref", "--short", "HEAD"])], { cwd: dir, stdin: "ignore", stdout: "pipe", stderr: "pipe", env });
-          const [so, , sc] = await Promise.all([new Response(s.stdout).text(), new Response(s.stderr).text(), s.exited]);
+          const s = spawnTool(["git", ...safeGitArgs(["symbolic-ref", "--short", "HEAD"])], {
+            cwd: dir,
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
+            env,
+          });
+          const [so, , sc] = await Promise.all([
+            new Response(s.stdout).text(),
+            new Response(s.stderr).text(),
+            s.exited,
+          ]);
           if (sc === 0) branch = so.trim() || undefined;
         }
       } catch {
@@ -200,7 +244,11 @@ export async function checkGit(cwd: string) {
       return { ok: true, message: "", branch };
     }
     if (code === 0) why = "inside the .git directory, not a working tree";
-    else if (/not a git repository/i.test(stderr)) return { ok: false, message: "⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it." };
+    else if (/not a git repository/i.test(stderr))
+      return {
+        ok: false,
+        message: "⚠ This folder is not a git repo (git is used for undo). Run `git init` to enable it.",
+      };
     else why = stderr.trim().split("\n")[0] || `git exited with code ${code}`;
   } catch (e) {
     why = errText(e); // git is not installed
@@ -208,14 +256,31 @@ export async function checkGit(cwd: string) {
   return { ok: false, message: `⚠ Could not check git: ${clean(why)}` };
 }
 
-// The wizard (first run, or --setup): ask for the three settings and write the mte env file.
+// The wizard (first run, or --setup): ask for the three settings and write the xlr env file.
 const WIZARD_KEYS = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "TAVILY_API_KEY"];
 const WIZARD_LINE = new RegExp(`^\\s*(export\\s+)?(${WIZARD_KEYS.join("|")})\\s*=`); // a line that sets one of the wizard's keys
-const sameOthers = (before: Env, now: Env) => Object.keys(before).filter((k) => !WIZARD_KEYS.includes(k)).every((k) => before[k] === now[k]);
+const sameOthers = (before: Env, now: Env) =>
+  Object.keys(before)
+    .filter((k) => !WIZARD_KEYS.includes(k))
+    .every((k) => before[k] === now[k]);
 
 export function ensureWritable(envFile: string) {
-  const stat = (p: string) => { try { return statSync(p); } catch (e: any) { if (e?.code === "ENOENT") return undefined; throw e; } };
-  const denied = (p: string) => { try { accessSync(p, 0o2); return false; } catch (e: any) { return e?.code !== "ENOENT"; } }; // W_OK
+  const stat = (p: string) => {
+    try {
+      return statSync(p);
+    } catch (e: any) {
+      if (e?.code === "ENOENT") return undefined;
+      throw e;
+    }
+  };
+  const denied = (p: string) => {
+    try {
+      accessSync(p, 0o2);
+      return false;
+    } catch (e: any) {
+      return e?.code !== "ENOENT";
+    }
+  }; // W_OK
   let dir = dirname(envFile);
   let st = stat(dir);
   while (!st && dir !== dirname(dir)) st = stat((dir = dirname(dir)));
@@ -224,17 +289,34 @@ export function ensureWritable(envFile: string) {
 
 export async function setup(envFile: string, ask: Ask, write: (s: string) => void = defaultWrite) {
   write(`Config will be written to ${envFile}\n`);
-  const old = await Bun.file(envFile).text().catch((e) => { if (e?.code === "ENOENT") return ""; throw e; });
+  const old = await Bun.file(envFile)
+    .text()
+    .catch((e) => {
+      if (e?.code === "ENOENT") return "";
+      throw e;
+    });
   const before = parseEnv(old);
   const oldTavily = before.TAVILY_API_KEY?.trim() ?? "";
   const tavilyPrompt = oldTavily
     ? "TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): "
     : "TAVILY_API_KEY (Tavily Search key — create one at https://app.tavily.com/home, paste it here; Enter to skip, web search will be off): ";
-  const kept = old.match(/[^\n]*\n|[^\n]+$/g)?.filter((l) => !WIZARD_LINE.test(l)).join("") ?? "";
-  if (!sameOthers(before, parseEnv(kept))) throw new Error("the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again");
+  const kept =
+    old
+      .match(/[^\n]*\n|[^\n]+$/g)
+      ?.filter((l) => !WIZARD_LINE.test(l))
+      .join("") ?? "";
+  if (!sameOthers(before, parseEnv(kept)))
+    throw new Error(
+      "the old file has a multi-line value containing a wizard variable name; fix it by hand or delete the file, then run --setup again",
+    );
   const quotes = (s: string) => [s, `"${s}"`, `'${s}'`, `\`${s}\``];
   const fits = (v: string) => quotes(v).some((x) => parseEnv(`K=${x}\n`).K === v);
-  const check = (ok: boolean, v: string) => (!ok ? "invalid value, try again" : fits(v) ? undefined : "this value cannot be saved correctly in a .env file, change it and try again");
+  const check = (ok: boolean, v: string) =>
+    !ok
+      ? "invalid value, try again"
+      : fits(v)
+        ? undefined
+        : "this value cannot be saved correctly in a .env file, change it and try again";
   const field = async (q: string, validate: (v: string) => string | undefined, eof?: string) => {
     for (;;) {
       const v = await ask(q, eof);
@@ -244,11 +326,19 @@ export async function setup(envFile: string, ask: Ask, write: (s: string) => voi
     }
   };
   const render = (url: string, key: string, tavily: string) => {
-    for (const a of quotes(url)) for (const b of quotes(key)) for (const d of quotes(tavily)) {
-      const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nTAVILY_API_KEY=${d}\n${kept}`;
-      const p = parseEnv(text);
-      if (p.OPENAI_BASE_URL === url && p.OPENAI_API_KEY === key && p.TAVILY_API_KEY === tavily && sameOthers(before, p)) return text;
-    }
+    for (const a of quotes(url))
+      for (const b of quotes(key))
+        for (const d of quotes(tavily)) {
+          const text = `OPENAI_BASE_URL=${a}\nOPENAI_API_KEY=${b}\nTAVILY_API_KEY=${d}\n${kept}`;
+          const p = parseEnv(text);
+          if (
+            p.OPENAI_BASE_URL === url &&
+            p.OPENAI_API_KEY === key &&
+            p.TAVILY_API_KEY === tavily &&
+            sameOthers(before, p)
+          )
+            return text;
+        }
   };
   for (;;) {
     const url = await field("OPENAI_BASE_URL (e.g. http://localhost:20128/v1): ", (v) => check(isHttpUrl(v), v));
@@ -258,7 +348,7 @@ export async function setup(envFile: string, ask: Ask, write: (s: string) => voi
     if (text) {
       const dir = dirname(envFile);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      if (process.platform !== "win32" && dir.endsWith(".mte")) chmodSync(dir, 0o700);
+      if (process.platform !== "win32" && dir.endsWith(".xlr")) chmodSync(dir, 0o700);
       const tmp = `${envFile}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       try {
         await writeFile(tmp, text, { mode: 0o600, flag: "wx" });
@@ -303,14 +393,24 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
     if (e?.code !== "ENOENT") return fail(clean(errText(e)));
     text = "";
   }
-  try { accessSync(envFile, 0o2); } catch (e: any) { if (e?.code !== "ENOENT") return fail("the config file is read-only"); }
+  try {
+    accessSync(envFile, 0o2);
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") return fail("the config file is read-only");
+  }
   const lines: { body: string; eol: string }[] = [];
   for (let i = 0; i < text.length; ) {
     const j = text.indexOf("\n", i);
-    if (j < 0) { lines.push({ body: text.slice(i), eol: "" }); break; }
+    if (j < 0) {
+      lines.push({ body: text.slice(i), eol: "" });
+      break;
+    }
     let body = text.slice(i, j);
     let eol = "\n";
-    if (body.endsWith("\r")) { body = body.slice(0, -1); eol = "\r\n"; }
+    if (body.endsWith("\r")) {
+      body = body.slice(0, -1);
+      eol = "\r\n";
+    }
     lines.push({ body, eol });
     i = j + 1;
   }
@@ -319,15 +419,25 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
   const first = lines.find((l) => MODEL_LINE.test(l.body));
   const prefix = first ? prefixOf(first.body) : "";
   let before: Env;
-  try { before = parseEnv(text); } catch (e) { return fail(clean(errText(e))); }
+  try {
+    before = parseEnv(text);
+  } catch (e) {
+    return fail(clean(errText(e)));
+  }
   const others = Object.keys(before).filter((k) => k !== "MODEL");
   for (const q of [model, `"${model}"`, `'${model}'`, `\`${model}\``]) {
     const row = { body: `${prefix}MODEL=${q}`, eol };
     const out: { body: string; eol: string }[] = [];
     let placed = false;
     for (const l of lines) {
-      if (!MODEL_LINE.test(l.body)) { out.push(l); continue; }
-      if (!placed) { out.push({ body: row.body, eol: l.eol || eol }); placed = true; }
+      if (!MODEL_LINE.test(l.body)) {
+        out.push(l);
+        continue;
+      }
+      if (!placed) {
+        out.push({ body: row.body, eol: l.eol || eol });
+        placed = true;
+      }
     }
     if (!placed) {
       if (out.length) {
@@ -337,7 +447,11 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
     }
     const next = out.map((l) => l.body + l.eol).join("");
     let parsed: Env;
-    try { parsed = parseEnv(next); } catch { continue; }
+    try {
+      parsed = parseEnv(next);
+    } catch {
+      continue;
+    }
     if (parsed.MODEL !== model) continue;
     if (others.some((k) => parsed[k] !== before[k])) continue;
     if (Object.keys(parsed).some((k) => k !== "MODEL" && !(k in before))) continue;
@@ -349,14 +463,18 @@ async function saveModelToEnvNow(envFile: string, model: string): Promise<string
       renameSync(tmp, envFile);
       return undefined;
     } catch (e) {
-      try { rmSync(tmp, { force: true }); } catch { /* the original failure is the one to report */ }
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        /* the original failure is the one to report */
+      }
       return fail(clean(errText(e)));
     }
   }
   return fail("the model name cannot be quoted safely");
 }
 
-const STORE_DIAGNOSTIC = Symbol("mte.storeDiagnostic");
+const STORE_DIAGNOSTIC = Symbol("xlr.storeDiagnostic");
 const attachStoreDiagnostic = (err: Error): Error => {
   (err as Error & { [STORE_DIAGNOSTIC]?: boolean })[STORE_DIAGNOSTIC] = true;
   return err;
@@ -364,7 +482,7 @@ const attachStoreDiagnostic = (err: Error): Error => {
 const isStoreDiagnostic = (e: unknown): boolean =>
   e instanceof Error && Boolean((e as Error & { [STORE_DIAGNOSTIC]?: boolean })[STORE_DIAGNOSTIC]);
 
-// Config belongs to mte: the file comes from `--config <file>` or the mte dir, never from the cwd or the process
+// Config belongs to xlr: the file comes from `--config <file>` or the xlr dir, never from the cwd or the process
 // env, because Bun loads a project's .env into process.env and a project must not redirect our config.
 export async function resolveConfig(
   flags: { config?: string; setup?: boolean },
@@ -376,14 +494,26 @@ export async function resolveConfig(
   const warn = opts?.onWarning ?? ((msg: string) => write(`⚠ ${msg}\n`));
   const configOpts = opts?.print ? { safeErrors: true } : undefined;
   try {
-    const st = await Bun.file(envFile).stat().catch((e) => { if (e?.code === "ENOENT") return undefined; throw e; });
+    const st = await Bun.file(envFile)
+      .stat()
+      .catch((e) => {
+        if (e?.code === "ENOENT") return undefined;
+        throw e;
+      });
     if (st && !st.isFile()) throw new Error("config path is not a file");
-    if (!st && flags.config !== undefined && !flags.setup) throw new Error("config file not found; use --setup to create it");
+    if (!st && flags.config !== undefined && !flags.setup)
+      throw new Error("config file not found; use --setup to create it");
     if (flags.setup) {
       if (st && parseApproval(await ask(`overwrite ${envFile}? [y/N] `)) !== "yes") process.exit(0);
       ensureWritable(envFile);
       await setup(envFile, ask, write);
-      if (flags.config !== undefined) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: undefined, mode: "env" as const };
+      if (flags.config !== undefined)
+        return {
+          cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts),
+          envFile,
+          providers: undefined,
+          mode: "env" as const,
+        };
       const ppNow = providersPath();
       let saved: { store: ProvidersStore; exists: boolean; warning?: string } | undefined;
       try {
@@ -393,12 +523,19 @@ export async function resolveConfig(
       }
       if (saved?.warning) write(`⚠ ${saved.warning}\n`);
       return {
-        cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile,
-        providers: { path: ppNow, store: saved?.store ?? emptyStore() }, mode: "env" as const,
+        cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts),
+        envFile,
+        providers: { path: ppNow, store: saved?.store ?? emptyStore() },
+        mode: "env" as const,
       };
     }
     if (flags.config !== undefined) {
-      return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: undefined, mode: "env" as const };
+      return {
+        cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts),
+        envFile,
+        providers: undefined,
+        mode: "env" as const,
+      };
     }
     const pp = providersPath();
     let store: { store: ProvidersStore; exists: boolean; warning?: string };
@@ -414,9 +551,20 @@ export async function resolveConfig(
     const active = getActiveProvider(store.store);
     if (active) {
       const env = st ? parseEnv(await Bun.file(envFile).text()) : {};
-      return { cfg: loadProfileConfig(env, active, configOpts), envFile, providers: { path: pp, store: store.store }, mode: "profile" as const };
+      return {
+        cfg: loadProfileConfig(env, active, configOpts),
+        envFile,
+        providers: { path: pp, store: store.store },
+        mode: "profile" as const,
+      };
     }
-    if (st) return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
+    if (st)
+      return {
+        cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts),
+        envFile,
+        providers: { path: pp, store: store.store },
+        mode: "env" as const,
+      };
     if (opts?.nonInteractive) {
       // The invalid store is why no usable config exists: surface its value-free diagnostic as the primary error
       // instead of missing-.env guidance, and do not append the unrelated .env path to it.
@@ -425,7 +573,12 @@ export async function resolveConfig(
     }
     ensureWritable(envFile);
     await setup(envFile, ask, write);
-    return { cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts), envFile, providers: { path: pp, store: store.store }, mode: "env" as const };
+    return {
+      cfg: loadConfig(parseEnv(await Bun.file(envFile).text()), configOpts),
+      envFile,
+      providers: { path: pp, store: store.store },
+      mode: "env" as const,
+    };
   } catch (e) {
     if (opts?.nonInteractive) {
       if (isStoreDiagnostic(e)) throw e;

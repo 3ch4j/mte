@@ -667,7 +667,7 @@
   },
   {
     "file": "test/ci-smoke.test.ts",
-    "title": "L1 contract basics > runCliSmoke passes all three checks against the real mte entrypoint",
+    "title": "L1 contract basics > runCliSmoke passes all three checks against the real xlr entrypoint",
     "os": [
       "linux",
       "darwin",
@@ -1197,7 +1197,7 @@
   },
   {
     "file": "test/context-resilience-regressions-2.test.ts",
-    "title": "L3 regression: an empty 400 body must never classify mte's own hint > a non-empty body that names a reasoning field still retries once (positive control)",
+    "title": "L3 regression: an empty 400 body must never classify xlr's own hint > a non-empty body that names a reasoning field still retries once (positive control)",
     "os": [
       "linux",
       "darwin",
@@ -1206,7 +1206,7 @@
   },
   {
     "file": "test/context-resilience-regressions-2.test.ts",
-    "title": "L3 regression: an empty 400 body must never classify mte's own hint > the agent makes ONE request and strips nothing, for every empty body",
+    "title": "L3 regression: an empty 400 body must never classify xlr's own hint > the agent makes ONE request and strips nothing, for every empty body",
     "os": [
       "linux",
       "darwin",
@@ -1215,7 +1215,7 @@
   },
   {
     "file": "test/context-resilience-regressions-2.test.ts",
-    "title": "L3 regression: an empty 400 body must never classify mte's own hint > the raw error keeps status/body and classifies neither a reasoning reject nor an overflow",
+    "title": "L3 regression: an empty 400 body must never classify xlr's own hint > the raw error keeps status/body and classifies neither a reasoning reject nor an overflow",
     "os": [
       "linux",
       "darwin",
@@ -1332,7 +1332,7 @@
   },
   {
     "file": "test/context-resilience-regressions.test.ts",
-    "title": "L3 regression: mte's 400 hint never poisons the classifier > a real reasoning rejection still retries once and strips the vendor fields",
+    "title": "L3 regression: xlr's 400 hint never poisons the classifier > a real reasoning rejection still retries once and strips the vendor fields",
     "os": [
       "linux",
       "darwin",
@@ -1341,7 +1341,7 @@
   },
   {
     "file": "test/context-resilience-regressions.test.ts",
-    "title": "L3 regression: mte's 400 hint never poisons the classifier > an unrelated 400 makes ONE request and strips nothing, even at reasoningEffort high",
+    "title": "L3 regression: xlr's 400 hint never poisons the classifier > an unrelated 400 makes ONE request and strips nothing, even at reasoningEffort high",
     "os": [
       "linux",
       "darwin",
@@ -1350,7 +1350,7 @@
   },
   {
     "file": "test/context-resilience-regressions.test.ts",
-    "title": "L3 regression: mte's 400 hint never poisons the classifier > the raw body still classifies an overflow, and the status/body are on the error",
+    "title": "L3 regression: xlr's 400 hint never poisons the classifier > the raw body still classifies an overflow, and the status/body are on the error",
     "os": [
       "linux",
       "darwin",
@@ -1800,7 +1800,7 @@
   },
   {
     "file": "test/data-privacy.test.ts",
-    "title": "L1 contract basics > project .mte/privacy.json can only tighten the global policy and never grants permission",
+    "title": "L1 contract basics > project .xlr/privacy.json can only tighten the global policy and never grants permission",
     "os": [
       "linux",
       "darwin",
@@ -3528,7 +3528,7 @@
   },
   {
     "file": "test/hardening-scale.test.ts",
-    "title": "L3 hardening & scale: errors and security > /export refuses protected paths including .mte/mcp.json",
+    "title": "L3 hardening & scale: errors and security > /export refuses protected paths including .xlr/mcp.json",
     "os": [
       "linux",
       "darwin",
@@ -3843,7 +3843,7 @@
   },
   {
     "file": "test/mcp-lifecycle.test.ts",
-    "title": "L1 MCP lifecycle contract basics > disable/enable persists in ~/.mte/mcp-state.json without mutating mcp.json and obeys config hard-lock",
+    "title": "L1 MCP lifecycle contract basics > disable/enable persists in ~/.xlr/mcp-state.json without mutating mcp.json and obeys config hard-lock",
     "os": [
       "linux",
       "darwin",
@@ -3951,7 +3951,7 @@
   },
   {
     "file": "test/mcp-lifecycle.test.ts",
-    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > corrupt ~/.mte/mcp-state.json warns and fails safe without crashing",
+    "title": "L3 MCP lifecycle errors, security, anti-rug-pull and recovery > corrupt ~/.xlr/mcp-state.json warns and fails safe without crashing",
     "os": [
       "linux",
       "darwin",
@@ -5859,7 +5859,7 @@
   },
   {
     "file": "test/pr10-e2e.test.ts",
-    "title": "L1 contract basics > header shows 'mte · fake-model · <cwd>'; inline borderless bar: > prompt, blank gap, status",
+    "title": "L1 contract basics > header shows 'xlr · fake-model · <cwd>'; inline borderless bar: > prompt, blank gap, status",
     "os": [
       "linux",
       "darwin",
@@ -6714,7 +6714,7 @@
   },
   {
     "file": "test/print-mode.test.ts",
-    "title": "L1 contract basics > --help and -h print usage and exit 0; mte providers --help keeps providers usage",
+    "title": "L1 contract basics > --help and -h print usage and exit 0; xlr providers --help keeps providers usage",
     "os": [
       "linux",
       "darwin",
@@ -6750,7 +6750,7 @@
   },
   {
     "file": "test/print-mode.test.ts",
-    "title": "L1 contract basics > mte -p outputs only the assistant text with a trailing newline (no banner, no ANSI)",
+    "title": "L1 contract basics > xlr -p outputs only the assistant text with a trailing newline (no banner, no ANSI)",
     "os": [
       "linux",
       "darwin",
@@ -7380,7 +7380,7 @@
   },
   {
     "file": "test/prompt.test.ts",
-    "title": "L1 contract basics > both ~/.mte/AGENTS.md and <cwd>/AGENTS.md are loaded, global before project",
+    "title": "L1 contract basics > both ~/.xlr/AGENTS.md and <cwd>/AGENTS.md are loaded, global before project",
     "os": [
       "linux",
       "darwin",
@@ -7506,7 +7506,7 @@
   },
   {
     "file": "test/prompt.test.ts",
-    "title": "L3 errors and recovery > ~/.mte as a regular file (ENOTDIR) throws rather than silently skipping",
+    "title": "L3 errors and recovery > ~/.xlr as a regular file (ENOTDIR) throws rather than silently skipping",
     "os": [
       "linux",
       "darwin"
@@ -7524,7 +7524,7 @@
   },
   {
     "file": "test/prompt.test.ts",
-    "title": "L4 real-world edges > deduplicates AGENTS.md when cwd is ~/.mte",
+    "title": "L4 real-world edges > deduplicates AGENTS.md when cwd is ~/.xlr",
     "os": [
       "linux",
       "darwin",
@@ -8082,7 +8082,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L1 CLI and /providers live switch > mte providers add/edit --extra-body stores, clears and refuses with names only",
+    "title": "L1 CLI and /providers live switch > xlr providers add/edit --extra-body stores, clears and refuses with names only",
     "os": [
       "linux",
       "darwin",
@@ -8091,7 +8091,7 @@
   },
   {
     "file": "test/provider-flex.test.ts",
-    "title": "L1 CLI and /providers live switch > mte providers edit without --extra-body keeps the saved extraBody",
+    "title": "L1 CLI and /providers live switch > xlr providers edit without --extra-body keeps the saved extraBody",
     "os": [
       "linux",
       "darwin",
@@ -9729,7 +9729,7 @@
   },
   {
     "file": "test/providers.test.ts",
-    "title": "L1 contract basics > PROVIDER_PRESETS names the routers mte knows, commandcode first, and the local ones need no key",
+    "title": "L1 contract basics > PROVIDER_PRESETS names the routers xlr knows, commandcode first, and the local ones need no key",
     "os": [
       "linux",
       "darwin",
@@ -9747,7 +9747,7 @@
   },
   {
     "file": "test/providers.test.ts",
-    "title": "L1 contract basics > mte providers add/list/show/use/remove through the real CLI",
+    "title": "L1 contract basics > xlr providers add/list/show/use/remove through the real CLI",
     "os": [
       "linux",
       "darwin",
@@ -9909,7 +9909,7 @@
   },
   {
     "file": "test/providers.test.ts",
-    "title": "L3 errors and recovery > interactive `mte providers edit` applies the typed format (B3)",
+    "title": "L3 errors and recovery > interactive `xlr providers edit` applies the typed format (B3)",
     "os": [
       "linux",
       "darwin",
@@ -11988,7 +11988,7 @@
   },
   {
     "file": "test/release-version.test.ts",
-    "title": "L1 version contract > mte --version and mte -v print exactly the package version plus a newline",
+    "title": "L1 version contract > xlr --version and xlr -v print exactly the package version plus a newline",
     "os": [
       "linux",
       "darwin",
@@ -12024,7 +12024,7 @@
   },
   {
     "file": "test/release-version.test.ts",
-    "title": "L2 help format > mte --help and mte -h show the version and document both aliases",
+    "title": "L2 help format > xlr --help and xlr -h show the version and document both aliases",
     "os": [
       "linux",
       "darwin",
@@ -12132,7 +12132,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L1 contract basics (packaging) > package.json exposes an `mte` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file",
+    "title": "L1 contract basics (packaging) > package.json exposes an `xlr` bin pointing at src/index.ts; shebang and start script run bun with --no-env-file",
     "os": [
       "linux",
       "darwin",
@@ -12159,7 +12159,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L1 contract basics (round 6, batch 2) > the wizard's temp file <mte>/.env.tmp is git-ignored, like .env",
+    "title": "L1 contract basics (round 6, batch 2) > the wizard's temp file <xlr>/.env.tmp is git-ignored, like .env",
     "os": [
       "linux",
       "darwin",
@@ -12609,7 +12609,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges (round 6, key) > a command the model runs never sees the configured API key, even when it was in mte's startup environment",
+    "title": "L4 real-world edges (round 6, key) > a command the model runs never sees the configured API key, even when it was in xlr's startup environment",
     "os": [
       "linux",
       "darwin",
@@ -12789,7 +12789,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > a project cannot redirect mte config: HARNESS_ENV_FILE in the cwd .env or the env is ignored",
+    "title": "L4 real-world edges > a project cannot redirect xlr config: HARNESS_ENV_FILE in the cwd .env or the env is ignored",
     "os": [
       "linux",
       "darwin",
@@ -12879,7 +12879,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > config follows mte: a .env in the project cwd is ignored",
+    "title": "L4 real-world edges > config follows xlr: a .env in the project cwd is ignored",
     "os": [
       "linux",
       "darwin",
@@ -12915,7 +12915,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > mte really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)",
+    "title": "L4 real-world edges > xlr really starts with its own shebang's bun flags on this OS (a flag that breaks one OS fails CI there)",
     "os": [
       "linux",
       "darwin",
@@ -12969,7 +12969,7 @@
   },
   {
     "file": "test/repl.test.ts",
-    "title": "L4 real-world edges > the process environment does not override mte file either",
+    "title": "L4 real-world edges > the process environment does not override xlr file either",
     "os": [
       "linux",
       "darwin",
@@ -13095,7 +13095,7 @@
   },
   {
     "file": "test/repo-policy.test.ts",
-    "title": "L4 real-world edges > real mte repository passes scripts/check-repo-policy.ts via CLI",
+    "title": "L4 real-world edges > real xlr repository passes scripts/check-repo-policy.ts via CLI",
     "os": [
       "linux",
       "darwin",
@@ -13347,7 +13347,7 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
-    "title": "L2 path traversal, symlinks, session & git SHA guards > symlinked .mte/skills -> ../.. is rejected for discovery, save and delete",
+    "title": "L2 path traversal, symlinks, session & git SHA guards > symlinked .xlr/skills -> ../.. is rejected for discovery, save and delete",
     "os": [
       "linux",
       "darwin",
@@ -13383,7 +13383,7 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
-    "title": "L3 injection, redirects, headers, secrets & runtime isolation > filterMcpConfigEnv strips mte secrets and project stdio MCP uses allowlist env",
+    "title": "L3 injection, redirects, headers, secrets & runtime isolation > filterMcpConfigEnv strips xlr secrets and project stdio MCP uses allowlist env",
     "os": [
       "linux",
       "darwin",
@@ -13491,7 +13491,7 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
-    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: project .mte/skills/ intra-dir symlinks rejected (global allowed) and transcript leaf symlink refused",
+    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: project .xlr/skills/ intra-dir symlinks rejected (global allowed) and transcript leaf symlink refused",
     "os": [
       "linux",
       "darwin",
@@ -13500,7 +13500,7 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
-    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: saveModelToEnv writes 0o600 and configInside ignores non-.env protected paths like .mte/mcp.json",
+    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > Round 2: saveModelToEnv writes 0o600 and configInside ignores non-.env protected paths like .xlr/mcp.json",
     "os": [
       "linux",
       "darwin",
@@ -13626,7 +13626,7 @@
   },
   {
     "file": "test/security-boundaries.test.ts",
-    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > trust gate hashes .mte/tools/** and .mte/skills/** recursively and rejects TOCTOU expectedHash mismatch",
+    "title": "L4 DNS pinning, caps, trust TOCTOU, shell guard, git & config perms > trust gate hashes .xlr/tools/** and .xlr/skills/** recursively and rejects TOCTOU expectedHash mismatch",
     "os": [
       "linux",
       "darwin",
@@ -13895,7 +13895,7 @@
   },
   {
     "file": "test/security.test.ts",
-    "title": "L4 real-world edges > project .env loads through shell only when the mte config is outside cwd",
+    "title": "L4 real-world edges > project .env loads through shell only when the xlr config is outside cwd",
     "os": [
       "linux",
       "darwin",
@@ -14543,7 +14543,7 @@
   },
   {
     "file": "test/simple-ui.test.ts",
-    "title": "L1 header, user card, assistant header and activity > header shows mte, model, cwd and branch cleanly",
+    "title": "L1 header, user card, assistant header and activity > header shows xlr, model, cwd and branch cleanly",
     "os": [
       "linux",
       "darwin",
@@ -15272,7 +15272,7 @@
   },
   {
     "file": "test/step6-plugins.test.ts",
-    "title": "L1 contract basics > loads default single tool, default array, and named tools exports from ~/.mte/tools",
+    "title": "L1 contract basics > loads default single tool, default array, and named tools exports from ~/.xlr/tools",
     "os": [
       "linux",
       "darwin",
@@ -15281,7 +15281,7 @@
   },
   {
     "file": "test/step6-plugins.test.ts",
-    "title": "L1 contract basics > missing ~/.mte/tools produces zero errors and zero warnings",
+    "title": "L1 contract basics > missing ~/.xlr/tools produces zero errors and zero warnings",
     "os": [
       "linux",
       "darwin",
@@ -15470,7 +15470,7 @@
   },
   {
     "file": "test/step6-skills.test.ts",
-    "title": "L2 format, framing and bounds > cwd === ~/.mte and cwd === home dedup the skills roots",
+    "title": "L2 format, framing and bounds > cwd === ~/.xlr and cwd === home dedup the skills roots",
     "os": [
       "linux",
       "darwin",
@@ -16771,7 +16771,7 @@
       "linux",
       "darwin"
     ],
-    "reason": "ConPTY holds an unterminated bracketed paste itself, so mte never sees the over-cap input; parseKeys unit tests cover the cap on all OSes"
+    "reason": "ConPTY holds an unterminated bracketed paste itself, so xlr never sees the over-cap input; parseKeys unit tests cover the cap on all OSes"
   },
   {
     "file": "test/term.test.ts",
@@ -16784,7 +16784,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L3 errors (review fixes) > [#6] a prompt typed the instant mte starts (before the bar is up) still reaches the model",
+    "title": "L3 errors (review fixes) > [#6] a prompt typed the instant xlr starts (before the bar is up) still reaches the model",
     "os": [
       "linux",
       "darwin",
@@ -16825,7 +16825,7 @@
       "linux",
       "darwin"
     ],
-    "reason": "ConPTY holds an unterminated bracketed paste itself, so mte never sees the over-cap input; parseKeys unit tests cover the cap on all OSes"
+    "reason": "ConPTY holds an unterminated bracketed paste itself, so xlr never sees the over-cap input; parseKeys unit tests cover the cap on all OSes"
   },
   {
     "file": "test/term.test.ts",
@@ -16964,7 +16964,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges (Esc + control key) > a terminal that batches Esc and Ctrl+C into one write: idle mte still exits 0",
+    "title": "L4 real-world edges (Esc + control key) > a terminal that batches Esc and Ctrl+C into one write: idle xlr still exits 0",
     "os": [
       "linux",
       "darwin",
@@ -17531,7 +17531,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges > Ctrl+C mid-turn stops the turn and the bar goes back to idle; mte keeps running",
+    "title": "L4 real-world edges > Ctrl+C mid-turn stops the turn and the bar goes back to idle; xlr keeps running",
     "os": [
       "linux",
       "darwin",
@@ -17540,7 +17540,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges > Ctrl+D while the model runs is ignored: the turn finishes and mte stays up",
+    "title": "L4 real-world edges > Ctrl+D while the model runs is ignored: the turn finishes and xlr stays up",
     "os": [
       "linux",
       "darwin",
@@ -17612,7 +17612,7 @@
   },
   {
     "file": "test/term.test.ts",
-    "title": "L4 real-world edges > mte turns bracketed paste on, so a real terminal wraps a paste in markers",
+    "title": "L4 real-world edges > xlr turns bracketed paste on, so a real terminal wraps a paste in markers",
     "os": [
       "linux",
       "darwin",

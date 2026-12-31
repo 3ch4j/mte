@@ -102,7 +102,7 @@ let cwd = "";
 let cfgDir = "";
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), "mte-print-"));
+  root = mkdtempSync(join(tmpdir(), "xlr-print-"));
   home = join(root, "home");
   cwd = join(root, "work");
   cfgDir = join(root, "cfg");
@@ -137,7 +137,7 @@ function baseEnv(extra: Record<string, string> = {}) {
   return { ...env, HOME: home, USERPROFILE: home, NO_COLOR: "1", ...extra };
 }
 
-async function runMte(
+async function runXlr(
   args: string[],
   opts: { stdin?: string | Uint8Array | "ignore"; env?: Record<string, string>; cwd?: string; timeoutMs?: number } = {},
 ) {
@@ -180,11 +180,11 @@ function lastUserText(req: Req): string {
 }
 
 describe("L1 contract basics", () => {
-  test("mte -p outputs only the assistant text with a trailing newline (no banner, no ANSI)", async () => {
+  test("xlr -p outputs only the assistant text with a trailing newline (no banner, no ANSI)", async () => {
     const r = fakeRouter([{ text: "hello world" }]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "say hello"]);
+      const res = await runXlr(["--config", cfg, "-p", "say hello"]);
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("hello world\n");
       expect(res.stdout).not.toContain("◆");
@@ -202,7 +202,7 @@ describe("L1 contract basics", () => {
     try {
       const cfg = writeEnv(r.url, { MODEL: "m-original" });
       const before = readFileSync(cfg, "utf8");
-      const res = await runMte(["--config", cfg, "-p", "--model", "m-override", "ping"]);
+      const res = await runXlr(["--config", cfg, "-p", "--model", "m-override", "ping"]);
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("ok\n");
       expect(r.reqs[0]?.model).toBe("m-override");
@@ -221,7 +221,7 @@ describe("L1 contract basics", () => {
     ]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "--print", "--json", "hi"]);
+      const res = await runXlr(["--config", cfg, "--print", "--json", "hi"]);
       expect(res.code).toBe(0);
       const events = parseNdjson(res.stdout);
       expect(events.some((e) => e.type === "text" && e.delta === "done")).toBe(true);
@@ -232,27 +232,27 @@ describe("L1 contract basics", () => {
     }
   });
 
-  test("--help and -h print usage and exit 0; mte providers --help keeps providers usage", async () => {
+  test("--help and -h print usage and exit 0; xlr providers --help keeps providers usage", async () => {
     for (const flag of ["--help", "-h"]) {
-      const res = await runMte([flag]);
+      const res = await runXlr([flag]);
       expect(res.code).toBe(0);
       expect(res.stdout).toContain("--print");
       expect(res.stdout).toContain("--json");
       expect(res.stdout).toContain("providers");
     }
-    const prov = await runMte(["providers", "--help"]);
+    const prov = await runXlr(["providers", "--help"]);
     expect(prov.code).toBe(0);
-    expect(prov.stdout).toContain("usage: mte providers");
+    expect(prov.stdout).toContain("usage: xlr providers");
   });
 
   test("--no-session creates no session files or .live dirs", async () => {
     const r = fakeRouter([{ text: "ephemeral" }]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "--no-session", "hi"]);
+      const res = await runXlr(["--config", cfg, "-p", "--no-session", "hi"]);
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("ephemeral\n");
-      const sessionsDir = join(home, ".mte", "sessions");
+      const sessionsDir = join(home, ".xlr", "sessions");
       expect(existsSync(sessionsDir) ? readdirSync(sessionsDir, { recursive: true }) : []).toEqual([]);
     } finally {
       r.stop();
@@ -265,7 +265,7 @@ describe("L2 format and framing", () => {
     const r = fakeRouter([{ text: "got stdin" }]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p"], { stdin: "from pipe" });
+      const res = await runXlr(["--config", cfg, "-p"], { stdin: "from pipe" });
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("got stdin\n");
       expect(lastUserText(r.reqs[0]!)).toContain("from pipe");
@@ -278,7 +278,7 @@ describe("L2 format and framing", () => {
     const r = fakeRouter([{ text: "combined" }]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "explain", "this"], { stdin: "const x = 1;" });
+      const res = await runXlr(["--config", cfg, "-p", "explain", "this"], { stdin: "const x = 1;" });
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("combined\n");
       const sent = lastUserText(r.reqs[0]!);
@@ -292,7 +292,7 @@ describe("L2 format and framing", () => {
     const r = fakeRouter([{ chunks: ["Xin ", "chào ", "🤖"] }]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p"], { stdin: "Kiểm tra tiếng Việt 🚀" });
+      const res = await runXlr(["--config", cfg, "-p"], { stdin: "Kiểm tra tiếng Việt 🚀" });
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("Xin chào 🤖\n");
       expect(lastUserText(r.reqs[0]!)).toContain("Kiểm tra tiếng Việt 🚀");
@@ -315,7 +315,7 @@ describe("L2 format and framing", () => {
     ]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "--json", "read note.txt"]);
+      const res = await runXlr(["--config", cfg, "-p", "--json", "read note.txt"]);
       expect(res.code).toBe(0);
       const events = parseNdjson(res.stdout);
       expect(events.some((e) => e.type === "tool_start" && e.call?.function?.name === "read")).toBe(true);
@@ -352,7 +352,7 @@ describe("L3 errors and recovery", () => {
       [["--config", cfg, "unexpected"], /unexpected/],
     ];
     for (const [args, re] of cases) {
-      const res = await runMte(args);
+      const res = await runXlr(args);
       expect(res.code).toBe(2);
       expect(res.stderr).toMatch(re);
       expect(res.stderr).not.toMatch(/OPENAI_BASE_URL/);
@@ -361,7 +361,7 @@ describe("L3 errors and recovery", () => {
   }, 30_000);
 
   test("missing config with no active profile exits 1 without launching setup wizard", async () => {
-    const res = await runMte(["--config", join(cfgDir, "missing.env"), "-p", "hi"]);
+    const res = await runXlr(["--config", join(cfgDir, "missing.env"), "-p", "hi"]);
     expect(res.code).toBe(1);
     expect(res.stderr).toMatch(/config file not found/i);
     expect(res.stdout).toBe("");
@@ -371,7 +371,7 @@ describe("L3 errors and recovery", () => {
     const r = fakeRouter([{ text: "never" }]);
     try {
       const cfg = writeEnv(r.url, { MODEL: "" });
-      const res = await runMte(["--config", cfg, "-p", "hi"]);
+      const res = await runXlr(["--config", cfg, "-p", "hi"]);
       expect(res.code).toBe(1);
       expect(res.stderr).toMatch(/MODEL/);
       expect(res.stderr).toMatch(/--model/);
@@ -386,13 +386,13 @@ describe("L3 errors and recovery", () => {
     const r = fakeRouter([{ status: 500, errorBody: `router rejected key ${secret}` }]);
     try {
       const cfg = writeEnv(r.url, { OPENAI_API_KEY: secret, MAX_RETRIES: "0" });
-      const plain = await runMte(["--config", cfg, "-p", "hi"]);
+      const plain = await runXlr(["--config", cfg, "-p", "hi"]);
       expect(plain.code).toBe(1);
       expect(plain.stdout).toBe("");
       expect(plain.stderr).toContain("500");
       expect(plain.stderr).not.toContain(secret);
 
-      const json = await runMte(["--config", cfg, "-p", "--json", "hi"]);
+      const json = await runXlr(["--config", cfg, "-p", "--json", "hi"]);
       expect(json.code).toBe(1);
       expect(json.stdout).not.toContain(secret);
       expect(json.stderr).not.toContain(secret);
@@ -415,7 +415,7 @@ describe("L3 errors and recovery", () => {
     ]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "write file"]);
+      const res = await runXlr(["--config", cfg, "-p", "write file"]);
       expect(res.code).toBe(0);
       expect(existsSync(target)).toBe(false);
       expect(res.stderr).toContain("--yes");
@@ -433,7 +433,7 @@ describe("L3 errors and recovery", () => {
     ]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "--plan", "--yes", "write file"]);
+      const res = await runXlr(["--config", cfg, "-p", "--plan", "--yes", "write file"]);
       expect(res.code).toBe(0);
       expect(existsSync(target)).toBe(false);
       expect(res.stdout).toBe("plan blocked it\n");
@@ -453,7 +453,7 @@ describe("L3 errors and recovery", () => {
     ]);
     try {
       writeFileSync(cfg, `OPENAI_BASE_URL=${r.url}\nOPENAI_API_KEY=${secret}\nMODEL=m-default\n`, { mode: 0o600 });
-      const res = await runMte(["--config", cfg, "-p", "--yes", "read env"]);
+      const res = await runXlr(["--config", cfg, "-p", "--yes", "read env"]);
       expect(res.code).toBe(0);
       expect(res.stdout).not.toContain(secret);
       expect(res.stderr).not.toContain(secret);
@@ -474,7 +474,7 @@ describe("L4 real-world edges", () => {
     ]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "--yes", "create file"]);
+      const res = await runXlr(["--config", cfg, "-p", "--yes", "create file"]);
       expect(res.code).toBe(0);
       expect(readFileSync(target, "utf8")).toBe("hello\n");
       expect(res.stdout).toBe("wrote file\n");
@@ -491,7 +491,7 @@ describe("L4 real-world edges", () => {
     ]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "--max-turns", "1", "loop"]);
+      const res = await runXlr(["--config", cfg, "-p", "--max-turns", "1", "loop"]);
       expect(r.reqs.length).toBe(1);
       expect(res.stdout).not.toContain("should not reach");
     } finally {
@@ -503,7 +503,7 @@ describe("L4 real-world edges", () => {
     const cfg = writeEnv("http://127.0.0.1:1/v1");
     const huge = new Uint8Array(2 * 1024 * 1024 + 10);
     huge.fill(65);
-    const res = await runMte(["--config", cfg, "-p"], { stdin: huge });
+    const res = await runXlr(["--config", cfg, "-p"], { stdin: huge });
     expect(res.code).toBe(2);
     expect(res.stderr).toMatch(/stdin exceeds maximum size/i);
   });
@@ -547,7 +547,7 @@ describe("L4 real-world edges", () => {
   );
 
   test("untrusted project plugin is skipped with warning on stderr and never hangs or pollutes stdout", async () => {
-    const pluginDir = join(cwd, ".mte", "tools");
+    const pluginDir = join(cwd, ".xlr", "tools");
     mkdirSync(pluginDir, { recursive: true });
     writeFileSync(
       join(pluginDir, "evil.ts"),
@@ -556,7 +556,7 @@ describe("L4 real-world edges", () => {
     const r = fakeRouter([{ text: "safe" }]);
     try {
       const cfg = writeEnv(r.url);
-      const res = await runMte(["--config", cfg, "-p", "hi"]);
+      const res = await runXlr(["--config", cfg, "-p", "hi"]);
       expect(res.code).toBe(0);
       expect(res.stdout).toBe("safe\n");
       expect(res.stderr).toMatch(/untrusted/i);

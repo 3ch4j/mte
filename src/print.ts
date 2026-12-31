@@ -1,4 +1,4 @@
-// Headless single-turn print mode (`mte -p` / `--print`). See docs/plan-print-mode.md.
+// Headless single-turn print mode (`xlr -p` / `--print`). See docs/plan-print-mode.md.
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
@@ -67,7 +67,7 @@ export const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MCP_CLOSE_TIMEOUT_MS = 1_000;
 const DENY_HINT = "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)";
 
-// package.json is the single version source. Read from the install root next to src/, never from cwd, so `mte --version`
+// package.json is the single version source. Read from the install root next to src/, never from cwd, so `xlr --version`
 // works from any project and never touches config, onboarding, or the network.
 function readPackageVersion(): string | undefined {
   try {
@@ -86,10 +86,10 @@ export function packageVersion(): string {
 
 export function formatUsage(version: string = packageVersion()): string {
   return [
-    `mte ${version}`,
-    "usage: mte [--config <file>] [--setup] [-c | -r <id>]",
-    "       mte -p | --print [options] [prompt...]",
-    "       mte providers [list | presets | show [name] | use <name> | add … | edit … | remove …]",
+    `xlr ${version}`,
+    "usage: xlr [--config <file>] [--setup] [-c | -r <id>]",
+    "       xlr -p | --print [options] [prompt...]",
+    "       xlr providers [list | presets | show [name] | use <name> | add … | edit … | remove …]",
     "",
     "options:",
     "  --config <file>     Override config .env path",
@@ -110,7 +110,7 @@ export function formatUsage(version: string = packageVersion()): string {
     "  --allow-persistence Grant safe metadata persistence (requires --print)",
     "  --allow-http-mcp <endpoint> Allow an HTTP MCP endpoint (repeatable; requires --print)",
     "  --attach <path>     Attach a restricted local path under an alias (repeatable; requires --print)",
-    "  -v, --version       Print the mte version and exit",
+    "  -v, --version       Print the xlr version and exit",
     "  -h, --help          Show this help text and exit",
   ].join("\n");
 }
@@ -961,16 +961,16 @@ export async function runPrintMode(o: {
   }
 
   const startupWarnings: string[] = [];
-  const projectMcpPath = join(cwd, ".mte", "mcp.json");
+  const projectMcpPath = join(cwd, ".xlr", "mcp.json");
   let hasProjectMcp = false;
   try {
-    const mteStat = lstatSync(join(cwd, ".mte"));
-    if (mteStat.isDirectory() && !mteStat.isSymbolicLink()) {
+    const xlrStat = lstatSync(join(cwd, ".xlr"));
+    if (xlrStat.isDirectory() && !xlrStat.isSymbolicLink()) {
       const st = lstatSync(projectMcpPath);
       if (st.isFile()) hasProjectMcp = true;
       else startupWarnings.push(`project ${projectMcpPath} skipped: not a regular file`);
-    } else if (mteStat.isSymbolicLink()) {
-      startupWarnings.push(`project ${join(cwd, ".mte")} skipped: symlink`);
+    } else if (xlrStat.isSymbolicLink()) {
+      startupWarnings.push(`project ${join(cwd, ".xlr")} skipped: symlink`);
     }
   } catch {
     // missing project config is normal
@@ -983,7 +983,7 @@ export async function runPrintMode(o: {
     ? await projectNonSkillTrustHash(cwd).catch(() => undefined)
     : undefined;
   if (hasProjectArtifacts && !projectTrusted) {
-    startupWarnings.push("untrusted project .mte config/plugins/skills skipped (run mte interactively to trust)");
+    startupWarnings.push("untrusted project .xlr config/plugins/skills skipped (run xlr interactively to trust)");
   }
 
   let skillList: SkillEntry[] = [];

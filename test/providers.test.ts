@@ -3,21 +3,49 @@
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format/framing → L3 errors → L4 real-world edges.
 // Every network test uses a local `Bun.serve` fake router; no real router is called.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseEnv } from "node:util";
-import {
-  PROVIDER_PRESETS, buildAuthHeaders, effectiveScheme, emptyStore, getActiveProvider, hostOf, isValidProviderName, loadProviders,
-  maskApiKey, mergeEditedProfile, presetByName, providersPath, removeProvider, saveProviders, setActiveProvider, setProviderModel, upsertProvider,
-  validateProfile, type ProviderProfile, type ProvidersStore,
-} from "../src/providers.ts";
-import { completionsUrl, createProvider, modelsUrl, type Message } from "../src/provider.ts";
-import { checkGit } from "../src/index.ts";
-import { initEditor, promptEdit, promptRows, renderBar, type PromptState } from "../src/term.ts";
-import { clean, formatPresetList, formatProviderDetail, formatProviderList, routeInput } from "../src/ui.ts";
-import { tools } from "../src/tools/index.ts";
 import type { Approval } from "../src/agent.ts";
+import { checkGit } from "../src/index.ts";
+import { completionsUrl, createProvider, type Message, modelsUrl } from "../src/provider.ts";
+import {
+  buildAuthHeaders,
+  effectiveScheme,
+  emptyStore,
+  getActiveProvider,
+  hostOf,
+  isValidProviderName,
+  loadProviders,
+  maskApiKey,
+  mergeEditedProfile,
+  PROVIDER_PRESETS,
+  type ProviderProfile,
+  type ProvidersStore,
+  presetByName,
+  providersPath,
+  removeProvider,
+  saveProviders,
+  setActiveProvider,
+  setProviderModel,
+  upsertProvider,
+  validateProfile,
+} from "../src/providers.ts";
+import { initEditor, type PromptState, promptEdit, promptRows, renderBar } from "../src/term.ts";
+import { tools } from "../src/tools/index.ts";
+import { clean, formatPresetList, formatProviderDetail, formatProviderList, routeInput } from "../src/ui.ts";
 
 const ENTRY = `${process.env.HARNESS_ROOT ?? `${import.meta.dir}/..`}/src/index.ts`;
 const POSIX = process.platform !== "win32";
@@ -28,14 +56,22 @@ const SECRET = "sk-BLOCKING-SECRET-0123456789"; // a key that must never be prin
 const procs: { kill(): void }[] = [];
 const servers: { stop(force?: boolean): void }[] = [];
 const installs: string[] = [];
-// Registered FIRST: bun runs afterEach hooks in registration order, so every spawned mte is killed before a temp dir goes.
+// Registered FIRST: bun runs afterEach hooks in registration order, so every spawned xlr is killed before a temp dir goes.
 afterEach(() => {
-  for (const p of procs.splice(0)) { try { p.kill(); } catch {} }
-  for (const s of servers.splice(0)) { try { s.stop(true); } catch {} }
+  for (const p of procs.splice(0)) {
+    try {
+      p.kill();
+    } catch {}
+  }
+  for (const s of servers.splice(0)) {
+    try {
+      s.stop(true);
+    } catch {}
+  }
 });
 
-let dir: string; // the cwd of every spawned mte (a git repo)
-let isoHome: string; // HOME for every spawned mte: providers.json lands in <isoHome>/.mte/
+let dir: string; // the cwd of every spawned xlr (a git repo)
+let isoHome: string; // HOME for every spawned xlr: providers.json lands in <isoHome>/.xlr/
 let cfgDir: string;
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(tmpdir(), "prov-")));
@@ -44,8 +80,16 @@ beforeEach(() => {
   Bun.spawnSync(["git", "init", "-q"], { cwd: dir });
 });
 afterEach(() => {
-  for (const d of [dir, isoHome, cfgDir]) { try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} }
-  for (const d of installs.splice(0)) { try { rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {} }
+  for (const d of [dir, isoHome, cfgDir]) {
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch {}
+  }
+  for (const d of installs.splice(0)) {
+    try {
+      rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    } catch {}
+  }
 });
 
 const osEnv = () => {
@@ -56,16 +100,24 @@ const osEnv = () => {
 const storeFile = () => providersPath(isoHome);
 const writeStore = (store: ProvidersStore, mode?: number) => {
   const file = storeFile();
-  mkdirSync(join(isoHome, ".mte"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(isoHome, ".xlr"), { recursive: true, mode: 0o700 });
   writeFileSync(file, `${JSON.stringify(store, null, 2)}\n`, { mode: 0o600 });
   if (mode !== undefined && POSIX) chmodSync(file, mode);
   return file;
 };
 const profile = (o: Partial<ProviderProfile> & { name: string; baseUrl: string }): ProviderProfile => ({
-  apiKey: "", reasoningFormat: "openai", ...o,
+  apiKey: "",
+  reasoningFormat: "openai",
+  ...o,
 });
 const writeCfg = (vars: Record<string, string>, file = join(cfgDir, ".env")) => {
-  writeFileSync(file, Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
+  writeFileSync(
+    file,
+    Object.entries(vars)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n") + "\n",
+    { mode: 0o600 },
+  );
   if (POSIX) chmodSync(file, 0o600);
   return file;
 };
@@ -88,7 +140,24 @@ const sse = (o: { text?: string; tool?: { name: string; args: object }; usage?: 
   const chunks: string[] = [];
   const d = (x: object) => chunks.push(`data: ${JSON.stringify(x)}\n\n`);
   if (o.text) d({ choices: [{ index: 0, delta: { content: o.text } }] });
-  if (o.tool) d({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: o.tool.name, arguments: JSON.stringify(o.tool.args) } }] } }] });
+  if (o.tool)
+    d({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_1",
+                type: "function",
+                function: { name: o.tool.name, arguments: JSON.stringify(o.tool.args) },
+              },
+            ],
+          },
+        },
+      ],
+    });
   d({ choices: [{ index: 0, delta: {}, finish_reason: o.tool ? "tool_calls" : "stop" }] });
   if (o.usage) d({ choices: [], usage: o.usage });
   chunks.push("data: [DONE]\n\n");
@@ -108,31 +177,46 @@ function router(models: { id: string; context_length?: number }[], o: { text?: s
   return { url, chats };
 }
 
-// ---------- the `mte providers …` CLI: stdin/stdout pipes, the real entry point ----------
+// ---------- the `xlr providers …` CLI: stdin/stdout pipes, the real entry point ----------
 function cli(args: string[]) {
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "providers", ...args], {
-    cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd: dir,
+    env: { ...osEnv(), NO_COLOR: "1" },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   let err = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true });
+  })();
   return {
     proc,
-    get out() { return out; },
-    get err() { return err; },
+    get out() {
+      return out;
+    },
+    get err() {
+      return err;
+    },
     done: async () => {
       const code = await Promise.race([proc.exited, Bun.sleep(15_000).then(() => "hung" as const)]);
-      if (code === "hung") throw new Error(`mte providers ${args.join(" ")} hung; stdout:\n${out}\nstderr:\n${err}`);
+      if (code === "hung") throw new Error(`xlr providers ${args.join(" ")} hung; stdout:\n${out}\nstderr:\n${err}`);
       return code;
     },
   };
 }
 const cliRun = async (args: string[], input = "") => {
   const c = cli(args);
-  if (input) { c.proc.stdin.write(input); c.proc.stdin.flush(); }
+  if (input) {
+    c.proc.stdin.write(input);
+    c.proc.stdin.flush();
+  }
   c.proc.stdin.end();
   const code = await c.done();
   return { code, out: c.out, err: c.err };
@@ -142,37 +226,60 @@ const cliRun = async (args: string[], input = "") => {
 function line(cfgFile: string | undefined, extraEnv: Record<string, string> = {}, entry = ENTRY) {
   const args = [process.execPath, "--no-env-file", entry, ...(cfgFile ? ["--config", cfgFile] : [])];
   const proc = Bun.spawn(args, {
-    cwd: dir, env: { ...osEnv(), NO_COLOR: "1", ...extraEnv }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd: dir,
+    env: { ...osEnv(), NO_COLOR: "1", ...extraEnv },
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   let err = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true });
+  })();
   const waitFor = async (re: RegExp, ms = 15_000) => {
     for (const t0 = Date.now(); !re.test(out); await Bun.sleep(25)) {
       if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; output so far:\n${out}\nstderr:\n${err}`);
     }
   };
-  const send = (s: string) => { proc.stdin.write(`${s}\n`); proc.stdin.flush(); };
+  const send = (s: string) => {
+    proc.stdin.write(`${s}\n`);
+    proc.stdin.flush();
+  };
   // One line, matched only against output that arrives after it: a stale match would let the next send race the previous command.
   const sendFor = async (l: string, re: RegExp, ms = 15_000) => {
     const from = out.length;
     send(l);
     for (const t0 = Date.now(); !re.test(out.slice(from)); await Bun.sleep(25)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re} after "${l.slice(0, 40)}"; output so far:\n${out}\nstderr:\n${err}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(
+          `timed out waiting for ${re} after "${l.slice(0, 40)}"; output so far:\n${out}\nstderr:\n${err}`,
+        );
     }
   };
   return {
-    proc, waitFor, send, sendFor,
-    get out() { return out; },
-    get err() { return err; },
+    proc,
+    waitFor,
+    send,
+    sendFor,
+    get out() {
+      return out;
+    },
+    get err() {
+      return err;
+    },
     // /context prints a snapshot: ask again until the background lookup has landed. The gap between two asks matters — line
     // mode gathers lines that arrive together into ONE block, and a block is never a command.
     pollContext: async (re: RegExp, ms = 15_000) => {
       for (const t0 = Date.now(); ; ) {
-        try { return await sendFor("/context", re, Math.max(100, ms - (Date.now() - t0))); } catch (e) {
+        try {
+          return await sendFor("/context", re, Math.max(100, ms - (Date.now() - t0)));
+        } catch (e) {
           if (Date.now() - t0 > ms) throw e;
           await Bun.sleep(150);
         }
@@ -189,17 +296,34 @@ function line(cfgFile: string | undefined, extraEnv: Record<string, string> = {}
 
 // ---------- a real PTY: the TUI paths (term.prompt, term.pick) under a terminal ----------
 function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; entry?: string; flags?: string[] } = {}) {
-  const cols = o.cols ?? 120, rows = o.rows ?? 24;
+  const cols = o.cols ?? 120,
+    rows = o.rows ?? 24;
   let raw = "";
   const dec = new TextDecoder();
-  const args = [process.execPath, "--no-env-file", o.entry ?? ENTRY, ...(cfgFile ? ["--config", cfgFile] : []), ...(o.flags ?? [])];
+  const args = [
+    process.execPath,
+    "--no-env-file",
+    o.entry ?? ENTRY,
+    ...(cfgFile ? ["--config", cfgFile] : []),
+    ...(o.flags ?? []),
+  ];
   const proc = Bun.spawn(args, {
-    cwd: dir, env: { ...osEnv(), NO_COLOR: "1" },
-    terminal: { cols, rows, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
+    cwd: dir,
+    env: { ...osEnv(), NO_COLOR: "1" },
+    terminal: {
+      cols,
+      rows,
+      data(_t: unknown, d: Uint8Array) {
+        raw += dec.decode(d, { stream: true });
+      },
+    },
   } as any);
   procs.push(proc);
   const t = (proc as any).terminal as { write(s: string): void };
-  const type = async (s: string) => { t.write(s); await Bun.sleep(60); };
+  const type = async (s: string) => {
+    t.write(s);
+    await Bun.sleep(60);
+  };
   const mark = () => raw.length;
   // Match only terminal output emitted after `from` so earlier pickers or prompts cannot satisfy a later wait.
   const waitAfter = async (from: number, re: RegExp, ms = 20_000, after?: string) => {
@@ -208,7 +332,7 @@ function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; ent
         const ctx = after ? ` after ${JSON.stringify(after)}` : "";
         throw new Error(
           `timed out waiting for ${re}${ctx} (from offset ${from}, +${raw.length - from} bytes);\n` +
-          `delta:\n${plain(raw.slice(from))}\nraw:\n${plain(raw)}`,
+            `delta:\n${plain(raw.slice(from))}\nraw:\n${plain(raw)}`,
         );
       }
     }
@@ -219,7 +343,11 @@ function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; ent
     await waitAfter(from, re, ms, s.slice(0, 40));
   };
   return {
-    proc, type, mark, waitAfter, sendFor,
+    proc,
+    type,
+    mark,
+    waitAfter,
+    sendFor,
     raw: () => raw,
     wait: async (re: RegExp, ms = 20_000) => {
       for (const t0 = Date.now(); !re.test(raw); await Bun.sleep(25)) {
@@ -235,20 +363,30 @@ function tty(cfgFile: string | undefined, o: { cols?: number; rows?: number; ent
   };
 }
 
-// ---------- `mte providers add/edit` under a real terminal: the masked prompt runs in raw mode ----------
+// ---------- `xlr providers add/edit` under a real terminal: the masked prompt runs in raw mode ----------
 function ttyCli(args: string[]) {
   let raw = "";
   const dec = new TextDecoder();
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, "providers", ...args], {
-    cwd: dir, env: { ...osEnv(), NO_COLOR: "1" },
-    terminal: { cols: 100, rows: 30, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
+    cwd: dir,
+    env: { ...osEnv(), NO_COLOR: "1" },
+    terminal: {
+      cols: 100,
+      rows: 30,
+      data(_t: unknown, d: Uint8Array) {
+        raw += dec.decode(d, { stream: true });
+      },
+    },
   } as any);
   procs.push(proc);
   const t = (proc as any).terminal as { write(s: string): void };
   return {
     proc,
     raw: () => raw,
-    type: async (s: string) => { t.write(s); await Bun.sleep(80); },
+    type: async (s: string) => {
+      t.write(s);
+      await Bun.sleep(80);
+    },
     wait: async (re: RegExp, ms = 15_000) => {
       for (const t0 = Date.now(); !re.test(raw); await Bun.sleep(40)) {
         if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; raw:\n${plain(raw)}`);
@@ -285,15 +423,15 @@ describe("L1 contract basics", () => {
     expect(await Bun.file(file).exists()).toBe(true);
     if (POSIX) {
       expect(statSync(file).mode & 0o777).toBe(0o600);
-      expect(statSync(join(isoHome, ".mte")).mode & 0o777).toBe(0o700);
+      expect(statSync(join(isoHome, ".xlr")).mode & 0o777).toBe(0o700);
     }
-    expect(readdirSync(join(isoHome, ".mte")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(readdirSync(join(isoHome, ".xlr")).filter((f) => f.endsWith(".tmp"))).toEqual([]);
     const loaded = await loadProviders(file);
     expect(loaded.exists).toBe(true);
     expect(loaded.warning).toBeUndefined();
     expect(loaded.store).toEqual(store);
     // A missing file is an empty store, never an error (first run).
-    expect(await loadProviders(join(isoHome, ".mte", "absent.json"))).toEqual({ store: emptyStore(), exists: false });
+    expect(await loadProviders(join(isoHome, ".xlr", "absent.json"))).toEqual({ store: emptyStore(), exists: false });
   });
 
   test("mutations are pure: add, replace, activate, model, remove", () => {
@@ -322,14 +460,26 @@ describe("L1 contract basics", () => {
     expect(getActiveProvider(emptyStore())).toBeUndefined();
   });
 
-  test("PROVIDER_PRESETS names the routers mte knows, commandcode first, and the local ones need no key", () => {
+  test("PROVIDER_PRESETS names the routers xlr knows, commandcode first, and the local ones need no key", () => {
     expect(PROVIDER_PRESETS[0]).toEqual({
-      name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions", reasoningFormat: "openai", requiresKey: true,
+      name: "commandcode",
+      baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions",
+      reasoningFormat: "openai",
+      requiresKey: true,
     });
     const byName = Object.fromEntries(PROVIDER_PRESETS.map((p) => [p.name, p]));
     expect(Object.keys(byName)).toEqual([
-      "commandcode", "openai", "openrouter", "deepseek", "gemini", "groq", "ollama", "lmstudio",
-      "anthropic", "openai-responses", "gemini-native",
+      "commandcode",
+      "openai",
+      "openrouter",
+      "deepseek",
+      "gemini",
+      "groq",
+      "ollama",
+      "lmstudio",
+      "anthropic",
+      "openai-responses",
+      "gemini-native",
     ]);
     expect(byName.openrouter!.reasoningFormat).toBe("openrouter");
     expect(byName.deepseek!.reasoningFormat).toBe("deepseek");
@@ -339,9 +489,11 @@ describe("L1 contract basics", () => {
     expect(presetByName("nope")).toBeUndefined();
     for (const p of PROVIDER_PRESETS) {
       expect(isValidProviderName(p.name)).toBe(true);
-      expect(validateProfile(profile({ name: p.name, baseUrl: p.baseUrl, reasoningFormat: p.reasoningFormat }))).toBeUndefined();
+      expect(
+        validateProfile(profile({ name: p.name, baseUrl: p.baseUrl, reasoningFormat: p.reasoningFormat })),
+      ).toBeUndefined();
     }
-    expect(providersPath(isoHome)).toBe(join(isoHome, ".mte", "providers.json"));
+    expect(providersPath(isoHome)).toBe(join(isoHome, ".xlr", "providers.json"));
     expect(hostOf("https://api.example.com/v1?key=secret")).toBe("api.example.com"); // a host, never the path or query
     expect(hostOf("not a url")).toBe("not a url");
   });
@@ -365,30 +517,62 @@ describe("L1 contract basics", () => {
     ] as const) {
       expect(routeInput(line, false)).toEqual({ kind: "command", name: "providers", args });
     }
-    for (const sentence of ["/providers are broken today", "/providers use a b", "/providers nonsense", "/providersx"]) {
+    for (const sentence of [
+      "/providers are broken today",
+      "/providers use a b",
+      "/providers nonsense",
+      "/providersx",
+    ]) {
       expect(routeInput(sentence, false)).toEqual({ kind: "prompt", text: sentence.trim() });
     }
     expect(routeInput("/providers use alpha", true)).toEqual({ kind: "command", name: "providers", args: "use alpha" }); // parses while busy
   });
 
-  test("mte providers add/list/show/use/remove through the real CLI", async () => {
+  test("xlr providers add/list/show/use/remove through the real CLI", async () => {
     const added = await cliRun(["add", "ollama"]);
     expect(added.code).toBe(0);
     expect(added.out).toContain(`saved provider "ollama" (localhost:11434 · key (none))`);
-    expect(added.out).toContain(`provider "ollama" is active: mte now uses localhost:11434`); // the first profile is activated
+    expect(added.out).toContain(`provider "ollama" is active: xlr now uses localhost:11434`); // the first profile is activated
     const store = (await loadProviders(storeFile())).store;
     expect(store.active).toBe("ollama");
-    expect(store.providers).toEqual([{ name: "ollama", baseUrl: "http://localhost:11434/v1", apiKey: "", reasoningFormat: "openai" }]);
+    expect(store.providers).toEqual([
+      { name: "ollama", baseUrl: "http://localhost:11434/v1", apiKey: "", reasoningFormat: "openai" },
+    ]);
 
-    const second = await cliRun(["add", "custom1", "--url", "https://api.example.com/v1", "--key", SECRET, "--auth-header", "x-api-key",
-      "--auth-scheme", "none", "--format", "deepseek", "--header", "X-Org: acme", "--header", "X-Trace: on", "--model", "m-1"]);
+    const second = await cliRun([
+      "add",
+      "custom1",
+      "--url",
+      "https://api.example.com/v1",
+      "--key",
+      SECRET,
+      "--auth-header",
+      "x-api-key",
+      "--auth-scheme",
+      "none",
+      "--format",
+      "deepseek",
+      "--header",
+      "X-Org: acme",
+      "--header",
+      "X-Trace: on",
+      "--model",
+      "m-1",
+    ]);
     expect(second.code).toBe(0);
     expect(second.out).not.toContain(SECRET); // only the mask is printed
     expect(second.out).toContain(maskApiKey(SECRET));
     let stored = (await loadProviders(storeFile())).store;
     expect(stored.active).toBe("ollama"); // not the first profile: stays inactive without --use
     const custom = stored.providers.find((p) => p.name === "custom1")!;
-    expect(custom).toMatchObject({ baseUrl: "https://api.example.com/v1", apiKey: SECRET, authHeader: "x-api-key", authScheme: "none", reasoningFormat: "deepseek", model: "m-1" });
+    expect(custom).toMatchObject({
+      baseUrl: "https://api.example.com/v1",
+      apiKey: SECRET,
+      authHeader: "x-api-key",
+      authScheme: "none",
+      reasoningFormat: "deepseek",
+      model: "m-1",
+    });
     expect(custom.authScheme).toBe("none"); // stored verbatim: the wizard's sentinel is replaced by "" for "none" only
     expect(custom.headers).toEqual({ "X-Org": "acme", "X-Trace": "on" });
 
@@ -400,8 +584,15 @@ describe("L1 contract basics", () => {
 
     const shown = await cliRun(["show", "custom1"]);
     expect(shown.code).toBe(0);
-    for (const part of ["name: custom1", "baseUrl: https://api.example.com/v1", `apiKey: ${maskApiKey(SECRET)}`, "authHeader: x-api-key",
-      "reasoningFormat: deepseek", "model: m-1", "headers: X-Org: ••••, X-Trace: ••••"]) {
+    for (const part of [
+      "name: custom1",
+      "baseUrl: https://api.example.com/v1",
+      `apiKey: ${maskApiKey(SECRET)}`,
+      "authHeader: x-api-key",
+      "reasoningFormat: deepseek",
+      "model: m-1",
+      "headers: X-Org: ••••, X-Trace: ••••",
+    ]) {
       expect(shown.out).toContain(part);
     }
     expect(shown.out).not.toContain(SECRET);
@@ -447,8 +638,13 @@ describe("L1 contract basics", () => {
     const stored = (await loadProviders(storeFile())).store;
     expect(stored.active).toBe("custom-router");
     expect(stored.providers[0]).toEqual({
-      name: "custom-router", baseUrl: "https://api.example.com/v1", apiKey: "top-secret-key-123",
-      authHeader: "x-api-key", authScheme: "Token", reasoningFormat: "deepseek", model: "m-9",
+      name: "custom-router",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "top-secret-key-123",
+      authHeader: "x-api-key",
+      authScheme: "Token",
+      reasoningFormat: "deepseek",
+      model: "m-9",
     });
     expect(r.out).not.toContain("top-secret-key-123");
     expect(r.out).toContain("destination: api.example.com/v1/models");
@@ -463,7 +659,11 @@ describe("L1 contract basics", () => {
     expect(changed.out).not.toContain(SECRET);
     let stored = (await loadProviders(storeFile())).store;
     const anthropic = stored.providers.find((p) => p.name === "anthropic")!;
-    expect(anthropic).toMatchObject({ protocol: "anthropic", reasoningFormat: "openai", headers: { "anthropic-version": "2023-06-01" } });
+    expect(anthropic).toMatchObject({
+      protocol: "anthropic",
+      reasoningFormat: "openai",
+      headers: { "anthropic-version": "2023-06-01" },
+    });
     expect(anthropic.authHeader).toBeUndefined(); // Authorization is the default header
     expect(anthropic.authScheme).toBeUndefined(); // ...and Enter accepted its Bearer default
 
@@ -514,7 +714,15 @@ describe("L1 contract basics", () => {
     await c.type("y\r");
     expect(await c.done()).toBe(0);
     const saved = (await loadProviders(storeFile())).store.providers[0]!;
-    expect(saved).toMatchObject({ name: "tty-router", baseUrl: "https://api.example.com/v1", apiKey: SECRET, authHeader: "x-api-key", authScheme: "Token", reasoningFormat: "deepseek", model: "m-tty" });
+    expect(saved).toMatchObject({
+      name: "tty-router",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: SECRET,
+      authHeader: "x-api-key",
+      authScheme: "Token",
+      reasoningFormat: "deepseek",
+      model: "m-tty",
+    });
     expect(plain(c.raw())).not.toContain(SECRET); // not even in the confirmation line
   }, 60_000);
 });
@@ -561,11 +769,17 @@ describe("L2 format and framing", () => {
     // Command Code serves chat at `/provider/v1/chat/completions`; the preset stores that endpoint, so neither builder may
     // double it (`…/chat/completions/chat/completions`) or hide the `/models` list under it.
     expect(presetByName("commandcode")!.baseUrl).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
-    expect(completionsUrl(presetByName("commandcode")!.baseUrl)).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
+    expect(completionsUrl(presetByName("commandcode")!.baseUrl)).toBe(
+      "https://api.commandcode.ai/provider/v1/chat/completions",
+    );
     expect(modelsUrl(presetByName("commandcode")!.baseUrl)).toBe("https://api.commandcode.ai/provider/v1/models");
     // A trailing slash on the stored endpoint changes nothing either.
-    expect(completionsUrl("https://api.commandcode.ai/provider/v1/chat/completions/")).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
-    expect(modelsUrl("https://api.commandcode.ai/provider/v1/chat/completions/")).toBe("https://api.commandcode.ai/provider/v1/models");
+    expect(completionsUrl("https://api.commandcode.ai/provider/v1/chat/completions/")).toBe(
+      "https://api.commandcode.ai/provider/v1/chat/completions",
+    );
+    expect(modelsUrl("https://api.commandcode.ai/provider/v1/chat/completions/")).toBe(
+      "https://api.commandcode.ai/provider/v1/models",
+    );
   });
 
   test("the request goes to completionsUrl on the wire (a base URL with a subpath and a query string)", async () => {
@@ -582,7 +796,11 @@ describe("L2 format and framing", () => {
     });
     servers.push(server);
     // The base URL already names an endpoint under a subpath, with a query string: neither may be doubled or dropped.
-    await chat({ baseUrl: `http://localhost:${server.port}/provider/v1/chat/completions/?api-version=2024-10-21`, model: "m", apiKey: "k" });
+    await chat({
+      baseUrl: `http://localhost:${server.port}/provider/v1/chat/completions/?api-version=2024-10-21`,
+      model: "m",
+      apiKey: "k",
+    });
     expect(chats[0]!.path).toBe("/provider/v1/chat/completions");
     expect(query).toBe("?api-version=2024-10-21");
   });
@@ -607,13 +825,14 @@ describe("L2 format and framing", () => {
     }
   });
 
-  test("authScheme \"\" round-trips through save/load and through the CLI edit (never reverted to Bearer)", async () => {
+  test('authScheme "" round-trips through save/load and through the CLI edit (never reverted to Bearer)', async () => {
     expect(effectiveScheme("Authorization", "")).toBe("");
     expect(effectiveScheme("Authorization", undefined)).toBe("Bearer");
     expect(effectiveScheme("x-api-key", undefined)).toBe("");
     expect(effectiveScheme("x-api-key", "Token")).toBe("Token");
     const store: ProvidersStore = {
-      version: 1, active: null,
+      version: 1,
+      active: null,
       providers: [profile({ name: "raw", baseUrl: "http://h/v1", apiKey: SECRET, authScheme: "" })],
     };
     await saveProviders(storeFile(), store);
@@ -636,15 +855,30 @@ describe("L2 format and framing", () => {
 
   test("Content-Type and Accept are overridden case-insensitively by profile headers, with no duplicate key", async () => {
     // The header object itself is case-insensitive: a lower-case override must replace the default, not sit beside it.
-    expect(buildAuthHeaders({ headers: { "content-type": "text/x-json" } }, { "Content-Type": "application/json", Accept: "application/json" }))
-      .toEqual({ Accept: "application/json", "content-type": "text/x-json" });
-    expect(buildAuthHeaders({ extraHeaders: { ACCEPT: "text/event-stream" } }, { "Content-Type": "application/json", Accept: "application/json" }))
-      .toEqual({ "Content-Type": "application/json", ACCEPT: "text/event-stream" });
-    expect(buildAuthHeaders({}, { "Content-Type": "application/json" })).toEqual({ "Content-Type": "application/json" });
+    expect(
+      buildAuthHeaders(
+        { headers: { "content-type": "text/x-json" } },
+        { "Content-Type": "application/json", Accept: "application/json" },
+      ),
+    ).toEqual({ Accept: "application/json", "content-type": "text/x-json" });
+    expect(
+      buildAuthHeaders(
+        { extraHeaders: { ACCEPT: "text/event-stream" } },
+        { "Content-Type": "application/json", Accept: "application/json" },
+      ),
+    ).toEqual({ "Content-Type": "application/json", ACCEPT: "text/event-stream" });
+    expect(buildAuthHeaders({}, { "Content-Type": "application/json" })).toEqual({
+      "Content-Type": "application/json",
+    });
 
     const chats: Chat[] = [];
     const r = router([{ id: "m" }], { chats });
-    await chat({ baseUrl: r.url, model: "m", apiKey: "k", extraHeaders: { "content-type": "text/plain", accept: "text/plain" } });
+    await chat({
+      baseUrl: r.url,
+      model: "m",
+      apiKey: "k",
+      extraHeaders: { "content-type": "text/plain", accept: "text/plain" },
+    });
     const h = chats.at(-1)!.headers;
     expect(h.get("content-type")).toBe("text/plain");
     expect(h.get("accept")).toBe("text/plain");
@@ -667,7 +901,12 @@ describe("L2 format and framing", () => {
     expect(promptEdit(family, { kind: "home" }).state.cursor).toBe(0);
     expect(promptEdit(family, { kind: "home" }).state.text).toBe("x👨‍👩‍👧");
     // A masked value counts one bullet per grapheme.
-    const masked = promptRows({ title: "API key", mask: true, initial: "x" } as any, { text: "🚀🇻🇳e\u0301", cursor: 0 }, 40, false);
+    const masked = promptRows(
+      { title: "API key", mask: true, initial: "x" } as any,
+      { text: "🚀🇻🇳e\u0301", cursor: 0 },
+      40,
+      false,
+    );
     expect(masked.lines[1]).toContain("•••");
     expect(masked.lines[1]).not.toContain("🚀");
   });
@@ -691,7 +930,13 @@ describe("L2 format and framing", () => {
     expect(idle.lines.findIndex((l) => plain(l).startsWith("› "))).toBe(idle.cursor.row);
     // A modal owns the bar: no activity row is drawn above the block even while the session is busy, so the block starts at row 0
     // and the cursor must still be on the input row (the B8 bug put it on the title row).
-    const busy = renderBar(initEditor(), { ...base, busy: true, frame: 0, activity: "Thinking", prompt: { req: { title: "Base URL" }, state } });
+    const busy = renderBar(initEditor(), {
+      ...base,
+      busy: true,
+      frame: 0,
+      activity: "Thinking",
+      prompt: { req: { title: "Base URL" }, state },
+    });
     expect(plain(busy.lines[0]!)).toBe("Base URL");
     expect(busy.lines.findIndex((l) => plain(l).startsWith("› "))).toBe(1);
     expect(busy.cursor.row).toBe(1);
@@ -712,20 +957,37 @@ describe("L2 format and framing", () => {
       "▸ alpha · api.example.com · key sk-B…6789 · openai · m-1",
       "  beta · localhost:1234 · key (none) · openai",
     ]);
-    expect(plain(formatProviderList(emptyStore(), "http://fallback.example/v1", false)))
-      .toBe("no saved providers\nno active provider: using the .env config (fallback.example)");
-    expect(plain(formatProviderList(emptyStore(), undefined, false))).toBe("no saved providers\nno active provider: using the .env config");
+    expect(plain(formatProviderList(emptyStore(), "http://fallback.example/v1", false))).toBe(
+      "no saved providers\nno active provider: using the .env config (fallback.example)",
+    );
+    expect(plain(formatProviderList(emptyStore(), undefined, false))).toBe(
+      "no saved providers\nno active provider: using the .env config",
+    );
     const inactive = plain(formatProviderList({ ...store, active: null }, undefined, false));
     expect(inactive).toContain("no active provider: using the .env config");
 
     const detail = plain(formatProviderDetail(store.providers[0]!, false));
     expect(detail.split("\n")).toEqual([
-      "name: alpha", "baseUrl: https://api.example.com/v1", "apiKey: sk-B…6789", "authHeader: Authorization", "authScheme: Bearer",
-      "protocol: chat-completions", "reasoningFormat: openai", "model: m-1",
+      "name: alpha",
+      "baseUrl: https://api.example.com/v1",
+      "apiKey: sk-B…6789",
+      "authHeader: Authorization",
+      "authScheme: Bearer",
+      "protocol: chat-completions",
+      "reasoningFormat: openai",
+      "model: m-1",
     ]);
-    expect(plain(formatProviderDetail(profile({ name: "raw", baseUrl: "http://h/v1", authScheme: "" }), false))).toContain("authScheme: (none)");
-    expect(plain(formatProviderDetail(profile({ name: "keyed", baseUrl: "http://h/v1", authHeader: "x-api-key", headers: { "X-Org": "acme" } }), false)))
-      .toContain("headers: X-Org: ••••");
+    expect(
+      plain(formatProviderDetail(profile({ name: "raw", baseUrl: "http://h/v1", authScheme: "" }), false)),
+    ).toContain("authScheme: (none)");
+    expect(
+      plain(
+        formatProviderDetail(
+          profile({ name: "keyed", baseUrl: "http://h/v1", authHeader: "x-api-key", headers: { "X-Org": "acme" } }),
+          false,
+        ),
+      ),
+    ).toContain("headers: X-Org: ••••");
 
     const presets = plain(formatPresetList(false));
     expect(presets.split("\n")).toHaveLength(PROVIDER_PRESETS.length);
@@ -733,7 +995,10 @@ describe("L2 format and framing", () => {
 
     // A hand-edited store can carry control bytes: the list and the detail show them escaped, never raw (clean()'s rule).
     const evil = profile({ name: "evil", baseUrl: "https://h.example/v1", model: "m\u202e\u001b[2K" });
-    for (const text of [formatProviderList({ version: 1, active: "evil", providers: [evil] }, undefined, false), formatProviderDetail(evil, false)]) {
+    for (const text of [
+      formatProviderList({ version: 1, active: "evil", providers: [evil] }, undefined, false),
+      formatProviderDetail(evil, false),
+    ]) {
       expect(text).not.toMatch(/[\u001b\r\u202e]/);
       expect(text).toContain("\\u{202e}");
       expect(text).toContain("\\x1b");
@@ -769,8 +1034,12 @@ describe("L3 errors and recovery", () => {
       expect(err).not.toContain(SECRET);
     }
     // The valid forms: a raw key with an empty scheme, an extra header that is not Content-Type, a host per profile.
-    expect(validateProfile(profile({ name: "ok", baseUrl: "http://h/v1", apiKey: SECRET, authScheme: "" }))).toBeUndefined();
-    expect(validateProfile(profile({ name: "a.b-c_d", baseUrl: "https://h.example/v1", headers: { "X-Org": "acme" } }))).toBeUndefined();
+    expect(
+      validateProfile(profile({ name: "ok", baseUrl: "http://h/v1", apiKey: SECRET, authScheme: "" })),
+    ).toBeUndefined();
+    expect(
+      validateProfile(profile({ name: "a.b-c_d", baseUrl: "https://h.example/v1", headers: { "X-Org": "acme" } })),
+    ).toBeUndefined();
     expect(isValidProviderName("a".repeat(48))).toBe(true);
   });
 
@@ -781,14 +1050,20 @@ describe("L3 errors and recovery", () => {
       [`{"version":2,"active":null,"providers":[]}`, /unsupported version 2/],
       [`{"version":1,"active":null,"providers":{}}`, /providers must be an array/],
       [`{"version":1,"active":null,"providers":[1]}`, /a provider is not an object/],
-      [`{"version":1,"active":null,"providers":[{"name":"Bad","baseUrl":"http://h/v1","apiKey":"","reasoningFormat":"openai"}]}`, /invalid provider name/],
-      [`{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"http://h/v1","apiKey":"","reasoningFormat":"openai"},{"name":"a","baseUrl":"http://h2/v1","apiKey":"","reasoningFormat":"openai"}]}`, /duplicate provider "a"/],
+      [
+        `{"version":1,"active":null,"providers":[{"name":"Bad","baseUrl":"http://h/v1","apiKey":"","reasoningFormat":"openai"}]}`,
+        /invalid provider name/,
+      ],
+      [
+        `{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"http://h/v1","apiKey":"","reasoningFormat":"openai"},{"name":"a","baseUrl":"http://h2/v1","apiKey":"","reasoningFormat":"openai"}]}`,
+        /duplicate provider "a"/,
+      ],
       [`{"version":1,"active":"ghost","providers":[]}`, /active names an unknown provider "ghost"/],
       [`{"version":1,"active":5,"providers":[]}`, /active must be a name or null/],
     ];
     for (const [text, re] of cases) {
       const file = storeFile();
-      mkdirSync(join(isoHome, ".mte"), { recursive: true });
+      mkdirSync(join(isoHome, ".xlr"), { recursive: true });
       writeFileSync(file, text, { mode: 0o600 });
       const err = await loadProviders(file).catch((e) => e);
       expect(err).toBeInstanceOf(Error);
@@ -814,14 +1089,22 @@ describe("L3 errors and recovery", () => {
     expect(unknown.err).not.toContain("    at "); // no stack
     expect((await cliRun(["use", "ghost"])).code).toBe(1);
     expect((await cliRun(["remove", "ghost", "--yes"])).code).toBe(1);
-    for (const args of [["nonsense"], ["remove"], ["use"], ["add", "--format", "nope", "--url", "http://h/v1"], ["edit", "alpha", "--format", "nope"],
-      ["add", "Bad Name", "--url", "http://h/v1"], ["add", "x", "--url", "file:///x"], ["add", "x", "--url", "http://h/v1", "--header", "bad"]]) {
+    for (const args of [
+      ["nonsense"],
+      ["remove"],
+      ["use"],
+      ["add", "--format", "nope", "--url", "http://h/v1"],
+      ["edit", "alpha", "--format", "nope"],
+      ["add", "Bad Name", "--url", "http://h/v1"],
+      ["add", "x", "--url", "file:///x"],
+      ["add", "x", "--url", "http://h/v1", "--header", "bad"],
+    ]) {
       const r = await cliRun(args);
       expect(r.code).toBe(1); // every one of them stops before writing
       expect(r.err).toStartWith("Error: ");
     }
-    expect((await cliRun(["help"])).out).toContain("usage: mte providers");
-    expect((await cliRun(["--help"])).out).toContain("mte providers remove <name> [--yes]");
+    expect((await cliRun(["help"])).out).toContain("usage: xlr providers");
+    expect((await cliRun(["--help"])).out).toContain("xlr providers remove <name> [--yes]");
     // A write that cannot land is one line, never a crash with a stack.
     if (POSIX) {
       writeStore({ version: 1, active: null, providers: [] });
@@ -837,12 +1120,17 @@ describe("L3 errors and recovery", () => {
     const gate = new Promise<void>((r) => (release = r));
     const chats: Chat[] = [];
     const url = serve(async (req) => {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "m" }] });
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models"))
+        return Response.json({ data: [{ id: "m" }] });
       chats.push({ headers: req.headers, body: await req.json(), path: "" });
       await gate;
       return sse({ text: "done" });
     });
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: url, apiKey: "k", model: "m" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: url, apiKey: "k", model: "m" })],
+    });
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
     s.send("go");
@@ -859,16 +1147,24 @@ describe("L3 errors and recovery", () => {
 
   test("the full key never reaches stdout/stderr of the CLI or the line-mode REPL", async () => {
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: SECRET, model: "m" })],
     });
-    for (const args of [["list"], ["show"], ["show", "alpha"], ["presets"], ["edit", "alpha", "--model", "m2"], ["use", "alpha"]]) {
+    for (const args of [
+      ["list"],
+      ["show"],
+      ["show", "alpha"],
+      ["presets"],
+      ["edit", "alpha", "--model", "m2"],
+      ["use", "alpha"],
+    ]) {
       const r = await cliRun(args);
       expect(r.out).not.toContain(SECRET);
       expect(r.err).not.toContain(SECRET);
       expect(r.out + r.err).not.toContain(SECRET.slice(0, 20));
     }
-    mkdirSync(join(dir, ".mte"), { recursive: true });
+    mkdirSync(join(dir, ".xlr"), { recursive: true });
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
     for (const cmd of ["/providers", "/providers list", "/providers show alpha", "/context"]) {
@@ -881,7 +1177,11 @@ describe("L3 errors and recovery", () => {
   }, 40_000);
 
   test("protectedPaths blocks every file tool on providers.json, exactly like the .env", async () => {
-    const store = writeStore({ version: 1, active: null, providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: SECRET })] });
+    const store = writeStore({
+      version: 1,
+      active: null,
+      providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: SECRET })],
+    });
     const real = realpathSync.native(store);
     const protectedPaths = [real];
     const run = (name: string, args: Record<string, unknown>) => {
@@ -889,8 +1189,18 @@ describe("L3 errors and recovery", () => {
       if (!t) throw new Error(`tool ${name} is not registered`);
       return t.run(args, { cwd: isoHome, signal: new AbortController().signal, protectedPaths });
     };
-    const failed = (p: Promise<unknown>) => p.then(() => { throw new Error("expected a refusal"); }, (e: Error) => e);
-    for (const path of [".mte/providers.json", join(isoHome, ".mte", "providers.json"), ".mte/../.mte/providers.json"]) {
+    const failed = (p: Promise<unknown>) =>
+      p.then(
+        () => {
+          throw new Error("expected a refusal");
+        },
+        (e: Error) => e,
+      );
+    for (const path of [
+      ".xlr/providers.json",
+      join(isoHome, ".xlr", "providers.json"),
+      ".xlr/../.xlr/providers.json",
+    ]) {
       for (const [name, args] of [
         ["read", { path }],
         ["write", { path, content: "clobbered" }],
@@ -898,7 +1208,7 @@ describe("L3 errors and recovery", () => {
         ["search", { pattern: "apiKey", path }],
       ] as const) {
         const e = await failed(run(name, args));
-        expect(e.message).toBe(`path is protected (mte config): ${path}`);
+        expect(e.message).toBe(`path is protected (xlr config): ${path}`);
         expect(e.message).not.toContain(SECRET);
       }
     }
@@ -915,8 +1225,18 @@ describe("L3 errors and recovery", () => {
     const chats: Chat[] = [];
     const r = router([{ id: "prov-model" }], { chats, text: "profile-ok" });
     writeStore({
-      version: 1, active: "alpha",
-      providers: [profile({ name: "alpha", baseUrl: r.url, apiKey: SECRET, model: "prov-model", authHeader: "x-api-key", reasoningFormat: "deepseek" })],
+      version: 1,
+      active: "alpha",
+      providers: [
+        profile({
+          name: "alpha",
+          baseUrl: r.url,
+          apiKey: SECRET,
+          model: "prov-model",
+          authHeader: "x-api-key",
+          reasoningFormat: "deepseek",
+        }),
+      ],
     });
     expect(await Bun.file(join(dir, ".env")).exists()).toBe(false); // nothing to stat: this used to throw ENOENT
     // The default .env path is what used to be stat'ed, so the session needs an install whose own default file is absent.
@@ -934,18 +1254,29 @@ describe("L3 errors and recovery", () => {
   }, 30_000);
 
   test("resolveConfig keeps the saved profiles and warns about a world-readable store when active is null (B9)", async () => {
-    writeStore({ version: 1, active: null, providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: SECRET })] }, 0o644);
+    writeStore(
+      {
+        version: 1,
+        active: null,
+        providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: SECRET })],
+      },
+      0o644,
+    );
     // No --config: the install's own default `.env` path is what resolveConfig consults (an explicit --config skips the store).
     // The path is the install's, never the runner's checkout: a CI checkout has no `.env`, and the wizard would then wait on stdin.
-    const entry = privateInstall({ OPENAI_BASE_URL: "http://localhost:9/v1", OPENAI_API_KEY: "sk-env", MODEL: "env-model" });
-    // The sibling list on disk proves the shell and mte agree on the HOME the store lives in: a store the process failed to
+    const entry = privateInstall({
+      OPENAI_BASE_URL: "http://localhost:9/v1",
+      OPENAI_API_KEY: "sk-env",
+      MODEL: "env-model",
+    });
+    // The sibling list on disk proves the shell and xlr agree on the HOME the store lives in: a store the process failed to
     // find would make "the profiles were kept" trivially true (an empty store lists nothing and `use` fails).
     const probe = await cliRun(["list"]);
     expect(probe.code).toBe(0);
     expect(probe.err).toBe("");
     expect(probe.out).toContain("alpha · localhost:9 · key sk-B…6789");
     const s = line(undefined, {}, entry);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     if (POSIX && !isRoot) await s.waitFor(/providers file is readable by other users; chmod 600/);
     // The profile is still there: the list and `use` work, so the store was not replaced with an empty one.
     await s.sendFor("/providers list", /alpha · localhost:9 · key sk-B…6789/);
@@ -955,8 +1286,12 @@ describe("L3 errors and recovery", () => {
     expect(await s.exit()).toBe(0);
   }, 30_000);
 
-  test("interactive `mte providers edit` applies the typed format (B3)", async () => {
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: SECRET, reasoningFormat: "openai" })] });
+  test("interactive `xlr providers edit` applies the typed format (B3)", async () => {
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: SECRET, reasoningFormat: "openai" })],
+    });
     // URL <<enter>> key <<enter>> auth header <<enter>> scheme <<enter>> protocol <<enter>> format <<enter>> model <<enter>>.
     // The order is the documented one; `edit` asks scheme, protocol and then format (chat-completions only), and a
     // keep-everything edit must still apply the typed format.
@@ -984,12 +1319,26 @@ describe("L4 real-world edges", () => {
     const a = router([{ id: "model-a", context_length: 200_000 }], { chats: chatsA, text: "alpha-reply" });
     const b = router([{ id: "model-b", context_length: 64_000 }], { chats: chatsB, text: "beta-reply" });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
-        profile({ name: "alpha", baseUrl: a.url, apiKey: "sk-alpha-key-1", model: "model-a", reasoningFormat: "openai", headers: { "X-From": "alpha" } }),
         profile({
-          name: "beta", baseUrl: b.url, apiKey: "cmd-BETA-KEY-2", model: "model-b", reasoningFormat: "deepseek",
-          authHeader: "x-api-key", authScheme: "", headers: { "X-From": "beta", "X-Org": "acme" },
+          name: "alpha",
+          baseUrl: a.url,
+          apiKey: "sk-alpha-key-1",
+          model: "model-a",
+          reasoningFormat: "openai",
+          headers: { "X-From": "alpha" },
+        }),
+        profile({
+          name: "beta",
+          baseUrl: b.url,
+          apiKey: "cmd-BETA-KEY-2",
+          model: "model-b",
+          reasoningFormat: "deepseek",
+          authHeader: "x-api-key",
+          authScheme: "",
+          headers: { "X-From": "beta", "X-Org": "acme" },
         }),
       ],
     });
@@ -1027,15 +1376,22 @@ describe("L4 real-world edges", () => {
     let modelsA = 0;
     let modelsB = 0;
     const a = serve(async (req) => {
-      if (new URL(req.url).pathname.endsWith("/models")) { modelsA++; return Response.json({ data: [{ id: "model-a", context_length: 200_000 }] }); }
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        modelsA++;
+        return Response.json({ data: [{ id: "model-a", context_length: 200_000 }] });
+      }
       return sse({ text: "alpha-reply" });
     });
     const b = serve(async (req) => {
-      if (new URL(req.url).pathname.endsWith("/models")) { modelsB++; return Response.json({ data: [{ id: "model-b", context_length: 64_000 }] }); }
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        modelsB++;
+        return Response.json({ data: [{ id: "model-b", context_length: 64_000 }] });
+      }
       return sse({ text: "beta-reply" });
     });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: a, apiKey: "k-alpha", model: "model-a" }),
         profile({ name: "beta", baseUrl: b, apiKey: "k-beta", model: "model-b" }),
@@ -1060,11 +1416,15 @@ describe("L4 real-world edges", () => {
     let modelsB = 0;
     const a = router([{ id: "model-a", context_length: 200_000 }], { text: "alpha-reply" });
     const bUrl = serve(async (req) => {
-      if (new URL(req.url).pathname.endsWith("/models")) { modelsB++; return Response.json({ data: [{ id: "model-b", context_length: 64_000 }] }); }
+      if (new URL(req.url).pathname.endsWith("/models")) {
+        modelsB++;
+        return Response.json({ data: [{ id: "model-b", context_length: 64_000 }] });
+      }
       return sse({ text: "beta-reply" });
     });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: a.url, apiKey: "k-alpha", model: "model-a" }),
         profile({ name: "beta", baseUrl: bUrl, apiKey: "k-beta", model: "model-b" }),
@@ -1096,7 +1456,8 @@ describe("L4 real-world edges", () => {
       return sse({ text: "beta-reply" });
     });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: a.url, apiKey: "k-alpha", model: "shared-model" }),
         profile({ name: "beta", baseUrl: b, apiKey: "k-beta", model: "shared-model" }),
@@ -1127,7 +1488,8 @@ describe("L4 real-world edges", () => {
       s.send("/context");
       await Bun.sleep(200);
       if (/limit: 64000 \(router\)/.test(s.out.slice(from))) break;
-      if (Date.now() - t0 > 15_000) throw new Error(`no 64k router limit; output:\n${s.out}\nrouter B: ${JSON.stringify(traceB)}`);
+      if (Date.now() - t0 > 15_000)
+        throw new Error(`no 64k router limit; output:\n${s.out}\nrouter B: ${JSON.stringify(traceB)}`);
     }
     expect(traceB.filter((t) => t === "GET /v1/models").length).toBe(1); // one lookup, and it asked the NEW router
     expect(s.out).not.toMatch(/provider: beta[^\n]*200k/);
@@ -1137,12 +1499,14 @@ describe("L4 real-world edges", () => {
   test("a switch to a profile without a model asks for one before the next request", async () => {
     const chats: { body: any }[] = [];
     const url = serve(async (req) => {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "picked-model" }] });
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models"))
+        return Response.json({ data: [{ id: "picked-model" }] });
       chats.push({ body: await req.json() });
       return sse({ text: "ok" });
     });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: url, apiKey: "k-alpha", model: "model-a" }),
         profile({ name: "beta", baseUrl: url, apiKey: "k-beta" }), // no default model
@@ -1160,11 +1524,13 @@ describe("L4 real-world edges", () => {
 
   test("a TUI switch asks for a model with the picker, and the pick is saved on the profile", async () => {
     const url = serve(async (req) => {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "alpha-only" }, { id: "beta-model" }] });
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models"))
+        return Response.json({ data: [{ id: "alpha-only" }, { id: "beta-model" }] });
       return sse({ text: "ok" });
     });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: url, apiKey: "k-alpha", model: "alpha-only" }),
         profile({ name: "beta", baseUrl: url, apiKey: "k-beta" }), // no model: the picker opens
@@ -1185,7 +1551,8 @@ describe("L4 real-world edges", () => {
   test("the TUI remove menu opens a picker instead of printing usage (B5)", async () => {
     const url = router([{ id: "m" }], { text: "ok" });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: url.url, apiKey: "k-alpha", model: "m" }),
         profile({ name: "beta", baseUrl: url.url, apiKey: "k-beta", model: "m" }),
@@ -1211,7 +1578,11 @@ describe("L4 real-world edges", () => {
   }, 45_000);
 
   test("line mode keeps the usage line for a bare remove (there is nothing to pick)", async () => {
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: "k-alpha" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: "k-alpha" })],
+    });
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
     await s.sendFor("/providers use", /usage: \/providers use <name>/);
@@ -1226,12 +1597,16 @@ describe("L4 real-world edges", () => {
     const provRouter = router([{ id: "prov-model" }], { text: "from-profile" });
     // An active profile that must NOT win when --config is given explicitly.
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [profile({ name: "alpha", baseUrl: provRouter.url, apiKey: "k-prov", model: "prov-model" })],
     });
-    const cfg = writeCfg({ OPENAI_BASE_URL: envRouter.url, OPENAI_API_KEY: "k-env", MODEL: "env-model" }, join(isoHome, "explicit.env"));
+    const cfg = writeCfg(
+      { OPENAI_BASE_URL: envRouter.url, OPENAI_API_KEY: "k-env", MODEL: "env-model" },
+      join(isoHome, "explicit.env"),
+    );
     const s = line(cfg);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     expect(s.out).not.toContain("provider: alpha");
     s.send("hello");
     await s.waitFor(/from-env/);
@@ -1242,9 +1617,12 @@ describe("L4 real-world edges", () => {
 
     // No profile and no --config: the .env alone still drives the session (nothing regressed).
     rmSync(storeFile(), { force: true });
-    const plainCfg = writeCfg({ OPENAI_BASE_URL: envRouter.url, OPENAI_API_KEY: "", MODEL: "env-model" }, join(cfgDir, ".env"));
+    const plainCfg = writeCfg(
+      { OPENAI_BASE_URL: envRouter.url, OPENAI_API_KEY: "", MODEL: "env-model" },
+      join(cfgDir, ".env"),
+    );
     const s2 = line(plainCfg);
-    await s2.waitFor(/mte · /);
+    await s2.waitFor(/xlr · /);
     s2.send("hello");
     await s2.waitFor(/from-env/);
     expect(await s2.exit()).toBe(0);
@@ -1253,10 +1631,14 @@ describe("L4 real-world edges", () => {
   test("a saved model goes to the profile in provider mode, and to the .env in env mode", async () => {
     const url = router([{ id: "m-one" }, { id: "m-two" }], { text: "ok" });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [profile({ name: "alpha", baseUrl: url.url, apiKey: "k", model: "m-one" })],
     });
-    const envFile = writeCfg({ OPENAI_BASE_URL: "http://localhost:9/v1", OPENAI_API_KEY: "", MODEL: "env-old" }, join(isoHome, "model.env"));
+    const envFile = writeCfg(
+      { OPENAI_BASE_URL: "http://localhost:9/v1", OPENAI_API_KEY: "", MODEL: "env-old" },
+      join(isoHome, "model.env"),
+    );
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
     await s.sendFor("/model m-two", /model: m-two/);
@@ -1274,7 +1656,7 @@ describe("L4 real-world edges", () => {
     const envFile = join(dirname(dirname(entry)), ".env");
     expect(await Bun.file(storeFile()).exists()).toBe(false); // no store: the pure env mode
     const s = line(undefined, {}, entry);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     const from = s.out.length;
     await s.sendFor("/model m-two", /model: m-two/);
     expect(s.out.slice(from)).not.toMatch(/active provider/); // no profile warning in env mode
@@ -1286,15 +1668,25 @@ describe("L4 real-world edges", () => {
   }, 30_000);
 
   test("--setup runs the wizard even when an active profile would drive the session (round-3 fix)", async () => {
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k" })],
+    });
     const entry = privateInstall(); // an install whose own default .env does not exist yet
     const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
-      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      cwd: dir,
+      env: { ...osEnv(), NO_COLOR: "1" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
     });
     procs.push(proc);
     let out = "";
     const dec = new TextDecoder();
-    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
+    (async () => {
+      for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true });
+    })();
     for (const t0 = Date.now(); !out.includes("OPENAI_BASE_URL"); await Bun.sleep(25)) {
       if (Date.now() - t0 > 15_000) throw new Error(`no wizard prompt; output:\n${out}`);
     }
@@ -1314,24 +1706,36 @@ describe("L4 real-world edges", () => {
     // the resolved mode is "env". A leaked `activeProvider` would print `provider: alpha (localhost:9)` at startup anyway, which
     // tells the user the .env they just wrote lost.
     const url = router([{ id: "wizard-model" }], { text: "from-wizard" });
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k-alpha" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k-alpha" })],
+    });
     // The install's own .env already carries a MODEL line (--setup keeps every line it does not own), so the session is sendable.
     const entry = privateInstall({ MODEL: "wizard-model" });
     const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
-      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      cwd: dir,
+      env: { ...osEnv(), NO_COLOR: "1" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
     });
     procs.push(proc);
     let out = "";
     let err = "";
     const dec = new TextDecoder();
-    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
-    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    (async () => {
+      for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true });
+    })();
+    (async () => {
+      for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true });
+    })();
     for (const t0 = Date.now(); !out.includes("overwrite"); await Bun.sleep(25)) {
       if (Date.now() - t0 > 15_000) throw new Error(`no overwrite prompt; output:\n${out}\nstderr:\n${err}`);
     }
     expect(out).toContain("overwrite"); // the default .env exists: the wizard asks before replacing it
     proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`); // then the session runs on the answers just typed
-    for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
+    for (const t0 = Date.now(); !/xlr · /.test(out); await Bun.sleep(25)) {
       if (Date.now() - t0 > 15_000) throw new Error(`no banner; output:\n${out}\nstderr:\n${err}`);
     }
     expect(out).not.toContain("provider: alpha"); // the profile was never loaded
@@ -1354,20 +1758,32 @@ describe("L4 real-world edges", () => {
     // `/providers remove` decides with `activeProvider`, which is the profile the session loaded. After --setup none was loaded:
     // claiming the running session keeps using the removed row would be untrue, and the .env router keeps serving either way.
     const url = router([{ id: "wizard-model" }], { text: "from-wizard" });
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k-alpha" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k-alpha" })],
+    });
     const entry = privateInstall({ MODEL: "wizard-model" });
     const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
-      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      cwd: dir,
+      env: { ...osEnv(), NO_COLOR: "1" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
     });
     procs.push(proc);
     let out = "";
     let err = "";
     const dec = new TextDecoder();
-    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
-    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    (async () => {
+      for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true });
+    })();
+    (async () => {
+      for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true });
+    })();
     await Bun.sleep(300);
     proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`);
-    for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
+    for (const t0 = Date.now(); !/xlr · /.test(out); await Bun.sleep(25)) {
       if (Date.now() - t0 > 15_000) throw new Error(`no banner; output:\n${out}\nstderr:\n${err}`);
     }
     const from = out.length;
@@ -1417,11 +1833,20 @@ describe("L4 real-world edges", () => {
     await s.type("sk-wizard\r");
     await s.wait(/TAVILY_API_KEY/);
     await s.type("\r");
-    await s.wait(/mte · /); // the session started on the .env
+    await s.wait(/xlr · /); // the session started on the .env
     expect(plain(s.raw())).not.toContain("provider: alpha");
     // The edit form: every field Enter keeps, so the profile is saved back with its own baseUrl (the `saved` router).
     await s.type("/providers edit alpha\r");
-    for (const prompt of [/Base URL \(alpha\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/, /Extra body JSON/]) {
+    for (const prompt of [
+      /Base URL \(alpha\)/,
+      /API key/,
+      /Auth header/,
+      /Auth scheme/,
+      /Protocol/,
+      /Reasoning format/,
+      /Default model/,
+      /Extra body JSON/,
+    ]) {
       await s.wait(prompt);
       await s.type("\r");
     }
@@ -1438,12 +1863,13 @@ describe("L4 real-world edges", () => {
   test("--config keeps its .env authoritative: a saved profile is not switched in (round-3 fix)", async () => {
     const url = router([{ id: "env-model" }], { text: "from-env" });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [profile({ name: "alpha", baseUrl: "http://localhost:9/v1", apiKey: "k", model: "alpha-model" })],
     });
     const cfg = writeCfg({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "env-model" }, join(cfgDir, ".env"));
     const s = line(cfg);
-    await s.waitFor(/mte · /);
+    await s.waitFor(/xlr · /);
     await s.sendFor("/providers use alpha", /saved provider "alpha" as active; this session keeps --config/);
     s.send("hello");
     await s.waitFor(/from-env/); // the .env router answered, not localhost:9
@@ -1453,10 +1879,14 @@ describe("L4 real-world edges", () => {
   }, 30_000);
 
   test("a malformed store never echoes a key through the JSON parse error (round-3 fix)", async () => {
-    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    mkdirSync(join(isoHome, ".xlr"), { recursive: true });
     const file = storeFile();
     // V8/JSC quote the offending token; an unquoted key is exactly that token.
-    writeFileSync(file, '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"http://h/v1","apiKey":AKIAIOSFODNN7EXAMPLE,"reasoningFormat":"openai"}]}\n', { mode: 0o600 });
+    writeFileSync(
+      file,
+      '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"http://h/v1","apiKey":AKIAIOSFODNN7EXAMPLE,"reasoningFormat":"openai"}]}\n',
+      { mode: 0o600 },
+    );
     const r = await cliRun(["list"]);
     expect(r.code).toBe(1);
     expect(r.err).toContain(file);
@@ -1468,15 +1898,20 @@ describe("L4 real-world edges", () => {
     expect(readFileSync(file, "utf8")).toContain("AKIAIOSFODNN7EXAMPLE");
   }, 30_000);
 
-  test("the TUI edit keeps an explicit authScheme \"\" (a raw key) when Enter keeps it (round-3 fix)", async () => {
+  test('the TUI edit keeps an explicit authScheme "" (a raw key) when Enter keeps it (round-3 fix)', async () => {
     const seen: (string | null)[] = [];
     const url = serve(async (req) => {
-      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "m" }] });
+      if (req.method === "GET" && new URL(req.url).pathname.endsWith("/models"))
+        return Response.json({ data: [{ id: "m" }] });
       seen.push(req.headers.get("authorization"));
       await req.json();
       return sse({ text: "ok" });
     });
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: url, apiKey: "k-alpha", authScheme: "", model: "m" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: url, apiKey: "k-alpha", authScheme: "", model: "m" })],
+    });
     const s = tty(undefined);
     await s.wait(/provider: alpha/);
     await s.type("/providers edit alpha\r");
@@ -1512,10 +1947,15 @@ describe("L4 real-world edges", () => {
     // `effectiveScheme` says an Authorization header defaults to `Bearer` and any other header to no prefix at all. The scheme
     // field used to hardcode `Bearer`, which told a custom-header profile the wrong default. The placeholder is only drawn for an
     // EMPTY field, so this is the whole visible contract: one empty scheme field, two headers, two placeholders.
-    const rows = (authHeader?: string) => plain(promptRows(
-      { title: "Auth scheme", initial: "", placeholder: authHeader ? "(none)" : "Bearer" },
-      { text: "", cursor: 0 }, 80, false,
-    ).lines[1]!);
+    const rows = (authHeader?: string) =>
+      plain(
+        promptRows(
+          { title: "Auth scheme", initial: "", placeholder: authHeader ? "(none)" : "Bearer" },
+          { text: "", cursor: 0 },
+          80,
+          false,
+        ).lines[1]!,
+      );
     expect(rows(undefined)).toBe("› Bearer"); // the default Authorization header
     expect(rows("x-api-key")).toBe("› (none)"); // a custom header: a raw key is the default
     // ...and the same two profiles agree with what actually goes on the wire.
@@ -1531,15 +1971,26 @@ describe("L4 real-world edges", () => {
     const url = router([{ id: "env-model" }], { text: "from-env" });
     const cfg = writeCfg({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "env-model" }, join(cfgDir, ".env"));
     const s = tty(cfg);
-    await s.wait(/\?2026\?|mte · |env-model · /);
+    await s.wait(/\?2026\?|xlr · |env-model · /);
     await s.type("/providers add ollama\r");
-    for (const prompt of [/Base URL \(ollama\)/, /API key/, /Auth header/, /Auth scheme/, /Protocol/, /Reasoning format/, /Default model/, /Extra body JSON/]) {
+    for (const prompt of [
+      /Base URL \(ollama\)/,
+      /API key/,
+      /Auth header/,
+      /Auth scheme/,
+      /Protocol/,
+      /Reasoning format/,
+      /Default model/,
+      /Extra body JSON/,
+    ]) {
       await s.wait(prompt);
       await s.type("\r"); // every field keeps its preset value
     }
     await s.wait(/this session keeps --config/);
     await Bun.sleep(500);
-    const lines = plain(s.raw()).split("\n").filter((l) => /saved provider "ollama" as active; this session keeps --config/.test(l));
+    const lines = plain(s.raw())
+      .split("\n")
+      .filter((l) => /saved provider "ollama" as active; this session keeps --config/.test(l));
     expect(lines).toHaveLength(1); // one line, not the switch path's extra one
     const store = (await loadProviders(storeFile())).store;
     expect(store.active).toBe("ollama"); // the row was saved as active for the next run
@@ -1553,7 +2004,11 @@ describe("L4 real-world edges", () => {
 
   test("/providers rm is exactly the alias of remove, with the same one-space rule (non-blocking round-3 fix)", () => {
     expect(routeInput("/providers rm", false)).toEqual({ kind: "command", name: "providers", args: "remove" });
-    expect(routeInput("/providers rm alpha", false)).toEqual({ kind: "command", name: "providers", args: "remove alpha" });
+    expect(routeInput("/providers rm alpha", false)).toEqual({
+      kind: "command",
+      name: "providers",
+      args: "remove alpha",
+    });
     // `remove` obeys one space in PROVIDERS_ARGS, so the alias must not be looser.
     for (const line of ["/providers rm\nalpha", "/providers rm\talpha", "/providers rm  alpha"]) {
       expect(routeInput(line, false)?.kind).toBe("prompt");
@@ -1567,14 +2022,27 @@ describe("L4 real-world edges", () => {
     const promptFn = src.slice(src.indexOf("const promptLine = "));
     expect(promptFn.slice(0, promptFn.indexOf("const setBusy"))).toContain("${ESC}?25h");
     expect(promptFn.slice(0, promptFn.indexOf("const setBusy"))).not.toContain("${ESC}?25l");
-    const base = { cols: 70, rows: 24, busy: true, frame: 0, model: "m", cwd: "/p", color: false, activity: "Thinking" };
+    const base = {
+      cols: 70,
+      rows: 24,
+      busy: true,
+      frame: 0,
+      model: "m",
+      cwd: "/p",
+      color: false,
+      activity: "Thinking",
+    };
     const state: PromptState = { text: "abc", cursor: 3 };
     const withActivity = renderBar(initEditor(), { ...base, prompt: { req: { title: "Base URL" }, state } });
     expect(plain(withActivity.lines[withActivity.cursor.row]!)).toBe("› abc");
   });
 
   test("a line-mode remove asks [y/N]: a key is never deleted by a command alone (round-2 fix)", async () => {
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: "k-alpha" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: "http://h/v1", apiKey: "k-alpha" })],
+    });
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
     // "n" (and anything else that is not y/yes) cancels and keeps the profile and its key.
@@ -1604,7 +2072,11 @@ describe("L4 real-world edges", () => {
     // into a new .env would then break the NEXT startup (`OPENAI_BASE_URL is not set`), and the model belongs to a router that
     // only the store knows.
     const url = router([{ id: "m-one" }, { id: "m-two" }], { text: "ok" });
-    writeStore({ version: 1, active: "alpha", providers: [profile({ name: "alpha", baseUrl: url.url, apiKey: "k", model: "m-one" })] });
+    writeStore({
+      version: 1,
+      active: "alpha",
+      providers: [profile({ name: "alpha", baseUrl: url.url, apiKey: "k", model: "m-one" })],
+    });
     const entry = privateInstall();
     const s = line(undefined, {}, entry);
     await s.waitFor(/provider: alpha/);
@@ -1625,23 +2097,31 @@ describe("L4 real-world edges", () => {
   test("--setup warns about a corrupt store instead of swallowing it (round-3 follow-up)", async () => {
     // The normal startup path prints one `⚠ <file>: invalid JSON` line and goes on with an empty store; the --setup path used to
     // swallow the same error, so the user was never told the profiles they saved were unreadable. It now warns the same way.
-    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    mkdirSync(join(isoHome, ".xlr"), { recursive: true });
     const file = storeFile();
     writeFileSync(file, "{ nope", { mode: 0o600 });
     const url = router([{ id: "wizard-model" }], { text: "from-wizard" });
     const entry = privateInstall({ MODEL: "wizard-model" }); // the wizard keeps the MODEL line, so the session is sendable
     const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--setup"], {
-      cwd: dir, env: { ...osEnv(), NO_COLOR: "1" }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+      cwd: dir,
+      env: { ...osEnv(), NO_COLOR: "1" },
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
     });
     procs.push(proc);
     let out = "";
     let err = "";
     const dec = new TextDecoder();
-    (async () => { for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true }); })();
-    (async () => { for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true }); })();
+    (async () => {
+      for await (const c of proc.stdout as any) out += dec.decode(c, { stream: true });
+    })();
+    (async () => {
+      for await (const c of proc.stderr as any) err += dec.decode(c, { stream: true });
+    })();
     await Bun.sleep(300);
     proc.stdin.write(`y\n${url.url}\nsk-wizard\n\n`);
-    for (const t0 = Date.now(); !/mte · /.test(out); await Bun.sleep(25)) {
+    for (const t0 = Date.now(); !/xlr · /.test(out); await Bun.sleep(25)) {
       if (Date.now() - t0 > 15_000) throw new Error(`no banner; output:\n${out}\nstderr:\n${err}`);
     }
     expect(out).toMatch(/⚠ .*providers\.json: invalid JSON/); // the warning, exactly like the normal startup
@@ -1658,7 +2138,7 @@ describe("L4 real-world edges", () => {
   }, 30_000);
 
   test("a corrupt store is one printed line and the session survives it (round-2 fix)", async () => {
-    mkdirSync(join(isoHome, ".mte"), { recursive: true });
+    mkdirSync(join(isoHome, ".xlr"), { recursive: true });
     const file = storeFile();
     writeFileSync(file, "{ nope", { mode: 0o600 });
     const url = router([{ id: "m" }], { text: "still-works" });
@@ -1666,7 +2146,7 @@ describe("L4 real-world edges", () => {
     const entry = privateInstall({ OPENAI_BASE_URL: url.url, OPENAI_API_KEY: "", MODEL: "m" });
     const s = line(undefined, {}, entry);
     await s.waitFor(/⚠ .*providers\.json: invalid JSON/);
-    await s.waitFor(/mte · /); // the session is up, not dead
+    await s.waitFor(/xlr · /); // the session is up, not dead
     s.send("hello");
     await s.waitFor(/still-works/);
     expect(readFileSync(file, "utf8")).toBe("{ nope"); // and the file was never rewritten
@@ -1695,15 +2175,21 @@ describe("L4 real-world edges", () => {
       expect(rows.lines[1]).toStartWith("› ");
     }
     // A normal value is untouched (no escape creeping into a plain model id or URL).
-    expect(promptRows({ title: "Model" }, { text: "gpt-4o-mini", cursor: 11 }, 80, false).lines[1]).toBe("› gpt-4o-mini");
+    expect(promptRows({ title: "Model" }, { text: "gpt-4o-mini", cursor: 11 }, 80, false).lines[1]).toBe(
+      "› gpt-4o-mini",
+    );
   });
 
   test("a model-less profile drops the previous router's limit at once (round-2 fix)", async () => {
     const a = router([{ id: "shared", context_length: 200_000 }]);
     const b = router([{ id: "shared", context_length: 64_000 }]);
     writeStore({
-      version: 1, active: "alpha",
-      providers: [profile({ name: "alpha", baseUrl: a.url, apiKey: "k", model: "shared" }), profile({ name: "beta", baseUrl: b.url, apiKey: "kb" })],
+      version: 1,
+      active: "alpha",
+      providers: [
+        profile({ name: "alpha", baseUrl: a.url, apiKey: "k", model: "shared" }),
+        profile({ name: "beta", baseUrl: b.url, apiKey: "kb" }),
+      ],
     });
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
@@ -1717,8 +2203,15 @@ describe("L4 real-world edges", () => {
 
   test("/providers rm (bare) is the alias of remove (round-2 fix)", () => {
     expect(routeInput("/providers rm", false)).toEqual({ kind: "command", name: "providers", args: "remove" });
-    expect(routeInput("/providers rm alpha", false)).toEqual({ kind: "command", name: "providers", args: "remove alpha" });
-    expect(routeInput("/providers rm the router please", false)).toEqual({ kind: "prompt", text: "/providers rm the router please" });
+    expect(routeInput("/providers rm alpha", false)).toEqual({
+      kind: "command",
+      name: "providers",
+      args: "remove alpha",
+    });
+    expect(routeInput("/providers rm the router please", false)).toEqual({
+      kind: "prompt",
+      text: "/providers rm the router please",
+    });
   });
 
   test("an answer from the previous router is discarded whole, even when both profiles name the same model id", async () => {
@@ -1745,7 +2238,8 @@ describe("L4 real-world edges", () => {
       return sse({ text: "beta" });
     });
     writeStore({
-      version: 1, active: "alpha",
+      version: 1,
+      active: "alpha",
       providers: [
         profile({ name: "alpha", baseUrl: a, apiKey: "k-alpha", model: "shared-model" }),
         profile({ name: "beta", baseUrl: b, apiKey: "k-beta", model: "shared-model" }),
@@ -1753,7 +2247,8 @@ describe("L4 real-world edges", () => {
     });
     const s = line(undefined);
     await s.waitFor(/provider: alpha/);
-    for (const t0 = Date.now(); alphaModels === 0; await Bun.sleep(25)) { // alpha's lookup is in flight, held at the gate
+    for (const t0 = Date.now(); alphaModels === 0; await Bun.sleep(25)) {
+      // alpha's lookup is in flight, held at the gate
       if (Date.now() - t0 > 10_000) throw new Error(`alpha never asked for its models; output:\n${s.out}`);
     }
     const before = s.out.length;
@@ -1775,20 +2270,29 @@ describe("L4 real-world edges", () => {
   }, 30_000);
 
   test("E01/E03: autoDiscover validation, round-trip, flag preservation, and mergeEditedProfile conflict guard", async () => {
-    const p = profile({ name: "disc", baseUrl: "https://api.example.com/v1", apiKey: "k-1", autoDiscover: true, model: "demo-a" });
+    const p = profile({
+      name: "disc",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "k-1",
+      autoDiscover: true,
+      model: "demo-a",
+    });
     expect(validateProfile(p)).toBeUndefined();
     expect(validateProfile({ ...p, autoDiscover: "yes" as any })).toBe("autoDiscover must be a boolean");
 
     // Non-boolean autoDiscover in store fails cleanly without rewriting the file
-    mkdirSync(join(isoHome, ".mte"), { recursive: true });
-    const badJson = '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"https://h.example/v1","apiKey":"","reasoningFormat":"openai","autoDiscover":"true"}]}\n';
+    mkdirSync(join(isoHome, ".xlr"), { recursive: true });
+    const badJson =
+      '{"version":1,"active":null,"providers":[{"name":"a","baseUrl":"https://h.example/v1","apiKey":"","reasoningFormat":"openai","autoDiscover":"true"}]}\n';
     writeFileSync(storeFile(), badJson, { mode: 0o600 });
     await expect(loadProviders(storeFile())).rejects.toThrow("autoDiscover must be a boolean");
     expect(readFileSync(storeFile(), "utf8")).toBe(badJson);
 
     // CLI add with --auto-discover, edit unrelated field keeps flag, --no-auto-discover clears it
     writeStore(emptyStore());
-    expect((await cliRun(["add", "disc", "--url", "https://api.example.com/v1", "--key", "k-1", "--auto-discover"])).code).toBe(0);
+    expect(
+      (await cliRun(["add", "disc", "--url", "https://api.example.com/v1", "--key", "k-1", "--auto-discover"])).code,
+    ).toBe(0);
     expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(true);
     expect((await cliRun(["edit", "disc", "--model", "demo-b"])).code).toBe(0);
     expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(true);
@@ -1796,7 +2300,13 @@ describe("L4 real-world edges", () => {
     expect((await loadProviders(storeFile())).store.providers[0]!.autoDiscover).toBe(false);
 
     // mergeEditedProfile preserves unrelated disk updates, rejects external identity changes
-    const original = profile({ name: "disc", baseUrl: "https://a.example/v1", apiKey: "k-1", model: "m-1", autoDiscover: true });
+    const original = profile({
+      name: "disc",
+      baseUrl: "https://a.example/v1",
+      apiKey: "k-1",
+      model: "m-1",
+      autoDiscover: true,
+    });
     const latestOk = { ...original, model: "m-from-other-process" };
     const edited = { ...original, reasoningFormat: "deepseek" as const };
     const merged = mergeEditedProfile(original, latestOk, edited);
@@ -1811,14 +2321,16 @@ describe("L4 real-world edges", () => {
     const srv = serve((req) => {
       if (new URL(req.url).pathname.endsWith("/models")) {
         return Response.json({
-          data: [{
-            id: "demo-a",
-            display_name: "Demo",
-            context_length: 128000,
-            max_output_tokens: 8192,
-            supports_reasoning: true,
-            supported_reasoning_efforts: ["low", "high"],
-          }],
+          data: [
+            {
+              id: "demo-a",
+              display_name: "Demo",
+              context_length: 128000,
+              max_output_tokens: 8192,
+              supports_reasoning: true,
+              supported_reasoning_efforts: ["low", "high"],
+            },
+          ],
         });
       }
       return sse({ text: "ok" });
@@ -1829,7 +2341,9 @@ describe("L4 real-world edges", () => {
     );
     expect(r.code).toBe(0);
     expect(r.out).toContain("invalid provider URL: use HTTPS or loopback HTTP");
-    expect(r.out).toContain("Demo (demo-a) | context 128000 | output 8192 | thinking yes | effort low, high | max high | reasoning tokens unknown");
+    expect(r.out).toContain(
+      "Demo (demo-a) | context 128000 | output 8192 | thinking yes | effort low, high | max high | reasoning tokens unknown",
+    );
     expect(r.out).toContain("Auto-refresh model list about once a minute while active: On");
     const saved = (await loadProviders(storeFile())).store.providers[0]!;
     expect(saved).toMatchObject({
@@ -1840,10 +2354,7 @@ describe("L4 real-world edges", () => {
     });
 
     // F02: user discovers models, toggles refresh Off before saving -> autoDiscover: false
-    const rOff = await cliRun(
-      ["add"],
-      `custom\n${srv}/v1\ndemo-off\n\n\n1\n1\noff\ny\n`,
-    );
+    const rOff = await cliRun(["add"], `custom\n${srv}/v1\ndemo-off\n\n\n1\n1\noff\ny\n`);
     expect(rOff.code).toBe(0);
     const savedOff = (await loadProviders(storeFile())).store.providers.find((p) => p.name === "demo-off")!;
     expect(savedOff.autoDiscover).toBe(false);
@@ -1853,12 +2364,14 @@ describe("L4 real-world edges", () => {
     writeStore({
       version: 1,
       active: "alpha",
-      providers: [profile({
-        name: "alpha",
-        baseUrl: "https://one.example.com/v1",
-        apiKey: SECRET,
-        headers: { "X-Org": "acme" },
-      })],
+      providers: [
+        profile({
+          name: "alpha",
+          baseUrl: "https://one.example.com/v1",
+          apiKey: SECRET,
+          headers: { "X-Org": "acme" },
+        }),
+      ],
     });
     // Change origin with empty key Enter -> key and headers cleared
     const r = await cliRun(["edit", "alpha"], "https://two.example.com/v1\n\n\n\n\n\n\n");
@@ -1925,7 +2438,7 @@ describe("L4 real-world edges", () => {
     });
     const envOnly = writeCfg({ OPENAI_BASE_URL: srvCfg, OPENAI_API_KEY: "", MODEL: "demo-a", CONTEXT_WINDOW: "32000" });
     const sCfg = line(envOnly);
-    await sCfg.waitFor(/mte · /);
+    await sCfg.waitFor(/xlr · /);
     await Bun.sleep(200);
     expect(cfgHits).toBe(0);
     expect(await sCfg.exit()).toBe(0);
@@ -1938,7 +2451,7 @@ describe("L4 real-world edges", () => {
     let busy = false;
     let cmdAbort: AbortController | undefined;
     let ctxGen = 0;
-    let applied: { limit: number; source: string }[] = [];
+    const applied: { limit: number; source: string }[] = [];
     const cfg: any = {
       baseUrl: "https://api.example.com/v1",
       apiKey: "",
@@ -1951,24 +2464,58 @@ describe("L4 real-world edges", () => {
     const modelCache = new Map();
     const otherCtl = new AbortController();
     const fakeCtx: any = {
-      cwd: dir, configHome: isoHome, envFile: "", storePath: storeFile(), configOnly: false, color: false,
-      cfg, provider: (async function* () {})(), agent: { messages: [] }, term: undefined,
+      cwd: dir,
+      configHome: isoHome,
+      envFile: "",
+      storePath: storeFile(),
+      configOnly: false,
+      color: false,
+      cfg,
+      provider: (async function* () {})(),
+      agent: { messages: [] },
+      term: undefined,
       tracker: createContextTracker({ contextWindow: 128_000, system: "" }),
-      modelCache, mcpManager: undefined, mcpConfigEnv: {}, taskBridge: {}, protectedPaths: [], noModelMessage: "",
+      modelCache,
+      mcpManager: undefined,
+      mcpConfigEnv: {},
+      taskBridge: {},
+      protectedPaths: [],
+      noModelMessage: "",
       getBusy: () => busy,
-      setBusy: (b: boolean) => { busy = b; },
+      setBusy: (b: boolean) => {
+        busy = b;
+      },
       getCmdAbort: () => cmdAbort,
-      setCmdAbort: (c: AbortController | undefined) => { cmdAbort = c; },
+      setCmdAbort: (c: AbortController | undefined) => {
+        cmdAbort = c;
+      },
       getContextSource: () => "default",
       getContextGen: () => ctxGen,
       bumpContextGen: () => ++ctxGen,
       getRouterGen: () => 1,
-      getCatalogSnapshot: () => ({ generation: 1, models: [], byId: new Map(), hasComplete: false, stale: false, loading: false, pausedAuth: false, pausedClient: false }),
+      getCatalogSnapshot: () => ({
+        generation: 1,
+        models: [],
+        byId: new Map(),
+        hasComplete: false,
+        stale: false,
+        loading: false,
+        pausedAuth: false,
+        pausedClient: false,
+      }),
       isCatalogOptedIn: () => true,
-      refreshCatalog: () => new Promise((res) => { releaseRefresh = res; }),
-      applyContext: (limit: number, source: string) => { applied.push({ limit, source }); cfg.contextWindow = limit; },
+      refreshCatalog: () =>
+        new Promise((res) => {
+          releaseRefresh = res;
+        }),
+      applyContext: (limit: number, source: string) => {
+        applied.push({ limit, source });
+        cfg.contextWindow = limit;
+      },
       autoContextFor: () => ({ limit: 64_000, source: "router" }),
-      print: () => {}, flushText: () => {}, flushTools: () => {},
+      print: () => {},
+      flushText: () => {},
+      flushTools: () => {},
     };
 
     const run = runSlashCommand("context", "auto", fakeCtx);
@@ -1978,7 +2525,12 @@ describe("L4 real-world edges", () => {
     busy = true;
     ctxGen++;
     cfg.model = "demo-b";
-    releaseRefresh({ ok: true, generation: 1, models: [{ id: "demo-a", contextWindow: 64_000 }], snapshot: fakeCtx.getCatalogSnapshot() });
+    releaseRefresh({
+      ok: true,
+      generation: 1,
+      models: [{ id: "demo-a", contextWindow: 64_000 }],
+      snapshot: fakeCtx.getCatalogSnapshot(),
+    });
     await run;
 
     expect(applied).toEqual([]);
@@ -2038,41 +2590,83 @@ describe("L4 real-world edges", () => {
           promptReqs.push(req);
           promptStep++;
           switch (promptStep) {
-            case 1: return opts.initialUrl;
-            case 2: return opts.profileName;
-            case 3: return opts.initialKey;
-            case 4: return opts.editedUrl;
-            case 5: return req.initial ?? "";
-            case 6: return opts.editedKey;
-            default: return undefined;
+            case 1:
+              return opts.initialUrl;
+            case 2:
+              return opts.profileName;
+            case 3:
+              return opts.initialKey;
+            case 4:
+              return opts.editedUrl;
+            case 5:
+              return req.initial ?? "";
+            case 6:
+              return opts.editedKey;
+            default:
+              return undefined;
           }
         },
         pick: async () => {
           pickStep++;
           switch (pickStep) {
-            case 1: return "custom";
-            case 2: return "defaults";
-            case 3: return "discover";
-            case 4: return "edit";
-            case 5: return "defaults";
-            case 6: return "discover";
-            case 7: return "gw-model";
-            case 8: return "save";
-            default: return undefined;
+            case 1:
+              return "custom";
+            case 2:
+              return "defaults";
+            case 3:
+              return "discover";
+            case 4:
+              return "edit";
+            case 5:
+              return "defaults";
+            case 6:
+              return "discover";
+            case 7:
+              return "gw-model";
+            case 8:
+              return "save";
+            default:
+              return undefined;
           }
         },
       };
       const fakeCtx: any = {
-        cwd: dir, configHome: isoHome, envFile: "", storePath: storeFile(), configOnly: true, color: false,
-        cfg, provider: (async function* () {})(), agent: { messages: [] }, term: fakeTerm,
+        cwd: dir,
+        configHome: isoHome,
+        envFile: "",
+        storePath: storeFile(),
+        configOnly: true,
+        color: false,
+        cfg,
+        provider: (async function* () {})(),
+        agent: { messages: [] },
+        term: fakeTerm,
         tracker: createContextTracker({ contextWindow: 128_000, system: "" }),
-        modelCache: new Map(), mcpManager: undefined, mcpConfigEnv: {}, taskBridge: {}, protectedPaths: [], noModelMessage: "",
-        getBusy: () => false, setBusy: () => {}, setCmdAbort: () => {},
-        getStore: () => storeState, setStore: (s: ProvidersStore) => { storeState = s; },
-        getActiveProvider: () => undefined, setActiveProvider: () => {},
-        getContextSource: () => "default", bumpContextGen: () => 1, bumpRouterGen: () => 1,
-        autoMode: () => true, resolveModelContext: () => {}, loadContextForSwitch: async () => {},
-        scrubEnv: () => {}, print: (s: string) => printed.push(s), flushText: () => {}, flushTools: () => {},
+        modelCache: new Map(),
+        mcpManager: undefined,
+        mcpConfigEnv: {},
+        taskBridge: {},
+        protectedPaths: [],
+        noModelMessage: "",
+        getBusy: () => false,
+        setBusy: () => {},
+        setCmdAbort: () => {},
+        getStore: () => storeState,
+        setStore: (s: ProvidersStore) => {
+          storeState = s;
+        },
+        getActiveProvider: () => undefined,
+        setActiveProvider: () => {},
+        getContextSource: () => "default",
+        bumpContextGen: () => 1,
+        bumpRouterGen: () => 1,
+        autoMode: () => true,
+        resolveModelContext: () => {},
+        loadContextForSwitch: async () => {},
+        scrubEnv: () => {},
+        print: (s: string) => printed.push(s),
+        flushText: () => {},
+        flushTools: () => {},
       };
       await createProviderCommands(fakeCtx).providerCommand("add");
       return { promptReqs, printed };
@@ -2131,7 +2725,8 @@ describe("L4 real-world edges", () => {
     expect(dropRes.printed.join("")).not.toContain("api-version=old");
   });
 
-  const MODEL_PICKER_RE = /Select model \(\d+\) · type to filter[\s\S]*Enter model ID manually\.\.\.[\s\S]*↑\/↓ move · Enter select/;
+  const MODEL_PICKER_RE =
+    /Select model \(\d+\) · type to filter[\s\S]*Enter model ID manually\.\.\.[\s\S]*↑\/↓ move · Enter select/;
   const MANUAL_ID_PROMPT_RE = /Model ID\r*\n› e\.g\. demo-a\r*\nEnter confirm · Esc cancel/;
 
   const runManualModelContextFlow = async (opts: { responseDelayMs: number; verifyStaleOutputBlocked?: boolean }) => {
@@ -2141,9 +2736,13 @@ describe("L4 real-world edges", () => {
     let publishManualC = false;
     let holdNextModels = false;
     let onHeldModelsRequested: (() => void) | undefined;
-    const heldModelsRequested = new Promise<void>((res) => { onHeldModelsRequested = res; });
+    const heldModelsRequested = new Promise<void>((res) => {
+      onHeldModelsRequested = res;
+    });
     let releaseHeldModels: (() => void) | undefined;
-    const heldModelsGate = new Promise<void>((res) => { releaseHeldModels = res; });
+    const heldModelsGate = new Promise<void>((res) => {
+      releaseHeldModels = res;
+    });
 
     const srv = serve(async (req) => {
       if (new URL(req.url).pathname.endsWith("/models")) {
@@ -2180,7 +2779,12 @@ describe("L4 real-world edges", () => {
     await s.type("manual-b\r");
     await s.waitAfter(beforeManualB, /model: manual-b \(context: 128k default\)/, 20_000, "manual-b\\r");
     // Background metadata fetch applies manual-b's 64k context automatically in auto mode
-    await s.waitAfter(beforeManualB, /model: manual-b \(context: 128k default\)[\s\S]*manual-b · [^\r\n]*\/64k \(/, 20_000, "manual-b\\r");
+    await s.waitAfter(
+      beforeManualB,
+      /model: manual-b \(context: 128k default\)[\s\S]*manual-b · [^\r\n]*\/64k \(/,
+      20_000,
+      "manual-b\\r",
+    );
     await s.sendFor("/context\r", /limit: 64000 \(router\)/);
 
     // /model <id> with an uncached ID behaves identically
@@ -2188,7 +2792,12 @@ describe("L4 real-world edges", () => {
     const beforeManualC = s.mark();
     await s.type("/model manual-c\r");
     await s.waitAfter(beforeManualC, /model: manual-c \(context: 128k default\)/, 20_000, "/model manual-c\\r");
-    await s.waitAfter(beforeManualC, /model: manual-c \(context: 128k default\)[\s\S]*manual-c · [^\r\n]*\/96k \(/, 20_000, "/model manual-c\\r");
+    await s.waitAfter(
+      beforeManualC,
+      /model: manual-c \(context: 128k default\)[\s\S]*manual-c · [^\r\n]*\/96k \(/,
+      20_000,
+      "/model manual-c\\r",
+    );
     await s.sendFor("/context\r", /limit: 96000 \(router\)/);
 
     // Pin context manually: both manual entry paths must preserve 500k (manual) without background fetch
@@ -2201,7 +2810,9 @@ describe("L4 real-world edges", () => {
       if (opts.verifyStaleOutputBlocked) {
         await Promise.race([
           heldModelsRequested,
-          Bun.sleep(10_000).then(() => { throw new Error("second /model did not request /models"); }),
+          Bun.sleep(10_000).then(() => {
+            throw new Error("second /model did not request /models");
+          }),
         ]);
         await s.waitAfter(beforeSecondPicker, /Loading models/, 10_000, "/model\\r");
         // Full terminal history already contains the earlier picker and manual prompt, but offset-scoped waits must not match them.

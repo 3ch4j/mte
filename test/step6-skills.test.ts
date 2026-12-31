@@ -1,23 +1,32 @@
 // Offline unit tests for Step 6b Skills (docs/plan-step-6-capabilities.md §3.2, §4, §7).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
-  MAX_ARG_HINT_CHARS,
-  MAX_COMPANION_FILES,
-  MAX_DESC_CHARS,
-  MAX_SKILLS_INDEX_CHARS,
-  SKILL_NAME_RE,
   deleteSkill,
   discoverSkills,
   expandSkillPrompt,
   formatSkillsIndex,
+  MAX_ARG_HINT_CHARS,
+  MAX_COMPANION_FILES,
+  MAX_DESC_CHARS,
+  MAX_SKILLS_INDEX_CHARS,
   parseFrontmatter,
   readSkill,
   readSkillFile,
-  saveSkill,
+  SKILL_NAME_RE,
   type SkillEntry,
+  saveSkill,
 } from "../src/skills.ts";
 import { MAX_RESULT } from "../src/tools/guard.ts";
 import { skill as skillTool } from "../src/tools/skill.ts";
@@ -34,7 +43,7 @@ const write = (path: string, content: string | Uint8Array) => {
   writeFileSync(path, content);
 };
 const skillsRoot = (scope: "project" | "global") =>
-  scope === "global" ? join(home, ".mte", "skills") : join(cwd, ".mte", "skills");
+  scope === "global" ? join(home, ".xlr", "skills") : join(cwd, ".xlr", "skills");
 const dirSkill = (scope: "project" | "global", name: string, fm: string, body = "Body") =>
   write(join(skillsRoot(scope), name, "SKILL.md"), fm);
 
@@ -57,7 +66,7 @@ const fakeEntry = (name: string): SkillEntry => ({
 });
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-step6-skills-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-step6-skills-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -87,7 +96,10 @@ describe("L1 contract basics", () => {
     dirSkill("project", "shared", "---\nname: shared\ndescription: Project shared\n---\nProject body\n");
     write(join(skillsRoot("project"), "single.md"), "\n# Single Skill\nMore details\n");
     write(join(skillsRoot("project"), "folder", "notes.txt"), "note");
-    write(join(skillsRoot("project"), "folder", "SKILL.md"), "---\nname: folder\ndescription: Folder skill\nargument-hint: <arg>\n---\nFolder body\n");
+    write(
+      join(skillsRoot("project"), "folder", "SKILL.md"),
+      "---\nname: folder\ndescription: Folder skill\nargument-hint: <arg>\n---\nFolder body\n",
+    );
     write(join(skillsRoot("project"), "folder", "a.txt"), "a");
 
     const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
@@ -128,9 +140,7 @@ describe("L1 contract basics", () => {
 
   test("expandSkillPrompt substitutes $ARGUMENTS or appends the user request", () => {
     const entry = fakeEntry("demo");
-    expect(expandSkillPrompt(entry, "Do $ARGUMENTS now", "  the thing  ")).toBe(
-      "[Skill: demo]\n\nDo the thing now",
-    );
+    expect(expandSkillPrompt(entry, "Do $ARGUMENTS now", "  the thing  ")).toBe("[Skill: demo]\n\nDo the thing now");
     expect(expandSkillPrompt(entry, "No placeholder", " extra ")).toBe(
       "[Skill: demo]\n\nNo placeholder\n\nUser request:\nextra",
     );
@@ -138,12 +148,16 @@ describe("L1 contract basics", () => {
   });
 
   test("saveSkill and deleteSkill work in project and global scopes", async () => {
-    const projectEntry = await saveSkill(cwd, {
-      name: "alpha",
-      description: "Alpha skill",
-      content: "Body of alpha\n",
-      argumentHint: "<arg>",
-    }, { home });
+    const projectEntry = await saveSkill(
+      cwd,
+      {
+        name: "alpha",
+        description: "Alpha skill",
+        content: "Body of alpha\n",
+        argumentHint: "<arg>",
+      },
+      { home },
+    );
     expect(projectEntry.scope).toBe("project");
     expect(projectEntry.kind).toBe("dir");
     expect(projectEntry.argumentHint).toBe("<arg>");
@@ -151,14 +165,18 @@ describe("L1 contract basics", () => {
     expect(await readSkill(projectEntry)).toBe("Body of alpha");
     if (POSIX) expect(statSync(projectEntry.entryPath).mode & 0o777).toBe(0o600);
 
-    const globalEntry = await saveSkill(cwd, {
-      name: "beta",
-      description: "Beta skill",
-      content: "Body of beta",
-      scope: "global",
-    }, { home });
+    const globalEntry = await saveSkill(
+      cwd,
+      {
+        name: "beta",
+        description: "Beta skill",
+        content: "Body of beta",
+        scope: "global",
+      },
+      { home },
+    );
     expect(globalEntry.scope).toBe("global");
-    expect(globalEntry.entryPath).toContain(join(".mte", "skills", "beta", "SKILL.md"));
+    expect(globalEntry.entryPath).toContain(join(".xlr", "skills", "beta", "SKILL.md"));
     if (POSIX) expect(statSync(globalEntry.entryPath).mode & 0o777).toBe(0o600);
 
     const discovered = await discoverSkills(cwd, { home, allowProject: true });
@@ -182,7 +200,13 @@ describe("L1 contract basics", () => {
     expect(await skillTool.run({ action: "list" }, ctx)).toBe("no skills available");
 
     const saved = await skillTool.run(
-      { action: "save", name: "triage", description: "Bug triage", content: "Use $ARGUMENTS carefully", argument_hint: "<issue>" },
+      {
+        action: "save",
+        name: "triage",
+        description: "Bug triage",
+        content: "Use $ARGUMENTS carefully",
+        argument_hint: "<issue>",
+      },
       ctx,
     );
     expect(saved).toContain('saved project skill "triage"');
@@ -268,16 +292,18 @@ describe("L2 format, framing and bounds", () => {
     expect(shown.length).toBeGreaterThan(0);
     expect(shown.length + remaining).toBe(skills.length);
     // Every retained line is a complete formatted row, never a partial one.
-    expect(shown).toEqual(skills.slice(0, shown.length).map((s) => `- ${s.name} ${s.argumentHint} [${s.scope}]: ${s.description}`));
+    expect(shown).toEqual(
+      skills.slice(0, shown.length).map((s) => `- ${s.name} ${s.argumentHint} [${s.scope}]: ${s.description}`),
+    );
   });
 
-  test("cwd === ~/.mte and cwd === home dedup the skills roots", async () => {
-    const mteDir = join(home, ".mte");
+  test("cwd === ~/.xlr and cwd === home dedup the skills roots", async () => {
+    const xlrDir = join(home, ".xlr");
     dirSkill("global", "solo", "---\ndescription: Solo skill\n---\nBody\n");
 
-    const fromMte = await discoverSkills(mteDir, { home });
-    expect(fromMte.skills.map((s) => s.name)).toEqual(["solo"]);
-    expect(fromMte.warnings).toEqual([]);
+    const fromXlr = await discoverSkills(xlrDir, { home });
+    expect(fromXlr.skills.map((s) => s.name)).toEqual(["solo"]);
+    expect(fromXlr.warnings).toEqual([]);
 
     const fromHome = await discoverSkills(home, { home });
     expect(fromHome.skills.map((s) => s.name)).toEqual(["solo"]);
@@ -294,11 +320,7 @@ describe("L2 format, framing and bounds", () => {
   });
 
   test("description and argument hint are clipped to their caps", async () => {
-    dirSkill(
-      "project",
-      "long",
-      `---\ndescription: ${"x".repeat(300)}\nargument-hint: ${"y".repeat(150)}\n---\nBody\n`,
-    );
+    dirSkill("project", "long", `---\ndescription: ${"x".repeat(300)}\nargument-hint: ${"y".repeat(150)}\n---\nBody\n`);
     const entry = (await discoverSkills(cwd, { home, allowProject: true })).skills[0]!;
     expect(entry.description.length).toBe(MAX_DESC_CHARS);
     expect(entry.argumentHint!.length).toBe(MAX_ARG_HINT_CHARS);
@@ -318,20 +340,25 @@ describe("L3 errors, security and recovery", () => {
     expect(warnings.some((w) => /invalid skill name "BadName"/.test(w.reason))).toBe(true);
   });
 
-  testOn(["linux", "darwin"], "symlink-escaping skill files and directories are skipped with warnings", async () => {
-    const outside = join(root, "outside");
-    write(join(outside, "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
-    mkdirSync(skillsRoot("project"), { recursive: true });
-    symlinkSync(outside, join(skillsRoot("project"), "escape"));
-    write(join(outside, "secret.md"), "---\ndescription: Secret\n---\nBody\n");
-    symlinkSync(join(outside, "secret.md"), join(skillsRoot("project"), "leak.md"));
-    dirSkill("project", "good", "---\ndescription: Good\n---\nBody\n");
+  testOn(
+    ["linux", "darwin"],
+    "symlink-escaping skill files and directories are skipped with warnings",
+    async () => {
+      const outside = join(root, "outside");
+      write(join(outside, "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
+      mkdirSync(skillsRoot("project"), { recursive: true });
+      symlinkSync(outside, join(skillsRoot("project"), "escape"));
+      write(join(outside, "secret.md"), "---\ndescription: Secret\n---\nBody\n");
+      symlinkSync(join(outside, "secret.md"), join(skillsRoot("project"), "leak.md"));
+      dirSkill("project", "good", "---\ndescription: Good\n---\nBody\n");
 
-    const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
-    expect(skills.map((s) => s.name)).toEqual(["good"]);
-    expect(warnings.length).toBeGreaterThanOrEqual(2);
-    expect(warnings.every((w) => /escapes the skills directory/.test(w.reason))).toBe(true);
-  }, { reason: "file and directory symlink escapes; Windows file symlinks may need privilege" });
+      const { skills, warnings } = await discoverSkills(cwd, { home, allowProject: true });
+      expect(skills.map((s) => s.name)).toEqual(["good"]);
+      expect(warnings.length).toBeGreaterThanOrEqual(2);
+      expect(warnings.every((w) => /escapes the skills directory/.test(w.reason))).toBe(true);
+    },
+    { reason: "file and directory symlink escapes; Windows file symlinks may need privilege" },
+  );
 
   test("readSkillFile blocks traversal, absolute paths, escapes, symlinks, protected paths and binaries", async () => {
     dirSkill("project", "docs", "---\ndescription: Docs\n---\nBody $ARGUMENTS\n");
@@ -383,9 +410,9 @@ describe("L3 errors, security and recovery", () => {
       mkdirSync(outside, { recursive: true });
       mkdirSync(skillsRoot("project"), { recursive: true });
       symlinkSync(outside, join(skillsRoot("project"), "evil"));
-      await expect(
-        saveSkill(cwd, { name: "evil", description: "Evil", content: "Body" }, { home }),
-      ).rejects.toThrow(/escapes the skills directory/);
+      await expect(saveSkill(cwd, { name: "evil", description: "Evil", content: "Body" }, { home })).rejects.toThrow(
+        /escapes the skills directory/,
+      );
       expect(() => statSync(join(outside, "SKILL.md"))).toThrow();
     }
   });
@@ -500,10 +527,7 @@ describe("L4 real-world edges", () => {
       { action: "save", name: "global-skill", description: "Global one", content: "Global body", scope: "global" },
       ctx,
     );
-    await skillTool.run(
-      { action: "save", name: "with-file", description: "Has companion", content: "Main body" },
-      ctx,
-    );
+    await skillTool.run({ action: "save", name: "with-file", description: "Has companion", content: "Main body" }, ctx);
     expect(changes).toBe(2);
 
     const dir = join(skillsRoot("project"), "with-file");

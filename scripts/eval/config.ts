@@ -1,10 +1,17 @@
 // Eval CLI flags + target resolution. See docs/plan-context-eval-v2.md §3.1/§3.2.
-// Config belongs to mte: the repo `.env` and `~/.mte/providers.json` only, never the cwd `.env` or `process.env`.
+// Config belongs to xlr: the repo `.env` and `~/.xlr/providers.json` only, never the cwd `.env` or `process.env`.
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs, parseEnv } from "node:util";
-import { loadConfig, loadProfileConfig, type Config } from "../../src/index.ts";
-import { getActiveProvider, loadProviders, providersPath, type LoadedProviders, type ProviderProfile, type ProvidersStore } from "../../src/providers.ts";
+import { type Config, loadConfig, loadProfileConfig } from "../../src/index.ts";
+import {
+  getActiveProvider,
+  type LoadedProviders,
+  loadProviders,
+  type ProviderProfile,
+  type ProvidersStore,
+  providersPath,
+} from "../../src/providers.ts";
 import type { EvalCliOptions, EvalTarget, Probe, SuiteName } from "./types.ts";
 import { SESSION_REPLAY_SUITE, SUITE_NAMES, SYNTHETIC_SUITES } from "./types.ts";
 
@@ -13,7 +20,7 @@ type Env = Record<string, string | undefined>;
 export const EVAL_USAGE = [
   "usage: bun run eval:context [options]",
   "  --config <env>             custom .env file (bypasses providers.json unless --profile/--profiles is given)",
-  "  --profile <name>           provider profile from ~/.mte/providers.json",
+  "  --profile <name>           provider profile from ~/.xlr/providers.json",
   "  --profiles <a,b>           several provider profiles (A/B matrix)",
   "  --model <id>               model override",
   "  --models <a,b>             several models (A/B matrix)",
@@ -42,12 +49,16 @@ const num = (name: string, raw: string, min: number, max: number): number => {
 };
 
 const positiveInt = (name: string, raw: string): number => {
-  if (!/^\d+$/.test(raw.trim()) || Number(raw) < 1) throw new Error(`--${name} must be an integer >= 1 (got "${raw}")\n${EVAL_USAGE}`);
+  if (!/^\d+$/.test(raw.trim()) || Number(raw) < 1)
+    throw new Error(`--${name} must be an integer >= 1 (got "${raw}")\n${EVAL_USAGE}`);
   return Number(raw);
 };
 
 const splitList = (raw: string | undefined): string[] =>
-  (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  (raw ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
 
 // A list flag that was passed must name at least one item: `--suite ","` is a usage error, never "not set".
 const list = (name: string, raw: string | undefined): string[] => {
@@ -65,7 +76,8 @@ function parseSuites(raw: string | undefined): SuiteName[] {
   const names = splitList(raw);
   if (!names.length) throw new Error(`--suite must contain at least one item\n${EVAL_USAGE}`);
   const unknown = names.find((n) => !(SUITE_NAMES as readonly string[]).includes(n));
-  if (unknown !== undefined) throw new Error(`unknown suite "${unknown}" (available: ${SUITE_NAMES.join(", ")})\n${EVAL_USAGE}`);
+  if (unknown !== undefined)
+    throw new Error(`unknown suite "${unknown}" (available: ${SUITE_NAMES.join(", ")})\n${EVAL_USAGE}`);
   return dedupe(names) as SuiteName[];
 }
 
@@ -114,7 +126,8 @@ export function parseEvalArgs(argv: readonly string[]): EvalCliOptions {
   const models = dedupe([...list("model", model), ...list("models", str("models"))]);
   const session = str("session");
   const probes = str("probes");
-  if (probes !== undefined && session === undefined) throw new Error(`--probes requires --session <path.jsonl>\n${EVAL_USAGE}`);
+  if (probes !== undefined && session === undefined)
+    throw new Error(`--probes requires --session <path.jsonl>\n${EVAL_USAGE}`);
   const suites = parseSuites(str("suite"));
   const judgeModel = str("judge-model");
   const judgeProfile = str("judge-profile");
@@ -158,7 +171,12 @@ export type ConfigDeps = {
   envFile?: string;
 };
 
-type ResolvedDeps = Required<Pick<ConfigDeps, "home" | "providersPath" | "loadProviders" | "loadConfig" | "loadProfileConfig" | "readText" | "envFile">>;
+type ResolvedDeps = Required<
+  Pick<
+    ConfigDeps,
+    "home" | "providersPath" | "loadProviders" | "loadConfig" | "loadProfileConfig" | "readText" | "envFile"
+  >
+>;
 
 function depsOf(deps?: ConfigDeps): ResolvedDeps {
   return {
@@ -172,7 +190,8 @@ function depsOf(deps?: ConfigDeps): ResolvedDeps {
   };
 }
 
-const isEnoent = (e: unknown): boolean => typeof e === "object" && e !== null && "code" in e && (e as { code?: unknown }).code === "ENOENT";
+const isEnoent = (e: unknown): boolean =>
+  typeof e === "object" && e !== null && "code" in e && (e as { code?: unknown }).code === "ENOENT";
 
 // The repo .env is optional: a provider profile drives the session without one. Any other read error is fatal.
 async function optionalEnv(path: string, deps: ResolvedDeps): Promise<Env> {
@@ -188,7 +207,7 @@ async function requiredEnv(path: string, deps: ResolvedDeps): Promise<Env> {
   try {
     return parseEnv(await deps.readText(path));
   } catch (e) {
-    if (isEnoent(e)) throw new Error(`config file not found: ${path} (run mte --setup or save a provider profile)`);
+    if (isEnoent(e)) throw new Error(`config file not found: ${path} (run xlr --setup or save a provider profile)`);
     throw new Error(`cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -275,7 +294,11 @@ export async function resolveTargets(opts: EvalCliOptions, deps?: ConfigDeps): P
 }
 
 // The judge runs on a provider of its own: its profile wins, then its model, else the active target.
-export async function resolveJudgeTarget(opts: EvalCliOptions, fallbackTarget: EvalTarget, deps?: ConfigDeps): Promise<EvalTarget> {
+export async function resolveJudgeTarget(
+  opts: EvalCliOptions,
+  fallbackTarget: EvalTarget,
+  deps?: ConfigDeps,
+): Promise<EvalTarget> {
   const d = depsOf(deps);
   if (opts.judgeProfile !== undefined) {
     const { store, path } = await loadStore(d.home, d);
@@ -283,13 +306,21 @@ export async function resolveJudgeTarget(opts: EvalCliOptions, fallbackTarget: E
     const env = await settingsEnv(opts, d);
     const cfg = d.loadProfileConfig(env, profile);
     const model = opts.judgeModel?.trim() || cfg.model.trim();
-    if (!model) throw new Error(`no judge model selected: pass --judge-model <id> or set MODEL on provider profile "${profile.name}"`);
+    if (!model)
+      throw new Error(
+        `no judge model selected: pass --judge-model <id> or set MODEL on provider profile "${profile.name}"`,
+      );
     return { id: targetId(profile.name, model), profile: profile.name, model, cfg: withModel(cfg, model) };
   }
   if (opts.judgeModel !== undefined) {
     const model = opts.judgeModel.trim();
     if (!model) throw new Error("--judge-model needs a value");
-    return { id: targetId(fallbackTarget.profile, model), profile: fallbackTarget.profile, model, cfg: withModel(fallbackTarget.cfg, model) };
+    return {
+      id: targetId(fallbackTarget.profile, model),
+      profile: fallbackTarget.profile,
+      model,
+      cfg: withModel(fallbackTarget.cfg, model),
+    };
   }
   return { ...fallbackTarget, cfg: { ...fallbackTarget.cfg, model: fallbackTarget.model } };
 }
@@ -317,13 +348,20 @@ export async function loadProbes(path: string): Promise<Probe[]> {
     if (item === null || typeof item !== "object" || Array.isArray(item)) throw new Error(`${where} is not an object`);
     const o = item as Record<string, unknown>;
     if (typeof o.question !== "string" || !o.question.trim()) throw new Error(`${where} needs a non-empty "question"`);
-    if (!isStringArray(o.need) || !o.need.length || o.need.some((s) => !s)) throw new Error(`${where} needs a non-empty "need" string array`);
+    if (!isStringArray(o.need) || !o.need.length || o.need.some((s) => !s))
+      throw new Error(`${where} needs a non-empty "need" string array`);
     if (o.id !== undefined && typeof o.id !== "string") throw new Error(`${where} has a non-string "id"`);
     if (o.avoid !== undefined && !isStringArray(o.avoid)) throw new Error(`${where} has a non-string-array "avoid"`);
-    if (o.regexNeed !== undefined && !isStringArray(o.regexNeed)) throw new Error(`${where} has a non-string-array "regexNeed"`);
-    if (o.regexAvoid !== undefined && !isStringArray(o.regexAvoid)) throw new Error(`${where} has a non-string-array "regexAvoid"`);
-    if (o.kind !== undefined && o.kind !== "fact" && o.kind !== "continuity") throw new Error(`${where} has an invalid "kind"`);
-    for (const pattern of [...(o.regexNeed as string[] | undefined ?? []), ...(o.regexAvoid as string[] | undefined ?? [])]) {
+    if (o.regexNeed !== undefined && !isStringArray(o.regexNeed))
+      throw new Error(`${where} has a non-string-array "regexNeed"`);
+    if (o.regexAvoid !== undefined && !isStringArray(o.regexAvoid))
+      throw new Error(`${where} has a non-string-array "regexAvoid"`);
+    if (o.kind !== undefined && o.kind !== "fact" && o.kind !== "continuity")
+      throw new Error(`${where} has an invalid "kind"`);
+    for (const pattern of [
+      ...((o.regexNeed as string[] | undefined) ?? []),
+      ...((o.regexAvoid as string[] | undefined) ?? []),
+    ]) {
       try {
         new RegExp(pattern, "i");
       } catch {

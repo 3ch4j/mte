@@ -26,7 +26,16 @@ function fakeRouter(replies: Reply[]) {
           const tc = rep.toolCalls[i]!;
           chunks.push(
             `data: ${JSON.stringify({
-              choices: [{ index: 0, delta: { tool_calls: [{ index: i, id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } }] } }],
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      { index: i, id: tc.id, type: "function", function: { name: tc.name, arguments: tc.arguments } },
+                    ],
+                  },
+                },
+              ],
             })}\n\n`,
           );
         }
@@ -48,7 +57,7 @@ let dir: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-memory-v2-e2e-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-memory-v2-e2e-")));
   dir = join(root, "project");
   home = join(root, "home");
   mkdirSync(dir, { recursive: true });
@@ -58,24 +67,45 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const r of routers.splice(0))
+    try {
+      r.stop();
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 async function repl(url: string, extra: Record<string, string> = {}) {
-  const cfg = join(root, "mte.env");
-  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  const cfg = join(root, "xlr.env");
+  writeFileSync(
+    cfg,
+    `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n")}\n`,
+  );
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
-    cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd: dir,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr) out += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr) out += dec.decode(c, { stream: true });
+  })();
   for (const t0 = Date.now(); !/\n› /.test(out); await Bun.sleep(20)) {
     if (Date.now() - t0 > 15_000) throw new Error(`timed out waiting for startup prompt; out:\n${out}`);
   }
@@ -84,7 +114,8 @@ async function repl(url: string, extra: Record<string, string> = {}) {
     proc.stdin.write(line + "\n");
     proc.stdin.flush();
     for (const t0 = Date.now(); !done.test(out.slice(mark)); await Bun.sleep(20)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${done} after "${line}"; out:\n${out.slice(mark)}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(`timed out waiting for ${done} after "${line}"; out:\n${out.slice(mark)}`);
     }
     return out.slice(mark);
   };
@@ -101,7 +132,11 @@ describe("L4 E2E Memory v2 REPL & Compaction", () => {
       // Turn 1: model saves & updates via memory tool (must be auto-approved without [y/n])
       {
         toolCalls: [
-          { id: "c1", name: "memory", arguments: JSON.stringify({ action: "save", topic: "decisions", note: "Use legacy polling" }) },
+          {
+            id: "c1",
+            name: "memory",
+            arguments: JSON.stringify({ action: "save", topic: "decisions", note: "Use legacy polling" }),
+          },
         ],
       },
       {
@@ -136,10 +171,16 @@ describe("L4 E2E Memory v2 REPL & Compaction", () => {
 
     const s1 = await repl(r1.url, { CONTEXT_WINDOW: "10000" });
     // `/remember global: always use bun test` MUST save to global:decisions (not global:always!)
-    const remGlobalDefault = await s1.sendAnd("/remember global: always use bun test", /remembered in memory\/_global\/decisions\.md/);
+    const remGlobalDefault = await s1.sendAnd(
+      "/remember global: always use bun test",
+      /remembered in memory\/_global\/decisions\.md/,
+    );
     expect(remGlobalDefault).toContain("memory/_global/decisions.md");
 
-    const remGlobalTopic = await s1.sendAnd("/remember global:preferences: Keep commits atomic", /remembered in memory\/_global\/preferences\.md/);
+    const remGlobalTopic = await s1.sendAnd(
+      "/remember global:preferences: Keep commits atomic",
+      /remembered in memory\/_global\/preferences\.md/,
+    );
     expect(remGlobalTopic).toContain("memory/_global/preferences.md");
 
     const memList = await s1.sendAnd("/memory list", /preferences/);

@@ -404,7 +404,7 @@ describe("L2 format and framing", () => {
     expect(call.init.credentials ?? req?.credentials).toBe("omit");
     expect(call.init.redirect ?? req?.redirect).toBe("manual");
     const headers = new Headers(req?.headers ?? call.init.headers);
-    expect(headers.get("user-agent")).toBe("mte-web/1");
+    expect(headers.get("user-agent")).toBe("xlr-web/1");
     expect(headers.get("accept")).toBe(
       "text/html,application/xhtml+xml,application/json,text/plain,text/markdown;q=0.9,*/*;q=0.1",
     );
@@ -1483,7 +1483,7 @@ describe("L1 search contract basics", () => {
     expect(seen.headers.get("authorization")).toBe(`Bearer ${SEARCH_KEY}`);
     expect(seen.headers.get("content-type")).toBe("application/json");
     expect(seen.headers.get("accept")).toBe("application/json");
-    expect(seen.headers.get("user-agent")).toBe("mte-web/1");
+    expect(seen.headers.get("user-agent")).toBe("xlr-web/1");
     const body = seen.body;
     if (body === null || typeof body !== "object") throw new Error("search body is not a JSON object");
     expect(body).toEqual({
@@ -1669,14 +1669,14 @@ describe("L3 search errors and recovery", () => {
     const t = createWeb({ fetchImpl });
     for (const env of [{}, { TAVILY_API_KEY: "" }, { OTHER: "x" }]) {
       const e = await fail(runSearch(t, { query: "no key" }, env));
-      expect(e.message).toBe("web search is not configured: set TAVILY_API_KEY in the mte .env");
+      expect(e.message).toBe("web search is not configured: set TAVILY_API_KEY in the xlr .env");
     }
     expect(calls).toHaveLength(0);
   });
 
   test("HTTP failures map to exact messages that never include the key", async () => {
     for (const [status, message] of [
-      [401, "search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)"],
+      [401, "search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the xlr .env)"],
       [403, "search failed: HTTP 403 (Tavily key or plan does not allow search)"],
       [429, "search failed: HTTP 429 (rate limited)"],
       [
@@ -1840,7 +1840,7 @@ describe("L4 search real-world edges", () => {
       const t = createWeb({ fetchImpl });
       for (const env of [{}, { TAVILY_API_KEY: "" }]) {
         const e = await fail(runSearch(t, { query: "env" }, env));
-        expect(e.message).toBe("web search is not configured: set TAVILY_API_KEY in the mte .env");
+        expect(e.message).toBe("web search is not configured: set TAVILY_API_KEY in the xlr .env");
       }
       expect(calls).toHaveLength(0);
     } finally {
@@ -1853,7 +1853,7 @@ describe("L4 search real-world edges", () => {
     const { fetchImpl, calls } = fakeFetch(() => searchResponse({ results: [] }));
     const t = createWeb({ fetchImpl });
     const missing = await fail(runSearch(t, { query: "key arg", TAVILY_API_KEY: SEARCH_KEY }, {}));
-    expect(missing.message).toBe("web search is not configured: set TAVILY_API_KEY in the mte .env");
+    expect(missing.message).toBe("web search is not configured: set TAVILY_API_KEY in the xlr .env");
     expect(calls).toHaveLength(0);
 
     await runSearch(

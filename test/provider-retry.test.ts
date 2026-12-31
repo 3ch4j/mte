@@ -7,16 +7,16 @@ import { join } from "node:path";
 import { loadConfig } from "../src/index.ts";
 import { createProvider, type Message, type ProviderConfig } from "../src/provider.ts";
 import {
+  computeRetryDelay,
   DEFAULT_MAX_RETRIES,
   DEFAULT_RETRY_BASE_MS,
   DEFAULT_RETRY_MAX_DELAY_MS,
-  RETRYABLE_STATUSES,
-  computeRetryDelay,
   isRetryableNetworkError,
   isRetryableStatus,
   parseRetryAfter,
-  sleepAbortable,
+  RETRYABLE_STATUSES,
   type RetryInfo,
+  sleepAbortable,
 } from "../src/retry.ts";
 
 const USER: Message[] = [{ role: "user", content: "hi" }];
@@ -25,13 +25,21 @@ const procs: { kill(): void }[] = [];
 let root: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-retry-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-retry-")));
 });
 
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const s of servers.splice(0)) try { s.stop(true); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const s of servers.splice(0))
+    try {
+      s.stop(true);
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+  } catch {}
 });
 
 function serve(handler: (req: Request, n: number) => Response | Promise<Response>) {
@@ -49,33 +57,37 @@ function serve(handler: (req: Request, n: number) => Response | Promise<Response
   servers.push(server);
   return {
     base: `http://127.0.0.1:${server.port}/v1`,
-    get hits() { return hits; },
-    stop() { server.stop(true); },
+    get hits() {
+      return hits;
+    },
+    stop() {
+      server.stop(true);
+    },
   };
 }
 
 const sseChat = (text: string) =>
   new Response(
-    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n`
-    + `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`
-    + "data: [DONE]\n\n",
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n` +
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+      "data: [DONE]\n\n",
     { headers: { "content-type": "text/event-stream" } },
   );
 
 const sseAnthropic = (text: string) =>
   new Response(
-    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1 } } })}\n\n`
-    + `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`
-    + `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}\n\n`
-    + `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })}\n\n`
-    + `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { usage: { input_tokens: 1 } } })}\n\n` +
+      `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n` +
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}\n\n` +
+      `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } })}\n\n` +
+      `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
     { headers: { "content-type": "text/event-stream" } },
   );
 
 const sseResponses = (text: string) =>
   new Response(
-    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\n`
-    + `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`,
+    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}\n\n` +
+      `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1 } } })}\n\n`,
     { headers: { "content-type": "text/event-stream" } },
   );
 
@@ -128,8 +140,12 @@ describe("L1 contract basics", () => {
     expect(computeRetryDelay(3, { baseDelayMs: 500, maxDelayMs: 30_000, random: () => 1 })).toBe(2000);
     expect(computeRetryDelay(10, { baseDelayMs: 500, maxDelayMs: 5000, random: () => 1 })).toBe(5000);
     // retryAfterMs overrides exponential backoff but still respects maxDelayMs
-    expect(computeRetryDelay(1, { retryAfterMs: 1200, baseDelayMs: 500, maxDelayMs: 30_000, random: () => 0 })).toBe(1200);
-    expect(computeRetryDelay(1, { retryAfterMs: 90_000, baseDelayMs: 500, maxDelayMs: 30_000, random: () => 0 })).toBe(30_000);
+    expect(computeRetryDelay(1, { retryAfterMs: 1200, baseDelayMs: 500, maxDelayMs: 30_000, random: () => 0 })).toBe(
+      1200,
+    );
+    expect(computeRetryDelay(1, { retryAfterMs: 90_000, baseDelayMs: 500, maxDelayMs: 30_000, random: () => 0 })).toBe(
+      30_000,
+    );
   });
 
   test("createProvider retries transient 429/502/503/504/529/408 and succeeds", async () => {
@@ -143,7 +159,9 @@ describe("L1 contract basics", () => {
         model: "m",
         retryBaseDelayMs: 100,
         retryRandom: () => 1,
-        retrySleep: async (ms) => { sleeps.push(ms); },
+        retrySleep: async (ms) => {
+          sleeps.push(ms);
+        },
         onRetry: (info) => retries.push(info),
       });
       expect(done.message.content).toBe(`ok-${status}`);
@@ -219,7 +237,8 @@ describe("L2 format and framing", () => {
     const fixedNow = () => Date.UTC(2026, 9, 21, 7, 28, 0);
     const s = serve((_req, n) => {
       if (n === 1) return new Response("slow down", { status: 429, headers: { "Retry-After": "2" } });
-      if (n === 2) return new Response("still busy", { status: 503, headers: { "Retry-After": "Wed, 21 Oct 2026 07:28:04 GMT" } });
+      if (n === 2)
+        return new Response("still busy", { status: 503, headers: { "Retry-After": "Wed, 21 Oct 2026 07:28:04 GMT" } });
       return sseChat("done");
     });
     const sleeps: number[] = [];
@@ -230,7 +249,9 @@ describe("L2 format and framing", () => {
       retryBaseDelayMs: 100,
       retryMaxDelayMs: 30_000,
       retryNow: fixedNow,
-      retrySleep: async (ms) => { sleeps.push(ms); },
+      retrySleep: async (ms) => {
+        sleeps.push(ms);
+      },
     });
     expect(done.message.content).toBe("done");
     expect(s.hits).toBe(3);
@@ -329,10 +350,12 @@ describe("L3 errors and recovery", () => {
   });
 
   test("mid-stream cutoff or stall after 200 is NEVER retried (no duplicate partial output)", async () => {
-    const s = serve(() => new Response(
-      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "partial" } }] })}\n\n`,
-      { headers: { "content-type": "text/event-stream" } },
-    ));
+    const s = serve(
+      () =>
+        new Response(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "partial" } }] })}\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        }),
+    );
     const retries: RetryInfo[] = [];
     const deltas: string[] = [];
     const p = createProvider({
@@ -398,14 +421,19 @@ describe("L4 real-world edges", () => {
     const s = serve(() => new Response("rate limit", { status: 429, headers: { "Retry-After": "10" } }));
     const ac = new AbortController();
     const t0 = Date.now();
-    const err = await runStream({
-      baseUrl: s.base,
-      apiKey: "sk-test",
-      model: "m",
-      maxRetries: 3,
-      retryMaxDelayMs: 30_000,
-      onRetry: () => { setTimeout(() => ac.abort(), 50); },
-    }, ac.signal).catch((e) => e);
+    const err = await runStream(
+      {
+        baseUrl: s.base,
+        apiKey: "sk-test",
+        model: "m",
+        maxRetries: 3,
+        retryMaxDelayMs: 30_000,
+        onRetry: () => {
+          setTimeout(() => ac.abort(), 50);
+        },
+      },
+      ac.signal,
+    ).catch((e) => e);
     expect(Date.now() - t0).toBeLessThan(1500);
     expect(s.hits).toBe(1);
     expect(String(err?.name ?? err?.message)).toMatch(/abort/i);
@@ -448,7 +476,9 @@ describe("L4 real-world edges", () => {
       model: "m",
       retryBaseDelayMs: 10,
       retrySleep: async () => {},
-      onRetry: () => { throw new Error("UI crashed"); },
+      onRetry: () => {
+        throw new Error("UI crashed");
+      },
     });
     expect(done.message.content).toBe("survived");
     expect(s.hits).toBe(2);
@@ -457,9 +487,14 @@ describe("L4 real-world edges", () => {
   test("a stalled 503 error body still retries cleanly with a fresh idle controller", async () => {
     const s = serve((_req, n) => {
       if (n === 1) {
-        return new Response(new ReadableStream({
-          start(c) { c.enqueue(new TextEncoder().encode("partial error")); },
-        }), { status: 503 });
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode("partial error"));
+            },
+          }),
+          { status: 503 },
+        );
       }
       return sseChat("recovered-after-stall");
     });
@@ -488,14 +523,17 @@ describe("L4 real-world edges", () => {
 
     const s = serve((_req, n) => (n === 1 ? new Response("rate limited", { status: 429 }) : sseChat("all-clear")));
     const envFile = join(root, ".env");
-    writeFileSync(envFile, [
-      `OPENAI_BASE_URL=${s.base}`,
-      "OPENAI_API_KEY=sk-test",
-      "MODEL=test-model",
-      "MAX_RETRIES=2",
-      "RETRY_BASE_MS=50",
-      "RETRY_MAX_MS=200",
-    ].join("\n") + "\n");
+    writeFileSync(
+      envFile,
+      [
+        `OPENAI_BASE_URL=${s.base}`,
+        "OPENAI_API_KEY=sk-test",
+        "MODEL=test-model",
+        "MAX_RETRIES=2",
+        "RETRY_BASE_MS=50",
+        "RETRY_MAX_MS=200",
+      ].join("\n") + "\n",
+    );
 
     const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "index.ts"), "--config", envFile], {
       cwd,

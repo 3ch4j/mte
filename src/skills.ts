@@ -28,9 +28,7 @@ export type SkillEntry = {
 export type SkillWarning = { path: string; reason: string };
 export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
 
-export type FrontmatterResult =
-  | { data: Record<string, string>; body: string }
-  | { error: string };
+export type FrontmatterResult = { data: Record<string, string>; body: string } | { error: string };
 
 export type SaveSkillInput = {
   name: string;
@@ -62,7 +60,10 @@ function tryRealpath(p: string): string | undefined {
 const clipText = (text: string, max: number) => (text.length <= max ? text : text.slice(0, cutAt(text, max)));
 
 function normalizeLine(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/\s*\n\s*/g, " ").trim();
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(/\s*\n\s*/g, " ")
+    .trim();
 }
 
 function firstNonEmptyLine(text: string): string {
@@ -142,7 +143,7 @@ export function parseFrontmatter(text: string): FrontmatterResult {
 }
 
 function yamlScalar(value: string): string {
-  if (/^[A-Za-z0-9][A-Za-z0-9 .,()_\/-]*$/.test(value) && !/^(true|false|null|yes|no|~)$/i.test(value)) return value;
+  if (/^[A-Za-z0-9][A-Za-z0-9 .,()_/-]*$/.test(value) && !/^(true|false|null|yes|no|~)$/i.test(value)) return value;
   return JSON.stringify(value);
 }
 
@@ -190,22 +191,25 @@ async function collectCompanionFiles(realDir: string, warnings: SkillWarning[], 
 
 type Candidate = { entry: SkillEntry; kind: "dir" | "file"; source: string };
 
-// Ensure <base>/.mte and <base>/.mte/skills are non-symlink directories (when they exist) and that the resolved root
-// equals join(realBase, ".mte", "skills").
-function checkSkillsRootComponents(base: string, root: string): { ok: true; realRoot?: string } | { ok: false; reason: string } {
+// Ensure <base>/.xlr and <base>/.xlr/skills are non-symlink directories (when they exist) and that the resolved root
+// equals join(realBase, ".xlr", "skills").
+function checkSkillsRootComponents(
+  base: string,
+  root: string,
+): { ok: true; realRoot?: string } | { ok: false; reason: string } {
   const realBase = tryRealpath(base) ?? resolve(base);
-  const mteDir = join(realBase, ".mte");
+  const xlrDir = join(realBase, ".xlr");
   try {
-    const mteStat = lstatSync(mteDir);
-    if (mteStat.isSymbolicLink() || !mteStat.isDirectory()) {
-      return { ok: false, reason: "skills directory escapes the scope base (.mte must not be a symlink)" };
+    const xlrStat = lstatSync(xlrDir);
+    if (xlrStat.isSymbolicLink() || !xlrStat.isDirectory()) {
+      return { ok: false, reason: "skills directory escapes the scope base (.xlr must not be a symlink)" };
     }
   } catch (e) {
-    if (!isEnoent(e)) return { ok: false, reason: `cannot access .mte: ${errText(e)}` };
+    if (!isEnoent(e)) return { ok: false, reason: `cannot access .xlr: ${errText(e)}` };
     return { ok: true };
   }
   try {
-    const skillsStat = lstatSync(join(mteDir, "skills"));
+    const skillsStat = lstatSync(join(xlrDir, "skills"));
     if (skillsStat.isSymbolicLink() || !skillsStat.isDirectory()) {
       return { ok: false, reason: "skills directory escapes the scope base (must not be a symlink)" };
     }
@@ -215,7 +219,7 @@ function checkSkillsRootComponents(base: string, root: string): { ok: true; real
   }
   const realRoot = tryRealpath(root);
   if (!realRoot) return { ok: true };
-  const expected = join(realBase, ".mte", "skills");
+  const expected = join(realBase, ".xlr", "skills");
   if (!isInside(realBase, realRoot) || foldPath(realRoot) !== foldPath(expected)) {
     return { ok: false, reason: "skills directory escapes the scope base" };
   }
@@ -453,7 +457,7 @@ async function scanScope(
 }
 
 export async function hasProjectSkills(cwd: string): Promise<boolean> {
-  const projectRoot = join(cwd, ".mte", "skills");
+  const projectRoot = join(cwd, ".xlr", "skills");
   const checked = checkSkillsRootComponents(cwd, projectRoot);
   if (!checked.ok || !checked.realRoot) return false;
   try {
@@ -470,8 +474,8 @@ export async function discoverSkills(
 ): Promise<DiscoverResult> {
   const home = opts.home ?? homedir();
   const warnings: SkillWarning[] = [];
-  const globalRoot = join(home, ".mte", "skills");
-  const projectRoot = join(cwd, ".mte", "skills");
+  const globalRoot = join(home, ".xlr", "skills");
+  const projectRoot = join(cwd, ".xlr", "skills");
 
   const globalMap = await scanScope(globalRoot, "global", warnings, home);
 
@@ -480,10 +484,11 @@ export async function discoverSkills(
   const sameRoot =
     resolve(projectRoot) === resolve(globalRoot) ||
     (realGlobal !== undefined && realProject !== undefined && foldPath(realGlobal) === foldPath(realProject)) ||
-    resolve(cwd) === resolve(join(home, ".mte"));
-  const projectMap = sameRoot || opts.allowProject !== true
-    ? new Map<string, Candidate>()
-    : await scanScope(projectRoot, "project", warnings, cwd);
+    resolve(cwd) === resolve(join(home, ".xlr"));
+  const projectMap =
+    sameRoot || opts.allowProject !== true
+      ? new Map<string, Candidate>()
+      : await scanScope(projectRoot, "project", warnings, cwd);
 
   const merged = new Map<string, SkillEntry>();
   for (const [name, candidate] of globalMap) merged.set(name, candidate.entry);
@@ -627,7 +632,7 @@ export async function readSkillFile(
     assertNoProjectSymlinkComponents(entry.dirPath, targetLex, relPath);
   }
   if (isProtectedReal(real, protectedPaths)) {
-    throw new Error(`path is protected (mte config): ${relPath}`);
+    throw new Error(`path is protected (xlr config): ${relPath}`);
   }
   let st;
   try {
@@ -670,7 +675,7 @@ function skillsRoot(cwd: string, scope: SkillScope, home?: string): string {
   if (scope !== "project" && scope !== "global") {
     throw new Error(`invalid skill scope "${String(scope)}" (use "project" or "global")`);
   }
-  return scope === "global" ? join(home ?? homedir(), ".mte", "skills") : join(cwd, ".mte", "skills");
+  return scope === "global" ? join(home ?? homedir(), ".xlr", "skills") : join(cwd, ".xlr", "skills");
 }
 
 function skillsBase(cwd: string, scope: SkillScope, home?: string): string {
@@ -687,7 +692,7 @@ function assertSkillsRoot(root: string, base: string, scope: SkillScope): void {
   } catch (e) {
     throw new Error(`cannot resolve skills directory: ${errText(e)}`);
   }
-  const expected = join(tryRealpath(base) ?? resolve(base), ".mte", "skills");
+  const expected = join(tryRealpath(base) ?? resolve(base), ".xlr", "skills");
   if (!isInside(base, realRoot) || foldPath(realRoot) !== foldPath(expected)) {
     throw new Error(`skills directory escapes the ${scope} base: ${root}`);
   }
@@ -717,12 +722,19 @@ async function writePrivate(real: string, data: string): Promise<void> {
 
 function validateName(name: string): void {
   if (typeof name !== "string" || !SKILL_NAME_RE.test(name)) {
-    throw new Error(`invalid skill name "${String(name)}" (lowercase letters, digits, dashes, underscores; max 64 chars)`);
+    throw new Error(
+      `invalid skill name "${String(name)}" (lowercase letters, digits, dashes, underscores; max 64 chars)`,
+    );
   }
 }
 
 export async function saveSkill(cwd: string, input: SaveSkillInput, opts?: { home?: string }): Promise<SkillEntry>;
-export async function saveSkill(cwd: string, name: string, content: string, opts?: SaveSkillOptions): Promise<SkillEntry>;
+export async function saveSkill(
+  cwd: string,
+  name: string,
+  content: string,
+  opts?: SaveSkillOptions,
+): Promise<SkillEntry>;
 export async function saveSkill(
   cwd: string,
   inputOrName: SaveSkillInput | string,
@@ -908,4 +920,3 @@ export async function deleteSkill(
     else await unlink(target.path);
   }
 }
-

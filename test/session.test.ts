@@ -3,11 +3,17 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  buildSessionContext, captureGitSnapshot, createSession, encodeProjectPath, listSessions, loadSession,
-  restoreGitSnapshot, type SessionEntry,
-} from "../src/session.ts";
 import type { Message } from "../src/provider.ts";
+import {
+  buildSessionContext,
+  captureGitSnapshot,
+  createSession,
+  encodeProjectPath,
+  listSessions,
+  loadSession,
+  restoreGitSnapshot,
+  type SessionEntry,
+} from "../src/session.ts";
 
 const POSIX = process.platform !== "win32";
 let root: string;
@@ -15,7 +21,7 @@ let cwd: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-session-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-session-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -29,12 +35,15 @@ afterEach(() => {
 });
 
 const git = (args: string[], cwd2 = cwd) =>
-  Bun.spawnSync(["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main", ...args], {
-    cwd: cwd2,
-    env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  Bun.spawnSync(
+    ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main", ...args],
+    {
+      cwd: cwd2,
+      env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
 const gitOk = (args: string[], cwd2 = cwd) => {
   const r = git(args, cwd2);
   if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr.toString()}`);
@@ -47,7 +56,7 @@ const assistant = (content: string): Message => ({ role: "assistant", content })
 describe("L1 contract basics", () => {
   test("create, append, reload: a linear tree with id/parentId and private permissions", async () => {
     const store = await createSession({ cwd, model: "m1", home, now: new Date(2026, 11, 5, 10, 30, 0) });
-    expect(store.path).toContain(join(home, ".mte", "sessions"));
+    expect(store.path).toContain(join(home, ".xlr", "sessions"));
     expect(store.path.endsWith(".jsonl")).toBe(true);
     const m1 = user("hello");
     const e1 = await store.appendMessage(m1);
@@ -58,7 +67,7 @@ describe("L1 contract basics", () => {
     expect(store.leafId()).toBe(e2.id);
     if (POSIX) {
       expect(statSync(store.path).mode & 0o777).toBe(0o600);
-      expect(statSync(join(home, ".mte", "sessions", encodeProjectPath(cwd))).mode & 0o777).toBe(0o700);
+      expect(statSync(join(home, ".xlr", "sessions", encodeProjectPath(cwd))).mode & 0o777).toBe(0o700);
     }
     const loaded = await loadSession(store.path);
     expect(loaded.id).toBe(store.id);
@@ -76,7 +85,9 @@ describe("L1 contract basics", () => {
     const a = await createSession({ cwd, model: "m", home, now: new Date(2026, 0, 1, 9, 0, 0) });
     const b = await createSession({ cwd, model: "m", home, now: new Date(2026, 11, 1, 9, 0, 0) });
     const c = await createSession({ cwd, model: "m", home, now: new Date(2026, 5, 1, 9, 0, 0) });
-    await c.appendMessage(user("first project question that is quite long and will be clipped at the eighty character boundary for sure"));
+    await c.appendMessage(
+      user("first project question that is quite long and will be clipped at the eighty character boundary for sure"),
+    );
     const list = await listSessions(cwd, { home });
     // Empty sessions sort by their header time; c is newer (a real append time) and may sit anywhere above them.
     expect(list.filter((s) => s.messageCount === 0).map((s) => s.id)).toEqual([b.id, a.id]);
@@ -141,7 +152,11 @@ describe("L2 format and framing", () => {
 describe("L3 errors and recovery", () => {
   test("a missing or invalid header throws invalid session file", async () => {
     const noHeader = join(root, "no-header.jsonl");
-    writeFileSync(noHeader, JSON.stringify({ id: "x", parentId: "y", ts: new Date().toISOString(), type: "message", message: user("x") }) + "\n");
+    writeFileSync(
+      noHeader,
+      JSON.stringify({ id: "x", parentId: "y", ts: new Date().toISOString(), type: "message", message: user("x") }) +
+        "\n",
+    );
     await expect(loadSession(noHeader)).rejects.toThrow(/invalid session file/);
     const bad = join(root, "bad.jsonl");
     writeFileSync(bad, "not json\n");
@@ -215,7 +230,7 @@ describe("L3 errors and recovery", () => {
 });
 
 describe("L4 real-world edges", () => {
-  test("unborn HEAD is captured with head \"\" and restored", async () => {
+  test('unborn HEAD is captured with head "" and restored', async () => {
     gitOk(["init", "-q"]);
     gitOk(["config", "core.autocrlf", "false"]);
     writeFileSync(join(cwd, "a.txt"), "before\n");

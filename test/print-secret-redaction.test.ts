@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, loadProfileConfig } from "../src/config.ts";
-import { createAnsiDecoder, formatNdjsonEvent, redactSecrets, runPrintMode, type CliFlags } from "../src/print.ts";
+import { type CliFlags, createAnsiDecoder, formatNdjsonEvent, redactSecrets, runPrintMode } from "../src/print.ts";
 import { redactSecret } from "../src/provider.ts";
 import { loadProviders, validateProfile } from "../src/providers.ts";
 
@@ -11,31 +11,66 @@ const marker = "[REDACTED]";
 const entry = join(import.meta.dir, "..", "src", "index.ts");
 
 async function runPrint(opts: {
-  key: string; chunks?: string[]; reasoning?: string[]; headers?: Record<string, string>;
-  urlQuery?: string; json?: boolean;
+  key: string;
+  chunks?: string[];
+  reasoning?: string[];
+  headers?: Record<string, string>;
+  urlQuery?: string;
+  json?: boolean;
 }) {
-  const cwd = mkdtempSync(join(tmpdir(), "mte-print-redaction-"));
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-    if (new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "local" }] });
-    const pieces = [
-      ...(opts.reasoning ?? []).map((reasoning_content) => ({ reasoning_content })),
-      ...(opts.chunks ?? []).map((content) => ({ content })),
-    ];
-    const sse = pieces.map((delta) => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`).join("") + "data: [DONE]\n\n";
-    return new Response(sse, { headers: { "content-type": "text/event-stream" } });
-  } });
+  const cwd = mkdtempSync(join(tmpdir(), "xlr-print-redaction-"));
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      if (new URL(req.url).pathname.endsWith("/models")) return Response.json({ data: [{ id: "local" }] });
+      const pieces = [
+        ...(opts.reasoning ?? []).map((reasoning_content) => ({ reasoning_content })),
+        ...(opts.chunks ?? []).map((content) => ({ content })),
+      ];
+      const sse =
+        pieces.map((delta) => `data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`).join("") + "data: [DONE]\n\n";
+      return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
   try {
     const config = join(cwd, "settings.env");
-    writeFileSync(config, [
-      `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1${opts.urlQuery ?? ""}`,
-      `OPENAI_API_KEY=${opts.key}`, "MODEL=local", "SHOW_REASONING=on",
-      `EXTRA_HEADERS=${JSON.stringify(opts.headers ?? {})}`,
-    ].join("\n"), { mode: 0o600 });
-    const proc = Bun.spawn([process.execPath, "--no-env-file", entry, "--config", config, "-p",
-      "--no-session", ...(opts.json ? ["--json"] : []), "prompt"], {
-      cwd, env: { ...process.env, HOME: cwd, USERPROFILE: cwd, NO_COLOR: "1" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    writeFileSync(
+      config,
+      [
+        `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1${opts.urlQuery ?? ""}`,
+        `OPENAI_API_KEY=${opts.key}`,
+        "MODEL=local",
+        "SHOW_REASONING=on",
+        `EXTRA_HEADERS=${JSON.stringify(opts.headers ?? {})}`,
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+    const proc = Bun.spawn(
+      [
+        process.execPath,
+        "--no-env-file",
+        entry,
+        "--config",
+        config,
+        "-p",
+        "--no-session",
+        ...(opts.json ? ["--json"] : []),
+        "prompt",
+      ],
+      {
+        cwd,
+        env: { ...process.env, HOME: cwd, USERPROFILE: cwd, NO_COLOR: "1" },
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
     expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
     return stdout;
   } finally {
@@ -45,7 +80,10 @@ async function runPrint(opts: {
 }
 
 function events(stdout: string) {
-  return stdout.trimEnd().split("\n").map((line) => JSON.parse(line));
+  return stdout
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line));
 }
 
 describe("L1 print redaction basics", () => {
@@ -62,7 +100,12 @@ describe("L2 print redaction framing", () => {
     const expected = `spinning pin2 then: ${marker}!`;
     expect(await runPrint(opts)).toBe(`${expected}\n`);
     const result = events(await runPrint({ ...opts, json: true }));
-    expect(result.filter(({ type }) => type === "text").map(({ delta }) => delta).join("")).toBe(expected);
+    expect(
+      result
+        .filter(({ type }) => type === "text")
+        .map(({ delta }) => delta)
+        .join(""),
+    ).toBe(expected);
     expect(result.at(-1)).toMatchObject({ type: "result", ok: true, text: expected, exitCode: 0 });
   });
 });
@@ -82,13 +125,28 @@ describe("L4 print redaction credential sources", () => {
     const header = 'header"token/secret';
     const urlEncoded = encodeURIComponent(urlSecret);
     const jsonEscaped = JSON.stringify(header).slice(1, -1);
-    const out = events(await runPrint({
-      key: "stub", json: true, headers: { "X-Custom": `Bearer ${header}` }, urlQuery: `?api_key=${urlEncoded}`,
-      chunks: ["text: ", urlEncoded.slice(0, 9), urlEncoded.slice(9), " end"],
-      reasoning: ["reason: ", jsonEscaped.slice(0, 8), jsonEscaped.slice(8), " end"],
-    }));
-    expect(out.filter(({ type }) => type === "text").map(({ delta }) => delta).join("")).toBe(`text: ${marker} end`);
-    expect(out.filter(({ type }) => type === "reasoning").map(({ delta }) => delta).join("")).toBe(`reason: ${marker} end`);
+    const out = events(
+      await runPrint({
+        key: "stub",
+        json: true,
+        headers: { "X-Custom": `Bearer ${header}` },
+        urlQuery: `?api_key=${urlEncoded}`,
+        chunks: ["text: ", urlEncoded.slice(0, 9), urlEncoded.slice(9), " end"],
+        reasoning: ["reason: ", jsonEscaped.slice(0, 8), jsonEscaped.slice(8), " end"],
+      }),
+    );
+    expect(
+      out
+        .filter(({ type }) => type === "text")
+        .map(({ delta }) => delta)
+        .join(""),
+    ).toBe(`text: ${marker} end`);
+    expect(
+      out
+        .filter(({ type }) => type === "reasoning")
+        .map(({ delta }) => delta)
+        .join(""),
+    ).toBe(`reason: ${marker} end`);
     expect(out.at(-1)?.text).toBe(`text: ${marker} end`);
   });
 });
@@ -100,9 +158,15 @@ type ScriptTurn = {
   usage?: { prompt_tokens: number; completion_tokens: number; total_tokens?: number };
 };
 
-function printCfg(baseUrl: string, opts: {
-  key?: string; tavily?: string; headers?: Record<string, string>; showReasoning?: boolean;
-} = {}) {
+function printCfg(
+  baseUrl: string,
+  opts: {
+    key?: string;
+    tavily?: string;
+    headers?: Record<string, string>;
+    showReasoning?: boolean;
+  } = {},
+) {
   return {
     baseUrl,
     apiKey: opts.key ?? "sk-test-key-12345678",
@@ -143,33 +207,44 @@ async function readWithDeadline(reader: ByteReader, ms: number, message: string)
 async function reapChild(child: ReturnType<typeof Bun.spawn> | undefined, exited: () => boolean, ms = 2_000) {
   if (!child) return;
   if (!exited()) {
-    try { child.kill("SIGKILL"); } catch {}
+    try {
+      child.kill("SIGKILL");
+    } catch {}
   }
-  await withDeadline(child.exited.catch(() => -1), ms, "child did not exit").catch(() => {});
+  await withDeadline(
+    child.exited.catch(() => -1),
+    ms,
+    "child did not exit",
+  ).catch(() => {});
 }
 
-async function withGatedPrint(opts: {
-  key: string;
-  tavily?: string;
-  before: Array<Record<string, unknown>>;
-  after?: Array<Record<string, unknown>>;
-  json?: boolean;
-  showReasoning?: boolean;
-}, fn: (ctx: {
-  stdout: () => string;
-  stderr: () => string;
-  waitFor: (pred: (stdout: string, stderr: string) => boolean, ms: number, message: string) => Promise<void>;
-  release: () => void;
-  finish: () => Promise<{ code: 0 | 1; stdout: string; stderr: string }>;
-}) => Promise<void>) {
-  const root = mkdtempSync(join(tmpdir(), "mte-print-gated-"));
+async function withGatedPrint(
+  opts: {
+    key: string;
+    tavily?: string;
+    before: Array<Record<string, unknown>>;
+    after?: Array<Record<string, unknown>>;
+    json?: boolean;
+    showReasoning?: boolean;
+  },
+  fn: (ctx: {
+    stdout: () => string;
+    stderr: () => string;
+    waitFor: (pred: (stdout: string, stderr: string) => boolean, ms: number, message: string) => Promise<void>;
+    release: () => void;
+    finish: () => Promise<{ code: 0 | 1; stdout: string; stderr: string }>;
+  }) => Promise<void>,
+) {
+  const root = mkdtempSync(join(tmpdir(), "xlr-print-gated-"));
   const home = join(root, "home");
   const cwd = join(root, "work");
   mkdirSync(home, { recursive: true });
   mkdirSync(cwd, { recursive: true });
   const enc = new TextEncoder();
   let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
   let requestSeen = false;
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -196,7 +271,11 @@ async function withGatedPrint(opts: {
   let stdout = "";
   let stderr = "";
   let wake: Array<() => void> = [];
-  const notify = () => { const w = wake; wake = []; for (const fn of w) fn(); };
+  const notify = () => {
+    const w = wake;
+    wake = [];
+    for (const fn of w) fn();
+  };
   let run: Promise<0 | 1> | undefined;
   const finish = async () => {
     release();
@@ -214,8 +293,14 @@ async function withGatedPrint(opts: {
         cfg: printCfg(`http://127.0.0.1:${server.port}/v1`, opts) as any,
         envFile: join(home, ".env"),
       }),
-      stdout: (s) => { stdout += s; notify(); },
-      stderr: (s) => { stderr += s; notify(); },
+      stdout: (s) => {
+        stdout += s;
+        notify();
+      },
+      stderr: (s) => {
+        stderr += s;
+        notify();
+      },
     });
     const waitFor = async (pred: (out: string, err: string) => boolean, ms: number, message: string) => {
       const deadline = Date.now() + ms;
@@ -246,14 +331,19 @@ async function withGatedPrint(opts: {
     expect(requestSeen).toBe(true);
   } finally {
     release();
-    if (run) await withDeadline(run.catch(() => 0), 3_000, "gated print run did not stop").catch(() => {});
+    if (run)
+      await withDeadline(
+        run.catch(() => 0),
+        3_000,
+        "gated print run did not stop",
+      ).catch(() => {});
     server.stop(true);
     rmSync(root, { recursive: true, force: true });
   }
 }
 
 async function runConfigCli(cfgName: string, cfgText: string, args: string[]) {
-  const root = mkdtempSync(join(tmpdir(), "mte-print-config-"));
+  const root = mkdtempSync(join(tmpdir(), "xlr-print-config-"));
   const home = join(root, "home");
   const cwd = join(root, "work");
   mkdirSync(home, { recursive: true });
@@ -269,10 +359,25 @@ async function runConfigCli(cfgName: string, cfgText: string, args: string[]) {
       stdout: "pipe",
       stderr: "pipe",
     });
-    child.exited.then(() => { exited = true; }, () => { exited = true; });
+    child.exited.then(
+      () => {
+        exited = true;
+      },
+      () => {
+        exited = true;
+      },
+    );
     const [stdout, stderr, code] = await Promise.all([
-      withDeadline(new Response(child.stdout as ReadableStream<Uint8Array>).text(), 4_000, "config CLI stdout timed out"),
-      withDeadline(new Response(child.stderr as ReadableStream<Uint8Array>).text(), 4_000, "config CLI stderr timed out"),
+      withDeadline(
+        new Response(child.stdout as ReadableStream<Uint8Array>).text(),
+        4_000,
+        "config CLI stdout timed out",
+      ),
+      withDeadline(
+        new Response(child.stderr as ReadableStream<Uint8Array>).text(),
+        4_000,
+        "config CLI stderr timed out",
+      ),
       withDeadline(child.exited, 4_000, "config CLI exit timed out"),
     ]);
     return { code, stdout, stderr };
@@ -294,7 +399,10 @@ function sseScriptServer(turns: ScriptTurn[]) {
       await req.json().catch(() => undefined);
       const turn = turns[Math.min(idx++, turns.length - 1)] ?? {};
       if (turn.status && turn.status >= 400) {
-        return new Response(turn.errorBody ?? "boom", { status: turn.status, headers: { "content-type": "application/json" } });
+        return new Response(turn.errorBody ?? "boom", {
+          status: turn.status,
+          headers: { "content-type": "application/json" },
+        });
       }
       const enc = new TextEncoder();
       const deltas = turn.deltas ?? [];
@@ -302,7 +410,11 @@ function sseScriptServer(turns: ScriptTurn[]) {
       const stream = new ReadableStream({
         start(c) {
           for (const delta of deltas) c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`));
-          c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: hasTools ? "tool_calls" : "stop" }] })}\n\n`));
+          c.enqueue(
+            enc.encode(
+              `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: hasTools ? "tool_calls" : "stop" }] })}\n\n`,
+            ),
+          );
           if (turn.usage) c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [], usage: turn.usage })}\n\n`));
           c.enqueue(enc.encode("data: [DONE]\n\n"));
           c.close();
@@ -315,7 +427,10 @@ function sseScriptServer(turns: ScriptTurn[]) {
 }
 
 function parseNdjsonLines(stdout: string): any[] {
-  return stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+  return stdout
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line));
 }
 
 async function runInProcess(opts: {
@@ -330,7 +445,7 @@ async function runInProcess(opts: {
   yes?: boolean;
   prepare?: (ctx: { root: string; home: string; cwd: string }) => void;
 }) {
-  const root = mkdtempSync(join(tmpdir(), "mte-print-redact-"));
+  const root = mkdtempSync(join(tmpdir(), "xlr-print-redact-"));
   const home = join(root, "home");
   const cwd = join(root, "work");
   mkdirSync(home, { recursive: true });
@@ -340,7 +455,11 @@ async function runInProcess(opts: {
   let stdout = "";
   let stderr = "";
   const flags = {
-    print: true, noSession: true, ...(opts.json && { json: true }), ...(opts.yes && { yes: true }), positionals: ["hi"],
+    print: true,
+    noSession: true,
+    ...(opts.json && { json: true }),
+    ...(opts.yes && { yes: true }),
+    positionals: ["hi"],
   } as CliFlags;
   try {
     const code = await runPrintMode({
@@ -352,8 +471,12 @@ async function runInProcess(opts: {
         for (const w of opts.warnings ?? []) cfgOpts?.onWarning?.(w);
         return { cfg: printCfg(`${url}${opts.urlQuery ?? ""}`, opts) as any, envFile: join(home, ".env") };
       },
-      stdout: (s) => { stdout += s; },
-      stderr: (s) => { stderr += s; },
+      stdout: (s) => {
+        stdout += s;
+      },
+      stderr: (s) => {
+        stderr += s;
+      },
     });
     return { code, stdout, stderr, events: opts.json ? parseNdjsonLines(stdout) : [] };
   } finally {
@@ -367,7 +490,7 @@ describe("L1 redaction policy edges", () => {
     expect(redactSecrets("a ba a1", ["a"])).toBe(`${marker} ba a1`);
     expect(redactSecrets("xabcdefghy abcdefg abcdefg2", ["abcdefg"])).toBe("xabcdefghy [REDACTED] abcdefg2");
     expect(redactSecrets("xabcdefghy abcdefgh", ["abcdefgh"])).toBe("x[REDACTED]y [REDACTED]");
-    const key = "synthetic/key\"demo";
+    const key = 'synthetic/key"demo';
     const raw = `lit ${key} enc ${encodeURIComponent(key)} json ${JSON.stringify(key).slice(1, -1)}`;
     expect(redactSecrets(raw, [key])).toBe(`lit ${marker} enc ${marker} json ${marker}`);
   });
@@ -383,14 +506,19 @@ describe("L1 redaction policy edges", () => {
     const secrets = ["text", "result", "function"];
     const text = JSON.parse(formatNdjsonEvent({ type: "text", delta: "text result function" }, secrets));
     expect(text).toEqual({ type: "text", delta: "[REDACTED] [REDACTED] [REDACTED]" });
-    const tool = JSON.parse(formatNdjsonEvent({
-      type: "tool_start",
-      call: {
-        id: "result",
-        type: "function",
-        function: { name: "text", arguments: JSON.stringify({ text: "result", other: "function" }) },
-      },
-    }, secrets));
+    const tool = JSON.parse(
+      formatNdjsonEvent(
+        {
+          type: "tool_start",
+          call: {
+            id: "result",
+            type: "function",
+            function: { name: "text", arguments: JSON.stringify({ text: "result", other: "function" }) },
+          },
+        },
+        secrets,
+      ),
+    );
     expect(tool).toEqual({
       type: "tool_start",
       call: {
@@ -447,13 +575,20 @@ describe("L2 split-invariant streaming", () => {
     for (const deltas of splits) {
       const plain = await runInProcess({ key, turns: [{ deltas }], json: false });
       expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
-        code: 0, stdout: `${expected}\n`, stderr: "",
+        code: 0,
+        stdout: `${expected}\n`,
+        stderr: "",
       });
 
       const json = await runInProcess({ key, turns: [{ deltas }], json: true });
       expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
       const events = parseNdjsonLines(json.stdout);
-      expect(events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+      expect(
+        events
+          .filter((e) => e.type === "text")
+          .map((e) => e.delta)
+          .join(""),
+      ).toBe(expected);
       expect(events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
       expect(events.filter((e) => e.type === "result")).toHaveLength(1);
     }
@@ -464,9 +599,17 @@ describe("L2 split-invariant streaming", () => {
     const raw = "\x1b[31mred pin\x1b[0m";
     const expected = "red [REDACTED]";
     const whole = await runInProcess({ key, turns: [{ deltas: [{ content: raw }] }] });
-    expect({ code: whole.code, stdout: whole.stdout, stderr: whole.stderr }).toEqual({ code: 0, stdout: `${expected}\n`, stderr: "" });
+    expect({ code: whole.code, stdout: whole.stdout, stderr: whole.stderr }).toEqual({
+      code: 0,
+      stdout: `${expected}\n`,
+      stderr: "",
+    });
     const chars = await runInProcess({ key, turns: [{ deltas: [...raw].map((content) => ({ content })) }] });
-    expect({ code: chars.code, stdout: chars.stdout, stderr: chars.stderr }).toEqual({ code: 0, stdout: `${expected}\n`, stderr: "" });
+    expect({ code: chars.code, stdout: chars.stdout, stderr: chars.stderr }).toEqual({
+      code: 0,
+      stdout: `${expected}\n`,
+      stderr: "",
+    });
     for (let i = 1; i < raw.length; i++) {
       const split = await runInProcess({
         key,
@@ -477,14 +620,16 @@ describe("L2 split-invariant streaming", () => {
   });
 
   test("safe prefixes stream before EOF on a controlled stream", async () => {
-    const root = mkdtempSync(join(tmpdir(), "mte-print-prefix-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-prefix-"));
     const home = join(root, "home");
     const cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
     mkdirSync(cwd, { recursive: true });
     const enc = new TextEncoder();
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     let requestSeen = false;
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -495,7 +640,11 @@ describe("L2 split-invariant streaming", () => {
         requestSeen = true;
         const stream = new ReadableStream({
           async start(c) {
-            for (const delta of [{ content: "safe prefix " }, { content: "synthetic-" }, { content: "secret-123 done" }]) {
+            for (const delta of [
+              { content: "safe prefix " },
+              { content: "synthetic-" },
+              { content: "secret-123 done" },
+            ]) {
               c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\n`));
               if (delta.content === "safe prefix ") await gate;
             }
@@ -509,7 +658,9 @@ describe("L2 split-invariant streaming", () => {
     });
     let stdout = "";
     let prefixSeen!: () => void;
-    const sawPrefix = new Promise<void>((resolve) => { prefixSeen = resolve; });
+    const sawPrefix = new Promise<void>((resolve) => {
+      prefixSeen = resolve;
+    });
     try {
       const run = runPrintMode({
         flags: { print: true, noSession: true, positionals: ["hi"] } as CliFlags,
@@ -520,12 +671,17 @@ describe("L2 split-invariant streaming", () => {
           cfg: printCfg(`http://127.0.0.1:${server.port}/v1`, { key: "synthetic-secret-123" }) as any,
           envFile: join(home, ".env"),
         }),
-        stdout: (s) => { stdout += s; if (stdout.includes("safe prefix ")) prefixSeen(); },
+        stdout: (s) => {
+          stdout += s;
+          if (stdout.includes("safe prefix ")) prefixSeen();
+        },
         stderr: () => {},
       });
       await Promise.race([
         sawPrefix,
-        Bun.sleep(3_000).then(() => { throw new Error("safe prefix was not delivered before EOF"); }),
+        Bun.sleep(3_000).then(() => {
+          throw new Error("safe prefix was not delivered before EOF");
+        }),
       ]);
       expect(requestSeen).toBe(true);
       expect(stdout).toBe("safe prefix ");
@@ -552,11 +708,18 @@ describe("L2 split-invariant streaming", () => {
       for (const deltas of splits) {
         const plain = await runInProcess({ key, turns: [{ deltas }], json: false });
         expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
-          code: 0, stdout: `${expected}\n`, stderr: "",
+          code: 0,
+          stdout: `${expected}\n`,
+          stderr: "",
         });
         const json = await runInProcess({ key, turns: [{ deltas }], json: true });
         expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
-        expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+        expect(
+          json.events
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe(expected);
         expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
         expect(json.events.filter((e) => e.type === "result")).toHaveLength(1);
       }
@@ -573,9 +736,15 @@ describe("L2 split-invariant streaming", () => {
       for (let i = 1; i < raw.length; i++) splits.push([raw.slice(0, i), raw.slice(i)]);
       splits.push([...raw]);
       for (const parts of splits) {
-        const res = await runInProcess({ key, turns: [{ deltas: parts.map((content) => ({ content })) }], json: false });
+        const res = await runInProcess({
+          key,
+          turns: [{ deltas: parts.map((content) => ({ content })) }],
+          json: false,
+        });
         expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
-          code: 0, stdout: `${expected}\n`, stderr: "",
+          code: 0,
+          stdout: `${expected}\n`,
+          stderr: "",
         });
       }
     }
@@ -586,41 +755,77 @@ describe("L2 split-invariant streaming", () => {
       turns: [{ deltas: [{ content: "abcd\x1b[31mefgh" }] }],
     });
     expect(json.code).toBe(0);
-    expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("abcd\\x1b[31mefgh");
+    expect(
+      json.events
+        .filter((e) => e.type === "text")
+        .map((e) => e.delta)
+        .join(""),
+    ).toBe("abcd\\x1b[31mefgh");
     expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: "abcd\\x1b[31mefgh", exitCode: 0 });
   });
 
   test("safe incomplete marker prefixes stream immediately for text and visible reasoning", async () => {
-    await withGatedPrint({
-      key: "x",
-      before: [{ content: "safe [REDACTE" }],
-      after: [{ content: "D] done" }],
-    }, async (ctx) => {
-      await ctx.waitFor((out) => out.includes("safe [REDACTE"), 2_500, "safe text prefix was not delivered before EOF");
-      expect(ctx.stdout()).toBe("safe [REDACTE");
-      const done = await ctx.finish();
-      expect({ code: done.code, stdout: done.stdout, stderr: done.stderr }).toEqual({
-        code: 0, stdout: "safe [REDACTED] done\n", stderr: "",
-      });
-    });
+    await withGatedPrint(
+      {
+        key: "x",
+        before: [{ content: "safe [REDACTE" }],
+        after: [{ content: "D] done" }],
+      },
+      async (ctx) => {
+        await ctx.waitFor(
+          (out) => out.includes("safe [REDACTE"),
+          2_500,
+          "safe text prefix was not delivered before EOF",
+        );
+        expect(ctx.stdout()).toBe("safe [REDACTE");
+        const done = await ctx.finish();
+        expect({ code: done.code, stdout: done.stdout, stderr: done.stderr }).toEqual({
+          code: 0,
+          stdout: "safe [REDACTED] done\n",
+          stderr: "",
+        });
+      },
+    );
 
-    await withGatedPrint({
-      key: "x",
-      json: true,
-      showReasoning: true,
-      before: [{ reasoning_content: "safe [REDACTE" }],
-      after: [{ reasoning_content: "D] done" }, { content: "ok" }],
-    }, async (ctx) => {
-      await ctx.waitFor((out) => out.includes('"delta":"safe [REDACTE"'), 2_500, "safe reasoning prefix was not delivered before EOF");
-      const before = parseNdjsonLines(ctx.stdout());
-      expect(before.filter((e) => e.type === "reasoning").map((e) => e.delta).join("")).toBe("safe [REDACTE");
-      const done = await ctx.finish();
-      expect({ code: done.code, stderr: done.stderr }).toEqual({ code: 0, stderr: "" });
-      const events = parseNdjsonLines(done.stdout);
-      expect(events.filter((e) => e.type === "reasoning").map((e) => e.delta).join("")).toBe("safe [REDACTED] done");
-      expect(events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("ok");
-      expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "ok", exitCode: 0 });
-    });
+    await withGatedPrint(
+      {
+        key: "x",
+        json: true,
+        showReasoning: true,
+        before: [{ reasoning_content: "safe [REDACTE" }],
+        after: [{ reasoning_content: "D] done" }, { content: "ok" }],
+      },
+      async (ctx) => {
+        await ctx.waitFor(
+          (out) => out.includes('"delta":"safe [REDACTE"'),
+          2_500,
+          "safe reasoning prefix was not delivered before EOF",
+        );
+        const before = parseNdjsonLines(ctx.stdout());
+        expect(
+          before
+            .filter((e) => e.type === "reasoning")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe("safe [REDACTE");
+        const done = await ctx.finish();
+        expect({ code: done.code, stderr: done.stderr }).toEqual({ code: 0, stderr: "" });
+        const events = parseNdjsonLines(done.stdout);
+        expect(
+          events
+            .filter((e) => e.type === "reasoning")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe("safe [REDACTED] done");
+        expect(
+          events
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe("ok");
+        expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "ok", exitCode: 0 });
+      },
+    );
   });
 
   test("ANSI decoder recovers from malformed CSI and keeps unclosed string state bounded", async () => {
@@ -652,26 +857,32 @@ describe("L2 split-invariant streaming", () => {
     open.end();
     expect(tail.join("")).toBe("pre");
 
-    await withGatedPrint({
-      key: "x",
-      before: [{ content: "\x1b[31\nhello" }],
-      after: [{ content: " tail" }],
-    }, async (ctx) => {
-      await ctx.waitFor((o) => o.includes("hello"), 2_500, "malformed CSI stalled output until EOF");
-      expect(ctx.stdout()).toBe("\nhello");
-      const done = await ctx.finish();
-      expect(done.stdout).toBe("\nhello tail\n");
-    });
-    await withGatedPrint({
-      key: "x",
-      before: [{ content: "before\x1b]" }],
-      after: [{ content: "ignored\x07after" }],
-    }, async (ctx) => {
-      await ctx.waitFor((o) => o.includes("before"), 2_500, "prefix before unclosed OSC was not delivered");
-      expect(ctx.stdout()).toBe("before");
-      const done = await ctx.finish();
-      expect(done.stdout).toBe("beforeafter\n");
-    });
+    await withGatedPrint(
+      {
+        key: "x",
+        before: [{ content: "\x1b[31\nhello" }],
+        after: [{ content: " tail" }],
+      },
+      async (ctx) => {
+        await ctx.waitFor((o) => o.includes("hello"), 2_500, "malformed CSI stalled output until EOF");
+        expect(ctx.stdout()).toBe("\nhello");
+        const done = await ctx.finish();
+        expect(done.stdout).toBe("\nhello tail\n");
+      },
+    );
+    await withGatedPrint(
+      {
+        key: "x",
+        before: [{ content: "before\x1b]" }],
+        after: [{ content: "ignored\x07after" }],
+      },
+      async (ctx) => {
+        await ctx.waitFor((o) => o.includes("before"), 2_500, "prefix before unclosed OSC was not delivered");
+        expect(ctx.stdout()).toBe("before");
+        const done = await ctx.finish();
+        expect(done.stdout).toBe("beforeafter\n");
+      },
+    );
   });
 
   test("marker overlap stays split-invariant and EOF ignores incomplete longer credentials", async () => {
@@ -686,11 +897,18 @@ describe("L2 split-invariant streaming", () => {
       const deltas = parts.map((content) => ({ content }));
       const plain = await runInProcess({ key, tavily, turns: [{ deltas }], json: false });
       expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
-        code: 0, stdout: `${expected}\n`, stderr: "",
+        code: 0,
+        stdout: `${expected}\n`,
+        stderr: "",
       });
       const json = await runInProcess({ key, tavily, turns: [{ deltas }], json: true });
       expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
-      expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+      expect(
+        json.events
+          .filter((e) => e.type === "text")
+          .map((e) => e.delta)
+          .join(""),
+      ).toBe(expected);
       expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
     }
   });
@@ -711,11 +929,18 @@ describe("L2 split-invariant streaming", () => {
         const deltas = parts.map((content) => ({ content }));
         const plain = await runInProcess({ key, tavily, turns: [{ deltas }], json: false });
         expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
-          code: 0, stdout: `${expected}\n`, stderr: "",
+          code: 0,
+          stdout: `${expected}\n`,
+          stderr: "",
         });
         const json = await runInProcess({ key, tavily, turns: [{ deltas }], json: true });
         expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
-        expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+        expect(
+          json.events
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe(expected);
         expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
       }
     }
@@ -741,7 +966,9 @@ describe("L2 split-invariant streaming", () => {
           json: false,
         });
         expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
-          code: 0, stdout: `${expected}\n`, stderr: "",
+          code: 0,
+          stdout: `${expected}\n`,
+          stderr: "",
         });
       }
     }
@@ -758,11 +985,18 @@ describe("L2 split-invariant streaming", () => {
       const deltas = parts.map((content) => ({ content }));
       const plain = await runInProcess({ key: "stub", tavily: secret, turns: [{ deltas }], json: false });
       expect({ code: plain.code, stdout: plain.stdout, stderr: plain.stderr }).toEqual({
-        code: 0, stdout: `${expected}\n`, stderr: "",
+        code: 0,
+        stdout: `${expected}\n`,
+        stderr: "",
       });
       const json = await runInProcess({ key: "stub", tavily: secret, turns: [{ deltas }], json: true });
       expect({ code: json.code, stderr: json.stderr }).toEqual({ code: 0, stderr: "" });
-      expect(json.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(expected);
+      expect(
+        json.events
+          .filter((e) => e.type === "text")
+          .map((e) => e.delta)
+          .join(""),
+      ).toBe(expected);
       expect(json.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
     }
   });
@@ -818,7 +1052,9 @@ describe("L2 split-invariant streaming", () => {
           json: false,
         });
         expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
-          code: 0, stdout: `${expected}\n`, stderr: "",
+          code: 0,
+          stdout: `${expected}\n`,
+          stderr: "",
         });
       }
     }
@@ -854,10 +1090,10 @@ describe("L3 failure paths", () => {
 
   test("raw multiline errors are redacted before whitespace collapse", async () => {
     const key = "sk  double  space-secret";
-    const root = mkdtempSync(join(tmpdir(), "mte-print-multiline-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-multiline-"));
     const home = join(root, `home ${key}`);
     const cwd = join(root, "work");
-    mkdirSync(join(home, ".mte", "AGENTS.md"), { recursive: true });
+    mkdirSync(join(home, ".xlr", "AGENTS.md"), { recursive: true });
     mkdirSync(cwd, { recursive: true });
     let stdout = "";
     let stderr = "";
@@ -871,8 +1107,12 @@ describe("L3 failure paths", () => {
           cfg: printCfg("http://127.0.0.1:1/v1", { key }) as any,
           envFile: join(home, ".env"),
         }),
-        stdout: (s) => { stdout += s; },
-        stderr: (s) => { stderr += s; },
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
       });
       expect(code).toBe(1);
       expect(stderr).not.toContain(key);
@@ -905,12 +1145,18 @@ describe("L3 failure paths", () => {
       json: true,
       turns: [
         {
-          deltas: [{
-            tool_calls: [{
-              index: 0, id: "tc_w", type: "function",
-              function: { name: "write", arguments: JSON.stringify({ path: "out.txt", content: key }) },
-            }],
-          }],
+          deltas: [
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "tc_w",
+                  type: "function",
+                  function: { name: "write", arguments: JSON.stringify({ path: "out.txt", content: key }) },
+                },
+              ],
+            },
+          ],
         },
         { deltas: [{ content: `answer ${key}` }] },
       ],
@@ -918,7 +1164,10 @@ describe("L3 failure paths", () => {
     expect(denied.code).toBe(0);
     expect(denied.stderr).not.toContain(key);
     expect(denied.stdout).not.toContain(key);
-    const joined = denied.events.filter((e) => e.type === "text").map((e) => e.delta).join("");
+    const joined = denied.events
+      .filter((e) => e.type === "text")
+      .map((e) => e.delta)
+      .join("");
     expect(joined).toBe("answer [REDACTED]");
     expect(denied.events.at(-1)).toEqual({ type: "result", ok: true, text: "answer [REDACTED]", exitCode: 0 });
     expect(denied.events.some((e) => e.type === "tool_end" && e.error === true)).toBe(true);
@@ -928,7 +1177,9 @@ describe("L3 failure paths", () => {
     const key = "synthetic-secret-123";
     const enc = new TextEncoder();
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
@@ -937,7 +1188,9 @@ describe("L3 failure paths", () => {
         if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "local" }] });
         const stream = new ReadableStream({
           async start(c) {
-            c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "prefix synthetic-sec" } }] })}\n\n`));
+            c.enqueue(
+              enc.encode(`data: ${JSON.stringify({ choices: [{ delta: { content: "prefix synthetic-sec" } }] })}\n\n`),
+            );
             await gate;
             c.enqueue(enc.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop" }] })}\n\n`));
             c.enqueue(enc.encode("data: [DONE]\n\n"));
@@ -947,16 +1200,22 @@ describe("L3 failure paths", () => {
         return new Response(stream, { headers: { "content-type": "text/event-stream" } });
       },
     });
-    const root = mkdtempSync(join(tmpdir(), "mte-print-abort-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-abort-"));
     const home = join(root, "home");
     const cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
     mkdirSync(cwd, { recursive: true });
     const envFile = join(home, ".env");
-    writeFileSync(envFile, [
-      `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1`,
-      `OPENAI_API_KEY=${key}`, "MODEL=local", `EXTRA_HEADERS={}`,
-    ].join("\n"), { mode: 0o600 });
+    writeFileSync(
+      envFile,
+      [
+        `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1`,
+        `OPENAI_API_KEY=${key}`,
+        "MODEL=local",
+        `EXTRA_HEADERS={}`,
+      ].join("\n"),
+      { mode: 0o600 },
+    );
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let reader: ByteReader | undefined;
     let stderrDrain: Promise<string> | undefined;
@@ -966,7 +1225,9 @@ describe("L3 failure paths", () => {
       const preloadPath = process.platform === "win32" ? join(root, "abort-preload.ts") : undefined;
       const flagFile = join(root, "abort.flag");
       if (preloadPath) {
-        writeFileSync(preloadPath, `
+        writeFileSync(
+          preloadPath,
+          `
 import { existsSync, watch } from "node:fs";
 const file = ${JSON.stringify(flagFile)};
 let fired = false;
@@ -979,20 +1240,38 @@ watch(${JSON.stringify(root)}, check);
 const timer = setInterval(check, 20);
 if (typeof (timer as any).unref === "function") (timer as any).unref();
 check();
-`, { mode: 0o600 });
+`,
+          { mode: 0o600 },
+        );
       }
       const args = [
-        process.execPath, "--no-env-file",
+        process.execPath,
+        "--no-env-file",
         ...(preloadPath ? ["--preload", preloadPath] : []),
-        entry, "--config", envFile, "-p", "--json", "--no-session", "hi",
+        entry,
+        "--config",
+        envFile,
+        "-p",
+        "--json",
+        "--no-session",
+        "hi",
       ];
       child = Bun.spawn(args, {
         cwd,
         env: { ...process.env, HOME: home, USERPROFILE: home, NO_COLOR: "1" },
-        stdin: "ignore", stdout: "pipe", stderr: "pipe",
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
       });
       const spawned = child;
-      spawned.exited.then(() => { childExited = true; }, () => { childExited = true; });
+      spawned.exited.then(
+        () => {
+          childExited = true;
+        },
+        () => {
+          childExited = true;
+        },
+      );
       stderrDrain = new Response(spawned.stderr as ReadableStream<Uint8Array>).text();
       const stdoutReader = (spawned.stdout as ReadableStream<Uint8Array>).getReader();
       reader = stdoutReader;
@@ -1012,7 +1291,11 @@ check();
       for (;;) {
         const remaining = overallDeadline - Date.now();
         if (remaining <= 0) throw new Error("timed out draining child stdout after abort");
-        const { value, done } = await readWithDeadline(stdoutReader, remaining, "timed out draining child stdout after abort");
+        const { value, done } = await readWithDeadline(
+          stdoutReader,
+          remaining,
+          "timed out draining child stdout after abort",
+        );
         if (done) break;
         stdout += decoder.decode(value, { stream: true });
       }
@@ -1023,7 +1306,10 @@ check();
       expect(stderr).not.toContain(key);
       expect(stdout).not.toContain(key);
       const events = parseNdjsonLines(stdout);
-      const joined = events.filter((e) => e.type === "text").map((e) => e.delta).join("");
+      const joined = events
+        .filter((e) => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
       expect(joined).toBe("prefix synthetic-sec");
       expect(events.at(-1)).toEqual({ type: "result", ok: false, text: "prefix synthetic-sec", exitCode: 1 });
       expect(events.filter((e) => e.type === "result")).toHaveLength(1);
@@ -1031,27 +1317,43 @@ check();
       release();
       if (reader) await reader.cancel().catch(() => {});
       await reapChild(child, () => childExited, 2_000);
-      if (stderrDrain) await withDeadline(stderrDrain.catch(() => ""), 2_000, "stderr drain timed out").catch(() => {});
+      if (stderrDrain)
+        await withDeadline(
+          stderrDrain.catch(() => ""),
+          2_000,
+          "stderr drain timed out",
+        ).catch(() => {});
       server.stop(true);
       rmSync(root, { recursive: true, force: true });
     }
   });
 
   test("bounded read deadline and child reaping clean up a silent child on failure", async () => {
-    const root = mkdtempSync(join(tmpdir(), "mte-print-silent-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-silent-"));
     let child: ReturnType<typeof Bun.spawn> | undefined;
     let reader: ByteReader | undefined;
     let childExited = false;
     try {
       writeFileSync(join(root, "fixture"), "x");
       child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], {
-        cwd: root, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+        cwd: root,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
       });
-      child.exited.then(() => { childExited = true; }, () => { childExited = true; });
+      child.exited.then(
+        () => {
+          childExited = true;
+        },
+        () => {
+          childExited = true;
+        },
+      );
       const silentReader = (child.stdout as ReadableStream<Uint8Array>).getReader();
       reader = silentReader;
-      await expect(readWithDeadline(silentReader, 120, "silent child read deadline"))
-        .rejects.toThrow("silent child read deadline");
+      await expect(readWithDeadline(silentReader, 120, "silent child read deadline")).rejects.toThrow(
+        "silent child read deadline",
+      );
       expect(existsSync(root)).toBe(true);
     } finally {
       if (reader) await reader.cancel().catch(() => {});
@@ -1075,15 +1377,22 @@ describe("L4 realistic combinations", () => {
       headers: { "X-Custom": `Bearer ${header}` },
       urlQuery: `?api_key=${encodeURIComponent(urlSecret)}`,
       json: true,
-      turns: [{
-        deltas: [{
-          content: `k=${key} t=${tavily} h=${header} full=Bearer ${header} u=${urlSecret} enc=${encodeURIComponent(urlSecret)}`,
-        }],
-      }],
+      turns: [
+        {
+          deltas: [
+            {
+              content: `k=${key} t=${tavily} h=${header} full=Bearer ${header} u=${urlSecret} enc=${encodeURIComponent(urlSecret)}`,
+            },
+          ],
+        },
+      ],
     });
     expect(res.code).toBe(0);
     const expected = `k=${marker} t=${marker} h=${marker} full=${marker} u=${marker} enc=${marker}`;
-    const joined = res.events.filter((e) => e.type === "text").map((e) => e.delta).join("");
+    const joined = res.events
+      .filter((e) => e.type === "text")
+      .map((e) => e.delta)
+      .join("");
     expect(joined).toBe(expected);
     expect(res.events.at(-1)).toEqual({ type: "result", ok: true, text: expected, exitCode: 0 });
     for (const secret of [key, tavily, header, urlSecret, "url%2Fquery%2Bsecret"]) {
@@ -1099,45 +1408,62 @@ describe("L4 realistic combinations", () => {
       const masked = await runInProcess({
         key,
         json: true,
-        turns: [{
-          deltas: [
-            { reasoning_content: `think ${key}` },
-            { content: `answer ${key}` },
-          ],
-        }],
+        turns: [
+          {
+            deltas: [{ reasoning_content: `think ${key}` }, { content: `answer ${key}` }],
+          },
+        ],
         showReasoning: true,
       });
-      expect(masked.events.filter((e) => e.type === "reasoning").map((e) => e.delta).join("")).toBe("think [REDACTED]");
-      expect(masked.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("answer [REDACTED]");
+      expect(
+        masked.events
+          .filter((e) => e.type === "reasoning")
+          .map((e) => e.delta)
+          .join(""),
+      ).toBe("think [REDACTED]");
+      expect(
+        masked.events
+          .filter((e) => e.type === "text")
+          .map((e) => e.delta)
+          .join(""),
+      ).toBe("answer [REDACTED]");
       expect(masked.events.at(-1)?.text).toBe("answer [REDACTED]");
 
       const hidden = await runInProcess({
         key,
         json: true,
         showReasoning: false,
-        turns: [{
-          deltas: [
-            { reasoning_content: `think ${key}` },
-            { content: `answer ${key}` },
-          ],
-        }],
+        turns: [
+          {
+            deltas: [{ reasoning_content: `think ${key}` }, { content: `answer ${key}` }],
+          },
+        ],
       });
       expect(hidden.events.some((e) => e.type === "reasoning")).toBe(false);
       expect(hidden.stdout).not.toContain(key);
       expect(hidden.events.at(-1)?.text).toBe("answer [REDACTED]");
 
-      const tool = JSON.parse(formatNdjsonEvent({
-        type: "tool_end",
-        call: { id: "tc_1", type: "function", function: { name: "read", arguments: JSON.stringify({ path: `file-${key}` }) } },
-        result: `content ${key}`,
-        error: false,
-      }, [key]));
+      const tool = JSON.parse(
+        formatNdjsonEvent(
+          {
+            type: "tool_end",
+            call: {
+              id: "tc_1",
+              type: "function",
+              function: { name: "read", arguments: JSON.stringify({ path: `file-${key}` }) },
+            },
+            result: `content ${key}`,
+            error: false,
+          },
+          [key],
+        ),
+      );
       expect(tool.call.type).toBe("function");
       expect(tool.call.function.arguments).toBe(JSON.stringify({ path: "file-[REDACTED]" }));
       expect(tool.result).toBe("content [REDACTED]");
 
       // URL password collection: configuration resolution keeps it in baseUrl secrets.
-      const root = mkdtempSync(join(tmpdir(), "mte-print-url-"));
+      const root = mkdtempSync(join(tmpdir(), "xlr-print-url-"));
       const home = join(root, "home");
       const cwd = join(root, "work");
       mkdirSync(home, { recursive: true });
@@ -1156,13 +1482,20 @@ describe("L4 realistic combinations", () => {
             cfg: printCfg(base.toString(), { key }) as any,
             envFile: join(home, ".env"),
           }),
-          stdout: (s) => { stdout += s; },
+          stdout: (s) => {
+            stdout += s;
+          },
           stderr: () => {},
         });
         expect(code).toBe(0);
         expect(stdout).not.toContain(password);
         const events = parseNdjsonLines(stdout);
-        expect(events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("url [REDACTED] done");
+        expect(
+          events
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe("url [REDACTED] done");
         expect(events.at(-1)?.text).toBe("url [REDACTED] done");
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -1174,7 +1507,7 @@ describe("L4 realistic combinations", () => {
 
   test("credential split across tool events and channel switches is masked per channel", async () => {
     const key = "synthetic-secret-123";
-    const root = mkdtempSync(join(tmpdir(), "mte-print-interleave-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-interleave-"));
     const home = join(root, "home");
     const cwd = join(root, "work");
     mkdirSync(home, { recursive: true });
@@ -1186,19 +1519,20 @@ describe("L4 realistic combinations", () => {
           { content: "A synthetic-sec" },
           { reasoning_content: "re synthetic-sec" },
           {
-            tool_calls: [{
-              index: 0, id: "tc_r", type: "function",
-              function: { name: "read", arguments: JSON.stringify({ path: "note.txt" }) },
-            }],
+            tool_calls: [
+              {
+                index: 0,
+                id: "tc_r",
+                type: "function",
+                function: { name: "read", arguments: JSON.stringify({ path: "note.txt" }) },
+              },
+            ],
           },
         ],
         usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
       },
       {
-        deltas: [
-          { content: "ret-123 B" },
-          { reasoning_content: "ret-123 end" },
-        ],
+        deltas: [{ content: "ret-123 B" }, { reasoning_content: "ret-123 end" }],
       },
     ]);
     let stdout = "";
@@ -1213,15 +1547,25 @@ describe("L4 realistic combinations", () => {
           cfg: printCfg(`http://127.0.0.1:${server.port}/v1`, { key, showReasoning: true }) as any,
           envFile: join(home, ".env"),
         }),
-        stdout: (s) => { stdout += s; },
-        stderr: (s) => { stderr += s; },
+        stdout: (s) => {
+          stdout += s;
+        },
+        stderr: (s) => {
+          stderr += s;
+        },
       });
       expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
       expect(stdout).not.toContain(key);
       expect(stdout).not.toContain("synthetic-sec");
       const events = parseNdjsonLines(stdout);
-      const textChannel = events.filter((e) => e.type === "text").map((e) => e.delta).join("");
-      const reasoningChannel = events.filter((e) => e.type === "reasoning").map((e) => e.delta).join("");
+      const textChannel = events
+        .filter((e) => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+      const reasoningChannel = events
+        .filter((e) => e.type === "reasoning")
+        .map((e) => e.delta)
+        .join("");
       expect(textChannel).toBe("A [REDACTED] B");
       expect(reasoningChannel).toBe("re [REDACTED] end");
       expect(events.at(-1)).toEqual({ type: "result", ok: true, text: "A [REDACTED] B", exitCode: 0 });
@@ -1253,7 +1597,12 @@ describe("L4 realistic combinations", () => {
       turns: [{ deltas: [{ content: "a REDACTED b" }] }],
     });
     expect(res.code).toBe(0);
-    expect(res.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("a [REDACTED] b");
+    expect(
+      res.events
+        .filter((e) => e.type === "text")
+        .map((e) => e.delta)
+        .join(""),
+    ).toBe("a [REDACTED] b");
     expect(res.events.at(-1)).toEqual({ type: "result", ok: true, text: "a [REDACTED] b", exitCode: 0 });
   });
 
@@ -1276,7 +1625,12 @@ describe("L4 realistic combinations", () => {
       expect(res.code).toBe(0);
       expect(res.stderr).toBe("");
       if (json) {
-        expect(res.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe(`x${marker}y`);
+        expect(
+          res.events
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe(`x${marker}y`);
         expect(res.events.at(-1)).toEqual({ type: "result", ok: true, text: `x${marker}y`, exitCode: 0 });
       } else {
         expect(res.stdout).toBe(`x${marker}y\n`);
@@ -1285,31 +1639,44 @@ describe("L4 realistic combinations", () => {
   });
 });
 
-
 describe("L1 print config diagnostics", () => {
   test("direct loader diagnostics keep rejected values while safe print diagnostics omit them", () => {
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", API_PROTOCOL: "auto" }))
-      .toThrow('API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (got "auto")');
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_FORMAT: "bogus" }))
-      .toThrow('REASONING_FORMAT must be one of openai, deepseek, openrouter (got "bogus")');
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_EFFORT: "hgih" }))
-      .toThrow(/REASONING_EFFORT must be one of .* \(got "hgih"\)/);
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", MAX_RETRIES: "-1" }))
-      .toThrow(/MAX_RETRIES must be an integer >= 0 \(got "-1"\)/);
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", API_PROTOCOL: "auto" }, { safeErrors: true }))
-      .toThrow(/^API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini$/);
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_FORMAT: "bogus" }, { safeErrors: true }))
-      .toThrow(/^REASONING_FORMAT must be one of openai, deepseek, openrouter$/);
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_EFFORT: "hgih" }, { safeErrors: true }))
-      .toThrow(/^REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max$/);
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", MAX_RETRIES: "-1" }, { safeErrors: true }))
-      .toThrow(/^MAX_RETRIES must be an integer >= 0$/);
-    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", SHOW_REASONING: "maybe" }, { safeErrors: true }))
-      .toThrow(/^SHOW_REASONING must be on\/off \(or true\/false\/1\/0\)$/);
-    expect(validateProfile({ name: "bad name", baseUrl: "http://h/v1", apiKey: "", reasoningFormat: "openai" }))
-      .toContain('invalid provider name "bad name"');
-    expect(validateProfile({ name: "bad name", baseUrl: "http://h/v1", apiKey: "", reasoningFormat: "openai" }, { safeErrors: true }))
-      .toBe("invalid provider name (lowercase letters, digits, dot, dash, underscore; max 48)");
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", API_PROTOCOL: "auto" })).toThrow(
+      'API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (got "auto")',
+    );
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_FORMAT: "bogus" })).toThrow(
+      'REASONING_FORMAT must be one of openai, deepseek, openrouter (got "bogus")',
+    );
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_EFFORT: "hgih" })).toThrow(
+      /REASONING_EFFORT must be one of .* \(got "hgih"\)/,
+    );
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", MAX_RETRIES: "-1" })).toThrow(
+      /MAX_RETRIES must be an integer >= 0 \(got "-1"\)/,
+    );
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", API_PROTOCOL: "auto" }, { safeErrors: true })).toThrow(
+      /^API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini$/,
+    );
+    expect(() =>
+      loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_FORMAT: "bogus" }, { safeErrors: true }),
+    ).toThrow(/^REASONING_FORMAT must be one of openai, deepseek, openrouter$/);
+    expect(() =>
+      loadConfig({ OPENAI_BASE_URL: "http://h/v1", REASONING_EFFORT: "hgih" }, { safeErrors: true }),
+    ).toThrow(/^REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max$/);
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", MAX_RETRIES: "-1" }, { safeErrors: true })).toThrow(
+      /^MAX_RETRIES must be an integer >= 0$/,
+    );
+    expect(() => loadConfig({ OPENAI_BASE_URL: "http://h/v1", SHOW_REASONING: "maybe" }, { safeErrors: true })).toThrow(
+      /^SHOW_REASONING must be on\/off \(or true\/false\/1\/0\)$/,
+    );
+    expect(
+      validateProfile({ name: "bad name", baseUrl: "http://h/v1", apiKey: "", reasoningFormat: "openai" }),
+    ).toContain('invalid provider name "bad name"');
+    expect(
+      validateProfile(
+        { name: "bad name", baseUrl: "http://h/v1", apiKey: "", reasoningFormat: "openai" },
+        { safeErrors: true },
+      ),
+    ).toBe("invalid provider name (lowercase letters, digits, dot, dash, underscore; max 48)");
   });
 });
 
@@ -1348,7 +1715,10 @@ describe("L3 print config diagnostics failures", () => {
       const cases: Array<[string, string]> = [
         ["API_PROTOCOL=auto", "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini"],
         ["REASONING_FORMAT=bogus", "REASONING_FORMAT must be one of openai, deepseek, openrouter"],
-        ["REASONING_EFFORT=hgih", "REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max"],
+        [
+          "REASONING_EFFORT=hgih",
+          "REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max",
+        ],
         ["MAX_RETRIES=-1", "MAX_RETRIES must be an integer >= 0"],
         ["CONTEXT_WINDOW=0", "CONTEXT_WINDOW must be an integer >= 1"],
         ["SHOW_REASONING=maybe", "SHOW_REASONING must be on/off (or true/false/1/0)"],
@@ -1379,25 +1749,39 @@ describe("L4 print config diagnostics edges", () => {
     expect(res.code).toBe(1);
     expect(res.stderr).toBe("");
     const events = parseNdjsonLines(res.stdout);
-    expect(events[0]?.message).toBe("API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)");
+    expect(events[0]?.message).toBe(
+      "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)",
+    );
     expect(res.stdout).not.toContain(punct);
     expect(res.stdout).not.toContain("got ");
     expect(events.at(-1)).toEqual({ type: "result", ok: false, text: "", exitCode: 1 });
 
-    const profile = { name: "p", baseUrl: "http://127.0.0.1:1/v1", apiKey: "", protocol: "chat-completions" as const, reasoningFormat: "openai" as const };
-    expect(() => loadProfileConfig({ REASONING_EFFORT: "hi!gh?" }, profile, { safeErrors: true }))
-      .toThrow(/^REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max$/);
-    expect(() => loadProfileConfig({ REASONING_EFFORT: "hi!gh?" }, profile))
-      .toThrow(/\(got "hi!gh\?"\)/);
+    const profile = {
+      name: "p",
+      baseUrl: "http://127.0.0.1:1/v1",
+      apiKey: "",
+      protocol: "chat-completions" as const,
+      reasoningFormat: "openai" as const,
+    };
+    expect(() => loadProfileConfig({ REASONING_EFFORT: "hi!gh?" }, profile, { safeErrors: true })).toThrow(
+      /^REASONING_EFFORT must be one of default, none, minimal, low, medium, high, xhigh, max$/,
+    );
+    expect(() => loadProfileConfig({ REASONING_EFFORT: "hi!gh?" }, profile)).toThrow(/\(got "hi!gh\?"\)/);
 
-    const root = mkdtempSync(join(tmpdir(), "mte-print-profile-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-profile-"));
     try {
       const file = join(root, "providers.json");
-      writeFileSync(file, JSON.stringify({
-        version: 1,
-        active: null,
-        providers: [{ name: "p", baseUrl: "http://127.0.0.1:1/v1", apiKey: "", protocol: "auto!;", reasoningFormat: "openai" }],
-      }), { mode: 0o600 });
+      writeFileSync(
+        file,
+        JSON.stringify({
+          version: 1,
+          active: null,
+          providers: [
+            { name: "p", baseUrl: "http://127.0.0.1:1/v1", apiKey: "", protocol: "auto!;", reasoningFormat: "openai" },
+          ],
+        }),
+        { mode: 0o600 },
+      );
       const detailed = (await loadProviders(file).catch((e) => e)) as Error;
       expect(detailed.message).toContain('invalid protocol "auto!;"');
       const safe = (await loadProviders(file, { safeErrors: true }).catch((e) => e)) as Error;
@@ -1408,7 +1792,7 @@ describe("L4 print config diagnostics edges", () => {
     }
 
     for (const json of [false, true]) {
-      const root2 = mkdtempSync(join(tmpdir(), "mte-print-warnfail-"));
+      const root2 = mkdtempSync(join(tmpdir(), "xlr-print-warnfail-"));
       const home = join(root2, "home");
       const cwd = join(root2, "work");
       mkdirSync(home, { recursive: true });
@@ -1425,8 +1809,12 @@ describe("L4 print config diagnostics edges", () => {
             cfgOpts?.onWarning?.("warning: API_PROTOCOL=auto!bad");
             throw new Error("API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)");
           },
-          stdout: (s) => { stdout += s; },
-          stderr: (s) => { stderr += s; },
+          stdout: (s) => {
+            stdout += s;
+          },
+          stderr: (s) => {
+            stderr += s;
+          },
         });
         expect(code).toBe(1);
         expect(stdout).not.toContain("auto!bad");
@@ -1435,11 +1823,16 @@ describe("L4 print config diagnostics edges", () => {
           expect(stderr).toBe("");
           const evs = parseNdjsonLines(stdout);
           expect(evs).toHaveLength(2);
-          expect(evs[0]).toEqual({ type: "error", message: "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)" });
+          expect(evs[0]).toEqual({
+            type: "error",
+            message: "API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)",
+          });
           expect(evs[1]).toEqual({ type: "result", ok: false, text: "", exitCode: 1 });
         } else {
           expect(stdout).toBe("");
-          expect(stderr).toBe("Error: API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)\n");
+          expect(stderr).toBe(
+            "Error: API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (bad.env)\n",
+          );
         }
       } finally {
         rmSync(root2, { recursive: true, force: true });
@@ -1455,7 +1848,12 @@ describe("L4 print config diagnostics edges", () => {
       expect(res.code).toBe(0);
       expect(res.stderr).toBe("");
       if (json) {
-        expect(res.events.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("a [REDACTED] b");
+        expect(
+          res.events
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe("a [REDACTED] b");
         expect(res.events.at(-1)).toEqual({ type: "result", ok: true, text: "a [REDACTED] b", exitCode: 0 });
       } else {
         expect(res.stdout).toBe("a [REDACTED] b\n");
@@ -1464,9 +1862,7 @@ describe("L4 print config diagnostics edges", () => {
   });
 });
 
-async function expectPlainStreamInvariant(c: {
-  key?: string; tavily?: string; raw: string; expected: string;
-}) {
+async function expectPlainStreamInvariant(c: { key?: string; tavily?: string; raw: string; expected: string }) {
   const splits: string[][] = [[c.raw]];
   for (let i = 1; i < c.raw.length; i++) splits.push([c.raw.slice(0, i), c.raw.slice(i)]);
   splits.push([...c.raw]);
@@ -1478,7 +1874,9 @@ async function expectPlainStreamInvariant(c: {
       json: false,
     });
     expect({ code: res.code, stdout: res.stdout, stderr: res.stderr }).toEqual({
-      code: 0, stdout: `${c.expected}\n`, stderr: "",
+      code: 0,
+      stdout: `${c.expected}\n`,
+      stderr: "",
     });
   }
 }
@@ -1490,7 +1888,8 @@ async function runPrintCliIsolated(opts: { home: string; cwd: string; args: stri
     // The default .env lives beside the installation, not in HOME or cwd. Use a private install for case H.
     const install = join(opts.home, "install");
     const isolatedEntry = join(install, "src", "index.ts");
-    if (!existsSync(isolatedEntry)) cpSync(join(import.meta.dir, "..", "src"), join(install, "src"), { recursive: true });
+    if (!existsSync(isolatedEntry))
+      cpSync(join(import.meta.dir, "..", "src"), join(install, "src"), { recursive: true });
     child = Bun.spawn([process.execPath, "--no-env-file", isolatedEntry, ...opts.args], {
       cwd: opts.cwd,
       env: { ...process.env, HOME: opts.home, USERPROFILE: opts.home, NO_COLOR: "1" },
@@ -1498,7 +1897,14 @@ async function runPrintCliIsolated(opts: { home: string; cwd: string; args: stri
       stdout: "pipe",
       stderr: "pipe",
     });
-    child.exited.then(() => { exited = true; }, () => { exited = true; });
+    child.exited.then(
+      () => {
+        exited = true;
+      },
+      () => {
+        exited = true;
+      },
+    );
     const [stdout, stderr, code] = await Promise.all([
       withDeadline(new Response(child.stdout as ReadableStream<Uint8Array>).text(), 4_000, "isolated stdout timed out"),
       withDeadline(new Response(child.stderr as ReadableStream<Uint8Array>).text(), 4_000, "isolated stderr timed out"),
@@ -1514,32 +1920,53 @@ describe("L2 ANSI and redaction boundary regressions A-F", () => {
   test("A visible boundary after a masked color reset uses visible neighbor characters", async () => {
     const tavily = "dummy123!\x1b[0m";
     await expectPlainStreamInvariant({
-      key: "pin", tavily, raw: "dummy123!\x1b[0m\x1b]x\x07pin", expected: `${marker}${marker}`,
+      key: "pin",
+      tavily,
+      raw: "dummy123!\x1b[0m\x1b]x\x07pin",
+      expected: `${marker}${marker}`,
     });
     await expectPlainStreamInvariant({
-      key: "pin", tavily, raw: `!dummy123!\x1b[0m\x1b]x\x07pin.`, expected: `!${marker}${marker}.`,
+      key: "pin",
+      tavily,
+      raw: `!dummy123!\x1b[0m\x1b]x\x07pin.`,
+      expected: `!${marker}${marker}.`,
     });
     await expectPlainStreamInvariant({
-      key: "pin", tavily, raw: `xdummy123!\x1b[0m\x1b]x\x07pin`, expected: `x${marker}${marker}`,
+      key: "pin",
+      tavily,
+      raw: `xdummy123!\x1b[0m\x1b]x\x07pin`,
+      expected: `x${marker}${marker}`,
     });
     await expectPlainStreamInvariant({
-      key: "pin", tavily, raw: `dummy123!\x1b[0m\x1b]x\x07pin2`, expected: `${marker}pin2`,
+      key: "pin",
+      tavily,
+      raw: `dummy123!\x1b[0m\x1b]x\x07pin2`,
+      expected: `${marker}pin2`,
     });
     // Raw syntax after the span ('m') differs from the last visible original character ('!'); the visible pass
     // must use the visible neighbor so pin is still standalone and redacted.
     await expectPlainStreamInvariant({
-      key: "pin", tavily, raw: `dummy123!\x1b[0mpin`, expected: `${marker}${marker}`,
+      key: "pin",
+      tavily,
+      raw: `dummy123!\x1b[0mpin`,
+      expected: `${marker}${marker}`,
     });
     // The span starts with a control sequence whose raw first byte is punctuation, but its first visible character
     // is alphanumeric: pending visible text next to it must not be split into a standalone short match.
     await expectPlainStreamInvariant({
-      key: "pin", tavily: "\x1b[0maaaaaaaa", raw: `p\x1b]0;title\x07in\x1b[0maaaaaaaa`, expected: `pin${marker}`,
+      key: "pin",
+      tavily: "\x1b[0maaaaaaaa",
+      raw: `p\x1b]0;title\x07in\x1b[0maaaaaaaa`,
+      expected: `pin${marker}`,
     });
   });
 
   test("B earliest-start match beats a later overlapping control-bearing match", async () => {
     await expectPlainStreamInvariant({
-      key: "abcdefghij", tavily: "efghij\tZ", raw: "abcdefghij\tZ", expected: `${marker}\tZ`,
+      key: "abcdefghij",
+      tavily: "efghij\tZ",
+      raw: "abcdefghij\tZ",
+      expected: `${marker}\tZ`,
     });
   });
 
@@ -1555,7 +1982,9 @@ describe("L2 ANSI and redaction boundary regressions A-F", () => {
       json: false,
     });
     expect({ code: named.code, stdout: named.stdout, stderr: named.stderr }).toEqual({
-      code: 0, stdout: `a${marker}end\n`, stderr: "",
+      code: 0,
+      stdout: `a${marker}end\n`,
+      stderr: "",
     });
   });
 
@@ -1605,23 +2034,38 @@ describe("L2 ANSI and redaction boundary regressions A-F", () => {
     await expectPlainStreamInvariant({ key, raw: "x\x1b]0;title\x07abcdef", expected: "xabcdef" });
     // A control-only span starting from ground emits no marker and does not split a pending visible match.
     await expectPlainStreamInvariant({
-      key: "pin", tavily: "\x1b[0m\x1b[0m", raw: "pi\x1b[0m\x1b[0mn", expected: marker,
+      key: "pin",
+      tavily: "\x1b[0m\x1b[0m",
+      raw: "pi\x1b[0m\x1b[0mn",
+      expected: marker,
     });
   });
 
   test("F a match crossing hidden-to-visible boundary emits one marker with visible neighbors", async () => {
     const tavily = "\x07TAILtext";
     await expectPlainStreamInvariant({
-      key: "stub", tavily, raw: "before\x1b]0;x\x07TAILtext after", expected: `before${marker} after`,
+      key: "stub",
+      tavily,
+      raw: "before\x1b]0;x\x07TAILtext after",
+      expected: `before${marker} after`,
     });
     await expectPlainStreamInvariant({
-      key: "stub", tavily, raw: "before,\x1b]0;x\x07TAILtext/after", expected: `before,${marker}/after`,
+      key: "stub",
+      tavily,
+      raw: "before,\x1b]0;x\x07TAILtext/after",
+      expected: `before,${marker}/after`,
     });
     await expectPlainStreamInvariant({
-      key: "stub", tavily, raw: "b\x1b]0;x\x07TAILtext2", expected: `b${marker}2`,
+      key: "stub",
+      tavily,
+      raw: "b\x1b]0;x\x07TAILtext2",
+      expected: `b${marker}2`,
     });
     await expectPlainStreamInvariant({
-      key: "stub", tavily, raw: "b\x1b]0;x\x07TAILtext!", expected: `b${marker}!`,
+      key: "stub",
+      tavily,
+      raw: "b\x1b]0;x\x07TAILtext!",
+      expected: `b${marker}!`,
     });
   });
 });
@@ -1657,7 +2101,12 @@ describe("L3 provider marker provenance G", () => {
       expect(res.code).toBe(0);
       if (json) {
         const evs = parseNdjsonLines(res.stdout);
-        expect(evs.filter((e) => e.type === "text").map((e) => e.delta).join("")).toBe("[[REDACTED]");
+        expect(
+          evs
+            .filter((e) => e.type === "text")
+            .map((e) => e.delta)
+            .join(""),
+        ).toBe("[[REDACTED]");
         expect(evs.at(-1)).toEqual({ type: "result", ok: true, text: "[[REDACTED]", exitCode: 0 });
       } else {
         expect(res.stdout).toBe("[[REDACTED]\n");
@@ -1724,11 +2173,14 @@ describe("L2 plain output at ANSI and pending credential boundaries", () => {
     }
   });
   test("a pending credential does not delay already safe plain text", async () => {
-    await withGatedPrint({ key: "abcdefgh", tavily: "Xylophone", before: [{ content: "abcdX" }], after: [{ content: "ylophone" }] }, async (ctx) => {
-      await ctx.waitFor((out) => out.includes("abcd"), 2_500, "safe answer prefix withheld");
-      expect(ctx.stdout()).toBe("abcd");
-      expect(await ctx.finish()).toEqual({ code: 0, stdout: `abcd${marker}\n`, stderr: "" });
-    });
+    await withGatedPrint(
+      { key: "abcdefgh", tavily: "Xylophone", before: [{ content: "abcdX" }], after: [{ content: "ylophone" }] },
+      async (ctx) => {
+        await ctx.waitFor((out) => out.includes("abcd"), 2_500, "safe answer prefix withheld");
+        expect(ctx.stdout()).toBe("abcd");
+        expect(await ctx.finish()).toEqual({ code: 0, stdout: `abcd${marker}\n`, stderr: "" });
+      },
+    );
   });
 });
 
@@ -1741,10 +2193,11 @@ describe("L3 provider clipping boundaries", () => {
       const res = await runInProcess({ tavily, json, turns: [{ status: 401, errorBody: `${pad}${tavily}more` }] });
       expect(res.code).toBe(1);
       expect(res.stderr).toBe(json ? "" : `Error: ${message}\n`);
-      if (json) expect(res.events).toEqual([
-        { type: "error", message },
-        { type: "result", text: "", ok: false, exitCode: 1 },
-      ]);
+      if (json)
+        expect(res.events).toEqual([
+          { type: "error", message },
+          { type: "result", text: "", ok: false, exitCode: 1 },
+        ]);
       else expect(res.stdout).toBe("");
     }
   });
@@ -1818,23 +2271,29 @@ describe("L3 profile validation primary error H", () => {
         return new Response("unexpected", { status: 500 });
       },
     });
-    const root = mkdtempSync(join(tmpdir(), "mte-print-h-"));
+    const root = mkdtempSync(join(tmpdir(), "xlr-print-h-"));
     const home = join(root, "home");
     const cwd = join(root, "work");
-    mkdirSync(join(home, ".mte"), { recursive: true });
+    mkdirSync(join(home, ".xlr"), { recursive: true });
     mkdirSync(cwd, { recursive: true });
-    const providersFile = join(home, ".mte", "providers.json");
-    writeFileSync(providersFile, JSON.stringify({
-      version: 1,
-      active: "p",
-      providers: [{
-        name: "p",
-        baseUrl: `http://127.0.0.1:${server.port}/v1`,
-        apiKey: "sk-provider-secret-123",
-        protocol: "bogus",
-        reasoningFormat: "openai",
-      }],
-    }), { mode: 0o600 });
+    const providersFile = join(home, ".xlr", "providers.json");
+    writeFileSync(
+      providersFile,
+      JSON.stringify({
+        version: 1,
+        active: "p",
+        providers: [
+          {
+            name: "p",
+            baseUrl: `http://127.0.0.1:${server.port}/v1`,
+            apiKey: "sk-provider-secret-123",
+            protocol: "bogus",
+            reasoningFormat: "openai",
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
     const diagnostic = `${providersFile}: invalid schema: invalid protocol (use chat-completions, responses, anthropic or gemini)`;
     try {
       const plain = await runPrintCliIsolated({ home, cwd, args: ["-p", "hello"] });

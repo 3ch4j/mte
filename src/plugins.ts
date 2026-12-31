@@ -1,5 +1,5 @@
-// Local plugin loader (Step 6c): discovers and imports *.ts / *.js tools from ~/.mte/tools/ (always) and
-// <cwd>/.mte/tools/ (only when the project trust hash matches ~/.mte/trusted.json). See docs/plan-step-6-capabilities.md §3.3.
+// Local plugin loader (Step 6c): discovers and imports *.ts / *.js tools from ~/.xlr/tools/ (always) and
+// <cwd>/.xlr/tools/ (only when the project trust hash matches ~/.xlr/trusted.json). See docs/plan-step-6-capabilities.md §3.3.
 import { realpathSync } from "node:fs";
 import { lstat, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -44,7 +44,7 @@ export type PluginLoadOpts = {
   cwd: string;
   home?: string;
   env?: Record<string, string | undefined>;
-  trusted?: boolean; // explicit override; omitted means check ~/.mte/trusted.json against the current hash
+  trusted?: boolean; // explicit override; omitted means check ~/.xlr/trusted.json against the current hash
   bustCache?: boolean; // add a per-load nonce to the ?t=<mtime> query (reload always picks up edits)
   trustedStore?: TrustStore | string; // preloaded store, or a path to a trusted.json file
 };
@@ -69,20 +69,20 @@ const realOr = (p: string): string => {
 };
 
 export function globalPluginsDir(home?: string): string {
-  return join(home ?? homedir(), ".mte", "tools");
+  return join(home ?? homedir(), ".xlr", "tools");
 }
 
 export function projectPluginsDir(cwd: string): string {
-  return join(cwd, ".mte", "tools");
+  return join(cwd, ".xlr", "tools");
 }
 
 async function listPluginFiles(dir: string, scope: PluginScope, scopeBase?: string): Promise<PluginFile[]> {
   if (scope === "project" && scopeBase) {
-    const mteDir = join(scopeBase, ".mte");
+    const xlrDir = join(scopeBase, ".xlr");
     try {
-      const mteStat = await lstat(mteDir);
-      if (!mteStat.isDirectory() || mteStat.isSymbolicLink()) return [];
-      if (!isInside(realOr(scopeBase), realOr(mteDir))) return [];
+      const xlrStat = await lstat(xlrDir);
+      if (!xlrStat.isDirectory() || xlrStat.isSymbolicLink()) return [];
+      if (!isInside(realOr(scopeBase), realOr(xlrDir))) return [];
     } catch {
       return [];
     }
@@ -119,7 +119,7 @@ export async function pluginFiles(cwd: string, home?: string): Promise<PluginFil
   const out = [...globalFiles];
   for (const f of projectFiles) {
     const key = realOr(f.path);
-    if (seen.has(key)) continue; // cwd === ~/.mte or the same directory linked twice
+    if (seen.has(key)) continue; // cwd === ~/.xlr or the same directory linked twice
     seen.add(key);
     out.push(f);
   }

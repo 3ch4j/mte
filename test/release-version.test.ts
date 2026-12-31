@@ -29,7 +29,7 @@ const servers: { stop(force?: boolean): void }[] = [];
 const procs: { kill(): void }[] = [];
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-release-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-release-")));
   home = join(root, "home");
   cwd = join(root, "work");
   cfgDir = join(root, "cfg");
@@ -60,7 +60,7 @@ const baseEnv = (extra: Record<string, string> = {}) => {
   return { ...env, HOME: home, USERPROFILE: home, NO_COLOR: "1", ...extra };
 };
 
-async function runMte(args: string[], opts: { env?: Record<string, string>; cwd?: string; stdin?: string } = {}) {
+async function runXlr(args: string[], opts: { env?: Record<string, string>; cwd?: string; stdin?: string } = {}) {
   const proc = Bun.spawn([process.execPath, "--no-env-file", ENTRY, ...args], {
     cwd: opts.cwd ?? cwd,
     env: baseEnv(opts.env),
@@ -150,14 +150,14 @@ describe("L1 version contract", () => {
   test("package.json is the version source and is bumped to 0.1.0", async () => {
     expect(VERSION).toBe("0.1.0");
     expect(pkg.private).toBe(true);
-    expect(pkg.bin?.mte).toMatch(/^(\.\/)?src\/index\.ts$/);
+    expect(pkg.bin?.xlr).toMatch(/^(\.\/)?src\/index\.ts$/);
     expect(pkg.module).toBe("src/index.ts");
     expect(await packageVersion()).toBe(VERSION);
   });
 
-  test("mte --version and mte -v print exactly the package version plus a newline", async () => {
+  test("xlr --version and xlr -v print exactly the package version plus a newline", async () => {
     for (const flag of ["--version", "-v"]) {
-      const res = await runMte([flag]);
+      const res = await runXlr([flag]);
       expect(res.code).toBe(0);
       expect(res.stdout).toBe(`${VERSION}\n`);
       expect(res.stderr).toBe("");
@@ -176,23 +176,23 @@ describe("L1 version contract", () => {
 
   test("a version flag run leaves no config, session, or HOME side effects", async () => {
     const baseline = await primeRuntimeHome();
-    const res = await runMte(["--version"]);
+    const res = await runXlr(["--version"]);
     expect(res.code).toBe(0);
     expect(homeSideEffects(baseline)).toEqual([]);
-    expect(existsSync(join(home, ".mte"))).toBe(false);
+    expect(existsSync(join(home, ".xlr"))).toBe(false);
     expect(existsSync(join(home, ".env"))).toBe(false);
     expect(existsSync(join(cfgDir, ".env"))).toBe(false);
   });
 });
 
 describe("L2 help format", () => {
-  test("mte --help and mte -h show the version and document both aliases", async () => {
+  test("xlr --help and xlr -h show the version and document both aliases", async () => {
     for (const flag of ["--help", "-h"]) {
-      const res = await runMte([flag]);
+      const res = await runXlr([flag]);
       expect(res.code).toBe(0);
       expect(res.stderr).toBe("");
       const lines = res.stdout.split("\n");
-      expect(lines[0]).toBe(`mte ${VERSION}`);
+      expect(lines[0]).toBe(`xlr ${VERSION}`);
       expect(res.stdout).toContain("-v, --version");
       expect(res.stdout).toContain("-h, --help");
       expect(res.stdout).toContain("--print");
@@ -202,18 +202,18 @@ describe("L2 help format", () => {
   });
 
   test("formatUsage and USAGE carry the version first and stay byte-stable", async () => {
-    expect(USAGE.split("\n")[0]).toBe(`mte ${VERSION}`);
+    expect(USAGE.split("\n")[0]).toBe(`xlr ${VERSION}`);
     expect(USAGE).toBe(formatUsage(VERSION));
-    expect(formatUsage("9.9.9").split("\n")[0]).toBe("mte 9.9.9");
-    const res = await runMte(["--help"]);
+    expect(formatUsage("9.9.9").split("\n")[0]).toBe("xlr 9.9.9");
+    const res = await runXlr(["--help"]);
     expect(res.stdout).toBe(`${USAGE}\n`);
   });
 
   test("providers help is unchanged and never shows the root usage", async () => {
-    const res = await runMte(["providers", "--help"]);
+    const res = await runXlr(["providers", "--help"]);
     expect(res.code).toBe(0);
-    expect(res.stdout).toContain("usage: mte providers");
-    expect(res.stdout).not.toContain("mte --version");
+    expect(res.stdout).toContain("usage: xlr providers");
+    expect(res.stdout).not.toContain("xlr --version");
   });
 });
 
@@ -221,7 +221,7 @@ describe("L3 version works without configuration", () => {
   test("--version succeeds with a missing --config path and does not create it", async () => {
     const missing = join(cfgDir, "absent", ".env");
     for (const flag of ["--version", "-v"]) {
-      const res = await runMte([flag, "--config", missing]);
+      const res = await runXlr([flag, "--config", missing]);
       expect(res.code).toBe(0);
       expect(res.stdout).toBe(`${VERSION}\n`);
       expect(res.stderr).toBe("");
@@ -232,7 +232,7 @@ describe("L3 version works without configuration", () => {
   test("--version succeeds when the config file is invalid", async () => {
     const bad = join(cfgDir, ".env");
     writeFileSync(bad, "OPENAI_BASE_URL=not-a-url\nAPI_PROTOCOL=bogus\n", { mode: 0o600 });
-    const res = await runMte(["--version", "--config", bad]);
+    const res = await runXlr(["--version", "--config", bad]);
     expect(res.code).toBe(0);
     expect(res.stdout).toBe(`${VERSION}\n`);
     expect(res.stderr).toBe("");
@@ -241,12 +241,12 @@ describe("L3 version works without configuration", () => {
 
   test("--version never starts onboarding on an empty HOME with no config", async () => {
     const baseline = await primeRuntimeHome();
-    const res = await runMte(["--version"], { stdin: "" });
+    const res = await runXlr(["--version"], { stdin: "" });
     expect(res.code).toBe(0);
     expect(res.stdout).toBe(`${VERSION}\n`);
     expect(res.stderr).toBe("");
     expect(homeSideEffects(baseline)).toEqual([]);
-    expect(existsSync(join(home, ".mte"))).toBe(false);
+    expect(existsSync(join(home, ".xlr"))).toBe(false);
     expect(existsSync(join(home, ".env"))).toBe(false);
   });
 });
@@ -255,7 +255,7 @@ describe("L4 normal CLI routing is unchanged", () => {
   test("print mode still streams through the configured router", async () => {
     const r = fakeRouter("hello release");
     const cfg = writeEnv(r.url);
-    const res = await runMte(["--config", cfg, "-p", "say hi"]);
+    const res = await runXlr(["--config", cfg, "-p", "say hi"]);
     expect(res.code).toBe(0);
     expect(res.stdout).toBe("hello release\n");
     expect(res.stderr).toBe("");
@@ -265,23 +265,23 @@ describe("L4 normal CLI routing is unchanged", () => {
   test("-p --help prints the root help and never contacts the router", async () => {
     const r = fakeRouter("never");
     const cfg = writeEnv(r.url);
-    const res = await runMte(["--config", cfg, "-p", "--help"]);
+    const res = await runXlr(["--config", cfg, "-p", "--help"]);
     expect(res.code).toBe(0);
-    expect(res.stdout).toContain(`mte ${VERSION}`);
+    expect(res.stdout).toContain(`xlr ${VERSION}`);
     expect(res.stdout).toContain("-v, --version");
     expect(r.reqs.length).toBe(0);
   });
 
   test("existing usage errors keep exit code 2 and naming", async () => {
-    const bogus = await runMte(["--bogus"]);
+    const bogus = await runXlr(["--bogus"]);
     expect(bogus.code).toBe(2);
     expect(bogus.stderr).toContain("--bogus");
 
-    const printOnly = await runMte(["--json"]);
+    const printOnly = await runXlr(["--json"]);
     expect(printOnly.code).toBe(2);
     expect(printOnly.stderr).toContain("--print");
 
-    const noPrompt = await runMte(["-p", "--config", join(cfgDir, ".env")]);
+    const noPrompt = await runXlr(["-p", "--config", join(cfgDir, ".env")]);
     expect(noPrompt.code).toBe(2);
     expect(noPrompt.stderr).toContain("--print requires a prompt");
   });

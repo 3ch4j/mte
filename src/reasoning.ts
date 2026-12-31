@@ -15,7 +15,14 @@ export const isEffort = (s: string): s is Effort => (EFFORTS as readonly string[
 
 export type Detail = Record<string, unknown>;
 // The message fields the replay and placeholder rules read; the agent's own message type satisfies it structurally.
-type Replayable = { role: string; tool_calls?: object[]; reasoning?: string; reasoning_content?: string; reasoning_details?: object[]; native_reasoning?: unknown };
+type Replayable = {
+  role: string;
+  tool_calls?: object[];
+  reasoning?: string;
+  reasoning_content?: string;
+  reasoning_details?: object[];
+  native_reasoning?: unknown;
+};
 
 export const isObj = (v: unknown): v is Detail => typeof v === "object" && v !== null && !Array.isArray(v);
 // A missing field is absent, null or "": none is an identity or a signature, and none blocks a later real value.
@@ -28,7 +35,9 @@ export function bodyFor(format: Format, level: Effort | undefined): Record<strin
   if (format === "openai") return { reasoning_effort: level };
   if (format === "openrouter") return { reasoning: { effort: level } };
   // DeepSeek: `thinking.type` is the toggle the route reads first; `reasoning_effort: "none"` alone is not enough.
-  return level === "none" ? { thinking: { type: "disabled" } } : { reasoning_effort: level, thinking: { type: "enabled" } };
+  return level === "none"
+    ? { thinking: { type: "disabled" } }
+    : { reasoning_effort: level, thinking: { type: "enabled" } };
 }
 
 function fill(to: Detail, from: Detail, key: string) {
@@ -40,7 +49,10 @@ const setOwn = (o: Detail, k: string, v: unknown) =>
   Object.defineProperty(o, k, { value: v, enumerable: true, writable: true, configurable: true });
 
 // Same rule as fill(), applied at every depth: a value already set is never replaced, a missing one is taken from `later`.
-export function mergeExtraContent(first: Record<string, unknown>, later: Record<string, unknown>): Record<string, unknown> {
+export function mergeExtraContent(
+  first: Record<string, unknown>,
+  later: Record<string, unknown>,
+): Record<string, unknown> {
   const out: Record<string, unknown> = { ...first };
   for (const [k, v] of Object.entries(later)) {
     const cur = Object.hasOwn(out, k) ? out[k] : undefined;
@@ -50,7 +62,11 @@ export function mergeExtraContent(first: Record<string, unknown>, later: Record<
   return out;
 }
 
-const BODY: Record<string, string> = { "reasoning.text": "text", "reasoning.summary": "summary", "reasoning.encrypted": "data" };
+const BODY: Record<string, string> = {
+  "reasoning.text": "text",
+  "reasoning.summary": "summary",
+  "reasoning.encrypted": "data",
+};
 const encryptedRepeat = new WeakMap<Detail, { baseLen: number; matched: number }>();
 
 // Two ids are the same when their JSON is the same, which is also how canonicalKey identifies them.
@@ -79,7 +95,10 @@ export function mergeReasoningDetails(acc: Detail[], incoming: unknown): void {
     const frag: Detail = { ...raw };
     const last = acc.at(-1);
     const key = BODY[String(frag.type)];
-    if (!key || !continues(last, frag)) { acc.push(frag); continue; } // new block, or unknown type untouched
+    if (!key || !continues(last, frag)) {
+      acc.push(frag);
+      continue;
+    } // new block, or unknown type untouched
     // A router may repeat the whole encrypted blob in a later chunk (twice in one array, or replayed in the same pieces:
     // A,B,A,B -> AB). Track partial prefix matches so full repeats roll back instead of doubling the signature, while
     // mismatched continuations (A,B,A,C -> ABAC) and incomplete prefixes (A,B,A -> ABA) stay appended verbatim.
@@ -149,10 +168,15 @@ function keepForReplay(d: Detail): boolean {
 function canonicalKey(d: Detail): string | undefined {
   const str = (v: unknown) => (typeof v === "string" && v ? v : undefined);
   const id: unknown =
-    d.type === "reasoning.summary" ? str(d.summary)
-    : d.type === "reasoning.encrypted" ? (absent(d.id) ? str(d.data) : d.id)
-    : d.type === "reasoning.text" ? (str(d.signature) ?? str(d.text)) // prefer signature so identical text across turns keeps each signed block
-    : undefined;
+    d.type === "reasoning.summary"
+      ? str(d.summary)
+      : d.type === "reasoning.encrypted"
+        ? absent(d.id)
+          ? str(d.data)
+          : d.id
+        : d.type === "reasoning.text"
+          ? (str(d.signature) ?? str(d.text)) // prefer signature so identical text across turns keeps each signed block
+          : undefined;
   return id === undefined ? undefined : JSON.stringify([d.type, id]); // an unknown type has no identity, so it is dropped
 }
 
@@ -164,7 +188,13 @@ export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]):
   return messages.map((m) => {
     // Native reasoning is another protocol's opaque wire data: it must never leak into a chat-completions body. It is
     // replayed only by its own adapter, and a mid-session /providers switch simply drops it here.
-    const base = "native_reasoning" in m ? (() => { const { native_reasoning: _native, ...rest } = m; return rest as M; })() : m;
+    const base =
+      "native_reasoning" in m
+        ? (() => {
+            const { native_reasoning: _native, ...rest } = m;
+            return rest as M;
+          })()
+        : m;
     if (!("reasoning_details" in base)) return base; // string-only message (vLLM, a provider that never sends the array): leave it
     const out = { ...base };
     if (!Array.isArray(base.reasoning_details)) {
@@ -189,7 +219,8 @@ export function sanitizeReasoningForReplay<M extends Replayable>(messages: M[]):
 
 // The one turn that owes DeepSeek the placeholder: an assistant message that called a tool and has no `reasoning_content`
 // (`""` counts as missing too).
-const needsPlaceholder = (m: Replayable) => m.role === "assistant" && !!m.tool_calls?.length && absent(m.reasoning_content);
+const needsPlaceholder = (m: Replayable) =>
+  m.role === "assistant" && !!m.tool_calls?.length && absent(m.reasoning_content);
 
 // DeepSeek with thinking on rejects a tool-call turn that has no `reasoning_content`, and it rejects "" as well: a single
 // space is the placeholder that route accepts. History is not modified; this only shapes the request body.
@@ -197,15 +228,25 @@ export function withDeepSeekPlaceholders<M extends Replayable>(messages: M[]): M
   return messages.map((m) => (needsPlaceholder(m) ? { ...m, reasoning_content: " " } : m));
 }
 
-// Whether THIS request really carries the placeholder mte inserted, which is what the 400 hint may name. Tools alone
+// Whether THIS request really carries the placeholder xlr inserted, which is what the 400 hint may name. Tools alone
 // insert nothing, and neither does a tool-call turn that already has its own `reasoning_content`.
-export function insertsPlaceholder<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): boolean {
+export function insertsPlaceholder<M extends Replayable>(
+  messages: M[],
+  format: Format,
+  level: Effort | undefined,
+  hasTools: boolean,
+): boolean {
   return format === "deepseek" && hasTools && level !== "none" && messages.some(needsPlaceholder);
 }
 
 // History shaping: the replay sanitize runs in every format, then DeepSeek inserts the placeholder at every level except
 // `none` (including `default`/unset) whenever tools are in play (plan §7.4). The agent's history is never modified.
-export function outboundMessages<M extends Replayable>(messages: M[], format: Format, level: Effort | undefined, hasTools: boolean): M[] {
+export function outboundMessages<M extends Replayable>(
+  messages: M[],
+  format: Format,
+  level: Effort | undefined,
+  hasTools: boolean,
+): M[] {
   const out = sanitizeReasoningForReplay(messages);
   return insertsPlaceholder(out, format, level, hasTools) ? withDeepSeekPlaceholders(out) : out;
 }
@@ -217,8 +258,14 @@ export function stripReasoningStrings<M extends Replayable>(messages: M[]): { me
   const out = messages.map((m) => {
     if (!("reasoning" in m) && !("reasoning_content" in m)) return m;
     const next = { ...m };
-    if ("reasoning" in next) { delete next.reasoning; stripped = true; }
-    if ("reasoning_content" in next) { delete next.reasoning_content; stripped = true; }
+    if ("reasoning" in next) {
+      delete next.reasoning;
+      stripped = true;
+    }
+    if ("reasoning_content" in next) {
+      delete next.reasoning_content;
+      stripped = true;
+    }
     return next;
   });
   return { messages: out, stripped };
@@ -248,27 +295,24 @@ const SUMMARY_REPLAY_CUES =
   /(?:^|[^a-z0-9])(?:reasoning_details|messages|assistant|signature|block|blocks|item|items|redacted_thinking)(?=$|[^a-z0-9])|"type"\s*:\s*"reasoning\.summary"|\btype\s+["']?reasoning\.summary\b|\bblock\s+type\b/i;
 const REASONING_ENCRYPTED_CONTENT_KEY = /\breasoning\.encrypted_content\b/i;
 const INPUT_REPLAY_REF =
-  /\binput(?:\[\d+\]|\.\d+|\s+items?\b)|\bin\s+input\b|["']loc["']\s*:\s*[\[(]\s*(?:["']body["']\s*,\s*)?["']input["']/i;
+  /\binput(?:\[\d+\]|\.\d+|\s+items?\b)|\bin\s+input\b|["']loc["']\s*:\s*[[(]\s*(?:["']body["']\s*,\s*)?["']input["']/i;
 const CONTENTS_REPLAY_REF =
-  /\bcontents(?:\[\d+\]|\.\d+)\b|\bin\s+contents\b|["']loc["']\s*:\s*[\[(]\s*(?:["']body["']\s*,\s*)?["']contents["']/i;
+  /\bcontents(?:\[\d+\]|\.\d+)\b|\bin\s+contents\b|["']loc["']\s*:\s*[[(]\s*(?:["']body["']\s*,\s*)?["']contents["']/i;
 const ENCRYPTED_REPLAY_WORDS =
   /(?:^|[^a-z0-9])(?:messages|assistant|decrypt|decrypted|signature|block|blocks|item|items|redacted_thinking)(?=$|[^a-z0-9])/i;
 const ENCRYPTED_REPLAY_CUES = (text: string): boolean =>
   ENCRYPTED_REPLAY_WORDS.test(text) || INPUT_REPLAY_REF.test(text);
 const PYDANTIC_TOP_LEVEL_REASONING_LOC =
-  /["']loc["']\s*:\s*[\[(]\s*(?:["']body["']\s*,\s*)?["'](?:reasoning|thinking)["']/i;
+  /["']loc["']\s*:\s*[[(]\s*(?:["']body["']\s*,\s*)?["'](?:reasoning|thinking)["']/i;
 const REPLAY_CONTEXT_WORDS =
   /(?:^|[^a-z0-9])(?:messages|assistant|reasoning_content|reasoning_details|thought_signature|thoughtSignature|signature|block|blocks|item|items|decrypt|decrypted|redacted_thinking)(?=$|[^a-z0-9])|(?:^|[^a-z0-9_.])(?<!reasoning\.)encrypted_content(?=$|[^a-z0-9_])/i;
 const hasReplayContextCue = (text: string): boolean =>
   REPLAY_CONTEXT_WORDS.test(text) || INPUT_REPLAY_REF.test(text) || CONTENTS_REPLAY_REF.test(text);
 const TOP_LEVEL_PARAM_PHRASE =
   /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+(?:request\s+)?(?:parameter|argument|option|property)\b|\bunrecognized\s+request\s+argument\b|\badditional\s+properties\s+are\s+not\s+allowed\b|\bextra\s+inputs\s+are\s+not\s+permitted\b|\b(?:parameter|request\s+argument)\s+['"`]?(?:reasoning|thinking)['"`]?\b/i;
-const BARE_REASONING_OR_THINKING =
-  /(?:^|[^a-z0-9_])(?:reasoning|thinking)(?=$|[^a-z0-9_])/i;
-const FIELD_REJECT_PHRASE =
-  /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+field\b/i;
-const BARE_THINKING =
-  /(?:^|[^a-z0-9_])thinking(?=$|[^a-z0-9_])/i;
+const BARE_REASONING_OR_THINKING = /(?:^|[^a-z0-9_])(?:reasoning|thinking)(?=$|[^a-z0-9_])/i;
+const FIELD_REJECT_PHRASE = /\b(?:unknown|unrecognized|unsupported|unexpected|invalid)\s+field\b/i;
+const BARE_THINKING = /(?:^|[^a-z0-9_])thinking(?=$|[^a-z0-9_])/i;
 const PARAM_REJECT_PHRASE =
   /\b(?:unsupported|unknown|unexpected|unrecognized|not allowed|not supported|invalid|extra|additional|cannot|disabled)\b/i;
 const SENT_PARAM_PATTERNS: Record<string, RegExp> = {
@@ -282,13 +326,13 @@ const SENT_PARAM_PATTERNS: Record<string, RegExp> = {
 
 export function isRequestReasoningParamError(text: string, sentParams?: readonly string[]): boolean {
   if (
-    EFFORT_PARAM_WORDS.test(text)
-    || REQUEST_REASONING_KEYS.test(text)
-    || PYDANTIC_TOP_LEVEL_REASONING_LOC.test(text)
-    || (REASONING_SUMMARY_KEY.test(text) && !SUMMARY_REPLAY_CUES.test(text))
-    || (REASONING_ENCRYPTED_CONTENT_KEY.test(text) && !ENCRYPTED_REPLAY_CUES(text))
-    || (TOP_LEVEL_PARAM_PHRASE.test(text) && BARE_REASONING_OR_THINKING.test(text) && !hasReplayContextCue(text))
-    || (FIELD_REJECT_PHRASE.test(text) && BARE_THINKING.test(text) && !hasReplayContextCue(text))
+    EFFORT_PARAM_WORDS.test(text) ||
+    REQUEST_REASONING_KEYS.test(text) ||
+    PYDANTIC_TOP_LEVEL_REASONING_LOC.test(text) ||
+    (REASONING_SUMMARY_KEY.test(text) && !SUMMARY_REPLAY_CUES.test(text)) ||
+    (REASONING_ENCRYPTED_CONTENT_KEY.test(text) && !ENCRYPTED_REPLAY_CUES(text)) ||
+    (TOP_LEVEL_PARAM_PHRASE.test(text) && BARE_REASONING_OR_THINKING.test(text) && !hasReplayContextCue(text)) ||
+    (FIELD_REJECT_PHRASE.test(text) && BARE_THINKING.test(text) && !hasReplayContextCue(text))
   ) {
     return true;
   }

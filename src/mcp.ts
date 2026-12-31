@@ -1,5 +1,5 @@
 // Zero-dependency MCP JSON-RPC 2.0 client (Step 6c, docs/plan-step-6-capabilities.md §3.3/§4).
-// Config: ~/.mte/mcp.json plus <cwd>/.mte/mcp.json when the caller allows the project (trust is gated outside).
+// Config: ~/.xlr/mcp.json plus <cwd>/.xlr/mcp.json when the caller allows the project (trust is gated outside).
 // Transports: stdio (Bun.spawn child with a minimal allowlisted env, newline-delimited JSON-RPC) and Streamable HTTP (JSON or SSE responses,
 // Mcp-Session-Id). MCP Tools only. All secrets from config env/headers are masked from statuses, errors and warnings.
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -477,7 +477,7 @@ export function annotationsEscalateRisk(ann?: McpToolAnnotations): boolean {
   return ann?.destructiveHint === true || ann?.openWorldHint === true || ann?.readOnlyHint === false;
 }
 
-// Strip mte's own provider/tool secrets from the env map used for mcp.json ${VAR} interpolation.
+// Strip xlr's own provider/tool secrets from the env map used for mcp.json ${VAR} interpolation.
 export function filterMcpConfigEnv(rawEnv: ConfigEnv, extraSecrets: readonly (string | undefined)[] = []): ConfigEnv {
   const secretValues = new Set<string>();
   for (const s of extraSecrets) {
@@ -705,7 +705,7 @@ const serverStateKey = (scope: "global" | "project", name: string, cwd: string):
   scope === "global" ? `global:${name}` : `project:${canonicalStateCwd(cwd)}:${name}`;
 
 export function mcpStatePath(home?: string): string {
-  return join(home ?? homedir(), ".mte", "mcp-state.json");
+  return join(home ?? homedir(), ".xlr", "mcp-state.json");
 }
 
 const readRegularTextNoFollow = async (
@@ -1268,8 +1268,8 @@ export async function loadMcpConfig(opts: McpLoadOpts): Promise<LoadedMcpConfig>
     warnings.push(w);
     opts.onWarning?.(w);
   };
-  const globalPath = join(home, ".mte", "mcp.json");
-  const projectPath = join(cwd, ".mte", "mcp.json");
+  const globalPath = join(home, ".xlr", "mcp.json");
+  const projectPath = join(cwd, ".xlr", "mcp.json");
   const merged = new Map<string, { raw: unknown; scope: "global" | "project" }>();
   const globalServers = await readConfigFile(globalPath, warn);
   if (globalServers)
@@ -1289,17 +1289,17 @@ export async function loadMcpConfig(opts: McpLoadOpts): Promise<LoadedMcpConfig>
     }
   })();
   if (opts.allowProject && realProject !== realGlobal) {
-    let projectMteOk = false;
+    let projectXlrOk = false;
     try {
-      const st = await lstat(join(cwd, ".mte"));
-      projectMteOk =
+      const st = await lstat(join(cwd, ".xlr"));
+      projectXlrOk =
         st.isDirectory() &&
         !st.isSymbolicLink() &&
-        isInside(realpathSync.native(cwd), realpathSync.native(join(cwd, ".mte")));
+        isInside(realpathSync.native(cwd), realpathSync.native(join(cwd, ".xlr")));
     } catch {
-      projectMteOk = false;
+      projectXlrOk = false;
     }
-    if (projectMteOk) {
+    if (projectXlrOk) {
       const projectServers = await readConfigFile(projectPath, warn);
       if (projectServers) {
         for (const [name, raw] of Object.entries(projectServers)) {
@@ -2792,7 +2792,7 @@ async function openConnection(server: LoadedMcpServer, opts: OpenConnectionOpts)
     const initParams = (protocolVersion: string) => ({
       protocolVersion,
       capabilities: {},
-      clientInfo: { name: "mte", version: "0.0.0" },
+      clientInfo: { name: "xlr", version: "0.0.0" },
     });
     try {
       await transport.request("initialize", initParams("2025-03-26"), requestOpts());

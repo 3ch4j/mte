@@ -3,11 +3,24 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSessionContext, buildSessionTree, createSession, encodeProjectPath, loadSession, type SessionEntry } from "../src/session.ts";
+import {
+  buildSessionContext,
+  buildSessionTree,
+  createSession,
+  encodeProjectPath,
+  loadSession,
+  type SessionEntry,
+} from "../src/session.ts";
 import { formatTreeLine, routeBlock, routeInput } from "../src/ui.ts";
 import { withoutMeter } from "./meter.ts";
 
-type Reply = { text?: string; gate?: Promise<void>; usage?: Record<string, unknown>; status?: number; errorMessage?: string };
+type Reply = {
+  text?: string;
+  gate?: Promise<void>;
+  usage?: Record<string, unknown>;
+  status?: number;
+  errorMessage?: string;
+};
 function fakeRouter(replies: Reply[]) {
   const bodies: unknown[] = [];
   let n = 0;
@@ -24,21 +37,25 @@ function fakeRouter(replies: Reply[]) {
         });
       }
       const chunks: string[] = [];
-      if (rep.text) chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: rep.text } }] })}\n\n`);
+      if (rep.text)
+        chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: rep.text } }] })}\n\n`);
       chunks.push(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`);
       if (rep.usage) chunks.push(`data: ${JSON.stringify({ choices: [], usage: rep.usage })}\n\n`);
       chunks.push("data: [DONE]\n\n");
-      return new Response(new ReadableStream({
-        start(c) {
-          const enc = new TextEncoder();
-          const send = () => {
-            for (const ch of chunks) c.enqueue(enc.encode(ch));
-            c.close();
-          };
-          if (rep.gate) void rep.gate.then(send);
-          else send();
-        },
-      }), { headers: { "content-type": "text/event-stream" } });
+      return new Response(
+        new ReadableStream({
+          start(c) {
+            const enc = new TextEncoder();
+            const send = () => {
+              for (const ch of chunks) c.enqueue(enc.encode(ch));
+              c.close();
+            };
+            if (rep.gate) void rep.gate.then(send);
+            else send();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
     },
   });
   return { url: `http://localhost:${server.port}/v1`, bodies, stop: () => server.stop(true) };
@@ -47,7 +64,7 @@ function fakeRouter(replies: Reply[]) {
 const plain = (s: string) => Bun.stripANSI(s);
 
 function sessionJsonlPath() {
-  const pdir = join(home, ".mte", "sessions", encodeProjectPath(dir));
+  const pdir = join(home, ".xlr", "sessions", encodeProjectPath(dir));
   const files = readdirSync(pdir).filter((n) => n.endsWith(".jsonl"));
   if (!files.length) throw new Error(`no session jsonl in ${pdir}`);
   return join(pdir, files[0]!);
@@ -56,20 +73,32 @@ function sessionJsonlPath() {
 const sessionJsonlLineCount = () => readFileSync(sessionJsonlPath(), "utf8").split("\n").filter(Boolean).length;
 
 function tty(url: string, o: { cols?: number; rows?: number } = {}) {
-  const cfg = join(root, "mte.env");
+  const cfg = join(root, "xlr.env");
   writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n`);
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "xterm-256color" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   let raw = "";
   const dec = new TextDecoder();
-  const proc = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
-    cwd: dir,
-    env,
-    terminal: { cols: o.cols ?? 160, rows: o.rows ?? 24, data(_t: unknown, d: Uint8Array) { raw += dec.decode(d, { stream: true }); } },
-  } as any);
+  const proc = Bun.spawn(
+    [process.execPath, "--no-env-file", join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg],
+    {
+      cwd: dir,
+      env,
+      terminal: {
+        cols: o.cols ?? 160,
+        rows: o.rows ?? 24,
+        data(_t: unknown, d: Uint8Array) {
+          raw += dec.decode(d, { stream: true });
+        },
+      },
+    } as any,
+  );
   procs.push(proc);
   const t = (proc as any).terminal as { write(s: string): void };
-  const type = async (s: string) => { t.write(s); await Bun.sleep(45); };
+  const type = async (s: string) => {
+    t.write(s);
+    await Bun.sleep(45);
+  };
   const wait = async (re: RegExp, from = 0, ms = 12_000) => {
     for (const t0 = Date.now(); !re.test(plain(raw.slice(from))); await Bun.sleep(25)) {
       if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${re}; raw:\n${plain(raw.slice(from))}`);
@@ -93,7 +122,7 @@ let dir: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-tree-browser-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-tree-browser-")));
   dir = join(root, "project");
   home = join(root, "home");
   mkdirSync(dir, { recursive: true });
@@ -103,33 +132,58 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const p of procs.splice(0)) try { p.kill(); } catch {}
-  for (const r of routers.splice(0)) try { r.stop(); } catch {}
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  for (const p of procs.splice(0))
+    try {
+      p.kill();
+    } catch {}
+  for (const r of routers.splice(0))
+    try {
+      r.stop();
+    } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
 async function repl(url: string, extra: Record<string, string> = {}) {
-  const cfg = join(root, "mte.env");
-  writeFileSync(cfg, `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
+  const cfg = join(root, "xlr.env");
+  writeFileSync(
+    cfg,
+    `OPENAI_BASE_URL=${url}\nOPENAI_API_KEY=\nMODEL=fake-model\n${Object.entries(extra)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("\n")}\n`,
+  );
   const env: Record<string, string> = { NO_COLOR: "1", HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const k of ["PATH", "Path", "SystemRoot", "TEMP", "TMP", "TMPDIR"]) if (process.env[k]) env[k] = process.env[k]!;
   const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "index.ts"), "--config", cfg], {
-    cwd: dir, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    cwd: dir,
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
   });
   procs.push(proc);
   let out = "";
   const dec = new TextDecoder();
-  (async () => { for await (const c of proc.stdout) out += dec.decode(c, { stream: true }); })();
-  (async () => { for await (const c of proc.stderr) out += dec.decode(c, { stream: true }); })();
+  (async () => {
+    for await (const c of proc.stdout) out += dec.decode(c, { stream: true });
+  })();
+  (async () => {
+    for await (const c of proc.stderr) out += dec.decode(c, { stream: true });
+  })();
   for (const t0 = Date.now(); !/\n› /.test(out); await Bun.sleep(20)) {
     if (Date.now() - t0 > 15_000) throw new Error(`timed out waiting for startup prompt; stdout:\n${out}`);
   }
-  const send = (line: string) => { proc.stdin.write(line + "\n"); proc.stdin.flush(); };
+  const send = (line: string) => {
+    proc.stdin.write(line + "\n");
+    proc.stdin.flush();
+  };
   const sendAnd = async (line: string, done: RegExp, ms = 10_000) => {
     const mark = out.length;
     send(line);
     for (const t0 = Date.now(); !done.test(out.slice(mark)); await Bun.sleep(20)) {
-      if (Date.now() - t0 > ms) throw new Error(`timed out waiting for ${done} after "${line}"; output:\n${out.slice(mark)}`);
+      if (Date.now() - t0 > ms)
+        throw new Error(`timed out waiting for ${done} after "${line}"; output:\n${out.slice(mark)}`);
     }
     return out.slice(mark);
   };
@@ -137,22 +191,34 @@ async function repl(url: string, extra: Record<string, string> = {}) {
     send,
     sendAnd,
     exit: async () => {
-      proc.stdin.write("/exit\n"); proc.stdin.flush();
+      proc.stdin.write("/exit\n");
+      proc.stdin.flush();
       return Promise.race([proc.exited, Bun.sleep(5_000).then(() => `hung; tail:\n${out.slice(-800)}`)]);
     },
-    get out() { return out; },
+    get out() {
+      return out;
+    },
   };
 }
 
 const userTexts = (body: unknown): (string | null)[] => {
   if (typeof body !== "object" || body === null || !("messages" in body) || !Array.isArray(body.messages)) return [];
   return body.messages
-    .filter((m): m is { role: string; content: string | null } => typeof m === "object" && m !== null && "role" in m && m.role === "user")
+    .filter(
+      (m): m is { role: string; content: string | null } =>
+        typeof m === "object" && m !== null && "role" in m && m.role === "user",
+    )
     .map((m) => withoutMeter(m.content));
 };
 
 const mkSessionHeader = (id = "root000000000000", model = "gpt-test"): Extract<SessionEntry, { type: "session" }> => ({
-  id, parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: "/work", model,
+  id,
+  parentId: null,
+  ts: "2026-01-01T00:00:00.000Z",
+  type: "session",
+  version: 1,
+  cwd: "/work",
+  model,
 });
 
 describe("L1 contract basics", () => {
@@ -243,31 +309,96 @@ describe("L2 format and framing", () => {
     const longText = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi";
     const entries: SessionEntry[] = [
       mkSessionHeader("s0000000", "claude-test"),
-      { id: "u1000000", parentId: "s0000000", ts: "t", type: "message", message: { role: "user", content: "  hello\n\tworld  " } },
-      { id: "u_long00", parentId: "u1000000", ts: "t", type: "message", message: { role: "user", content: longText } },
-      { id: "a_txt000", parentId: "u_long00", ts: "t", type: "message", message: { role: "assistant", content: "answer text" } },
       {
-        id: "a_tc1000", parentId: "a_txt000", ts: "t", type: "message",
-        message: { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "read", arguments: "{}" } }] },
+        id: "u1000000",
+        parentId: "s0000000",
+        ts: "t",
+        type: "message",
+        message: { role: "user", content: "  hello\n\tworld  " },
+      },
+      { id: "u_long00", parentId: "u1000000", ts: "t", type: "message", message: { role: "user", content: longText } },
+      {
+        id: "a_txt000",
+        parentId: "u_long00",
+        ts: "t",
+        type: "message",
+        message: { role: "assistant", content: "answer text" },
       },
       {
-        id: "a_tc2000", parentId: "a_tc1000", ts: "t", type: "message",
+        id: "a_tc1000",
+        parentId: "a_txt000",
+        ts: "t",
+        type: "message",
         message: {
-          role: "assistant", content: "   ",
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "tc1", type: "function", function: { name: "read", arguments: "{}" } }],
+        },
+      },
+      {
+        id: "a_tc2000",
+        parentId: "a_tc1000",
+        ts: "t",
+        type: "message",
+        message: {
+          role: "assistant",
+          content: "   ",
           tool_calls: [
             { id: "tc2", type: "function", function: { name: "read", arguments: "{}" } },
             { id: "tc3", type: "function", function: { name: "edit", arguments: "{}" } },
           ],
         },
       },
-      { id: "t1000000", parentId: "a_tc2000", ts: "t", type: "message", message: { role: "tool", tool_call_id: "tc2", content: "file content" } },
-      { id: "sys00000", parentId: "t1000000", ts: "t", type: "message", message: { role: "system", content: "note here" } },
-      { id: "cp100000", parentId: "sys00000", ts: "t", type: "checkpoint", turn: 2, git: { head: "a".repeat(40), tree: "b".repeat(40) } },
-      { id: "cp200000", parentId: "cp100000", ts: "t", type: "checkpoint", turn: 3 },
-      { id: "cmp00000", parentId: "cp200000", ts: "t", type: "compaction", summary: "s", firstKeptEntryId: null, tokensBefore: 9000, tokensAfter: 1200 },
-      { id: "tr100000", parentId: "cmp00000", ts: "t", type: "transcript", messages: [{ role: "user", content: "a" }, { role: "assistant", content: "b" }], tokensBefore: 500, tokensAfter: 300 },
       {
-        id: "tsk00000", parentId: "tr100000", ts: "t", type: "tasks",
+        id: "t1000000",
+        parentId: "a_tc2000",
+        ts: "t",
+        type: "message",
+        message: { role: "tool", tool_call_id: "tc2", content: "file content" },
+      },
+      {
+        id: "sys00000",
+        parentId: "t1000000",
+        ts: "t",
+        type: "message",
+        message: { role: "system", content: "note here" },
+      },
+      {
+        id: "cp100000",
+        parentId: "sys00000",
+        ts: "t",
+        type: "checkpoint",
+        turn: 2,
+        git: { head: "a".repeat(40), tree: "b".repeat(40) },
+      },
+      { id: "cp200000", parentId: "cp100000", ts: "t", type: "checkpoint", turn: 3 },
+      {
+        id: "cmp00000",
+        parentId: "cp200000",
+        ts: "t",
+        type: "compaction",
+        summary: "s",
+        firstKeptEntryId: null,
+        tokensBefore: 9000,
+        tokensAfter: 1200,
+      },
+      {
+        id: "tr100000",
+        parentId: "cmp00000",
+        ts: "t",
+        type: "transcript",
+        messages: [
+          { role: "user", content: "a" },
+          { role: "assistant", content: "b" },
+        ],
+        tokensBefore: 500,
+        tokensAfter: 300,
+      },
+      {
+        id: "tsk00000",
+        parentId: "tr100000",
+        ts: "t",
+        type: "tasks",
         tasks: [
           { id: "1", title: "one", status: "done" },
           { id: "2", title: "two", status: "in_progress" },
@@ -297,9 +428,27 @@ describe("L2 format and framing", () => {
   test("formatTreeLine renders markers, current tag, 8-char id, and strips ANSI/control chars", () => {
     const entries: SessionEntry[] = [
       mkSessionHeader("root123456789012", "m"),
-      { id: "actv123456789012", parentId: "root123456789012", ts: "t", type: "message", message: { role: "user", content: "hi \x1b[31mred\x1b[0m\u202ebidi" } },
-      { id: "head123456789012", parentId: "actv123456789012", ts: "t", type: "message", message: { role: "assistant", content: "ok" } },
-      { id: "dead123456789012", parentId: "root123456789012", ts: "t", type: "message", message: { role: "user", content: "other" } },
+      {
+        id: "actv123456789012",
+        parentId: "root123456789012",
+        ts: "t",
+        type: "message",
+        message: { role: "user", content: "hi \x1b[31mred\x1b[0m\u202ebidi" },
+      },
+      {
+        id: "head123456789012",
+        parentId: "actv123456789012",
+        ts: "t",
+        type: "message",
+        message: { role: "assistant", content: "ok" },
+      },
+      {
+        id: "dead123456789012",
+        parentId: "root123456789012",
+        ts: "t",
+        type: "message",
+        message: { role: "user", content: "other" },
+      },
     ];
     const nodes = buildSessionTree(entries, "head123456789012");
     const lines = nodes.map(formatTreeLine);
@@ -318,7 +467,13 @@ describe("L2 format and framing", () => {
       mkSessionHeader("s0", ""),
       { id: "u_empty", parentId: "s0", ts: "t", type: "message", message: { role: "user", content: "   \n\t  " } },
       { id: "a_empty", parentId: "u_empty", ts: "t", type: "message", message: { role: "assistant", content: "  " } },
-      { id: "t_empty", parentId: "a_empty", ts: "t", type: "message", message: { role: "tool", tool_call_id: "tc9", content: "" } },
+      {
+        id: "t_empty",
+        parentId: "a_empty",
+        ts: "t",
+        type: "message",
+        message: { role: "tool", tool_call_id: "tc9", content: "" },
+      },
       { id: "sys_empty", parentId: "t_empty", ts: "t", type: "message", message: { role: "system", content: "\t" } },
       { id: "tsk_bad", parentId: "sys_empty", ts: "t", type: "tasks", tasks: "bad" as any },
       { id: "u_fit", parentId: "tsk_bad", ts: "t", type: "message", message: { role: "user", content: fits } },
@@ -358,14 +513,22 @@ describe("L3 errors and recovery", () => {
     const u1 = await store.appendMessage({ role: "user", content: "hello" });
     await store.appendMessage({ role: "assistant", content: "world" });
     const h = await store.moveHead(u1.id, "tree");
-    expect(() => store.moveHead("nonexistent", "tree")).toThrow('cannot move head: no entry "nonexistent" in this session');
+    expect(() => store.moveHead("nonexistent", "tree")).toThrow(
+      'cannot move head: no entry "nonexistent" in this session',
+    );
     expect(() => store.moveHead(h.id, "tree")).toThrow(`cannot move head: entry "${h.id}" is a head marker`);
   });
 
   test("buildSessionTree handles dangling parentId and cycles without hanging", () => {
     const entries: SessionEntry[] = [
       mkSessionHeader("s0"),
-      { id: "orphan1", parentId: "missing_parent", ts: "t", type: "message", message: { role: "user", content: "orphan" } },
+      {
+        id: "orphan1",
+        parentId: "missing_parent",
+        ts: "t",
+        type: "message",
+        message: { role: "user", content: "orphan" },
+      },
       { id: "cycA", parentId: "cycB", ts: "t", type: "message", message: { role: "user", content: "a" } },
       { id: "cycB", parentId: "cycA", ts: "t", type: "message", message: { role: "assistant", content: "b" } },
       { id: "h1", parentId: "s0", ts: "t", type: "head", targetId: "cycA", reason: "tree" },
@@ -380,7 +543,9 @@ describe("L3 errors and recovery", () => {
 
   test("REPL /tree reports unknown id, ambiguous prefix, and refuses while busy", async () => {
     let release!: () => void;
-    const gate = new Promise<void>((res) => { release = res; });
+    const gate = new Promise<void>((res) => {
+      release = res;
+    });
     const r = fakeRouter([{ text: "reply1" }, { text: "reply2", gate }]);
     routers.push(r);
     const s = await repl(r.url);
@@ -392,9 +557,29 @@ describe("L3 errors and recovery", () => {
     // Deterministic ambiguous prefix check: create a session with two colliding IDs and resume it.
     const seed = await createSession({ cwd: dir, model: "fake-model", home });
     const seedLines = [
-      JSON.stringify({ id: "deadbeef11111111", parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: dir, model: "fake-model" }),
-      JSON.stringify({ id: "aaaa111100000000", parentId: "deadbeef11111111", ts: "2026-01-01T00:00:01.000Z", type: "message", message: { role: "user", content: "first" } }),
-      JSON.stringify({ id: "aaaa222200000000", parentId: "aaaa111100000000", ts: "2026-01-01T00:00:02.000Z", type: "message", message: { role: "assistant", content: "second" } }),
+      JSON.stringify({
+        id: "deadbeef11111111",
+        parentId: null,
+        ts: "2026-01-01T00:00:00.000Z",
+        type: "session",
+        version: 1,
+        cwd: dir,
+        model: "fake-model",
+      }),
+      JSON.stringify({
+        id: "aaaa111100000000",
+        parentId: "deadbeef11111111",
+        ts: "2026-01-01T00:00:01.000Z",
+        type: "message",
+        message: { role: "user", content: "first" },
+      }),
+      JSON.stringify({
+        id: "aaaa222200000000",
+        parentId: "aaaa111100000000",
+        ts: "2026-01-01T00:00:02.000Z",
+        type: "message",
+        message: { role: "assistant", content: "second" },
+      }),
     ];
     writeFileSync(seed.path, seedLines.join("\n") + "\n");
     await s.sendAnd("/resume deadbeef11111111", /resumed session deadbeef/);
@@ -457,12 +642,18 @@ describe("L4 real-world edges", () => {
     await s.sendAnd(`/tree ${replyId}`, new RegExp(`switched to ${replyId}`));
 
     // Immediately verify live transcript.json matches switched branch BEFORE any new turn runs
-    const sessionsDir = join(home, ".mte", "sessions");
+    const sessionsDir = join(home, ".xlr", "sessions");
     const projectDirs = require("node:fs").readdirSync(sessionsDir);
-    const liveDirs = require("node:fs").readdirSync(join(sessionsDir, projectDirs[0]!)).filter((n: string) => n.endsWith(".live"));
+    const liveDirs = require("node:fs")
+      .readdirSync(join(sessionsDir, projectDirs[0]!))
+      .filter((n: string) => n.endsWith(".live"));
     expect(liveDirs.length).toBeGreaterThan(0);
-    const transcriptNow = JSON.parse(readFileSync(join(sessionsDir, projectDirs[0]!, liveDirs[0]!, "transcript.json"), "utf8"));
-    const contentsNow = transcriptNow.map((m: { role: string; content?: string }) => `${m.role}:${withoutMeter(m.content ?? "")}`);
+    const transcriptNow = JSON.parse(
+      readFileSync(join(sessionsDir, projectDirs[0]!, liveDirs[0]!, "transcript.json"), "utf8"),
+    );
+    const contentsNow = transcriptNow.map(
+      (m: { role: string; content?: string }) => `${m.role}:${withoutMeter(m.content ?? "")}`,
+    );
     expect(contentsNow).toContain("assistant:alpha-reply");
     expect(contentsNow).not.toContain("assistant:beta-reply");
 
@@ -513,15 +704,35 @@ describe("L4 real-world edges", () => {
     expect(after).toContain("branch A task");
     expect(after).not.toContain("branch B task");
 
-    const tasksMirrorPath = join(home, ".mte", "sessions", encodeProjectPath(dir), `${store.id}.live`, "tasks.json");
-    const tasksMirror = JSON.parse(readFileSync(tasksMirrorPath, "utf8")) as { version: number; tasks: { title: string }[] };
+    const tasksMirrorPath = join(home, ".xlr", "sessions", encodeProjectPath(dir), `${store.id}.live`, "tasks.json");
+    const tasksMirror = JSON.parse(readFileSync(tasksMirrorPath, "utf8")) as {
+      version: number;
+      tasks: { title: string }[];
+    };
     expect(tasksMirror.tasks.map((t) => t.title)).toEqual(["branch A task"]);
 
     const seed = await createSession({ cwd: dir, model: "fake-model", home });
-    writeFileSync(seed.path, [
-      JSON.stringify({ id: "abc", parentId: null, ts: "2026-01-01T00:00:00.000Z", type: "session", version: 1, cwd: dir, model: "fake-model" }),
-      JSON.stringify({ id: "abcdef", parentId: "abc", ts: "2026-01-01T00:00:01.000Z", type: "message", message: { role: "user", content: "child" } }),
-    ].join("\n") + "\n");
+    writeFileSync(
+      seed.path,
+      [
+        JSON.stringify({
+          id: "abc",
+          parentId: null,
+          ts: "2026-01-01T00:00:00.000Z",
+          type: "session",
+          version: 1,
+          cwd: dir,
+          model: "fake-model",
+        }),
+        JSON.stringify({
+          id: "abcdef",
+          parentId: "abc",
+          ts: "2026-01-01T00:00:01.000Z",
+          type: "message",
+          message: { role: "user", content: "child" },
+        }),
+      ].join("\n") + "\n",
+    );
     await s.sendAnd("/resume abc", /resumed session abc/);
     const exactOut = await s.sendAnd("/tree abc", /switched to abc \(0 messages\)/);
     expect(exactOut).toContain("switched to abc (0 messages)");
@@ -552,9 +763,12 @@ describe("L4 real-world edges", () => {
     await s.sendAnd("second turn", /turn2-ok/);
 
     const list = await s.sendAnd("/tree", /switch branch with \/tree <id>/);
-    const reply1Id = list.split("\n").find((l) => l.includes("assistant: turn1-ok"))!.match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
+    const reply1Id = list
+      .split("\n")
+      .find((l) => l.includes("assistant: turn1-ok"))!
+      .match(/[●•○] ([0-9a-f]{8}) /)?.[1]!;
 
-    // Trigger a non-retryable 400 so mte sets retracted = true
+    // Trigger a non-retryable 400 so xlr sets retracted = true
     await s.sendAnd("failing turn", /bad request[\s\S]*\n› /);
 
     // Switch directly to turn1 reply (same 2-message prefix [u1, a1] as last usage record): seat(ctx) must reset tracker

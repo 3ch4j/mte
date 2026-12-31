@@ -1,5 +1,5 @@
-// The model-facing memory tool v2: strictly sandboxed inside ~/.mte/memory/ (project scope) and
-// ~/.mte/memory/_global/ (global scope), never the cwd. See docs/plan-memory-v2.md §3.2.
+// The model-facing memory tool v2: strictly sandboxed inside ~/.xlr/memory/ (project scope) and
+// ~/.xlr/memory/_global/ (global scope), never the cwd. See docs/plan-memory-v2.md §3.2.
 import {
   appendMemoryNote,
   consolidateShard,
@@ -41,7 +41,7 @@ export const memory: Tool<string> = {
         type: "string",
         enum: [...SCOPES],
         description:
-          "Memory scope: project (default for single-shard ops), global (~/.mte/memory/_global), or all (default for list/search/recall)",
+          "Memory scope: project (default for single-shard ops), global (~/.xlr/memory/_global), or all (default for list/search/recall)",
       },
       topic: {
         type: "string",

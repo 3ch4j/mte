@@ -62,7 +62,7 @@ describe("L1 contract basics", () => {
   });
 
   test("git pre-commit guards block main commits, sensitive files, and focused .only() tests", () => {
-    const dir = mkdtempSync(join(tmpdir(), "mte-githook-test-"));
+    const dir = mkdtempSync(join(tmpdir(), "xlr-githook-test-"));
     try {
       mkdirSync(join(dir, "test"), { recursive: true });
       const focused = `${["describe", "only"].join(".")}("L1 bad", () => {});\n`;
@@ -91,7 +91,7 @@ describe("L2 format and framing", () => {
     expect(isAutoFormattableRepoFile(REPO_ROOT, join(REPO_ROOT, "..", "outside.ts"))).toBe(false);
 
     // Verify cross-platform Biome command resolution (native win32 exe, JS launcher, and Bun .bin/biome.exe shim).
-    const fakeRoot = mkdtempSync(join(tmpdir(), "mte-biome-resolve-"));
+    const fakeRoot = mkdtempSync(join(tmpdir(), "xlr-biome-resolve-"));
     try {
       const opts = { platform: "win32" as const, arch: "x64", extraRoots: [] as string[], env: {} };
       expect(resolveBiomeCommand(fakeRoot, opts)).toEqual(["biome"]);
@@ -161,9 +161,9 @@ describe("L4 real-world edges", () => {
   test(".agents/hooks.json is valid JSON referencing existing scripts and post-tool silently formats edited TS", () => {
     const configPath = join(REPO_ROOT, ".agents", "hooks.json");
     const parsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
-    expect(parsed["mte-safety-and-verify"]).toBeTruthy();
+    expect(parsed["xlr-safety-and-verify"]).toBeTruthy();
 
-    const dir = mkdtempSync(join(tmpdir(), "mte-posthook-"));
+    const dir = mkdtempSync(join(tmpdir(), "xlr-posthook-"));
     try {
       mkdirSync(join(dir, "src"), { recursive: true });
       const messy = join(dir, "src", "demo.ts");

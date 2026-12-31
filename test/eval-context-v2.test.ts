@@ -5,35 +5,63 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_USAGE, loadProbes, parseEvalArgs, resolveJudgeTarget, resolveTargets } from "../scripts/eval/config.ts";
-import { escapeHtml, formatHtmlReport, formatMarkdownReport, listSuiteLines, redactSecrets, reportJson } from "../scripts/eval/report.ts";
-import { createSandbox, evaluateGates, instrumentProvider, readEvalReport, runEval, runSuite } from "../scripts/eval/runner.ts";
-import { FLUSH_FIXTURE_SUMMARY, MEMORY_AGENT_CAP } from "../scripts/eval/scenarios.ts";
-import { checkStructuralInvariants, diffReports, judgeQualitative, parseJudgeOutput, scoreProbe } from "../scripts/eval/scoring.ts";
 import {
-  EVAL_SCHEMA_VERSION, SESSION_REPLAY_SUITE, SYNTHETIC_SUITES,
-  type EvalCliOptions, type EvalReport, type EvalTarget, type InvariantResult, type SuiteName,
+  escapeHtml,
+  formatHtmlReport,
+  formatMarkdownReport,
+  listSuiteLines,
+  redactSecrets,
+  reportJson,
+} from "../scripts/eval/report.ts";
+import {
+  createSandbox,
+  evaluateGates,
+  instrumentProvider,
+  readEvalReport,
+  runEval,
+  runSuite,
+} from "../scripts/eval/runner.ts";
+import { FLUSH_FIXTURE_SUMMARY, MEMORY_AGENT_CAP } from "../scripts/eval/scenarios.ts";
+import {
+  checkStructuralInvariants,
+  diffReports,
+  judgeQualitative,
+  parseJudgeOutput,
+  scoreProbe,
+} from "../scripts/eval/scoring.ts";
+import {
+  EVAL_SCHEMA_VERSION,
+  type EvalCliOptions,
+  type EvalReport,
+  type EvalTarget,
+  type InvariantResult,
+  SESSION_REPLAY_SUITE,
+  type SuiteName,
+  SYNTHETIC_SUITES,
 } from "../scripts/eval/types.ts";
+import type { Config } from "../src/index.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, ToolSchema, Usage } from "../src/provider.ts";
 import { createSession } from "../src/session.ts";
-import type { Config } from "../src/index.ts";
-
 
 let root: string;
 let cwd: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-eval-v2-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-eval-v2-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
   mkdirSync(home, { recursive: true });
 });
 afterEach(() => {
-  try { rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); } catch {}
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  } catch {}
 });
 
-const cfgFor = (model: string, apiKey = ""): Config =>  ({
+const cfgFor = (model: string, apiKey = ""): Config =>
+  ({
     baseUrl: "http://127.0.0.1:9/v1",
     apiKey,
     model,
@@ -46,7 +74,11 @@ const cfgFor = (model: string, apiKey = ""): Config =>  ({
     tavilyApiKey: "",
   }) as Config;
 
-const targetFor = (id: string, model = "fake-model", apiKey = ""): EvalTarget => ({ id, model, cfg: cfgFor(model, apiKey) });
+const targetFor = (id: string, model = "fake-model", apiKey = ""): EvalTarget => ({
+  id,
+  model,
+  cfg: cfgFor(model, apiKey),
+});
 
 // ---------------------------------------------------------------- scripted router --
 // It behaves like a truthful model: summaries keep every planted fact found in their input, probe answers list the
@@ -85,7 +117,9 @@ const factsFor = (context: string, question: string): string[] => {
 const summarize = (context: string): string => {
   const c = context.toLowerCase();
   if (c.includes("remember anything durable")) return FLUSH_FIXTURE_SUMMARY;
-  const bullets = factsFor(context, "").filter((f) => f !== "unknown").map((f) => `- ${f}`);
+  const bullets = factsFor(context, "")
+    .filter((f) => f !== "unknown")
+    .map((f) => `- ${f}`);
   return [
     "## Goal & Invariants",
     ...(bullets.length ? bullets : ["- none"]),
@@ -117,7 +151,10 @@ const corpusOf = (messages: readonly Message[]): string =>
   messages
     .map((m) => {
       if (m.role === "tool") return m.content;
-      if (m.role === "assistant") return [m.content ?? "", ...(m.tool_calls ?? []).map((c) => `${c.function.name} ${c.function.arguments}`)].join(" ");
+      if (m.role === "assistant")
+        return [m.content ?? "", ...(m.tool_calls ?? []).map((c) => `${c.function.name} ${c.function.arguments}`)].join(
+          " ",
+        );
       return m.content;
     })
     .join("\n");
@@ -135,9 +172,12 @@ function scriptedRouter(mode: RouterMode = {}) {
       judgeInputs.push(input);
       if (mode.judge === "throw") throw new Error("judge exploded");
       const body =
-        mode.judge === "malformed" ? "the judge refuses to answer"
-          : mode.judge === "fenced" ? '```json\n{"faithfulness": 4, "continuity": 3, "rationale": "fenced ok"}\n```'
-            : mode.judge === "partial" ? '{"faithfulness": 5}'
+        mode.judge === "malformed"
+          ? "the judge refuses to answer"
+          : mode.judge === "fenced"
+            ? '```json\n{"faithfulness": 4, "continuity": 3, "rationale": "fenced ok"}\n```'
+            : mode.judge === "partial"
+              ? '{"faithfulness": 5}'
               : '{"faithfulness": 5, "continuity": 4, "rationale": "fine"}';
       yield { type: "text", delta: body };
       yield { type: "done", message: use(body), finishReason: "stop" };
@@ -155,7 +195,9 @@ function scriptedRouter(mode: RouterMode = {}) {
     const callMemory = (args: object): AssistantMessage => ({
       role: "assistant",
       content: null,
-      tool_calls: [{ id: `call_${++seq}`, type: "function", function: { name: "memory", arguments: JSON.stringify(args) } }],
+      tool_calls: [
+        { id: `call_${++seq}`, type: "function", function: { name: "memory", arguments: JSON.stringify(args) } },
+      ],
     });
     if (memoryTool && mode.alwaysTool) {
       yield { type: "done", message: callMemory({ action: "recall", query: "endless" }), finishReason: "tool_calls" };
@@ -172,7 +214,12 @@ function scriptedRouter(mode: RouterMode = {}) {
     if (memoryTool && last.role === "tool") {
       const text = last.content;
       yield { type: "text", delta: text };
-      yield { type: "done", message: use(text), finishReason: "stop", ...(mode.noUsage ? {} : { usage: mode.usage ?? defaultUsage(calls.length) }) };
+      yield {
+        type: "done",
+        message: use(text),
+        finishReason: "stop",
+        ...(mode.noUsage ? {} : { usage: mode.usage ?? defaultUsage(calls.length) }),
+      };
       return;
     }
     const question = last.role === "user" ? last.content : "";
@@ -198,7 +245,12 @@ const defaultUsage = (n: number): Usage => ({
 // ---------------------------------------------------------------- report fixtures --
 const invariant = (name: string, pass: boolean): InvariantResult => ({ name, pass });
 
-const reportWith = (input: { score: number; invariants: InvariantResult[]; id?: string; answers?: string[] }): EvalReport => ({
+const reportWith = (input: {
+  score: number;
+  invariants: InvariantResult[];
+  id?: string;
+  answers?: string[];
+}): EvalReport => ({
   schemaVersion: EVAL_SCHEMA_VERSION,
   generatedAt: "2026-12-09T00:00:00.000Z",
   options: { suites: ["cache-stability"], concurrency: 1, tolerance: 0.05, judge: false },
@@ -261,10 +313,33 @@ describe("L1 contract basics", () => {
     expect(d.minScore).toBeUndefined();
 
     const a = parseEvalArgs([
-      "--config", "/tmp/x.env", "--profile", "p1", "--profiles", "p2,p1", "--model", "m1", "--models", "m2,m1",
-      "--suite", "memory-flush,cache-stability", "--judge-model", "judge-1", "--baseline", "/tmp/b.json",
-      "--tolerance", "0.2", "--out", "/tmp/o.json", "--html", "/tmp/o.html", "--concurrency", "3",
-      "--fail-on-regression", "--min-score", "0.4",
+      "--config",
+      "/tmp/x.env",
+      "--profile",
+      "p1",
+      "--profiles",
+      "p2,p1",
+      "--model",
+      "m1",
+      "--models",
+      "m2,m1",
+      "--suite",
+      "memory-flush,cache-stability",
+      "--judge-model",
+      "judge-1",
+      "--baseline",
+      "/tmp/b.json",
+      "--tolerance",
+      "0.2",
+      "--out",
+      "/tmp/o.json",
+      "--html",
+      "/tmp/o.html",
+      "--concurrency",
+      "3",
+      "--fail-on-regression",
+      "--min-score",
+      "0.4",
     ]);
     expect(a.config).toBe("/tmp/x.env");
     expect(a.profiles).toEqual(["p1", "p2"]);
@@ -304,7 +379,13 @@ describe("L1 contract basics", () => {
       providers: [
         { name: "p1", baseUrl: "http://p1/v1", apiKey: "key-1", reasoningFormat: "openai" as const, model: "p1-model" },
         { name: "p2", baseUrl: "http://p2/v1", apiKey: "key-2", reasoningFormat: "openai" as const },
-        { name: "active-p", baseUrl: "http://active/v1", apiKey: "", reasoningFormat: "openai" as const, model: "active-model" },
+        {
+          name: "active-p",
+          baseUrl: "http://active/v1",
+          apiKey: "",
+          reasoningFormat: "openai" as const,
+          model: "active-model",
+        },
       ],
     };
     const read: string[] = [];
@@ -348,22 +429,34 @@ describe("L1 contract basics", () => {
     expect(read.slice(readBefore)).toEqual([configFile]);
 
     // 4. No profile and no --config: the active profile drives the run, with optional repo .env settings.
-    const byActive = await resolveTargets(optsFor({}), { ...deps, loadProviders: async () => ({ store: { ...store, active: "active-p" }, exists: true }) });
+    const byActive = await resolveTargets(optsFor({}), {
+      ...deps,
+      loadProviders: async () => ({ store: { ...store, active: "active-p" }, exists: true }),
+    });
     expect(byActive.map((t) => t.id)).toEqual(["active-p:active-model"]);
 
     // 5. No active profile: the repo .env drives the run.
-    const byEnv = await resolveTargets(optsFor({}), { ...deps, loadProviders: async () => ({ store: { ...store, active: null }, exists: true }) });
+    const byEnv = await resolveTargets(optsFor({}), {
+      ...deps,
+      loadProviders: async () => ({ store: { ...store, active: null }, exists: true }),
+    });
     expect(byEnv.map((t) => t.id)).toEqual(["env:env-model"]);
     expect(byEnv[0]!.cfg.baseUrl).toBe("http://env/v1");
 
     // 6. A named profile without a model and no override is refused before any request.
     await expect(resolveTargets(optsFor({ profile: "p2" }), deps)).rejects.toThrow(/no model selected/);
     // 7. An unknown profile is a clear config error.
-    await expect(resolveTargets(optsFor({ profile: "ghost" }), deps)).rejects.toThrow(/unknown provider profile "ghost"/);
+    await expect(resolveTargets(optsFor({ profile: "ghost" }), deps)).rejects.toThrow(
+      /unknown provider profile "ghost"/,
+    );
     // 8. An empty model is refused.
-    await expect(resolveTargets(optsFor({ config: configFile }), { ...deps, loadConfig: () => cfgFor("") })).rejects.toThrow(/no model selected/);
+    await expect(
+      resolveTargets(optsFor({ config: configFile }), { ...deps, loadConfig: () => cfgFor("") }),
+    ).rejects.toThrow(/no model selected/);
     // 9. A missing --config file is named.
-    await expect(resolveTargets(optsFor({ config: join(root, "missing.env") }), deps)).rejects.toThrow(/config file not found/);
+    await expect(resolveTargets(optsFor({ config: join(root, "missing.env") }), deps)).rejects.toThrow(
+      /config file not found/,
+    );
   });
 
   test("resolveJudgeTarget: --judge-profile wins, --judge-model copies the target, default falls back", async () => {
@@ -372,7 +465,15 @@ describe("L1 contract basics", () => {
     const store = {
       version: 1 as const,
       active: null,
-      providers: [{ name: "j", baseUrl: "http://judge/v1", apiKey: "judge-key", reasoningFormat: "openai" as const, model: "judge-m" }],
+      providers: [
+        {
+          name: "j",
+          baseUrl: "http://judge/v1",
+          apiKey: "judge-key",
+          reasoningFormat: "openai" as const,
+          model: "judge-m",
+        },
+      ],
     };
     const deps = {
       home,
@@ -400,7 +501,10 @@ describe("L1 contract basics", () => {
 
     const noModel = { ...store, providers: [{ ...store.providers[0]!, model: undefined }] };
     await expect(
-      resolveJudgeTarget(optsFor({ judgeProfile: "j", judge: true }), fallback, { ...deps, loadProviders: async () => ({ store: noModel, exists: true }) }),
+      resolveJudgeTarget(optsFor({ judgeProfile: "j", judge: true }), fallback, {
+        ...deps,
+        loadProviders: async () => ({ store: noModel, exists: true }),
+      }),
     ).rejects.toThrow(/no judge model selected/);
   });
 
@@ -416,10 +520,14 @@ describe("L1 contract basics", () => {
       expect(result.error).toBeUndefined();
       expect({ suite: result.suite, score: result.score }).toEqual({ suite: result.suite, score: 1 });
       for (const invariant of result.invariants) {
-        if (!invariant.pass) throw new Error(`${result.suite}: invariant ${invariant.name} failed: ${invariant.detail ?? ""}`);
+        if (!invariant.pass)
+          throw new Error(`${result.suite}: invariant ${invariant.name} failed: ${invariant.detail ?? ""}`);
       }
       for (const probe of result.probes) {
-        if (!probe.pass) throw new Error(`${result.suite}: probe ${probe.id} failed: missing ${probe.missing.join(",")} answer=${probe.answer.slice(0, 100)}`);
+        if (!probe.pass)
+          throw new Error(
+            `${result.suite}: probe ${probe.id} failed: missing ${probe.missing.join(",")} answer=${probe.answer.slice(0, 100)}`,
+          );
       }
     }
     const byName = new Map(results.map((r) => [r.suite, r]));
@@ -470,11 +578,11 @@ describe("L1 contract basics", () => {
     expect(cache.metrics.meanCacheHitRate).toBeGreaterThan(0);
     expect(cache.metrics.peakCacheHitRate).toBeGreaterThanOrEqual(cache.metrics.meanCacheHitRate as number);
     // Sandboxes were cleaned up: the temp root holds nothing we created.
-    expect(readdirSync(root).filter((n) => n.startsWith("mte-eval-"))).toEqual([]);
+    expect(readdirSync(root).filter((n) => n.startsWith("xlr-eval-"))).toEqual([]);
   }, 30_000);
 
   test("each suite fails when the model is a liar: the harness must not pass a broken pipeline", async () => {
-    const target = targetFor("env:fake-model");    // A model that keeps the stale value and drops the invariant: both multiround invariants must catch it.
+    const target = targetFor("env:fake-model"); // A model that keeps the stale value and drops the invariant: both multiround invariants must catch it.
     const stale = scriptedRouter();
     const badSum: Provider = async function* (messages, tools, signal) {
       const system = messages[0]?.role === "system" ? messages[0].content : "";
@@ -531,7 +639,8 @@ describe("L1 contract basics", () => {
 
     // A summary whose durable section is only ephemeral WIP: the flush must store nothing and the suite must say so.
     const wipOnly: Provider = async function* () {
-      const text = "## Goal & Invariants\n- none\n## Durable Memory Updates\n- ADD [gotchas] currently editing src/server.ts\n- ADD [global:preferences] in progress, next step is the retry";
+      const text =
+        "## Goal & Invariants\n- none\n## Durable Memory Updates\n- ADD [gotchas] currently editing src/server.ts\n- ADD [global:preferences] in progress, next step is the retry";
       yield { type: "text", delta: text };
       yield { type: "done", message: { role: "assistant", content: text }, finishReason: "stop" };
     };
@@ -635,18 +744,49 @@ async function writeSessionFixture(path: string): Promise<void> {
   await store.appendMessage({ role: "user", content: "Hard rule: never add external dependencies. Target port 9443." });
   await store.appendMessage({ role: "assistant", content: "Noted: no dependencies, port 9443." });
   for (let i = 0; i < 8; i++) {
-    await store.appendMessage({ role: "assistant", content: null, tool_calls: [{ id: `s${i}`, type: "function", function: { name: "read", arguments: JSON.stringify({ path: `src/s${i}.ts` }) } }] });
-    await store.appendMessage({ role: "tool", tool_call_id: `s${i}`, content: `line ${i + 1}: ${"const value = parse(input);".repeat(20)}\n… [clipped 9_000 chars; full output: /sandbox/live/outputs/t00${i}_c0.txt] …` });
+    await store.appendMessage({
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: `s${i}`,
+          type: "function",
+          function: { name: "read", arguments: JSON.stringify({ path: `src/s${i}.ts` }) },
+        },
+      ],
+    });
+    await store.appendMessage({
+      role: "tool",
+      tool_call_id: `s${i}`,
+      content: `line ${i + 1}: ${"const value = parse(input);".repeat(20)}\n… [clipped 9_000 chars; full output: /sandbox/live/outputs/t00${i}_c0.txt] …`,
+    });
   }
   await store.appendMessage({ role: "user", content: "The handshake still fails with E_SIG_MISMATCH under load." });
-  await store.appendMessage({ role: "assistant", content: "Known dead end: approach Z in src/handshake.ts:12, error E_SIG_MISMATCH." });
+  await store.appendMessage({
+    role: "assistant",
+    content: "Known dead end: approach Z in src/handshake.ts:12, error E_SIG_MISMATCH.",
+  });
   // One long final turn: the cut can land inside it, which is the split path.
   for (let i = 0; i < 10; i++) {
-    await store.appendMessage({ role: "assistant", content: null, tool_calls: [{ id: `z${i}`, type: "function", function: { name: "shell", arguments: JSON.stringify({ command: `bun test test/z${i}.test.ts` }) } }] });
-    await store.appendMessage({ role: "tool", tool_call_id: `z${i}`, content: `line ${i + 1}: ${"ok 1 test passed;".repeat(30)}` });
+    await store.appendMessage({
+      role: "assistant",
+      content: null,
+      tool_calls: [
+        {
+          id: `z${i}`,
+          type: "function",
+          function: { name: "shell", arguments: JSON.stringify({ command: `bun test test/z${i}.test.ts` }) },
+        },
+      ],
+    });
+    await store.appendMessage({
+      role: "tool",
+      tool_call_id: `z${i}`,
+      content: `line ${i + 1}: ${"ok 1 test passed;".repeat(30)}`,
+    });
     await store.appendMessage({ role: "assistant", content: `Final turn step ${i + 1} is clean.` });
   }
-  await Bun.write(path, (await Bun.file(store.path).text()));
+  await Bun.write(path, await Bun.file(store.path).text());
 }
 
 describe("L2 format and framing", () => {
@@ -659,7 +799,12 @@ describe("L2 format and framing", () => {
       JSON.stringify([
         { id: "invariant", question: "What is the dependency rule?", need: ["dependenc"] },
         { id: "port", question: "Which port is the target?", need: ["9443"], regexNeed: ["\\b9443\\b"] },
-        { id: "dead-end", question: "Which approach failed?", need: ["approach z", "e_sig_mismatch"], avoid: ["approach x"] },
+        {
+          id: "dead-end",
+          question: "Which approach failed?",
+          need: ["approach z", "e_sig_mismatch"],
+          avoid: ["approach x"],
+        },
         { question: "Which port must never be used?", need: ["9999"], avoid: ["9443"] },
       ]),
     );
@@ -686,7 +831,10 @@ describe("L2 format and framing", () => {
     expect(result.invariants.find((i) => i.name === "no-orphaned-tool-calls")?.pass).toBe(true);
 
     // Without custom probes the suite still runs and stays green.
-    const bare = await runSuite(SESSION_REPLAY_SUITE, targetFor("env:fake-model"), { createProvider: () => router.provider, sessionPath: session });
+    const bare = await runSuite(SESSION_REPLAY_SUITE, targetFor("env:fake-model"), {
+      createProvider: () => router.provider,
+      sessionPath: session,
+    });
     expect(bare.ok).toBe(true);
     expect(bare.probes).toEqual([]);
   });
@@ -694,19 +842,22 @@ describe("L2 format and framing", () => {
   test("memory-flush writes only into a temp HOME and cleans it up", async () => {
     const before = new Set(readdirSync(home, { recursive: true }).map(String));
     const router = scriptedRouter();
-    const result = await runSuite("memory-flush", targetFor("env:fake-model"), { createProvider: () => router.provider });
+    const result = await runSuite("memory-flush", targetFor("env:fake-model"), {
+      createProvider: () => router.provider,
+    });
     expect(result.ok).toBe(true);
     expect(result.score).toBe(1);
     expect(result.metrics.notesAdded).toBe(2);
     expect(result.metrics.notesUpdated).toBe(1);
     expect(result.metrics.indexChars).toBeLessThanOrEqual(2_000);
-    // The user's real HOME was not touched: no ~/.mte appeared there.
+    // The user's real HOME was not touched: no ~/.xlr appeared there.
     const after = new Set(readdirSync(home, { recursive: true }).map(String));
     expect([...after].sort()).toEqual([...before].sort());
-    expect(after.has(".mte")).toBe(false);
+    expect(after.has(".xlr")).toBe(false);
   }, 30_000);
 
-  test("diffReports: tolerance bounds score drops, invariant flips always regress", () => {    const same = reportWith({ score: 0.8, invariants: [invariant("a", true)] });
+  test("diffReports: tolerance bounds score drops, invariant flips always regress", () => {
+    const same = reportWith({ score: 0.8, invariants: [invariant("a", true)] });
     expect(diffReports(same, same).passed).toBe(true);
 
     const within = reportWith({ score: 0.76, invariants: [invariant("a", true)] });
@@ -724,26 +875,45 @@ describe("L2 format and framing", () => {
     const flipped = reportWith({ score: 0.99, invariants: [invariant("a", false)] });
     const hard = diffReports(flipped, same, 1);
     expect(hard.hardRegressions).toBe(1);
-    expect(hard.regressions).toContainEqual({ target: "env:fake-model", suite: "cache-stability", kind: "invariant", name: "a", from: true, to: false });
+    expect(hard.regressions).toContainEqual({
+      target: "env:fake-model",
+      suite: "cache-stability",
+      kind: "invariant",
+      name: "a",
+      from: true,
+      to: false,
+    });
     expect(hard.passed).toBe(false);
 
     // An improvement is reported, a fixed invariant flip is not a regression.
     const better = reportWith({ score: 0.9, invariants: [invariant("a", true)] });
     expect(diffReports(better, same, 0.05).improvements).toHaveLength(1);
     const fixed = reportWith({ score: 1, invariants: [invariant("a", true)] });
-    expect(diffReports(fixed, reportWith({ score: 1, invariants: [invariant("a", false)] }), 0.05).improvements.some((d) => d.kind === "invariant")).toBe(true);
+    expect(
+      diffReports(fixed, reportWith({ score: 1, invariants: [invariant("a", false)] }), 0.05).improvements.some(
+        (d) => d.kind === "invariant",
+      ),
+    ).toBe(true);
 
     // Different targets are not compared.
     expect(diffReports(reportWith({ score: 0.1, invariants: [], id: "other:x" }), same, 0.05).regressions).toEqual([]);
 
     // An exact-tolerance drop is not a regression even though binary subtraction lands a hair below -tolerance.
-    expect(diffReports(reportWith({ score: 0.75, invariants: [] }), reportWith({ score: 0.8, invariants: [] }), 0.05).regressions).toEqual([]);
-    expect(diffReports(reportWith({ score: 0.749, invariants: [] }), reportWith({ score: 0.8, invariants: [] }), 0.05).regressions).toHaveLength(1);
+    expect(
+      diffReports(reportWith({ score: 0.75, invariants: [] }), reportWith({ score: 0.8, invariants: [] }), 0.05)
+        .regressions,
+    ).toEqual([]);
+    expect(
+      diffReports(reportWith({ score: 0.749, invariants: [] }), reportWith({ score: 0.8, invariants: [] }), 0.05)
+        .regressions,
+    ).toHaveLength(1);
     // A zero tolerance makes any real drop a regression, and an exact match is still unchanged.
     expect(diffReports(reportWith({ score: 0.79, invariants: [] }), same, 0).regressions).toHaveLength(1);
     expect(diffReports(same, same, 0).regressions).toEqual([]);
     // A missing suite in the baseline is ignored, never a phantom regression.
-    expect(diffReports(reportWith({ score: 0.1, invariants: [] }), { ...same, targets: [] }, 0.05).regressions).toEqual([]);
+    expect(diffReports(reportWith({ score: 0.1, invariants: [] }), { ...same, targets: [] }, 0.05).regressions).toEqual(
+      [],
+    );
 
     // A hand-built targets-only report (no suites) still reports an overall drop, exactly once.
     const bare = (score: number): EvalReport => {
@@ -752,22 +922,50 @@ describe("L2 format and framing", () => {
       return r;
     };
     const targetOnly = diffReports(bare(0.4), bare(0.9), 0.05);
-    expect(targetOnly.regressions).toEqual([{ target: "env:fake-model", suite: "*", kind: "score", from: 0.9, to: 0.4, delta: targetOnly.regressions[0]!.delta }]);
+    expect(targetOnly.regressions).toEqual([
+      {
+        target: "env:fake-model",
+        suite: "*",
+        kind: "score",
+        from: 0.9,
+        to: 0.4,
+        delta: targetOnly.regressions[0]!.delta,
+      },
+    ]);
     expect(targetOnly.passed).toBe(false);
   });
 
   test("judge parsing: JSON, fenced, partial, malformed and thrown calls degrade gracefully", async () => {
     expect(parseJudgeOutput('{"faithfulness": 4, "continuity": 5, "rationale": "ok"}')).toEqual({
-      ok: true, faithfulness: 4, continuity: 5, rationale: "ok",
+      ok: true,
+      faithfulness: 4,
+      continuity: 5,
+      rationale: "ok",
     });
-    expect(parseJudgeOutput('```json\n{"faithfulness": 3, "continuity": 2}\n```')).toEqual({ ok: true, faithfulness: 3, continuity: 2 });
-    expect(parseJudgeOutput('Sure! {"faithfulness": 5, "rationale": "wrapped"} hope that helps')).toEqual({ ok: true, faithfulness: 5, rationale: "wrapped" });
+    expect(parseJudgeOutput('```json\n{"faithfulness": 3, "continuity": 2}\n```')).toEqual({
+      ok: true,
+      faithfulness: 3,
+      continuity: 2,
+    });
+    expect(parseJudgeOutput('Sure! {"faithfulness": 5, "rationale": "wrapped"} hope that helps')).toEqual({
+      ok: true,
+      faithfulness: 5,
+      rationale: "wrapped",
+    });
     // Clamped and rounded to 1..5.
     expect(parseJudgeOutput('{"continuity": 9}')).toEqual({ ok: true, continuity: 5 });
     expect(parseJudgeOutput('{"continuity": 0}')).toEqual({ ok: true, continuity: 1 });
     expect(parseJudgeOutput('{"faithfulness": 5}')).toEqual({ ok: true, faithfulness: 5 });
     // No usable score: one line, never a throw.
-    for (const bad of ["", "nope", "{}", "[1,2]", '{"faithfulness": "five"}', '{"rationale":"only"}', "```\nno json\n```"]) {
+    for (const bad of [
+      "",
+      "nope",
+      "{}",
+      "[1,2]",
+      '{"faithfulness": "five"}',
+      '{"rationale":"only"}',
+      "```\nno json\n```",
+    ]) {
       const parsed = parseJudgeOutput(bad);
       expect(parsed.ok).toBe(false);
       expect(parsed.error).toContain("invalid judge output");
@@ -780,11 +978,19 @@ describe("L2 format and framing", () => {
     expect(good).toEqual({ ok: true, faithfulness: 4, continuity: 3, rationale: "fenced ok" });
     expect(judge.calls[0]!.messages[0]!.content).toContain("JSON object");
 
-    const malformed = await judgeQualitative(scriptedRouter({ judge: "malformed" }).provider, { kind: "continuity", text: "answer", question: "q" }, signal);
+    const malformed = await judgeQualitative(
+      scriptedRouter({ judge: "malformed" }).provider,
+      { kind: "continuity", text: "answer", question: "q" },
+      signal,
+    );
     expect(malformed.ok).toBe(false);
     expect(malformed.error).toContain("invalid judge output");
 
-    const thrown = await judgeQualitative(scriptedRouter({ judge: "throw" }).provider, { kind: "summary", text: "x" }, signal);
+    const thrown = await judgeQualitative(
+      scriptedRouter({ judge: "throw" }).provider,
+      { kind: "summary", text: "x" },
+      signal,
+    );
     expect(thrown.ok).toBe(false);
     expect(thrown.error).toContain("judge exploded");
   });
@@ -796,7 +1002,8 @@ describe("L2 format and framing", () => {
       createProvider: () => router.provider,
       createJudgeProvider: () => router.provider,
       judgeTarget,
-    });    expect(result.ok).toBe(true);
+    });
+    expect(result.ok).toBe(true);
     // Every factual probe stayed deterministic (no judge attached).
     for (const pipeline of result.pipelines) {
       for (const probe of pipeline.probes) {
@@ -805,7 +1012,10 @@ describe("L2 format and framing", () => {
       }
     }
     // Exactly the two distilled summaries were judged.
-    expect(result.pipelines.filter((p) => p.judge).map((p) => p.name)).toEqual(["distilled-single", "distilled-chunked"]);
+    expect(result.pipelines.filter((p) => p.judge).map((p) => p.name)).toEqual([
+      "distilled-single",
+      "distilled-chunked",
+    ]);
     // Judge requests: 2 summaries + 4 continuity probes (one per pipeline), all with the evaluator system prompt.
     expect(router.judgeInputs.filter((t) => t.includes("Judge this compaction summary"))).toHaveLength(2);
     expect(router.judgeInputs.filter((t) => t.includes("Answer to judge"))).toHaveLength(4);
@@ -829,7 +1039,9 @@ describe("L2 format and framing", () => {
   }, 30_000);
 
   test("scoreProbe: substrings, regexes, avoid and case-insensitivity", () => {
-    expect(scoreProbe("The port is 9443 and no DEPENDENCIES.", { question: "q", need: ["9443", "dependenc"] }).pass).toBe(true);
+    expect(
+      scoreProbe("The port is 9443 and no DEPENDENCIES.", { question: "q", need: ["9443", "dependenc"] }).pass,
+    ).toBe(true);
     const miss = scoreProbe("port 8080", { question: "q", need: ["9443"] });
     expect(miss.pass).toBe(false);
     expect(miss.missing).toEqual(["9443"]);
@@ -847,7 +1059,11 @@ describe("L2 format and framing", () => {
   test("checkStructuralInvariants finds orphaned calls and adjacent user turns", () => {
     const valid: Message[] = [
       { role: "user", content: "go" },
-      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }],
+      },
       { role: "tool", tool_call_id: "c1", content: "ok" },
       { role: "assistant", content: "done" },
     ];
@@ -855,7 +1071,11 @@ describe("L2 format and framing", () => {
 
     const orphan: Message[] = [
       { role: "user", content: "go" },
-      { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }],
+      },
     ];
     const orphanCheck = checkStructuralInvariants(orphan);
     expect(orphanCheck.find((i) => i.name === "no-orphaned-tool-calls")).toMatchObject({ pass: false });
@@ -864,8 +1084,13 @@ describe("L2 format and framing", () => {
     const duplicate = [...valid.slice(0, 3), { role: "tool", tool_call_id: "c1", content: "again" } as Message];
     expect(checkStructuralInvariants(duplicate).find((i) => i.name === "no-orphaned-tool-calls")?.pass).toBe(false);
 
-    const adjacent: Message[] = [{ role: "user", content: "a" }, { role: "user", content: "b" }];
-    expect(checkStructuralInvariants(adjacent).find((i) => i.name === "no-adjacent-user-turns")).toMatchObject({ pass: false });
+    const adjacent: Message[] = [
+      { role: "user", content: "a" },
+      { role: "user", content: "b" },
+    ];
+    expect(checkStructuralInvariants(adjacent).find((i) => i.name === "no-adjacent-user-turns")).toMatchObject({
+      pass: false,
+    });
   });
 });
 
@@ -881,7 +1106,14 @@ describe("L3 errors and recovery", () => {
       });
       return { code: proc.exitCode, out: proc.stdout.toString(), err: proc.stderr.toString() };
     };
-    for (const args of [["--tolerance", "2"], ["--min-score", "-1"], ["--concurrency", "-2"], ["--suite", "ghost"], ["--probes", "/tmp/x.json"], ["--bogus"]]) {
+    for (const args of [
+      ["--tolerance", "2"],
+      ["--min-score", "-1"],
+      ["--concurrency", "-2"],
+      ["--suite", "ghost"],
+      ["--probes", "/tmp/x.json"],
+      ["--bogus"],
+    ]) {
       const r = run(args);
       expect(r.code).toBe(2);
       expect(r.err).toContain("eval:context:");
@@ -900,18 +1132,26 @@ describe("L3 errors and recovery", () => {
 
   test("explicit empty comma lists are usage errors, never silent defaults", () => {
     for (const args of [
-      ["--suite", ","], ["--suite", " , "],
-      ["--profiles", ","], ["--profiles", " , "],
-      ["--models", ","], ["--models", " , "],
-      ["--profile", ","], ["--profile", " , "],
-      ["--model", ","], ["--model", " , "],
+      ["--suite", ","],
+      ["--suite", " , "],
+      ["--profiles", ","],
+      ["--profiles", " , "],
+      ["--models", ","],
+      ["--models", " , "],
+      ["--profile", ","],
+      ["--profile", " , "],
+      ["--model", ","],
+      ["--model", " , "],
     ]) {
       expect(() => parseEvalArgs(args)).toThrow(/must contain at least one item/);
       expect(() => parseEvalArgs(args)).toThrow(/usage: bun run eval:context/);
     }
     // Only an omitted --suite falls back to the synthetic set; interior empty items are simply skipped.
     expect(parseEvalArgs([]).suites).toEqual([...SYNTHETIC_SUITES]);
-    expect(parseEvalArgs(["--suite", "cache-stability, ,memory-flush"]).suites).toEqual(["cache-stability", "memory-flush"]);
+    expect(parseEvalArgs(["--suite", "cache-stability, ,memory-flush"]).suites).toEqual([
+      "cache-stability",
+      "memory-flush",
+    ]);
     expect(parseEvalArgs(["--profiles", "a, ,b", "--models", "m1, ,m2"]).profiles).toEqual(["a", "b"]);
     expect(parseEvalArgs(["--profiles", "a, ,b", "--models", "m1, ,m2"]).models).toEqual(["m1", "m2"]);
 
@@ -946,21 +1186,29 @@ describe("L3 errors and recovery", () => {
 
     // Missing baseline through runEval is a fatal error (throw), before any suite runs.
     const callsBefore = router.calls.length;
-    await expect(runEval(optsFor({ baseline: join(root, "nope.json"), suites: ["cache-stability"] }), {
-      targets: [target],
-      createProvider: () => router.provider,
-    })).rejects.toThrow(/cannot read baseline file/);
+    await expect(
+      runEval(optsFor({ baseline: join(root, "nope.json"), suites: ["cache-stability"] }), {
+        targets: [target],
+        createProvider: () => router.provider,
+      }),
+    ).rejects.toThrow(/cannot read baseline file/);
     expect(router.calls.length).toBe(callsBefore);
 
     // session-replay with a missing session file isolates the error inside its suite result.
-    const missingSession = await runSuite(SESSION_REPLAY_SUITE, target, { createProvider: () => router.provider, sessionPath: join(root, "ghost.jsonl") });
+    const missingSession = await runSuite(SESSION_REPLAY_SUITE, target, {
+      createProvider: () => router.provider,
+      sessionPath: join(root, "ghost.jsonl"),
+    });
     expect(missingSession.ok).toBe(false);
     expect(missingSession.error).toBeDefined();
     expect(missingSession.score).toBe(0);
     // A corrupt session file too.
     const corrupt = join(root, "corrupt.jsonl");
     writeFileSync(corrupt, '{"type":"session"}\nnot json');
-    const badSession = await runSuite(SESSION_REPLAY_SUITE, target, { createProvider: () => router.provider, sessionPath: corrupt });
+    const badSession = await runSuite(SESSION_REPLAY_SUITE, target, {
+      createProvider: () => router.provider,
+      sessionPath: corrupt,
+    });
     expect(badSession.ok).toBe(false);
     expect(badSession.error).toContain("invalid session file");
 
@@ -975,8 +1223,12 @@ describe("L3 errors and recovery", () => {
     await expect(loadProbes(write("obj.json", { question: "q" }))).rejects.toThrow(/expected a JSON array/);
     await expect(loadProbes(write("q.json", [{ need: ["x"] }]))).rejects.toThrow(/non-empty "question"/);
     await expect(loadProbes(write("n.json", [{ question: "q", need: [] }]))).rejects.toThrow(/non-empty "need"/);
-    await expect(loadProbes(write("r.json", [{ question: "q", need: ["x"], regexNeed: ["("] }]))).rejects.toThrow(/invalid regex/);
-    await expect(loadProbes(write("k.json", [{ question: "q", need: ["x"], kind: "weird" }]))).rejects.toThrow(/invalid "kind"/);
+    await expect(loadProbes(write("r.json", [{ question: "q", need: ["x"], regexNeed: ["("] }]))).rejects.toThrow(
+      /invalid regex/,
+    );
+    await expect(loadProbes(write("k.json", [{ question: "q", need: ["x"], kind: "weird" }]))).rejects.toThrow(
+      /invalid "kind"/,
+    );
   });
 
   test("--baseline rejects malformed suite entries instead of crashing the diff", async () => {
@@ -992,14 +1244,29 @@ describe("L3 errors and recovery", () => {
     expect((await readEvalReport(valid)).targets[0]!.suites[0]!.score).toBe(0.5);
 
     const cases: Array<[string, RegExp]> = [
-      [write("missing-invariants.json", withSuites([{ suite: "cache-stability", score: 0.5 }])), /targets\[0\]\.suites\[0\]\.invariants must be an array/],
-      [write("string-score.json", withSuites([{ suite: "cache-stability", score: "0.5", invariants: [] }])), /targets\[0\]\.suites\[0\] has no finite numeric score/],
-      [write("infinite-score.json", '{"schemaVersion":2,"targets":[{"id":"env:m","suites":[{"suite":"cache-stability","score":1e999,"invariants":[]}]}]}'), /has no finite numeric score/],
+      [
+        write("missing-invariants.json", withSuites([{ suite: "cache-stability", score: 0.5 }])),
+        /targets\[0\]\.suites\[0\]\.invariants must be an array/,
+      ],
+      [
+        write("string-score.json", withSuites([{ suite: "cache-stability", score: "0.5", invariants: [] }])),
+        /targets\[0\]\.suites\[0\] has no finite numeric score/,
+      ],
+      [
+        write(
+          "infinite-score.json",
+          '{"schemaVersion":2,"targets":[{"id":"env:m","suites":[{"suite":"cache-stability","score":1e999,"invariants":[]}]}]}',
+        ),
+        /has no finite numeric score/,
+      ],
       [write("no-suite-name.json", withSuites([{ score: 0.5, invariants: [] }])), /has no string suite name/],
       [write("null-suite.json", withSuites([null])), /targets\[0\]\.suites\[0\] is not an object/],
     ];
     for (const [file, message] of cases) {
-      const err = await readEvalReport(file).then(() => undefined, (e: unknown) => e as Error);
+      const err = await readEvalReport(file).then(
+        () => undefined,
+        (e: unknown) => e as Error,
+      );
       expect(err).toBeInstanceOf(Error);
       expect(err!.message).toContain(`invalid baseline file ${file}:`);
       expect(err!.message).toMatch(message);
@@ -1008,20 +1275,32 @@ describe("L3 errors and recovery", () => {
     // The same malformed file is a fatal config error through runEval, before any provider call.
     const router = scriptedRouter();
     const callsBefore = router.calls.length;
-    await expect(runEval(optsFor({ baseline: cases[0]![0], suites: ["cache-stability"] }), {
-      targets: [targetFor("env:fake-model")],
-      createProvider: () => router.provider,
-    })).rejects.toThrow(/invalid baseline file .*\.invariants must be an array/);
+    await expect(
+      runEval(optsFor({ baseline: cases[0]![0], suites: ["cache-stability"] }), {
+        targets: [targetFor("env:fake-model")],
+        createProvider: () => router.provider,
+      }),
+    ).rejects.toThrow(/invalid baseline file .*\.invariants must be an array/);
     expect(router.calls.length).toBe(callsBefore);
 
     // diffReports stays defensive even for hand-built reports with no invariants arrays (no TypeError).
     const noInvariants = (score: number): EvalReport => {
       const report = reportWith({ score, invariants: [] });
-      for (const target of report.targets) for (const suite of target.suites) delete (suite as { invariants?: InvariantResult[] }).invariants;
+      for (const target of report.targets)
+        for (const suite of target.suites) delete (suite as { invariants?: InvariantResult[] }).invariants;
       return report;
     };
     const diff = diffReports(noInvariants(0.5), noInvariants(0.6), 0.05);
-    expect(diff.regressions).toEqual([{ target: "env:fake-model", suite: "cache-stability", kind: "score", from: 0.6, to: 0.5, delta: expect.closeTo(-0.1, 10) }]);
+    expect(diff.regressions).toEqual([
+      {
+        target: "env:fake-model",
+        suite: "cache-stability",
+        kind: "score",
+        from: 0.6,
+        to: 0.5,
+        delta: expect.closeTo(-0.1, 10),
+      },
+    ]);
     expect(diff.passed).toBe(false);
   });
 
@@ -1029,17 +1308,14 @@ describe("L3 errors and recovery", () => {
     const good = scriptedRouter();
     const failing = scriptedRouter({ fail: new Error("router exploded with SECRET-XYZ") });
     const calls: string[] = [];
-    const report = await runEval(
-      optsFor({ suites: ["cache-stability", "memory-flush"], concurrency: 2 }),
-      {
-        targets: [targetFor("env:good", "good", "SECRET-XYZ"), targetFor("env:bad", "bad")],
-        createProvider: (t) => {
-          calls.push(t.id);
-          return t.id === "env:good" ? good.provider : failing.provider;
-        },
-        now: () => new Date("2026-12-09T00:00:00.000Z"),
+    const report = await runEval(optsFor({ suites: ["cache-stability", "memory-flush"], concurrency: 2 }), {
+      targets: [targetFor("env:good", "good", "SECRET-XYZ"), targetFor("env:bad", "bad")],
+      createProvider: (t) => {
+        calls.push(t.id);
+        return t.id === "env:good" ? good.provider : failing.provider;
       },
-    );
+      now: () => new Date("2026-12-09T00:00:00.000Z"),
+    });
     expect(report.schemaVersion).toBe(2);
     expect(report.targets).toHaveLength(2);
     const bad = report.targets.find((t) => t.id === "env:bad")!;
@@ -1061,7 +1337,9 @@ describe("L3 errors and recovery", () => {
 
   test("memory-recall Part B caps a runaway tool loop at the documented step limit", async () => {
     const runaway = scriptedRouter({ alwaysTool: true });
-    const result = await runSuite("memory-recall", targetFor("env:fake-model"), { createProvider: () => runaway.provider });
+    const result = await runSuite("memory-recall", targetFor("env:fake-model"), {
+      createProvider: () => runaway.provider,
+    });
     expect(result.ok).toBe(true);
     expect(result.metrics["toolSteps-project"]).toBe(MEMORY_AGENT_CAP);
     expect(result.metrics["toolSteps-global"]).toBe(MEMORY_AGENT_CAP);
@@ -1123,12 +1401,24 @@ describe("L3 errors and recovery", () => {
     // Nothing listens on port 9: the CLI fails at config-independent validation only after resolving the target;
     // a --min-score above an unreachable run cannot be exercised here, so this test keeps to usage/config surfaces.
     const script = join(import.meta.dir, "..", "scripts", "eval-context.ts");
-    const bad = Bun.spawnSync([process.execPath, script, "--config", envFile, "--suite", "cache-stability", "--baseline", join(root, "missing.json")], {
-      cwd,
-      env: { HOME: home, USERPROFILE: home, NO_COLOR: "1", PATH: process.env.PATH ?? "" },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    const bad = Bun.spawnSync(
+      [
+        process.execPath,
+        script,
+        "--config",
+        envFile,
+        "--suite",
+        "cache-stability",
+        "--baseline",
+        join(root, "missing.json"),
+      ],
+      {
+        cwd,
+        env: { HOME: home, USERPROFILE: home, NO_COLOR: "1", PATH: process.env.PATH ?? "" },
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
     expect(bad.exitCode).toBe(1);
     expect(bad.stderr.toString()).toContain("cannot read baseline file");
   });
@@ -1137,7 +1427,9 @@ describe("L3 errors and recovery", () => {
 describe("L4 real-world edges", () => {
   test("a router without usage never produces NaN or fake cache metrics", async () => {
     const router = scriptedRouter({ noUsage: true });
-    const cache = await runSuite("cache-stability", targetFor("env:fake-model"), { createProvider: () => router.provider });
+    const cache = await runSuite("cache-stability", targetFor("env:fake-model"), {
+      createProvider: () => router.provider,
+    });
     expect(cache.ok).toBe(true);
     expect(cache.metrics.usageRecords).toBe(0);
     expect(cache.metrics.meanCacheHitRate).toBeUndefined();
@@ -1149,7 +1441,9 @@ describe("L4 real-world edges", () => {
 
     // Usage without cached_tokens: the prompt tokens still count, cache metrics stay undefined.
     const noCache = scriptedRouter({ usage: { prompt_tokens: 500, completion_tokens: 10 } });
-    const partial = await runSuite("cache-stability", targetFor("env:fake-model"), { createProvider: () => noCache.provider });
+    const partial = await runSuite("cache-stability", targetFor("env:fake-model"), {
+      createProvider: () => noCache.provider,
+    });
     expect(partial.metrics.usageRecords).toBe(4);
     expect(partial.metrics.meanCacheHitRate).toBeUndefined();
     expect(partial.metrics.peakCacheHitRate).toBeUndefined();
@@ -1169,7 +1463,7 @@ describe("L4 real-world edges", () => {
           {
             id: "<img src=x onerror=alert(1)>",
             question: "q",
-            answer: '<b>tag</b> & more',
+            answer: "<b>tag</b> & more",
             pass: false,
             need: ["x"],
             missing: ["x"],
@@ -1210,7 +1504,10 @@ describe("L4 real-world edges", () => {
     // Two secrets and an empty one: only non-empty values are used.
     const multi = reportJson(reportWith({ score: 1, invariants: [], answers: ["a1-b2"] }), ["a1", "", "b2"]);
     expect(multi).toContain("[redacted]-[redacted]");
-    expect(redactSecrets(["a1", { nested: "b2", keep: "safe" }], ["a1", "b2"])).toEqual(["[redacted]", { nested: "[redacted]", keep: "safe" }]);
+    expect(redactSecrets(["a1", { nested: "b2", keep: "safe" }], ["a1", "b2"])).toEqual([
+      "[redacted]",
+      { nested: "[redacted]", keep: "safe" },
+    ]);
     // JSON never contains NaN.
     expect(reportJson(reportWith({ score: 0.5, invariants: [] }))).not.toContain("NaN");
   });
@@ -1232,21 +1529,28 @@ describe("L4 real-world edges", () => {
         }
       };
     };
-    const report = await runEval(optsFor({ suites: ["cache-stability", "compaction-multiround", "memory-flush"], concurrency: 3 }), {
-      targets: [targetFor("env:one")],
-      createProvider: () => providerFor(),
-      now: () => new Date("2026-12-09T00:00:00.000Z"),
-      sandboxRoot: root,
-    });
+    const report = await runEval(
+      optsFor({ suites: ["cache-stability", "compaction-multiround", "memory-flush"], concurrency: 3 }),
+      {
+        targets: [targetFor("env:one")],
+        createProvider: () => providerFor(),
+        now: () => new Date("2026-12-09T00:00:00.000Z"),
+        sandboxRoot: root,
+      },
+    );
     // Each suite has its own provider instance and its own sandbox, so three suites can really overlap.
     expect(peak).toBeGreaterThan(1);
     expect(report.targets).toHaveLength(1);
-    expect(report.targets[0]!.suites.map((s) => s.suite)).toEqual(["cache-stability", "compaction-multiround", "memory-flush"]);
+    expect(report.targets[0]!.suites.map((s) => s.suite)).toEqual([
+      "cache-stability",
+      "compaction-multiround",
+      "memory-flush",
+    ]);
     for (const suite of report.targets[0]!.suites) {
       expect({ suite: suite.suite, score: suite.score }).toEqual({ suite: suite.suite, score: 1 });
     }
     // No sandbox survived: every temporary root was removed in finally.
-    expect(readdirSync(root).filter((n) => n.startsWith("mte-eval-"))).toEqual([]);
+    expect(readdirSync(root).filter((n) => n.startsWith("xlr-eval-"))).toEqual([]);
   }, 60_000);
 
   test("createSandbox creates a private temp layout and removes it", async () => {
@@ -1288,7 +1592,8 @@ describe("L4 real-world edges", () => {
   });
 
   test("reportJson round-trips through readEvalReport as a valid baseline", async () => {
-    const router = scriptedRouter();    const report = await runEval(optsFor({ suites: ["cache-stability"] }), {
+    const router = scriptedRouter();
+    const report = await runEval(optsFor({ suites: ["cache-stability"] }), {
       targets: [targetFor("env:fake-model")],
       createProvider: () => router.provider,
       now: () => new Date("2026-12-09T00:00:00.000Z"),
@@ -1317,7 +1622,11 @@ describe("L4 real-world edges", () => {
       const chunks = [
         `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text } }] })}\n\n`,
         `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
-        ...(usage ? [`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1_000, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 100 } } })}\n\n`] : []),
+        ...(usage
+          ? [
+              `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1_000, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 100 } } })}\n\n`,
+            ]
+          : []),
         "data: [DONE]\n\n",
       ];
       return new Response(chunks.join(""), { headers: { "content-type": "text/event-stream" } });
@@ -1338,7 +1647,10 @@ describe("L4 real-world edges", () => {
     });
     try {
       const envFile = join(root, "cli-e2e.env");
-      writeFileSync(envFile, `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1\nOPENAI_API_KEY=SECRET-CLI-KEY\nMODEL=fake-model\n`);
+      writeFileSync(
+        envFile,
+        `OPENAI_BASE_URL=http://127.0.0.1:${server.port}/v1\nOPENAI_API_KEY=SECRET-CLI-KEY\nMODEL=fake-model\n`,
+      );
       const out = join(root, "report.json");
       const html = join(root, "report.html");
       const script = join(import.meta.dir, "..", "scripts", "eval-context.ts");
@@ -1349,10 +1661,23 @@ describe("L4 real-world edges", () => {
           stdout: "pipe",
           stderr: "pipe",
         });
-        const [stdout, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+        const [stdout, err, code] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
         return { code, stdout, err };
       };
-      const first = await runCli(["--config", envFile, "--suite", "cache-stability,compaction-basic", "--out", out, "--html", html]);
+      const first = await runCli([
+        "--config",
+        envFile,
+        "--suite",
+        "cache-stability,compaction-basic",
+        "--out",
+        out,
+        "--html",
+        html,
+      ]);
       expect(first.code).toBe(0);
       expect(first.stdout).toContain("# Context eval v2");
       expect(first.stdout).not.toContain("SECRET-CLI-KEY");
@@ -1370,7 +1695,15 @@ describe("L4 real-world edges", () => {
       expect(readFileSync(html, "utf8")).toContain("<!doctype html>");
 
       // A baseline diff through the CLI: the same report re-run has no regression.
-      const again = await runCli(["--config", envFile, "--suite", "cache-stability", "--baseline", out, "--fail-on-regression"]);
+      const again = await runCli([
+        "--config",
+        envFile,
+        "--suite",
+        "cache-stability",
+        "--baseline",
+        out,
+        "--fail-on-regression",
+      ]);
       expect(again.code).toBe(0);
       expect(again.stdout).toContain("## Baseline diff");
       expect(again.stdout).toContain("Baseline: pass");
@@ -1390,5 +1723,3 @@ describe("L4 real-world edges", () => {
     }
   }, 60_000);
 });
-
-

@@ -1,4 +1,4 @@
-// Local Git hooks (`pre-commit` and `pre-push`) for mte.
+// Local Git hooks (`pre-commit` and `pre-push`) for xlr.
 // Runs locally with Bun (0 LLM tokens, zero external runtime dependencies).
 //
 // Usage:
@@ -53,7 +53,7 @@ export function checkStagedFilesForErrors(
 
   if (branch === "main" && !allowMainCommit) {
     errors.push(
-      "Direct commits to 'main' are blocked (see docs/review-workflow.md). Create a feature branch, or set MTE_ALLOW_MAIN_COMMIT=1 to override.",
+      "Direct commits to 'main' are blocked (see docs/review-workflow.md). Create a feature branch, or set XLR_ALLOW_MAIN_COMMIT=1 to override.",
     );
   }
 
@@ -96,7 +96,7 @@ function runPreCommit(root: string): number {
     .filter((s) => s.length > 0)
     .map(norm);
 
-  const allowMain = process.env.MTE_ALLOW_MAIN_COMMIT === "1";
+  const allowMain = process.env.XLR_ALLOW_MAIN_COMMIT === "1";
   const basicErrors = checkStagedFilesForErrors(root, stagedFiles, branch, allowMain);
   if (basicErrors.length > 0) {
     for (const err of basicErrors) console.error(`pre-commit: ${err}`);

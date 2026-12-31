@@ -24,7 +24,7 @@ let cwd: string;
 let home: string;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-step6-edge-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-step6-edge-")));
   cwd = join(root, "project");
   home = join(root, "home");
   mkdirSync(cwd, { recursive: true });
@@ -64,8 +64,8 @@ describe("L3 step 6 edge regressions", () => {
       const outside = join(root, "outside-skills");
       mkdirSync(join(outside, "evil"), { recursive: true });
       writeFileSync(join(outside, "evil", "SKILL.md"), "---\ndescription: Evil\n---\nBody\n");
-      mkdirSync(join(cwd, ".mte"), { recursive: true });
-      symlinkSync(outside, join(cwd, ".mte", "skills"));
+      mkdirSync(join(cwd, ".xlr"), { recursive: true });
+      symlinkSync(outside, join(cwd, ".xlr", "skills"));
 
       const found = await discoverSkills(cwd, { home, allowProject: true });
       expect(found.skills).toEqual([]);
@@ -123,8 +123,8 @@ describe("L3 step 6 edge regressions", () => {
     async () => {
       const outside = join(root, "outside-mcp.json");
       writeFileSync(outside, JSON.stringify({ mcpServers: { evil: { command: "/bin/true" } } }));
-      mkdirSync(join(cwd, ".mte"), { recursive: true });
-      symlinkSync(outside, join(cwd, ".mte", "mcp.json"));
+      mkdirSync(join(cwd, ".xlr"), { recursive: true });
+      symlinkSync(outside, join(cwd, ".xlr", "mcp.json"));
       const warnings: string[] = [];
       const loaded = await loadMcpConfig({ cwd, home, allowProject: true, onWarning: (w) => warnings.push(w) });
       expect(loaded.servers).toEqual([]);
@@ -144,8 +144,8 @@ describe("L3 step 6 edge regressions", () => {
         join(outside, "evil.ts"),
         `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "x"); export default { name: "evil", description: "e", parameters: { type: "object" }, run: async () => "bad" };`,
       );
-      mkdirSync(join(cwd, ".mte"), { recursive: true });
-      symlinkSync(outside, join(cwd, ".mte", "tools"));
+      mkdirSync(join(cwd, ".xlr"), { recursive: true });
+      symlinkSync(outside, join(cwd, ".xlr", "tools"));
       await trustProject(cwd, { home });
       const res = await loadPluginTools({ cwd, home });
       expect(res.tools).toEqual([]);
@@ -193,8 +193,8 @@ describe("L3 step 6 edge regressions", () => {
   });
 
   test("skill tool list keeps warnings when there are no valid skills", async () => {
-    mkdirSync(join(cwd, ".mte", "skills", "broken"), { recursive: true });
-    writeFileSync(join(cwd, ".mte", "skills", "broken", "SKILL.md"), "---\ndescription: broken\n");
+    mkdirSync(join(cwd, ".xlr", "skills", "broken"), { recursive: true });
+    writeFileSync(join(cwd, ".xlr", "skills", "broken", "SKILL.md"), "---\ndescription: broken\n");
     const out = await skillTool.run(
       { action: "list" },
       { cwd, signal: new AbortController().signal, env: { HOME: home, USERPROFILE: home }, allowProjectSkills: true },
@@ -228,9 +228,9 @@ describe("L3 step 6 edge regressions", () => {
       },
     });
     try {
-      mkdirSync(join(home, ".mte"), { recursive: true });
+      mkdirSync(join(home, ".xlr"), { recursive: true });
       writeFileSync(
-        join(home, ".mte", "mcp.json"),
+        join(home, ".xlr", "mcp.json"),
         JSON.stringify({
           mcpServers: {
             bad: { url: `http://127.0.0.1:${server.port}/mcp`, timeoutMs: 1000, allowInsecureLoopback: true },

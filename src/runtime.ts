@@ -49,11 +49,11 @@ export function sessionAuditPath(sessionFilePath: string): string {
 
 export function extraProtectedPaths(cwd: string, home: string): string[] {
   return [
-    realOrResolve(join(home, ".mte", "mcp.json")),
-    realOrResolve(join(home, ".mte", "mcp-state.json")),
+    realOrResolve(join(home, ".xlr", "mcp.json")),
+    realOrResolve(join(home, ".xlr", "mcp-state.json")),
     realOrResolve(trustedPath(home)),
     realOrResolve(privacyPolicyPath(home)),
-    realOrResolve(join(cwd, ".mte", "mcp.json")),
+    realOrResolve(join(cwd, ".xlr", "mcp.json")),
     realOrResolve(projectPrivacyPolicyPath(cwd)),
   ];
 }

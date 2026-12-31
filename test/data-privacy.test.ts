@@ -104,7 +104,7 @@ let httpHandler: (req: Request) => Response | Promise<Response> = () => new Resp
 let tenantSeq = 0;
 
 beforeAll(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "mte-privacy-suite-")));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "xlr-privacy-suite-")));
   fakeMcpScript = join(root, "fake-mcp.ts");
   writeFileSync(fakeMcpScript, FAKE_MCP_SOURCE);
   const srv = Bun.serve({
@@ -119,12 +119,12 @@ beforeAll(() => {
 });
 
 beforeEach(() => {
-  mcpCaseRoot = realpathSync(mkdtempSync(join(tmpdir(), "mte-privacy-case-")));
+  mcpCaseRoot = realpathSync(mkdtempSync(join(tmpdir(), "xlr-privacy-case-")));
   home = join(mcpCaseRoot, "home");
   cwd = join(mcpCaseRoot, "project");
   mkdirSync(home, { recursive: true });
   mkdirSync(join(cwd, "restricted"), { recursive: true });
-  mkdirSync(join(cwd, ".mte"), { recursive: true });
+  mkdirSync(join(cwd, ".xlr"), { recursive: true });
   writeFileSync(join(cwd, RESTRICTED_REL), RESTRICTED_CSV);
   writeFileSync(join(cwd, "normal.txt"), "normal file content\n");
   Bun.spawnSync(["git", "init", "-q"], { cwd });
@@ -387,7 +387,7 @@ const writeJson = (path: string, value: unknown) => {
   writeFileSync(path, JSON.stringify(value));
 };
 const writeGlobalMcp = (servers: Record<string, unknown>) =>
-  writeJson(join(home, ".mte", "mcp.json"), { mcpServers: servers });
+  writeJson(join(home, ".xlr", "mcp.json"), { mcpServers: servers });
 
 function fakeMcp(name: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) {
   const statePath = join(mcpCaseRoot, `state-${++tenantSeq}-${name}.json`);
@@ -734,11 +734,11 @@ describe("L1 contract basics", () => {
     expect(JSON.stringify(agentB.messages)).toContain(SUMMARY_SAFE);
   });
 
-  test("project .mte/privacy.json can only tighten the global policy and never grants permission", async () => {
+  test("project .xlr/privacy.json can only tighten the global policy and never grants permission", async () => {
     const globalPath = privacyPolicyPath(home);
     const projectPath = projectPrivacyPolicyPath(cwd);
-    expect(globalPath).toBe(join(home, ".mte", "privacy.json"));
-    expect(projectPath).toBe(join(cwd, ".mte", "privacy.json"));
+    expect(globalPath).toBe(join(home, ".xlr", "privacy.json"));
+    expect(projectPath).toBe(join(cwd, ".xlr", "privacy.json"));
     writeJson(
       globalPath,
       makePolicy({
@@ -1512,7 +1512,7 @@ describe("L3 errors and recovery", () => {
     );
     expect(readFileSync(session.path, "utf8").length).toBe(beforeSize);
     expect(readFileSync(session.path, "utf8")).not.toContain("should not persist");
-    expect(existsSync(join(home, ".mte", "memory", "decisions.md"))).toBe(false);
+    expect(existsSync(join(home, ".xlr", "memory", "decisions.md"))).toBe(false);
 
     // Spill files are never written by the agent when persistence is frozen.
     const spillSpy = { called: 0 };
@@ -1546,7 +1546,7 @@ describe("L3 errors and recovery", () => {
       skill.run({ action: "save", name: "blocked", description: "d", content: `body ${MARKER_RAW}` }, ctx(privacy)),
     );
     expect(isPrivacySafeError(skillErr) || /PRIVACY|persistence|denied/i.test(skillErr.message)).toBe(true);
-    expectNoForbidden(scanFiles(join(home, ".mte", "memory")), "memory after frozen save");
+    expectNoForbidden(scanFiles(join(home, ".xlr", "memory")), "memory after frozen save");
 
     // captureGitSnapshot skips and warns when restricted sources cannot be excluded.
     const cap = await privacy.canCaptureGitSnapshot(cwd);
@@ -1603,7 +1603,7 @@ describe("L4 real-world edges", () => {
     expect((webErr as PrivacySafeError).code).toBe("PRIVACY_WEB_BLOCKED");
     expect(fetched).toBe(0);
 
-    const pluginDir = join(home, ".mte", "tools");
+    const pluginDir = join(home, ".xlr", "tools");
     mkdirSync(pluginDir, { recursive: true });
     writeFileSync(
       join(pluginDir, "blocked_plugin.ts"),
@@ -1774,7 +1774,7 @@ describe("L4 real-world edges", () => {
 
     // 2. With explicit grants + attach: approved summary succeeds and reaches A without any forbidden marker.
     pA.setTurnsAndReset([{ tool: { name: "read", args: { path: "restricted://doc-1" } } }, { text: SUMMARY_SAFE }]);
-    const artifactsBefore = scanFiles(join(home, ".mte", "sessions"));
+    const artifactsBefore = scanFiles(join(home, ".xlr", "sessions"));
     const ok = await runPrintProcess([
       "--config",
       cfg,
@@ -1796,7 +1796,7 @@ describe("L4 real-world edges", () => {
     expectNoForbidden(ok.stdout + ok.stderr, "successful print output");
     expect(pA.requestText()).toContain(SUMMARY_SAFE);
     expectNoForbidden(pA.requestText(), "successful print provider requests");
-    expectNoForbidden(scanFiles(join(home, ".mte", "sessions")), "successful print session artifacts");
+    expectNoForbidden(scanFiles(join(home, ".xlr", "sessions")), "successful print session artifacts");
     // Existing pre-test session artifacts (none here) aside, new artifacts must never contain forbidden markers.
     void artifactsBefore;
 

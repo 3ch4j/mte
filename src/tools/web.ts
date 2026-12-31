@@ -868,7 +868,7 @@ export function createWeb(opts: WebOptions = {}): Tool<string> {
               authorization: `Bearer ${key}`,
               "content-type": "application/json",
               accept: "application/json",
-              "user-agent": "mte-web/1",
+              "user-agent": "xlr-web/1",
             },
             body: JSON.stringify({
               query,
@@ -894,7 +894,7 @@ export function createWeb(opts: WebOptions = {}): Tool<string> {
       }
       if (res.status === 401) {
         cancel();
-        throw new Error("search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)");
+        throw new Error("search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the xlr .env)");
       }
       if (res.status === 403) {
         cancel();
@@ -1038,7 +1038,7 @@ export function createWeb(opts: WebOptions = {}): Tool<string> {
         if (!query) throw new Error("query must not be empty");
         if (query.length > MAX_QUERY) throw new Error(`query is too long (max ${MAX_QUERY} chars)`);
         const key = typeof env?.TAVILY_API_KEY === "string" ? env.TAVILY_API_KEY.trim() : "";
-        if (!key) throw new Error("web search is not configured: set TAVILY_API_KEY in the mte .env");
+        if (!key) throw new Error("web search is not configured: set TAVILY_API_KEY in the xlr .env");
         if (signal.aborted) throw new Error("web aborted");
         return search(query, key, signal);
       }
@@ -1145,7 +1145,7 @@ export function createWeb(opts: WebOptions = {}): Tool<string> {
         for (;;) {
           const pinned = await assertPublic(current);
           const usePinned = opts.fetchImpl === undefined && !opts.allowPrivate && pinned.length > 0;
-          const reqHeaders = { accept: ACCEPT, "user-agent": "mte-web/1" };
+          const reqHeaders = { accept: ACCEPT, "user-agent": "xlr-web/1" };
           const res = await race(
             usePinned
               ? pinnedFetch(current, pinned, { method: "GET", headers: reqHeaders, signal: ctl.signal })

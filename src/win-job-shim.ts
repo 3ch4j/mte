@@ -1,4 +1,4 @@
-// Trusted MTE-owned Bun trampoline entrypoint for Windows Job Object supervision (#100).
+// Trusted XLR-owned Bun trampoline entrypoint for Windows Job Object supervision (#100).
 // It never spawns anything until the parent assigns this process to a Job Object and sends GO.
 import { spawnExactEnv } from "./tools/guard.ts";
 

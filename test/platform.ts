@@ -11,7 +11,8 @@ import { test as bunTest } from "bun:test";
 
 export type Platform = "linux" | "darwin" | "win32";
 export const ALL_PLATFORMS: readonly Platform[] = ["linux", "darwin", "win32"] as const;
-export const CURRENT_PLATFORM: Platform = process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
+export const CURRENT_PLATFORM: Platform =
+  process.platform === "win32" ? "win32" : process.platform === "darwin" ? "darwin" : "linux";
 
 export type PlatformTestOptions = {
   timeout?: number;
@@ -30,9 +31,11 @@ export function testOn(
   const opts: PlatformTestOptions = typeof options === "number" ? { timeout: options } : options;
   if (!os.includes(CURRENT_PLATFORM)) {
     // Out-of-platform contracts are not registered, so they never appear as skips in another OS report.
-    // Set MTE_LOG_PLATFORM_SKIPS=1 to print each allocation while running locally.
-    if (process.env.MTE_LOG_PLATFORM_SKIPS === "1") {
-      console.log(`platform: out-of-platform [${CURRENT_PLATFORM}] ${title} (requires ${os.join(",")})${opts.reason ? `: ${opts.reason}` : ""}`);
+    // Set XLR_LOG_PLATFORM_SKIPS=1 to print each allocation while running locally.
+    if (process.env.XLR_LOG_PLATFORM_SKIPS === "1") {
+      console.log(
+        `platform: out-of-platform [${CURRENT_PLATFORM}] ${title} (requires ${os.join(",")})${opts.reason ? `: ${opts.reason}` : ""}`,
+      );
     }
     return;
   }

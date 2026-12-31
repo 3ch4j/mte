@@ -1,22 +1,51 @@
-// `mte providers ...` CLI subcommand and shared profile helpers. Extracted from src/index.ts.
+// `xlr providers ...` CLI subcommand and shared profile helpers. Extracted from src/index.ts.
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { errText } from "./agent.ts";
 import {
-  formatModelDetails, originOf, stripUrlQuery, suggestProfileName, validateDiscoveryUrl, validateManualModelId,
+  formatModelDetails,
   type ModelInfo,
+  originOf,
+  stripUrlQuery,
+  suggestProfileName,
+  validateDiscoveryUrl,
+  validateManualModelId,
 } from "./model-info.ts";
 import {
-  EXTRA_BODY_JSON_HINT, EXTRA_HEADERS_JSON_HINT, classifyDiscoveryError, discoverModels, isDiscoveryError,
-  makeDiscoveryError, parseExtraBody, parseExtraHeaders,
+  classifyDiscoveryError,
+  discoverModels,
+  EXTRA_BODY_JSON_HINT,
+  EXTRA_HEADERS_JSON_HINT,
+  isDiscoveryError,
+  makeDiscoveryError,
+  parseExtraBody,
+  parseExtraHeaders,
 } from "./provider.ts";
 import {
-  DEFAULT_PROTOCOL, PROTOCOLS, PROVIDER_PRESETS, hostOf, isProtocol, isValidProviderName, loadProviders, maskApiKey,
-  mergeEditedProfile, presetByName, protocolOf, providersPath, removeProvider, saveProviders, setActiveProvider,
-  upsertProvider, validateProfile, type Preset, type Protocol, type ProviderProfile, type ProvidersStore,
+  DEFAULT_PROTOCOL,
+  hostOf,
+  isProtocol,
+  isValidProviderName,
+  loadProviders,
+  maskApiKey,
+  mergeEditedProfile,
+  PROTOCOLS,
+  PROVIDER_PRESETS,
+  type Preset,
+  type Protocol,
+  type ProviderProfile,
+  type ProvidersStore,
+  presetByName,
+  protocolOf,
+  providersPath,
+  removeProvider,
+  saveProviders,
+  setActiveProvider,
+  upsertProvider,
+  validateProfile,
 } from "./providers.ts";
-import { DEFAULT_FORMAT, FORMATS, isFormat, type Format } from "./reasoning.ts";
-import { parseKeys, promptEdit, type PromptState } from "./term.ts";
+import { DEFAULT_FORMAT, FORMATS, type Format, isFormat } from "./reasoning.ts";
+import { type PromptState, parseKeys, promptEdit } from "./term.ts";
 import { clean, formatPresetList, formatProviderDetail, formatProviderList, parseApproval } from "./ui.ts";
 
 const die = (e: unknown, where = ""): never => {
@@ -25,12 +54,12 @@ const die = (e: unknown, where = ""): never => {
 };
 
 export const PROVIDERS_USAGE = [
-  "usage: mte providers [list | presets | show [name] | use <name>]",
-  "       mte providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]",
+  "usage: xlr providers [list | presets | show [name] | use <name>]",
+  "       xlr providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]",
   "                                  [--header <k:v>] [--protocol <chat-completions|responses|anthropic|gemini>]",
   "                                  [--extra-body <json>] [--format <openai|deepseek|openrouter>] [--model <m>] [--auto-discover|--no-auto-discover] [--use]",
-  "       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--protocol …] [--extra-body <json>] [--format …] [--model …] [--auto-discover|--no-auto-discover]",
-  "       mte providers remove <name> [--yes]",
+  "       xlr providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--protocol …] [--extra-body <json>] [--format …] [--model …] [--auto-discover|--no-auto-discover]",
+  "       xlr providers remove <name> [--yes]",
 ].join("\n");
 
 // The masked, header-free line every mutating CLI/REPL command ends with. The key is NEVER printed.
@@ -81,11 +110,17 @@ export function headerFlags(list: string[] | undefined): Record<string, string> 
   return out;
 }
 
-export function profileFrom(
-  o: { name: string; preset?: Preset; baseUrl?: string; apiKey?: string; protocol?: Protocol; format?: Format },
-): ProviderProfile | string {
+export function profileFrom(o: {
+  name: string;
+  preset?: Preset;
+  baseUrl?: string;
+  apiKey?: string;
+  protocol?: Protocol;
+  format?: Format;
+}): ProviderProfile | string {
   const preset = o.preset;
-  if (!isValidProviderName(o.name)) return `invalid provider name "${o.name}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
+  if (!isValidProviderName(o.name))
+    return `invalid provider name "${o.name}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
   if (preset && o.name !== preset.name) return `preset "${preset.name}" cannot be saved under the name "${o.name}"`;
   const baseUrl = o.baseUrl?.trim() || preset?.baseUrl;
   if (!baseUrl) return "a base URL is required (--url <url>)";
@@ -116,8 +151,15 @@ export function protocolFlag(raw: string | undefined): Protocol | undefined {
 export function withFields(
   p: ProviderProfile,
   f: {
-    baseUrl?: string; apiKey?: string; protocol?: Protocol; authHeader?: string; authScheme?: string;
-    headers?: Record<string, string>; extraBody?: Record<string, unknown>; format?: Format; model?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    protocol?: Protocol;
+    authHeader?: string;
+    authScheme?: string;
+    headers?: Record<string, string>;
+    extraBody?: Record<string, unknown>;
+    format?: Format;
+    model?: string;
     autoDiscover?: boolean;
   },
 ): ProviderProfile | string {
@@ -125,18 +167,32 @@ export function withFields(
   if (f.baseUrl !== undefined) next.baseUrl = f.baseUrl;
   if (f.apiKey !== undefined) next.apiKey = f.apiKey;
   if (f.protocol !== undefined) next.protocol = f.protocol;
-  if (f.authHeader !== undefined) { if (f.authHeader) next.authHeader = f.authHeader; else delete next.authHeader; }
+  if (f.authHeader !== undefined) {
+    if (f.authHeader) next.authHeader = f.authHeader;
+    else delete next.authHeader;
+  }
   if (f.authScheme !== undefined) next.authScheme = f.authScheme;
-  if (f.headers !== undefined) { if (Object.keys(f.headers).length) next.headers = f.headers; else delete next.headers; }
-  if (f.extraBody !== undefined) { if (Object.keys(f.extraBody).length) next.extraBody = f.extraBody; else delete next.extraBody; }
+  if (f.headers !== undefined) {
+    if (Object.keys(f.headers).length) next.headers = f.headers;
+    else delete next.headers;
+  }
+  if (f.extraBody !== undefined) {
+    if (Object.keys(f.extraBody).length) next.extraBody = f.extraBody;
+    else delete next.extraBody;
+  }
   if (f.format !== undefined) next.reasoningFormat = f.format;
-  if (f.model !== undefined) { if (f.model) next.model = f.model; else delete next.model; }
+  if (f.model !== undefined) {
+    if (f.model) next.model = f.model;
+    else delete next.model;
+  }
   if (f.autoDiscover !== undefined) next.autoDiscover = f.autoDiscover;
   const err = validateProfile(next);
   return err ?? next;
 }
 
-const out = (s: string) => { void process.stdout.write(s); };
+const out = (s: string) => {
+  void process.stdout.write(s);
+};
 
 let wizardLines: AsyncIterator<string> | undefined;
 let wizardIf: ReturnType<typeof createInterface> | undefined;
@@ -146,14 +202,21 @@ function closeWizard(): void {
   const rl = wizardIf;
   wizardIf = undefined;
   wizardLines = undefined;
-  try { rl?.close(); } catch { /* already closed by EOF */ }
+  try {
+    rl?.close();
+  } catch {
+    /* already closed by EOF */
+  }
 }
 
 async function readLine(prefix: string): Promise<string | undefined> {
   const rl = wizardRl();
   out(prefix);
   const r = await rl.next();
-  if (r.done) { out("\n"); return undefined; }
+  if (r.done) {
+    out("\n");
+    return undefined;
+  }
   return r.value;
 }
 
@@ -172,7 +235,10 @@ async function readMasked(prefix: string): Promise<string | undefined> {
     let escTimer: ReturnType<typeof setTimeout> | undefined;
     const flushPending = () => {
       pending = "";
-      if (escTimer) { clearTimeout(escTimer); escTimer = undefined; }
+      if (escTimer) {
+        clearTimeout(escTimer);
+        escTimer = undefined;
+      }
     };
     const finish = (v: string | undefined): void => {
       if (settled) return;
@@ -182,7 +248,11 @@ async function readMasked(prefix: string): Promise<string | undefined> {
       stdin.off("end", onEnd);
       stdin.off("close", onEnd);
       process.off("SIGINT", onSigint);
-      try { stdin.setRawMode(false); } catch { /* the tty is already gone */ }
+      try {
+        stdin.setRawMode(false);
+      } catch {
+        /* the tty is already gone */
+      }
       stdin.pause();
       out("\n");
       resolve(v);
@@ -193,13 +263,23 @@ async function readMasked(prefix: string): Promise<string | undefined> {
       for (const k of par.events) {
         const r = promptEdit(state, k);
         state = r.state;
-        if (r.cancel) { finish(undefined); return; }
-        if (r.submit !== undefined) { finish(r.submit); return; }
+        if (r.cancel) {
+          finish(undefined);
+          return;
+        }
+        if (r.submit !== undefined) {
+          finish(r.submit);
+          return;
+        }
         draw();
       }
       if (pending) {
         if (escTimer) clearTimeout(escTimer);
-        escTimer = setTimeout(() => { const p = pending; flushPending(); if (p === "\x1b") finish(undefined); }, 50);
+        escTimer = setTimeout(() => {
+          const p = pending;
+          flushPending();
+          if (p === "\x1b") finish(undefined);
+        }, 50);
       }
     };
     function onData(chunk: Buffer): void {
@@ -219,7 +299,7 @@ async function readMasked(prefix: string): Promise<string | undefined> {
 }
 
 const wired = (p: ProviderProfile) =>
-  `provider "${clean(p.name)}" is active: mte now uses ${clean(hostOf(p.baseUrl))}${p.model ? ` · model ${clean(p.model)}` : ""}`;
+  `provider "${clean(p.name)}" is active: xlr now uses ${clean(hostOf(p.baseUrl))}${p.model ? ` · model ${clean(p.model)}` : ""}`;
 
 export async function providersCli(argv: string[]): Promise<number> {
   const { values, positionals } = parseProviderArgs(argv);
@@ -242,15 +322,20 @@ export async function providersCli(argv: string[]): Promise<number> {
         return 0;
       case "show": {
         const name = rest[0] ?? store.active;
-        if (!name) throw new Error(store.providers.length ? "usage: mte providers show <name>" : "no saved providers; add one with `mte providers add`");
+        if (!name)
+          throw new Error(
+            store.providers.length
+              ? "usage: xlr providers show <name>"
+              : "no saved providers; add one with `xlr providers add`",
+          );
         const p = store.providers.find((x) => x.name === name);
-        if (!p) throw new Error(`no provider "${name}" (see \`mte providers list\`)`);
+        if (!p) throw new Error(`no provider "${name}" (see \`xlr providers list\`)`);
         out(`${formatProviderDetail(p, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
         return 0;
       }
       case "use": {
         const name = rest[0];
-        if (!name) throw new Error("usage: mte providers use <name>");
+        if (!name) throw new Error("usage: xlr providers use <name>");
         const next = setActiveProvider(store, name);
         await saveProviders(file, next);
         out(`active provider: ${clean(name)}\n`);
@@ -259,12 +344,17 @@ export async function providersCli(argv: string[]): Promise<number> {
       case "remove":
       case "rm": {
         const name = rest[0];
-        if (!name) throw new Error("usage: mte providers remove <name> [--yes]");
+        if (!name) throw new Error("usage: xlr providers remove <name> [--yes]");
         const victim = store.providers.find((x) => x.name === name);
-        if (!victim) throw new Error(`no provider "${name}" (see \`mte providers list\`)`);
+        if (!victim) throw new Error(`no provider "${name}" (see \`xlr providers list\`)`);
         if (!values.yes) {
-          const answer = await readLine(`remove provider "${clean(victim.name)}" (${clean(hostOf(victim.baseUrl))}) and its key? [y/N] `);
-          if (parseApproval(answer ?? "") !== "yes") { out("cancelled\n"); return 0; }
+          const answer = await readLine(
+            `remove provider "${clean(victim.name)}" (${clean(hostOf(victim.baseUrl))}) and its key? [y/N] `,
+          );
+          if (parseApproval(answer ?? "") !== "yes") {
+            out("cancelled\n");
+            return 0;
+          }
         }
         await saveProviders(file, removeProvider(store, victim.name));
         out(`removed provider "${clean(victim.name)}"\n`);
@@ -272,7 +362,9 @@ export async function providersCli(argv: string[]): Promise<number> {
       }
       case "add":
       case "edit":
-        return sub === "add" ? await providersAdd(file, store, rest[0], values) : await providersEdit(file, store, rest[0], values);
+        return sub === "add"
+          ? await providersAdd(file, store, rest[0], values)
+          : await providersEdit(file, store, rest[0], values);
       default:
         throw new Error(`unknown command "${clean(sub)}"\n${PROVIDERS_USAGE}`);
     }
@@ -300,8 +392,13 @@ async function promptManualModelId(): Promise<string | undefined> {
   }
 }
 
-async function customAddWizard(file: string, store: ProvidersStore, useFlag: boolean, prefilledName?: string): Promise<number> {
-  let draft: ProviderProfile = {
+async function customAddWizard(
+  file: string,
+  store: ProvidersStore,
+  useFlag: boolean,
+  prefilledName?: string,
+): Promise<number> {
+  const draft: ProviderProfile = {
     name: prefilledName ?? "",
     baseUrl: "",
     apiKey: "",
@@ -345,7 +442,9 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
       if (rawName === undefined) return false;
       const candidate = rawName.trim() || suggested;
       if (!isValidProviderName(candidate)) {
-        out(`  invalid provider name "${clean(candidate)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`);
+        out(
+          `  invalid provider name "${clean(candidate)}" (lowercase letters, digits, dot, dash, underscore; max 48)\n`,
+        );
         continue;
       }
       if (existingNames.includes(candidate)) {
@@ -356,9 +455,10 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
       break;
     }
 
-    const keyPrompt = !originChanged && draft.apiKey
-      ? `API key [${maskApiKey(draft.apiKey)}] (hidden, Enter keeps): `
-      : "API key (hidden, Enter for none): ";
+    const keyPrompt =
+      !originChanged && draft.apiKey
+        ? `API key [${maskApiKey(draft.apiKey)}] (hidden, Enter keeps): `
+        : "API key (hidden, Enter for none): ";
     const key = await readMasked(keyPrompt);
     if (key === undefined) return false;
     const trimmedKey = key.trim();
@@ -367,7 +467,9 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
     if (validated.strippedEndpoint === "/responses" || validated.strippedEndpoint === "/messages") {
       const suggestedProto: Protocol = validated.strippedEndpoint === "/responses" ? "responses" : "anthropic";
       for (;;) {
-        const rawProto = await readLine(`confirm protocol (${suggestedProto} or chat-completions) [${suggestedProto}]: `);
+        const rawProto = await readLine(
+          `confirm protocol (${suggestedProto} or chat-completions) [${suggestedProto}]: `,
+        );
         if (rawProto === undefined) return false;
         const p = rawProto.trim().toLowerCase() || suggestedProto;
         if (!isProtocol(p)) {
@@ -400,10 +502,14 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
         const rawHeaders = await readLine("extra headers JSON (optional; Enter keeps/skips): ");
         if (rawHeaders === undefined) return false;
         if (!rawHeaders.trim()) break;
-        if (rawHeaders.trim() === "{}") { delete draft.headers; break; }
+        if (rawHeaders.trim() === "{}") {
+          delete draft.headers;
+          break;
+        }
         try {
           const parsed = parseExtraHeaders(rawHeaders.trim(), "headers", EXTRA_HEADERS_JSON_HINT);
-          if (Object.keys(parsed).length) draft.headers = parsed; else delete draft.headers;
+          if (Object.keys(parsed).length) draft.headers = parsed;
+          else delete draft.headers;
           break;
         } catch (e) {
           out(`  ${clean(errText(e))}\n`);
@@ -439,10 +545,14 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
         const rawBody = await readLine("extra body JSON (optional; Enter keeps/skips): ");
         if (rawBody === undefined) return false;
         if (!rawBody.trim()) break;
-        if (rawBody.trim() === "{}") { delete draft.extraBody; break; }
+        if (rawBody.trim() === "{}") {
+          delete draft.extraBody;
+          break;
+        }
         try {
           const parsed = parseExtraBody(rawBody.trim(), "extraBody", EXTRA_BODY_JSON_HINT, draft.protocol);
-          if (Object.keys(parsed).length) draft.extraBody = parsed; else delete draft.extraBody;
+          if (Object.keys(parsed).length) draft.extraBody = parsed;
+          else delete draft.extraBody;
           break;
         } catch (e) {
           out(`  ${clean(errText(e))}\n`);
@@ -470,13 +580,19 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
       const pick = await readLine("choice [1]: ");
       if (pick === undefined) return 0;
       const v = pick.trim().toLowerCase();
-      if (v === "3" || v === "cancel" || v === "c") { out("cancelled\n"); return 0; }
+      if (v === "3" || v === "cancel" || v === "c") {
+        out("cancelled\n");
+        return 0;
+      }
       if (v === "2" || v === "manual" || v === "m") action = "manual";
       else action = "discover";
     }
     if (action === "manual") {
       const id = await promptManualModelId();
-      if (!id) { out("cancelled\n"); return 0; }
+      if (!id) {
+        out("cancelled\n");
+        return 0;
+      }
       chosenModel = id;
       usedDiscovery = false;
       break;
@@ -489,13 +605,16 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
     let discoveryErr: string | undefined;
     try {
       out(`discovering models from ${clean(previewHost)}${clean(previewPath)} ...\n`);
-      models = await discoverModels({
-        baseUrl: draft.baseUrl,
-        apiKey: draft.apiKey,
-        ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
-        ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
-        ...(draft.headers ? { extraHeaders: draft.headers } : {}),
-      }, { protocol: protocolOf(draft), signal: ctl.signal });
+      models = await discoverModels(
+        {
+          baseUrl: draft.baseUrl,
+          apiKey: draft.apiKey,
+          ...(draft.authHeader !== undefined ? { authHeader: draft.authHeader } : {}),
+          ...(draft.authScheme !== undefined ? { authScheme: draft.authScheme } : {}),
+          ...(draft.headers ? { extraHeaders: draft.headers } : {}),
+        },
+        { protocol: protocolOf(draft), signal: ctl.signal },
+      );
       if (!models.length) discoveryErr = makeDiscoveryError("no_compatible_models").message;
     } catch (e) {
       if (ctl.signal.aborted || (isDiscoveryError(e) && e.discovery.code === "aborted")) {
@@ -512,8 +631,14 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
       const retryPick = await readLine("choice [1]: ");
       if (retryPick === undefined) return 0;
       const rv = retryPick.trim().toLowerCase();
-      if (rv === "4" || rv === "cancel" || rv === "c") { out("cancelled\n"); return 0; }
-      if (rv === "3" || rv === "manual" || rv === "m") { action = "manual"; continue; }
+      if (rv === "4" || rv === "cancel" || rv === "c") {
+        out("cancelled\n");
+        return 0;
+      }
+      if (rv === "3" || rv === "manual" || rv === "m") {
+        action = "manual";
+        continue;
+      }
       if (rv === "2" || rv === "edit") {
         if (!(await editConnection())) return 0;
         action = "";
@@ -530,11 +655,20 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
       const sel = await readLine('select model (number, ID, or filter; "m" manual ID, "c" cancel): ');
       if (sel === undefined) return 0;
       const s = sel.trim();
-      if (!s) { out("  model ID is required\n"); continue; }
-      if (s.toLowerCase() === "c" || s.toLowerCase() === "cancel") { out("cancelled\n"); return 0; }
+      if (!s) {
+        out("  model ID is required\n");
+        continue;
+      }
+      if (s.toLowerCase() === "c" || s.toLowerCase() === "cancel") {
+        out("cancelled\n");
+        return 0;
+      }
       if (s.toLowerCase() === "m") {
         const id = await promptManualModelId();
-        if (!id) { out("cancelled\n"); return 0; }
+        if (!id) {
+          out("cancelled\n");
+          return 0;
+        }
         chosenModel = id;
         usedDiscovery = true;
         break;
@@ -583,8 +717,14 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
     if (rawRefresh === undefined) return 0;
     const rv = rawRefresh.trim().toLowerCase();
     if (!rv) break;
-    if (rv === "on" || rv === "yes" || rv === "y" || rv === "true" || rv === "1") { autoRefresh = true; break; }
-    if (rv === "off" || rv === "no" || rv === "n" || rv === "false" || rv === "0") { autoRefresh = false; break; }
+    if (rv === "on" || rv === "yes" || rv === "y" || rv === "true" || rv === "1") {
+      autoRefresh = true;
+      break;
+    }
+    if (rv === "off" || rv === "no" || rv === "n" || rv === "false" || rv === "0") {
+      autoRefresh = false;
+      break;
+    }
     out("  enter on or off\n");
   }
   if (autoRefresh) draft.autoDiscover = true;
@@ -593,11 +733,16 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
   const err = validateProfile(draft);
   if (err) throw new Error(err);
 
-  out(`${formatProviderDetail({ ...draft, baseUrl: stripUrlQuery(draft.baseUrl) }, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`);
+  out(
+    `${formatProviderDetail({ ...draft, baseUrl: stripUrlQuery(draft.baseUrl) }, Boolean(process.stdout.isTTY) && !process.env.NO_COLOR)}\n`,
+  );
   const confirm = await readLine(`save provider "${clean(draft.name)}"? [Y/n]: `);
   if (confirm === undefined) return 0;
   const ca = confirm.trim().toLowerCase();
-  if (ca && ca !== "y" && ca !== "yes") { out("cancelled\n"); return 0; }
+  if (ca && ca !== "y" && ca !== "yes") {
+    out("cancelled\n");
+    return 0;
+  }
 
   const latest = (await loadProviders(file)).store;
   const first = latest.providers.length === 0;
@@ -608,14 +753,30 @@ async function customAddWizard(file: string, store: ProvidersStore, useFlag: boo
   return 0;
 }
 
-async function providersAdd(file: string, store: ProvidersStore, arg: string | undefined, f: ReturnType<typeof parseProviderArgs>["values"]): Promise<number> {
-  if (f.format !== undefined && !isFormat(f.format)) throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
+async function providersAdd(
+  file: string,
+  store: ProvidersStore,
+  arg: string | undefined,
+  f: ReturnType<typeof parseProviderArgs>["values"],
+): Promise<number> {
+  if (f.format !== undefined && !isFormat(f.format))
+    throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
   const protocol = protocolFlag(f.protocol);
   const autoDiscover = autoDiscoverFlag(f);
   const preset = arg === undefined ? undefined : presetByName(arg);
   const name = preset?.name ?? arg ?? "";
-  if (name && !isValidProviderName(name)) throw new Error(`invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)`);
-  const flagged = name !== "" && (f.url !== undefined || preset !== undefined || f.key !== undefined || protocol !== undefined || f["extra-body"] !== undefined || autoDiscover !== undefined);
+  if (name && !isValidProviderName(name))
+    throw new Error(
+      `invalid provider name "${clean(name)}" (lowercase letters, digits, dot, dash, underscore; max 48)`,
+    );
+  const flagged =
+    name !== "" &&
+    (f.url !== undefined ||
+      preset !== undefined ||
+      f.key !== undefined ||
+      protocol !== undefined ||
+      f["extra-body"] !== undefined ||
+      autoDiscover !== undefined);
   let profile: ProviderProfile;
   if (flagged) {
     const made = profileFrom({ name, preset, baseUrl: f.url, apiKey: f.key?.trim(), protocol, format: f.format });
@@ -627,7 +788,8 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
     if (f.header !== undefined) profile.headers = headers;
     if (f["extra-body"] !== undefined) {
       const extraBody = parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, profile.protocol);
-      if (Object.keys(extraBody).length) profile.extraBody = extraBody; else delete profile.extraBody;
+      if (Object.keys(extraBody).length) profile.extraBody = extraBody;
+      else delete profile.extraBody;
     }
     if (f.model !== undefined) profile.model = f.model;
     if (autoDiscover !== undefined) profile.autoDiscover = autoDiscover;
@@ -711,18 +873,32 @@ async function providersAdd(file: string, store: ProvidersStore, arg: string | u
   return 0;
 }
 
-async function providersEdit(file: string, store: ProvidersStore, name: string | undefined, f: ReturnType<typeof parseProviderArgs>["values"]): Promise<number> {
-  if (f.format !== undefined && !isFormat(f.format)) throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
+async function providersEdit(
+  file: string,
+  store: ProvidersStore,
+  name: string | undefined,
+  f: ReturnType<typeof parseProviderArgs>["values"],
+): Promise<number> {
+  if (f.format !== undefined && !isFormat(f.format))
+    throw new Error(`invalid --format "${clean(f.format)}" (use ${FORMATS.join(", ")})`);
   const protocol = protocolFlag(f.protocol);
   const autoDiscover = autoDiscoverFlag(f);
   const target = name ?? store.active;
-  if (!target) throw new Error("usage: mte providers edit <name>");
+  if (!target) throw new Error("usage: xlr providers edit <name>");
   const base = store.providers.find((x) => x.name === target);
-  if (!base) throw new Error(`no provider "${target}" (see \`mte providers list\`)`);
+  if (!base) throw new Error(`no provider "${target}" (see \`xlr providers list\`)`);
   const headers = f.header === undefined ? undefined : headerFlags(f.header);
-  const flagMode = f.url !== undefined || f.key !== undefined || protocol !== undefined || f["auth-header"] !== undefined
-    || f["auth-scheme"] !== undefined || headers !== undefined || f["extra-body"] !== undefined || f.format !== undefined || f.model !== undefined
-    || autoDiscover !== undefined;
+  const flagMode =
+    f.url !== undefined ||
+    f.key !== undefined ||
+    protocol !== undefined ||
+    f["auth-header"] !== undefined ||
+    f["auth-scheme"] !== undefined ||
+    headers !== undefined ||
+    f["extra-body"] !== undefined ||
+    f.format !== undefined ||
+    f.model !== undefined ||
+    autoDiscover !== undefined;
   let profile: ProviderProfile;
   if (flagMode) {
     const next = withFields(base, {
@@ -732,7 +908,9 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
       ...(f["auth-header"] !== undefined && { authHeader: f["auth-header"] }),
       ...(f["auth-scheme"] !== undefined && { authScheme: f["auth-scheme"] }),
       ...(headers !== undefined && { headers }),
-      ...(f["extra-body"] !== undefined && { extraBody: parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, protocol ?? base.protocol) }),
+      ...(f["extra-body"] !== undefined && {
+        extraBody: parseExtraBody(f["extra-body"], "extraBody", EXTRA_BODY_JSON_HINT, protocol ?? base.protocol),
+      }),
       ...(f.format !== undefined && { format: f.format }),
       ...(f.model !== undefined && { model: f.model }),
       ...(autoDiscover !== undefined && { autoDiscover }),
@@ -746,17 +924,22 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     const trimmedUrl = url.trim();
     const originChanged = Boolean(trimmedUrl && originOf(trimmedUrl) !== originOf(base.baseUrl));
     if (originChanged) out("origin changed: saved API key and custom headers cleared; re-enter API key\n");
-    const key = await readMasked(originChanged ? "API key (hidden, Enter for none): " : `API key [${maskApiKey(base.apiKey)}]: `);
+    const key = await readMasked(
+      originChanged ? "API key (hidden, Enter for none): " : `API key [${maskApiKey(base.apiKey)}]: `,
+    );
     if (key === undefined) return 0;
     const trimmedKey = key.trim();
     const header = await readLine(`auth header [${base.authHeader ?? "Authorization"}]: `);
     if (header === undefined) return 0;
-    const scheme = await readLine(`auth scheme [${base.authScheme !== undefined ? base.authScheme || "none" : "(default)"}]: `);
+    const scheme = await readLine(
+      `auth scheme [${base.authScheme !== undefined ? base.authScheme || "none" : "(default)"}]: `,
+    );
     if (scheme === undefined) return 0;
     const protocolAnswer = await readLine(`protocol [${protocolOf(base)}]: `);
     if (protocolAnswer === undefined) return 0;
     const typedProtocol = protocolAnswer.trim().toLowerCase();
-    if (typedProtocol && !isProtocol(typedProtocol)) throw new Error(`invalid protocol "${clean(protocolAnswer)}" (use ${PROTOCOLS.join(", ")})`);
+    if (typedProtocol && !isProtocol(typedProtocol))
+      throw new Error(`invalid protocol "${clean(protocolAnswer)}" (use ${PROTOCOLS.join(", ")})`);
     const nextProtocol = typedProtocol || protocolOf(base);
     let fmt = "";
     if (nextProtocol === DEFAULT_PROTOCOL) {
@@ -769,7 +952,7 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     if (model === undefined) return 0;
     const next = withFields(base, {
       ...(trimmedUrl && { baseUrl: trimmedUrl }),
-      ...(originChanged ? { apiKey: trimmedKey, headers: {} } : (trimmedKey ? { apiKey: trimmedKey } : {})),
+      ...(originChanged ? { apiKey: trimmedKey, headers: {} } : trimmedKey ? { apiKey: trimmedKey } : {}),
       ...(typedProtocol && { protocol: typedProtocol as Protocol }),
       ...(header.trim() && { authHeader: header.trim() }),
       ...(scheme.trim() && { authScheme: scheme.trim().toLowerCase() === "none" ? "" : scheme.trim() }),
@@ -780,7 +963,11 @@ async function providersEdit(file: string, store: ProvidersStore, name: string |
     profile = next;
   }
   const latest = (await loadProviders(file)).store;
-  const merged = mergeEditedProfile(base, latest.providers.find((x) => x.name === base.name), profile);
+  const merged = mergeEditedProfile(
+    base,
+    latest.providers.find((x) => x.name === base.name),
+    profile,
+  );
   if (typeof merged === "string") throw new Error(merged);
   await saveProviders(file, upsertProvider(latest, merged));
   out(`${profileSaved(merged)}\n`);

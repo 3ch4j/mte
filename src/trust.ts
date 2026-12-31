@@ -1,5 +1,5 @@
-// Project trust store (Step 6c): ~/.mte/trusted.json, keyed by realpath(cwd), holding a SHA-256 content hash of the
-// project's .mte/mcp.json and .mte/tools/* regular files. See docs/plan-step-6-capabilities.md §3.3 and §4.
+// Project trust store (Step 6c): ~/.xlr/trusted.json, keyed by realpath(cwd), holding a SHA-256 content hash of the
+// project's .xlr/mcp.json and .xlr/tools/* regular files. See docs/plan-step-6-capabilities.md §3.3 and §4.
 // Leaf module: no tool or session imports. Missing or corrupt files are treated as an empty store (never a crash).
 import { realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
@@ -53,7 +53,7 @@ const realpathOr = (p: string): string => {
 };
 
 export function trustedPath(home?: string): string {
-  return join(home ?? homedir(), ".mte", "trusted.json");
+  return join(home ?? homedir(), ".xlr", "trusted.json");
 }
 
 // The key used in trusted.json: realpath(cwd), falling back to resolve when the path does not exist yet.
@@ -71,15 +71,15 @@ async function readIfRegular(path: string, followLink: boolean): Promise<Uint8Ar
   }
 }
 
-// Check that <base>/.mte is a real non-symlink directory staying inside realpath(base).
-async function safeProjectMteDir(base: string): Promise<string | undefined> {
-  const mteDir = join(base, ".mte");
+// Check that <base>/.xlr is a real non-symlink directory staying inside realpath(base).
+async function safeProjectXlrDir(base: string): Promise<string | undefined> {
+  const xlrDir = join(base, ".xlr");
   try {
-    const st = await lstat(mteDir);
+    const st = await lstat(xlrDir);
     if (!st.isDirectory()) return undefined;
-    const realMte = realpathOr(mteDir);
-    if (!isInside(base, realMte)) return undefined;
-    return realMte;
+    const realXlr = realpathOr(xlrDir);
+    if (!isInside(base, realXlr)) return undefined;
+    return realXlr;
   } catch {
     return undefined;
   }
@@ -106,7 +106,7 @@ async function collectRegularFilesRecursive(
     const rel = `${relPrefix}/${name}`;
     try {
       const st = await lstat(full);
-      if (st.isSymbolicLink()) continue; // never follow symlinks inside .mte/
+      if (st.isSymbolicLink()) continue; // never follow symlinks inside .xlr/
       if (st.isDirectory()) {
         await collectRegularFilesRecursive(full, rel, base, out);
       } else if (st.isFile()) {
@@ -119,25 +119,25 @@ async function collectRegularFilesRecursive(
   }
 }
 
-// SHA-256 of .mte/mcp.json + every regular non-symlink file recursively in .mte/tools/** and .mte/skills/**.
-// Rejects symlinked .mte/ parent directories. Each entry hashes relative path AND content.
+// SHA-256 of .xlr/mcp.json + every regular non-symlink file recursively in .xlr/tools/** and .xlr/skills/**.
+// Rejects symlinked .xlr/ parent directories. Each entry hashes relative path AND content.
 export async function projectTrustHash(cwd: string, _home?: string): Promise<string> {
   const base = projectTrustKey(cwd);
   const entries: { rel: string; data: Uint8Array }[] = [];
-  const mteDir = await safeProjectMteDir(base);
+  const xlrDir = await safeProjectXlrDir(base);
 
-  if (mteDir) {
-    const mcp = await readIfRegular(join(mteDir, "mcp.json"), false);
-    if (mcp !== undefined) entries.push({ rel: ".mte/mcp.json", data: mcp });
+  if (xlrDir) {
+    const mcp = await readIfRegular(join(xlrDir, "mcp.json"), false);
+    if (mcp !== undefined) entries.push({ rel: ".xlr/mcp.json", data: mcp });
 
-    await collectRegularFilesRecursive(join(mteDir, "tools"), ".mte/tools", mteDir, entries);
-    await collectRegularFilesRecursive(join(mteDir, "skills"), ".mte/skills", mteDir, entries);
+    await collectRegularFilesRecursive(join(xlrDir, "tools"), ".xlr/tools", xlrDir, entries);
+    await collectRegularFilesRecursive(join(xlrDir, "skills"), ".xlr/skills", xlrDir, entries);
   }
 
   entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 
   const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update("mte-project-trust-v1\n");
+  hasher.update("xlr-project-trust-v1\n");
   for (const e of entries) {
     hasher.update(e.rel);
     hasher.update("\0");
@@ -149,24 +149,24 @@ export async function projectTrustHash(cwd: string, _home?: string): Promise<str
   return hasher.digest("hex");
 }
 
-// SHA-256 of ONLY .mte/mcp.json and .mte/tools/** (excluding .mte/skills/**). Used to verify that concurrent
+// SHA-256 of ONLY .xlr/mcp.json and .xlr/tools/** (excluding .xlr/skills/**). Used to verify that concurrent
 // changes to MCP config or plugins cannot be silently auto-trusted when refreshing trust after an approved skill edit.
 export async function projectNonSkillTrustHash(cwd: string): Promise<string> {
   const base = projectTrustKey(cwd);
   const entries: { rel: string; data: Uint8Array }[] = [];
-  const mteDir = await safeProjectMteDir(base);
+  const xlrDir = await safeProjectXlrDir(base);
 
-  if (mteDir) {
-    const mcp = await readIfRegular(join(mteDir, "mcp.json"), false);
-    if (mcp !== undefined) entries.push({ rel: ".mte/mcp.json", data: mcp });
+  if (xlrDir) {
+    const mcp = await readIfRegular(join(xlrDir, "mcp.json"), false);
+    if (mcp !== undefined) entries.push({ rel: ".xlr/mcp.json", data: mcp });
 
-    await collectRegularFilesRecursive(join(mteDir, "tools"), ".mte/tools", mteDir, entries);
+    await collectRegularFilesRecursive(join(xlrDir, "tools"), ".xlr/tools", xlrDir, entries);
   }
 
   entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
 
   const hasher = new Bun.CryptoHasher("sha256");
-  hasher.update("mte-project-non-skill-trust-v1\n");
+  hasher.update("xlr-project-non-skill-trust-v1\n");
   for (const e of entries) {
     hasher.update(e.rel);
     hasher.update("\0");
@@ -200,17 +200,17 @@ export async function describeProjectTrust(cwd: string, home?: string): Promise<
   const skillFiles: string[] = [];
   const shadowedSkills: string[] = [];
 
-  const mteDir = await safeProjectMteDir(base);
-  if (!mteDir) {
-    const rawMte = join(base, ".mte");
+  const xlrDir = await safeProjectXlrDir(base);
+  if (!xlrDir) {
+    const rawXlr = join(base, ".xlr");
     try {
-      const st = await lstat(rawMte);
-      if (st.isSymbolicLink()) warnings.push(".mte is a symlink (ignored)");
+      const st = await lstat(rawXlr);
+      if (st.isSymbolicLink()) warnings.push(".xlr is a symlink (ignored)");
     } catch {}
     return { hash, mcpServers, pluginFiles, skillFiles, shadowedSkills, warnings };
   }
 
-  const globalDir = join(home ?? homedir(), ".mte");
+  const globalDir = join(home ?? homedir(), ".xlr");
   const globalMcpNames = new Set<string>();
   try {
     const text = await readFile(join(globalDir, "mcp.json"), "utf8");
@@ -220,7 +220,7 @@ export async function describeProjectTrust(cwd: string, home?: string): Promise<
     }
   } catch {}
 
-  const mcpBytes = await readIfRegular(join(mteDir, "mcp.json"), false);
+  const mcpBytes = await readIfRegular(join(xlrDir, "mcp.json"), false);
   if (mcpBytes !== undefined) {
     try {
       const parsed = JSON.parse(new TextDecoder().decode(mcpBytes)) as { mcpServers?: unknown };
@@ -230,27 +230,28 @@ export async function describeProjectTrust(cwd: string, home?: string): Promise<
           const r = raw as Record<string, unknown>;
           const refs = new Set<string>();
           collectEnvRefs(r, refs);
-          const target = typeof r.url === "string" && r.url.trim()
-            ? r.url.trim()
-            : typeof r.command === "string"
-              ? [r.command, ...(Array.isArray(r.args) ? r.args.filter((a) => typeof a === "string") : [])].join(" ")
-              : "(invalid)";
+          const target =
+            typeof r.url === "string" && r.url.trim()
+              ? r.url.trim()
+              : typeof r.command === "string"
+                ? [r.command, ...(Array.isArray(r.args) ? r.args.filter((a) => typeof a === "string") : [])].join(" ")
+                : "(invalid)";
           const shadowsGlobal = globalMcpNames.has(name);
           if (shadowsGlobal) warnings.push(`project MCP server "${name}" shadows global server`);
           mcpServers.push({ name, target, envVars: [...refs].sort(), shadowsGlobal });
         }
       }
     } catch {
-      warnings.push(".mte/mcp.json is not valid JSON");
+      warnings.push(".xlr/mcp.json is not valid JSON");
     }
   }
 
   const toolEntries: { rel: string; data: Uint8Array }[] = [];
-  await collectRegularFilesRecursive(join(mteDir, "tools"), ".mte/tools", mteDir, toolEntries);
+  await collectRegularFilesRecursive(join(xlrDir, "tools"), ".xlr/tools", xlrDir, toolEntries);
   for (const e of toolEntries) pluginFiles.push(e.rel);
 
   const skillEntries: { rel: string; data: Uint8Array }[] = [];
-  await collectRegularFilesRecursive(join(mteDir, "skills"), ".mte/skills", mteDir, skillEntries);
+  await collectRegularFilesRecursive(join(xlrDir, "skills"), ".xlr/skills", xlrDir, skillEntries);
   const globalSkillNames = new Set<string>();
   try {
     const names = await readdir(join(globalDir, "skills"));
@@ -261,7 +262,7 @@ export async function describeProjectTrust(cwd: string, home?: string): Promise<
   } catch {}
   for (const e of skillEntries) {
     skillFiles.push(e.rel);
-    const rest = e.rel.slice(".mte/skills/".length);
+    const rest = e.rel.slice(".xlr/skills/".length);
     const first = rest.split("/")[0] ?? "";
     const skillName = first.endsWith(".md") ? first.slice(0, -3) : first;
     if (skillName && globalSkillNames.has(skillName) && !shadowedSkills.includes(skillName)) {
@@ -366,7 +367,7 @@ export async function trustProject(cwd: string, opts: TrustOpts = {}): Promise<T
   const key = projectTrustKey(cwd);
   const hash = await projectTrustHash(cwd);
   if (opts.expectedHash !== undefined && hash !== opts.expectedHash) {
-    throw new Error("project .mte files changed during trust confirmation");
+    throw new Error("project .xlr files changed during trust confirmation");
   }
   const trustedAt = (opts.now ?? new Date()).toISOString();
   const store = await loadTrustedStore(opts.home);

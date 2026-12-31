@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { isFormat, type Format } from "./reasoning.ts";
+import { type Format, isFormat } from "./reasoning.ts";
 
 // The wire protocol one profile speaks. It is FIXED per profile: no per-model auto-routing, no model-name guessing.
 // `chat-completions` is the historical default, so a store written before this field existed loads unchanged.
@@ -40,20 +40,53 @@ export type Preset = {
   headers?: Record<string, string>;
 };
 
-// The routers mte knows by name. `requiresKey: false` is a local router: an empty key is normal, not a mistake.
+// The routers xlr knows by name. `requiresKey: false` is a local router: an empty key is normal, not a mistake.
 export const PROVIDER_PRESETS: readonly Preset[] = [
-  { name: "commandcode", baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions", reasoningFormat: "openai", requiresKey: true },
+  {
+    name: "commandcode",
+    baseUrl: "https://api.commandcode.ai/provider/v1/chat/completions",
+    reasoningFormat: "openai",
+    requiresKey: true,
+  },
   { name: "openai", baseUrl: "https://api.openai.com/v1", reasoningFormat: "openai", requiresKey: true },
   { name: "openrouter", baseUrl: "https://openrouter.ai/api/v1", reasoningFormat: "openrouter", requiresKey: true },
   { name: "deepseek", baseUrl: "https://api.deepseek.com/v1", reasoningFormat: "deepseek", requiresKey: true },
-  { name: "gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", reasoningFormat: "openai", requiresKey: true },
+  {
+    name: "gemini",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    reasoningFormat: "openai",
+    requiresKey: true,
+  },
   { name: "groq", baseUrl: "https://api.groq.com/openai/v1", reasoningFormat: "openai", requiresKey: true },
   { name: "ollama", baseUrl: "http://localhost:11434/v1", reasoningFormat: "openai", requiresKey: false },
   { name: "lmstudio", baseUrl: "http://localhost:1234/v1", reasoningFormat: "openai", requiresKey: false },
   // Native protocols: the key travels in the provider's own header, never in the URL.
-  { name: "anthropic", baseUrl: "https://api.anthropic.com/v1", reasoningFormat: "openai", requiresKey: true, protocol: "anthropic", authHeader: "x-api-key", authScheme: "", headers: { "anthropic-version": "2023-06-01" } },
-  { name: "openai-responses", baseUrl: "https://api.openai.com/v1", reasoningFormat: "openai", requiresKey: true, protocol: "responses" },
-  { name: "gemini-native", baseUrl: "https://generativelanguage.googleapis.com/v1beta", reasoningFormat: "openai", requiresKey: true, protocol: "gemini", authHeader: "x-goog-api-key", authScheme: "" },
+  {
+    name: "anthropic",
+    baseUrl: "https://api.anthropic.com/v1",
+    reasoningFormat: "openai",
+    requiresKey: true,
+    protocol: "anthropic",
+    authHeader: "x-api-key",
+    authScheme: "",
+    headers: { "anthropic-version": "2023-06-01" },
+  },
+  {
+    name: "openai-responses",
+    baseUrl: "https://api.openai.com/v1",
+    reasoningFormat: "openai",
+    requiresKey: true,
+    protocol: "responses",
+  },
+  {
+    name: "gemini-native",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    reasoningFormat: "openai",
+    requiresKey: true,
+    protocol: "gemini",
+    authHeader: "x-goog-api-key",
+    authScheme: "",
+  },
 ];
 
 export const presetByName = (name: string): Preset | undefined => PROVIDER_PRESETS.find((p) => p.name === name);
@@ -64,7 +97,7 @@ export const protocolOf = (p: { protocol?: Protocol }): Protocol => p.protocol ?
 export const emptyStore = (): ProvidersStore => ({ version: 1, active: null, providers: [] });
 
 export function providersPath(home = homedir()): string {
-  return join(home, ".mte", "providers.json");
+  return join(home, ".xlr", "providers.json");
 }
 
 const NAME = /^[a-z0-9][a-z0-9._-]{0,47}$/;
@@ -94,7 +127,7 @@ const httpUrl = (s: string) => {
   return u !== null && (u.protocol === "http:" || u.protocol === "https:");
 };
 
-// The request keys mte owns: an extra body cannot replace them, so a router-specific tweak never changes the protocol mte
+// The request keys xlr owns: an extra body cannot replace them, so a router-specific tweak never changes the protocol xlr
 // speaks or overwrites its system prompt / history. Exported as arrays (the style of FORMATS/EFFORTS) with a `has` helper.
 // They live here, beside the profile validator that uses them, so the dependency stays one-way (`provider.ts -> providers.ts`);
 // `provider.ts` re-exports `OWNED_BODY`, `ownedBodyFor` and `validateExtraBody`.
@@ -133,8 +166,12 @@ export function validateExtraBody(
   const safe = opts?.safeErrors === true;
   for (const k of Object.keys(value)) {
     const shown = JSON.stringify(k); // quoted and escaped, so a control character cannot split the one-line error
-    if (k === "__proto__" || k === "") return safe ? `${label} key is not allowed` : `${label} key ${shown} is not allowed`;
-    if (owned.has(k)) return safe ? `${label} cannot set an mte-owned key: mte sets it on every request` : `${label} cannot set ${shown}: mte sets it on every request`;
+    if (k === "__proto__" || k === "")
+      return safe ? `${label} key is not allowed` : `${label} key ${shown} is not allowed`;
+    if (owned.has(k))
+      return safe
+        ? `${label} cannot set an xlr-owned key: xlr sets it on every request`
+        : `${label} cannot set ${shown}: xlr sets it on every request`;
   }
   return undefined;
 }
@@ -152,9 +189,11 @@ export function validateProfile(p: ProviderProfile, opts?: { safeErrors?: boolea
       : `invalid provider name "${String(p?.name ?? "")}" (lowercase letters, digits, dot, dash, underscore; max 48)`;
   }
   // Never echo the URL: userinfo or a query parameter may carry a credential (plan-print-redaction-completion).
-  if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl)) return "invalid baseUrl (must be an http:// or https:// URL)";
+  if (typeof p.baseUrl !== "string" || !httpUrl(p.baseUrl))
+    return "invalid baseUrl (must be an http:// or https:// URL)";
   if (typeof p.apiKey !== "string") return "invalid apiKey (must be a string)";
-  if (!TRANSMITTABLE.test(p.apiKey)) return "invalid apiKey (contains CR, LF or a non-ASCII character; a header cannot carry it)";
+  if (!TRANSMITTABLE.test(p.apiKey))
+    return "invalid apiKey (contains CR, LF or a non-ASCII character; a header cannot carry it)";
   if (p.protocol !== undefined && (typeof p.protocol !== "string" || !isProtocol(p.protocol))) {
     return safe
       ? "invalid protocol (use chat-completions, responses, anthropic or gemini)"
@@ -169,14 +208,24 @@ export function validateProfile(p: ProviderProfile, opts?: { safeErrors?: boolea
     return "invalid authScheme (must be plain ASCII without CR or LF)";
   }
   if (p.headers !== undefined) {
-    if (typeof p.headers !== "object" || p.headers === null || Array.isArray(p.headers)) return "invalid headers (must be an object of header names to values)";
+    if (typeof p.headers !== "object" || p.headers === null || Array.isArray(p.headers))
+      return "invalid headers (must be an object of header names to values)";
     const seen = new Set<string>();
     for (const [k, v] of Object.entries(p.headers)) {
-      if (!isHeaderName(k)) return safe ? 'invalid header name (not Content-Length, Transfer-Encoding or "__proto__")' : `invalid header name "${k}" (not Content-Length, Transfer-Encoding or "__proto__")`;
+      if (!isHeaderName(k))
+        return safe
+          ? 'invalid header name (not Content-Length, Transfer-Encoding or "__proto__")'
+          : `invalid header name "${k}" (not Content-Length, Transfer-Encoding or "__proto__")`;
       const lower = k.toLowerCase();
-      if (seen.has(lower)) return safe ? "duplicate header (header names are case-insensitive)" : `duplicate header "${k}" (header names are case-insensitive)`;
+      if (seen.has(lower))
+        return safe
+          ? "duplicate header (header names are case-insensitive)"
+          : `duplicate header "${k}" (header names are case-insensitive)`;
       seen.add(lower);
-      if (typeof v !== "string" || !TRANSMITTABLE.test(v)) return safe ? "invalid header value (must be plain ASCII without CR or LF)" : `invalid value for header "${k}" (must be plain ASCII without CR or LF)`;
+      if (typeof v !== "string" || !TRANSMITTABLE.test(v))
+        return safe
+          ? "invalid header value (must be plain ASCII without CR or LF)"
+          : `invalid value for header "${k}" (must be plain ASCII without CR or LF)`;
     }
   }
   if (p.extraBody !== undefined) {
@@ -188,7 +237,8 @@ export function validateProfile(p: ProviderProfile, opts?: { safeErrors?: boolea
       ? "invalid reasoningFormat (use openai, deepseek or openrouter)"
       : `invalid reasoningFormat "${String(p.reasoningFormat)}" (use openai, deepseek or openrouter)`;
   }
-  if (p.model !== undefined && (typeof p.model !== "string" || /[\r\n]/.test(p.model))) return "invalid model (must be one line)";
+  if (p.model !== undefined && (typeof p.model !== "string" || /[\r\n]/.test(p.model)))
+    return "invalid model (must be one line)";
   if (p.autoDiscover !== undefined && typeof p.autoDiscover !== "boolean") return "autoDiscover must be a boolean";
   return undefined;
 }
@@ -268,25 +318,39 @@ export async function loadProviders(filePath: string, opts?: { safeErrors?: bool
     throw fail(`invalid JSON${at ? ` near character ${at[1]}` : ""} (the file is not valid JSON; fix or delete it)`);
   }
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw fail("invalid schema: expected an object");
-  if (raw.version !== 1) throw fail(safe ? "invalid schema: unsupported version (expected 1)" : `invalid schema: unsupported version ${JSON.stringify(raw.version)} (expected 1)`);
+  if (raw.version !== 1)
+    throw fail(
+      safe
+        ? "invalid schema: unsupported version (expected 1)"
+        : `invalid schema: unsupported version ${JSON.stringify(raw.version)} (expected 1)`,
+    );
   if (!Array.isArray(raw.providers)) throw fail("invalid schema: providers must be an array");
   const seen = new Set<string>();
   const providers: ProviderProfile[] = [];
   for (const item of raw.providers) {
-    if (typeof item !== "object" || item === null || Array.isArray(item)) throw fail("invalid schema: a provider is not an object");
+    if (typeof item !== "object" || item === null || Array.isArray(item))
+      throw fail("invalid schema: a provider is not an object");
     const err = validateProfile(item as ProviderProfile, opts);
     if (err) throw fail(`invalid schema: ${err}`);
     const p = item as ProviderProfile;
-    if (seen.has(p.name)) throw fail(safe ? "invalid schema: duplicate provider name" : `invalid schema: duplicate provider "${p.name}"`);
+    if (seen.has(p.name))
+      throw fail(safe ? "invalid schema: duplicate provider name" : `invalid schema: duplicate provider "${p.name}"`);
     seen.add(p.name);
     providers.push(cleanProfile(p));
   }
-  if (raw.active !== null && typeof raw.active !== "string") throw fail("invalid schema: active must be a name or null");
-  if (typeof raw.active === "string" && !seen.has(raw.active)) throw fail(safe ? "invalid schema: active names an unknown provider" : `invalid schema: active names an unknown provider "${raw.active}"`);
+  if (raw.active !== null && typeof raw.active !== "string")
+    throw fail("invalid schema: active must be a name or null");
+  if (typeof raw.active === "string" && !seen.has(raw.active))
+    throw fail(
+      safe
+        ? "invalid schema: active names an unknown provider"
+        : `invalid schema: active names an unknown provider "${raw.active}"`,
+    );
   const mode = process.platform !== "win32" ? (fileStatMode(filePath) ?? 0) : 0;
-  const warning = process.platform !== "win32" && (mode & 0o077)
-    ? `providers file is ${(mode & 0o044) ? "readable" : (mode & 0o022) ? "writable" : "accessible"} by other users; chmod 600 ${filePath}`
-    : undefined;
+  const warning =
+    process.platform !== "win32" && mode & 0o077
+      ? `providers file is ${mode & 0o044 ? "readable" : (mode & 0o022) ? "writable" : "accessible"} by other users; chmod 600 ${filePath}`
+      : undefined;
   return { store: { version: 1, active: raw.active, providers }, exists: true, warning };
 }
 
@@ -335,7 +399,8 @@ export async function saveProviders(filePath: string, store: ProvidersStore): Pr
 
 async function saveProvidersNow(filePath: string, store: ProvidersStore): Promise<void> {
   if (store.version !== 1) throw new Error(`unsupported providers store version ${String(store.version)}`);
-  if (store.active !== null && !store.providers.some((p) => p.name === store.active)) throw new Error(`active names an unknown provider "${store.active}"`);
+  if (store.active !== null && !store.providers.some((p) => p.name === store.active))
+    throw new Error(`active names an unknown provider "${store.active}"`);
   const names = new Set<string>();
   for (const p of store.providers) {
     const err = validateProfile(p);
@@ -346,7 +411,7 @@ async function saveProvidersNow(filePath: string, store: ProvidersStore): Promis
   const data = `${JSON.stringify({ version: 1, active: store.active, providers: store.providers.map(cleanProfile) }, null, 2)}\n`;
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== "win32" && dir.endsWith(".mte")) chmodSync(dir, 0o700);
+  if (process.platform !== "win32" && dir.endsWith(".xlr")) chmodSync(dir, 0o700);
   // A unique temp file per write, 0o600 while it holds the keys, renamed into place: a failed write never leaves half a store.
   const tmp = `${filePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
   try {
@@ -354,7 +419,11 @@ async function saveProvidersNow(filePath: string, store: ProvidersStore): Promis
     if (process.platform !== "win32") chmodSync(tmp, 0o600);
     renameSync(tmp, filePath);
   } catch (e) {
-    try { rmSync(tmp, { force: true }); } catch { /* the write/rename failure is the one to report */ }
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* the write/rename failure is the one to report */
+    }
     throw e;
   }
 }
@@ -399,11 +468,13 @@ export function getActiveProvider(store: ProvidersStore): ProviderProfile | unde
 export const PROVIDER_CHANGED_MESSAGE = "provider changed; reopen provider settings";
 
 export function sameProviderIdentity(a: ProviderProfile, b: ProviderProfile): boolean {
-  return a.baseUrl === b.baseUrl
-    && protocolOf(a) === protocolOf(b)
-    && a.apiKey === b.apiKey
-    && (a.authHeader ?? undefined) === (b.authHeader ?? undefined)
-    && a.authScheme === b.authScheme;
+  return (
+    a.baseUrl === b.baseUrl &&
+    protocolOf(a) === protocolOf(b) &&
+    a.apiKey === b.apiKey &&
+    (a.authHeader ?? undefined) === (b.authHeader ?? undefined) &&
+    a.authScheme === b.authScheme
+  );
 }
 
 const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);

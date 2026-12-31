@@ -16,7 +16,7 @@ import {
 const MAX_OUT = 1_000_000; // chars of hit lines returned before the rest is cut
 const MAX_CONTEXT = 10;
 
-type Hit = "ok" | "link" | "protected"; // protected: the mte config, never shown (not even a count, which would probe its contents)
+type Hit = "ok" | "link" | "protected"; // protected: the xlr config, never shown (not even a count, which would probe its contents)
 
 export const search: Tool<string> = {
   name: "search",

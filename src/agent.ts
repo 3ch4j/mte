@@ -95,8 +95,8 @@ export function createAgent(o: {
   cwd: string;
   system?: string | (() => string);
   maxTurns?: number;
-  env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the mte config supplies the secrets)
-  protectedPaths?: string[]; // real paths no tool may read or write (the mte config)
+  env?: Record<string, string | undefined>; // handed to every tool run (never process.env; the xlr config supplies the secrets)
+  protectedPaths?: string[]; // real paths no tool may read or write (the xlr config)
   // Getters, not values: /clear and /resume rotate the active session's .live/ while the agent object lives on.
   allowedReadDirs?: () => string[] | undefined; // extra directories read() may read (the session's .live/)
   allowedWritePaths?: () => string[] | undefined; // exact files edit()/write() may modify (its transcript.json)
@@ -369,13 +369,13 @@ export function createAgent(o: {
       }
       if (evalDecision.code === "shell_delete_guard") {
         return [
-          `Error: blocked: file deletion is forbidden in mte (${evalDecision.reason}). Ask the user to delete files manually.`,
+          `Error: blocked: file deletion is forbidden in xlr (${evalDecision.reason}). Ask the user to delete files manually.`,
           true,
         ];
       }
       if (evalDecision.code === "shell_device_guard") {
         return [
-          `Error: blocked by policy: hardware/device/flashing access is disabled in mte (${evalDecision.reason}). Pending separate safety review.`,
+          `Error: blocked by policy: hardware/device/flashing access is disabled in xlr (${evalDecision.reason}). Pending separate safety review.`,
           true,
         ];
       }
