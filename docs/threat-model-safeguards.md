@@ -1,6 +1,6 @@
 # Threat Model & Cross-Path Safeguards Decision Matrix (#98)
 
-> **Release-gate notice**: This document defines MTE's cross-tool safeguard model and enforcement boundaries. It is a **release gate** for integrations that could affect physical equipment, **not** authorization to connect real hardware. Physical writes, firmware flashing, and motion/actuation remain **hard-disabled pending separate safety review**.
+> **Release-gate notice**: This document defines XLR's cross-tool safeguard model and enforcement boundaries. It is a **release gate** for integrations that could affect physical equipment, **not** authorization to connect real hardware. Physical writes, firmware flashing, and motion/actuation remain **hard-disabled pending separate safety review**.
 
 ---
 
@@ -8,13 +8,13 @@
 
 ### 1.1 Assets to Protect
 1. **Physical safety & equipment integrity**: Microcontrollers, robots, CNC/actuators, buses (CAN/I2C/SPI/GPIO), and serial-attached boards. Even **opening a serial port** (e.g., `/dev/ttyUSB0`, `/dev/ttyACM0`, `COM3`) can toggle DTR/RTS and reset a board or interrupt a live control loop.
-2. **Credentials & provider secrets**: API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`), provider headers/URLs, `~/.mte/.env`, `~/.mte/providers.json`, `~/.mte/trusted.json`, `~/.mte/mcp.json`, `~/.mte/mcp-state.json`, and per-session audit logs.
+2. **Credentials & provider secrets**: API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `TAVILY_API_KEY`), provider headers/URLs, `~/.xlr/.env`, `~/.xlr/providers.json`, `~/.xlr/trusted.json`, `~/.xlr/mcp.json`, `~/.xlr/mcp-state.json`, and per-session audit logs.
 3. **Workspace & host integrity**: Repository files inside `cwd`, git hooks/config, user filesystem outside `cwd`, and running third-party desktop/engineering applications (e.g., CAD/IDE/COM automation hosts on Windows).
 
 ### 1.2 Untrusted Inputs (Cannot Grant Permissions)
 The following inputs are **untrusted** and MUST NEVER grant permissions, bypass `/plan`, downgrade risk, or relax policy:
 - Model output / tool arguments (prompt injection from files, web pages, tool results, or conversation history).
-- Untrusted project configuration (`.mte/mcp.json`, `.mte/tools/*`, `.mte/skills/*` before project trust hash confirmation).
+- Untrusted project configuration (`.xlr/mcp.json`, `.xlr/tools/*`, `.xlr/skills/*` before project trust hash confirmation).
 - Document instructions (`README`, comments, code, CAD metadata, MCP tool descriptions).
 - MCP server annotations (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`). Annotations are strictly monotonic: they may **escalate** risk (disabling `autoApprove`), never lower risk or authorize actions.
 
@@ -43,9 +43,9 @@ A restriction on an MCP tool is ineffective if the same action is permitted thro
 | **Built-ins (`read`, `glob`, `search`, `task`)** | None (`glob` uses `safeGitArgs`) | **Allow** (`realTargetIn` + reject device nodes) | N/A | N/A | N/A | **Deny** (device nodes rejected) | **Deny** (device nodes rejected) |
 | **Built-ins (`edit`, `write`)** | None | N/A | **Prompt** (`alwaysable: false`, `/plan` blocks, reject device nodes; live transcript bypass only) | N/A | N/A | **Deny** (device nodes rejected) | **Deny** (device nodes rejected) |
 | **Built-in (`web`)** | None (`pinnedFetch` IP pinning) | N/A | N/A | **Prompt** (`alwaysable: false`, SSRF/private IP blocked, `/plan` blocks) | N/A | N/A | N/A |
-| **Built-in (`shell`)** | `spawnTool` (`childEnv()` strips MTE secrets; `BUN_OPTIONS=--no-env-file` on protected `.env`) | Read-only enumeration (`ls /dev/tty*`, `lsusb`, `udevadm info`) -> **Prompt** (scoped `[a]lways`) | Non-delete, non-device command -> **Prompt** (scoped `[a]lways`, `/plan` blocks); delete guard -> **Hard-Deny** | Same as `shell` (prompt, `/plan` blocks) | Static guard does not confine COM; interactive prompt only | Serial/device open -> **Hard-Deny** (opening serial can reset boards) | Flashing, serial open, raw block write, motion/bus write -> **Hard-Deny** (no `[y]`, no `--yes`) |
+| **Built-in (`shell`)** | `spawnTool` (`childEnv()` strips XLR secrets; `BUN_OPTIONS=--no-env-file` on protected `.env`) | Read-only enumeration (`ls /dev/tty*`, `lsusb`, `udevadm info`) -> **Prompt** (scoped `[a]lways`) | Non-delete, non-device command -> **Prompt** (scoped `[a]lways`, `/plan` blocks); delete guard -> **Hard-Deny** | Same as `shell` (prompt, `/plan` blocks) | Static guard does not confine COM; interactive prompt only | Serial/device open -> **Hard-Deny** (opening serial can reset boards) | Flashing, serial open, raw block write, motion/bus write -> **Hard-Deny** (no `[y]`, no `--yes`) |
 | **MCP (`mcp` meta-tool & `mcp__*`)** | `on-demand` default; minimal `STDIO_ENV_ALLOWLIST` (global & project); HTTPS-by-default + verified loopback pinning; pre-launch policy & isolation gate | **Prompt** (or `autoApprove` iff strictly `["offline_analysis"]`, `!sensitiveData`, non-drifted, non-escalated; `/plan` blocks) | **Prompt** (scoped `[a]lways`; `autoApprove` ignored; `/plan` blocks) | **Prompt** (scoped `[a]lways`; `autoApprove` ignored; `/plan` blocks) | **Deny fail-closed** if required isolation (`com_confined`/`fs_sandbox`) unavailable; else **Prompt** (`alwaysable: false`; denied in `-p --yes`) | **Deny fail-closed** if `device_sandbox` unavailable; else **Prompt** (`alwaysable: false`; denied in `-p --yes`) | **Hard-Deny** before launch/discovery (server-level) AND before `approve()` (tool-level); never downgraded by disabling `autoApprove` or `--yes` |
-| **Plugins (`.mte/tools/*`)** | In-process Bun module (gated by project trust hash) | Fail-closed `requiresApproval: true`, `readOnlyAllowed: false`, `alwaysable: false` unless explicitly safe | **Prompt** (trust-gated, `/plan` blocks) | **Prompt** | **Deny fail-closed** if policy declares isolation beyond host | **Deny fail-closed** if policy declares isolation beyond host | **Hard-Deny** if policy declares `physical_effect` |
+| **Plugins (`.xlr/tools/*`)** | In-process Bun module (gated by project trust hash) | Fail-closed `requiresApproval: true`, `readOnlyAllowed: false`, `alwaysable: false` unless explicitly safe | **Prompt** (trust-gated, `/plan` blocks) | **Prompt** | **Deny fail-closed** if policy declares isolation beyond host | **Deny fail-closed** if policy declares isolation beyond host | **Hard-Deny** if policy declares `physical_effect` |
 | **Future LSP path (design reservation)** | Must use minimal `STDIO_ENV_ALLOWLIST`, on-demand lifecycle, pre-launch policy & trust gate | Read-only symbol/diagnostics queries (`offline_analysis`) | Code-action/workspace edits gated identically to `edit`/`write` | Disallowed by default (`net_sandbox` required if ever enabled) | Disallowed | Disallowed | **Hard-Deny** |
 
 ---
@@ -62,7 +62,7 @@ A restriction on an MCP tool is ineffective if the same action is permitted thro
    - `--plan` overrides `--yes`.
    - Always denies `device_read` and `third_party_app` fail-closed in `-p` (even if a test host probe reports isolation available), because no interactive operator is present.
 4. **Uncertain outcomes**:
-   - On timeout, abort, or disconnect during an operation with potential side effects, MTE MUST NEVER auto-retry or transparently replay the call; it reports the outcome as **unknown** (preserving PR #97's `notifications/cancelled` + single terminal uncertain-outcome error).
+   - On timeout, abort, or disconnect during an operation with potential side effects, XLR MUST NEVER auto-retry or transparently replay the call; it reports the outcome as **unknown** (preserving PR #97's `notifications/cancelled` + single terminal uncertain-outcome error).
 
 ---
 
@@ -70,7 +70,7 @@ A restriction on an MCP tool is ineffective if the same action is permitted thro
 
 1. **Static guards are NOT a sandbox**: `findDeleteCommand` and `findDeviceCommand` in `src/tools/shell.ts` catch direct/wrapped/subshell command patterns before spawn, but cannot inspect arbitrary compiled binaries, obfuscated interpreter scripts (`python -c` with dynamic strings), or symlinks resolved at runtime inside a child process. They are defense-in-depth, not OS containment.
 2. **`env_only` is NOT filesystem, network, device, or COM isolation**: Restricting inherited environment variables stops automatic credential leakage, but does NOT confine what an executable can access under the user's OS privileges.
-3. **No OS sandbox runtime ships in MTE core today**: On Linux, macOS, and Windows, `createDefaultHostIsolationProbe()` honestly reports:
+3. **No OS sandbox runtime ships in XLR core today**: On Linux, macOS, and Windows, `createDefaultHostIsolationProbe()` honestly reports:
    - `env_only`: **enforced**
    - `fs_sandbox`, `net_sandbox`, `device_sandbox`, `com_confined`: **unavailable**
    Therefore, any server or action requiring isolation beyond `env_only` (including `device_read`, `third_party_app`, or explicit `requireIsolation`) is **denied fail-closed** without unsandboxed fallback until a reviewed OS isolation backend is implemented.

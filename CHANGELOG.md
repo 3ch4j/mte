@@ -1,8 +1,45 @@
 # Changelog
 
-All notable changes to `mte` are documented here. The project follows a
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style and uses
-[Semantic Versioning](https://semver.org/).
+All notable changes to `xlr` (formerly `mte`) are documented here. The project
+follows a [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style and
+uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+Planned as `0.2.0` once the rebrand and migration guide are finalized. No git
+tag or npm publication is made for this entry.
+
+### Changed
+
+- **Breaking rename**: `mte` → `xlr`, home data `~/.mte` → `~/.xlr`,
+  project-local configuration `<cwd>/.mte` → `<cwd>/.xlr`, and shell
+  environment variables `MTE_*` → `XLR_*`. Existing `~/.mte` data is not read
+  automatically.
+- **Small cleanup (C1–C3)**: removed unused imports and dead bookkeeping in
+  `src/commands.ts`, `src/mcp.ts`, `src/provider.ts`, and `src/tools/web.ts`;
+  `src/term.ts` formatting debt is deferred. No behavior or protocol changes.
+- **Documentation archival**: archived six unreferenced planning and incident
+  documents under `docs/archive/` with an index README; historical records are
+  retained for context only.
+
+### Added
+
+- **One-time `mte` → `xlr` migration script** (`scripts/migrate-mte-to-xlr.ts`):
+  read-only `--dry-run` by default with a separate `--apply`; default allowlist
+  of `sessions/`, `memory/`, and `privacy.json`; independent opt-ins
+  `--include-providers` (`providers.json`, secrets) and `--include-agents-md`
+  (`AGENTS.md`, instructions); hard exclusions requiring manual review
+  (`trusted.json`, `mcp.json`, `mcp-state.json`, `tools/`, `skills/`); private
+  `0700`/`0600` backup of selected items only; SHA-256 verification; symlink
+  rejection; and refusal to overwrite an existing `~/.xlr`. Source `~/.mte`
+  stays intact.
+- **Offline deterministic baseline harness** (`scripts/bench-baseline.ts`):
+  loopback fake SSE fixtures with temporary `HOME`/`USERPROFILE`, explicit
+  config, and `--no-env-file`; default 30 runs with cold/warm startup and
+  streaming timing boundaries, provider-wait vs UI-lag separation, structured
+  byte breakdown, cancellation checks, and unknown usage reported as unknown.
+  Established the 30-run offline parity baseline comparing `47cac43` with
+  `4fd0f86` (harness head `b725056`).
 
 ## [0.1.0] - 2026-12-30
 
