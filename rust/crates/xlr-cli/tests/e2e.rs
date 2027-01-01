@@ -227,7 +227,10 @@ fn multi_turn_json_read_and_search_then_final_answer() {
         .iter()
         .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tool_names, vec!["read", "search", "glob", "shell"]);
+    assert_eq!(
+        tool_names,
+        vec!["read", "edit", "write", "shell", "search", "glob", "web"]
+    );
 
     let second_messages = requests[1].body["messages"].as_array().unwrap();
     let tool_messages: Vec<&Value> = second_messages

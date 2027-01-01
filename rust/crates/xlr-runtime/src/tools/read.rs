@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use xlr_core::{ToolSchema, clip::cut_at};
 
-use crate::guard::real_target_in;
+use crate::guard::real_target_in_with_opts;
 use crate::tools::{opt_positive_int_arg, str_arg};
 
 pub const MAX_LINES: usize = 2000;
@@ -17,13 +17,13 @@ pub const MAX_READ_FILE_BYTES: u64 = 20 * 1024 * 1024;
 pub fn schema() -> ToolSchema {
     ToolSchema {
         name: "read".to_string(),
-        description: "Read a text file inside the working directory. Returns it exactly when small, otherwise the requested line range cut at line boundaries with a trailer saying how to continue.".to_string(),
+        description: "Read a text file inside the working directory; large files return the requested line range with a continuation trailer.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "File path, relative to the working directory"},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to read (1-based, default 1)"},
-                "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of lines to read (default 2000)"}
+                "limit": {"type": "integer", "minimum": 1, "description": "Max lines (default 2000)"}
             },
             "required": ["path"]
         }),
@@ -55,7 +55,11 @@ fn check_device_node(real: &Path, display: &str) -> Result<(), String> {
         use std::os::unix::fs::FileTypeExt;
         if let Ok(meta) = fs::symlink_metadata(real) {
             let file_type = meta.file_type();
-            if file_type.is_char_device() || file_type.is_block_device() {
+            if file_type.is_char_device()
+                || file_type.is_block_device()
+                || file_type.is_fifo()
+                || file_type.is_socket()
+            {
                 return Err(format!(
                     "blocked by policy: cannot access special device or IPC node ({display})"
                 ));
@@ -71,11 +75,20 @@ pub fn run_read(
     protected_paths: &[std::path::PathBuf],
     args: &Value,
 ) -> Result<String, String> {
+    run_read_with_allowed(cwd, protected_paths, &[], args)
+}
+
+pub fn run_read_with_allowed(
+    cwd: &Path,
+    protected_paths: &[std::path::PathBuf],
+    allowed_read_dirs: &[std::path::PathBuf],
+    args: &Value,
+) -> Result<String, String> {
     let offset = opt_positive_int_arg(args, "offset", 1)?;
     let limit = opt_positive_int_arg(args, "limit", MAX_LINES)?;
     let path = str_arg(args, "path")?;
 
-    let real = real_target_in(cwd, &path, protected_paths)?;
+    let real = real_target_in_with_opts(cwd, &path, protected_paths, allowed_read_dirs)?;
     check_device_node(&real, &path)?;
 
     let metadata = fs::metadata(&real).map_err(|err| {
@@ -317,5 +330,86 @@ mod tests {
             let err = run_read(&cwd, &protected, &json!({"path": name})).unwrap_err();
             assert!(err.contains("protected"), "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn allowed_read_dirs_allow_memory_and_skill_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        let memory = dir.path().join("xlr/memory/proj");
+        let skills = dir.path().join("xlr/skills/demo");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&memory).unwrap();
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(memory.join("index.md"), "memory index body\n").unwrap();
+        fs::write(skills.join("SKILL.md"), "skill body\n").unwrap();
+        fs::write(dir.path().join("xlr/secret.txt"), "secret\n").unwrap();
+        let allowed = vec![dir.path().join("xlr/memory"), dir.path().join("xlr/skills")];
+        let out = run_read_with_allowed(
+            &cwd,
+            &[],
+            &allowed,
+            &json!({"path": memory.join("index.md").to_str().unwrap()}),
+        )
+        .unwrap();
+        assert_eq!(out, "memory index body\n");
+        let out = run_read_with_allowed(
+            &cwd,
+            &[],
+            &allowed,
+            &json!({"path": "../xlr/skills/demo/SKILL.md"}),
+        )
+        .unwrap();
+        assert_eq!(out, "skill body\n");
+        // Outside every allowed directory.
+        assert!(
+            run_read_with_allowed(&cwd, &[], &allowed, &json!({"path": "../xlr/secret.txt"}),)
+                .is_err()
+        );
+        // No allowed dirs -> outside working directory.
+        assert!(
+            run_read(
+                &cwd,
+                &[],
+                &json!({"path": memory.join("index.md").to_str().unwrap()})
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_allowed_dir_and_escape_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        let real_memory = dir.path().join("real-memory");
+        let link_memory = dir.path().join("link-memory");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&real_memory).unwrap();
+        fs::write(real_memory.join("index.md"), "index\n").unwrap();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&real_memory, &link_memory).unwrap();
+        let allowed = vec![link_memory];
+        assert!(
+            run_read_with_allowed(
+                &cwd,
+                &[],
+                &allowed,
+                &json!({"path": real_memory.join("index.md").to_str().unwrap()}),
+            )
+            .is_err()
+        );
+        let allowed = vec![real_memory.clone()];
+        std::os::unix::fs::symlink(&outside, real_memory.join("escape.md")).unwrap();
+        assert!(
+            run_read_with_allowed(
+                &cwd,
+                &[],
+                &allowed,
+                &json!({"path": real_memory.join("escape.md").to_str().unwrap()}),
+            )
+            .is_err()
+        );
     }
 }

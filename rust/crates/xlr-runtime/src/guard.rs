@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn absolute_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
@@ -74,7 +78,7 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -87,7 +91,7 @@ fn strip_verbatim(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
@@ -157,6 +161,24 @@ pub fn real_target_in(
     display_path: &str,
     protected_paths: &[PathBuf],
 ) -> Result<PathBuf, String> {
+    real_target_in_with_opts(cwd, display_path, protected_paths, &[])
+}
+
+fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Like [`real_target_in`], with additional read-only directories outside `cwd` (for the memory
+/// index directory and skill files). Allowed directories must not themselves be symlinks, and a
+/// resolved target must stay inside the allowed directory.
+pub fn real_target_in_with_opts(
+    cwd: &Path,
+    display_path: &str,
+    protected_paths: &[PathBuf],
+    allowed_read_dirs: &[PathBuf],
+) -> Result<PathBuf, String> {
     let cwd_abs = lexical_normalize(&absolute_path(cwd));
     let cwd_real = fs::canonicalize(&cwd_abs)
         .map(|path| lexical_normalize(&path))
@@ -169,17 +191,32 @@ pub fn real_target_in(
         cwd_abs.join(raw)
     };
     let lexical = lexical_normalize(&joined);
-    if !is_inside(&cwd_abs, &lexical) && !is_inside(&cwd_real, &lexical) {
+    let real = if is_inside(&cwd_abs, &lexical) || is_inside(&cwd_real, &lexical) {
+        let real = resolve_real_path(&joined)?;
+        if !is_inside(&cwd_real, &real) {
+            return Err(format!(
+                "path is outside the working directory: {display_path}"
+            ));
+        }
+        real
+    } else if let Some(dir) = allowed_read_dirs.iter().find(|dir| {
+        let abs_dir = lexical_normalize(&absolute_path(dir));
+        !is_symlink_path(&abs_dir)
+            && (is_inside(&abs_dir, &lexical) || is_inside(&canonical_path(&abs_dir), &lexical))
+    }) {
+        let abs_dir = lexical_normalize(&absolute_path(dir));
+        let real = resolve_real_path(&joined)?;
+        if !is_inside(&canonical_path(&abs_dir), &real) {
+            return Err(format!(
+                "path is outside the working directory: {display_path}"
+            ));
+        }
+        real
+    } else {
         return Err(format!(
             "path is outside the working directory: {display_path}"
         ));
-    }
-    let real = resolve_real_path(&joined)?;
-    if !is_inside(&cwd_real, &real) {
-        return Err(format!(
-            "path is outside the working directory: {display_path}"
-        ));
-    }
+    };
     if is_protected_path(&real, protected_paths) {
         return Err(format!("path is protected (xlr config): {display_path}"));
     }
@@ -201,6 +238,201 @@ pub fn resolve_in(
         lexical_normalize(&absolute_path(cwd)).join(raw)
     };
     Ok(lexical_normalize(&joined))
+}
+
+/// Reject symlinks and special device/IPC nodes before a tool reads or writes a resolved path.
+/// Missing targets are fine so `write` can create them; directories are left to the caller.
+pub fn reject_special_file(real: &Path, display_path: &str) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(real) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(format!("cannot access {display_path}: {err}")),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(format!("refusing to follow symlink: {display_path}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if file_type.is_char_device()
+            || file_type.is_block_device()
+            || file_type.is_fifo()
+            || file_type.is_socket()
+        {
+            return Err(format!(
+                "blocked by policy: cannot access special device or IPC node ({display_path})"
+            ));
+        }
+    }
+    let _ = metadata;
+    Ok(())
+}
+
+fn assert_unmoved(dir: &Path, real: &Path) -> Result<(), String> {
+    match resolve_real_path(dir) {
+        Ok(current) if same_path(&current, dir) => Ok(()),
+        _ => Err(format!(
+            "{}: the directory changed during the write; nothing was written",
+            real.display()
+        )),
+    }
+}
+
+fn temp_sibling_path(dir: &Path) -> PathBuf {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".xlr-{}-{counter}.tmp", std::process::id()))
+}
+
+#[cfg(unix)]
+fn set_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// Atomic file replacement: write a sibling temp file, then rename over the judged real target.
+///
+/// Preserves an existing file's POSIX permission bits (dropping setuid/setgid/sticky), refuses
+/// directories/symlinks/special files, protected basenames, and refuses to create parents through
+/// a directory that moved after the path check. Returns the number of bytes written.
+pub fn replace_file(real: &Path, bytes: &[u8]) -> Result<usize, String> {
+    if let Some(name) = real.file_name().and_then(|name| name.to_str()) {
+        if is_protected_basename(name) {
+            return Err(format!(
+                "path is protected (xlr config): {}",
+                real.display()
+            ));
+        }
+    }
+    let old = match fs::symlink_metadata(real) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "{}: refusing to write through a symlink",
+                    real.display()
+                ));
+            }
+            if file_type.is_dir() {
+                return Err(format!(
+                    "EISDIR: illegal operation on a directory, write '{}'",
+                    real.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileTypeExt;
+                if file_type.is_char_device()
+                    || file_type.is_block_device()
+                    || file_type.is_fifo()
+                    || file_type.is_socket()
+                {
+                    return Err(format!(
+                        "blocked by policy: cannot access special device or IPC node ({})",
+                        real.display()
+                    ));
+                }
+            }
+            if !file_type.is_file() {
+                return Err(format!(
+                    "blocked by policy: cannot write non-regular file ({})",
+                    real.display()
+                ));
+            }
+            Some(metadata)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("cannot access {}: {err}", real.display())),
+    };
+    if old.is_some() {
+        // Like Bun.write/access(W_OK): a read-only existing file is refused rather than replaced.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(real)
+            .map_err(|err| format!("cannot write {}: {err}", real.display()))?;
+    }
+    let dir = real
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| format!("cannot write {}: no parent directory", real.display()))?;
+    assert_unmoved(dir, real)?;
+    if old.is_none() {
+        fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+    }
+    assert_unmoved(dir, real)?;
+
+    let mut attempts = 0u32;
+    let (tmp_path, mut file, mode) = loop {
+        let candidate = temp_sibling_path(dir);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(if old.is_some() { 0o600 } else { 0o666 });
+        }
+        match options.open(&candidate) {
+            Ok(file) => {
+                #[cfg(unix)]
+                let mode = match &old {
+                    Some(metadata) => {
+                        use std::os::unix::fs::PermissionsExt;
+                        metadata.permissions().mode() & 0o777
+                    }
+                    None => file
+                        .metadata()
+                        .map(|metadata| {
+                            use std::os::unix::fs::PermissionsExt;
+                            metadata.permissions().mode() & 0o777
+                        })
+                        .unwrap_or(0o644),
+                };
+                #[cfg(not(unix))]
+                let mode = 0u32;
+                // Keep the temp file private while data is written, then restore the target mode.
+                #[cfg(unix)]
+                {
+                    let _ = set_file_mode(&candidate, 0o600);
+                }
+                break (candidate, file, mode);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists && attempts < 100 => {
+                attempts += 1;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot create temporary file in {}: {err}",
+                    dir.display()
+                ));
+            }
+        }
+    };
+
+    let write_result = file.write_all(bytes).and_then(|()| file.flush());
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("cannot write {}: {err}", real.display()));
+    }
+    #[cfg(unix)]
+    {
+        if mode != 0o600 {
+            if let Err(err) = set_file_mode(&tmp_path, mode) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("cannot set mode on {}: {err}", real.display()));
+            }
+        }
+    }
+    let _ = mode;
+    if let Err(err) = assert_unmoved(dir, real) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, real) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("cannot replace {}: {err}", real.display()));
+    }
+    Ok(bytes.len())
 }
 
 /// Filter an environment map for child processes: secrets, provider extras and shell startup/
@@ -341,6 +573,40 @@ mod tests {
             let err = real_target_in(&cwd, "link-to-config", &protected).unwrap_err();
             assert!(err.contains("protected"), "{err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_rejects_protected_symlink_directory_and_special_files() {
+        let (dir, cwd, outside) = setup();
+        let protected_err = replace_file(&cwd.join(".env"), b"SECRET=1").unwrap_err();
+        assert!(protected_err.contains("protected"), "{protected_err}");
+        let dir_err = replace_file(&cwd, b"x").unwrap_err();
+        assert!(
+            dir_err.contains("EISDIR") || dir_err.contains("directory"),
+            "{dir_err}"
+        );
+
+        std::os::unix::fs::symlink(outside.join("secret.txt"), cwd.join("link.txt")).unwrap();
+        let link_err = replace_file(&cwd.join("link.txt"), b"changed").unwrap_err();
+        assert!(link_err.contains("symlink"), "{link_err}");
+        assert_eq!(
+            fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "outside secret"
+        );
+
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let fifo = cwd.join("pipe");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let fifo_err = replace_file(&fifo, b"x").unwrap_err();
+        assert!(
+            fifo_err.contains("special device or IPC node"),
+            "{fifo_err}"
+        );
+        let _ = dir;
     }
 
     #[test]

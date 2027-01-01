@@ -8,7 +8,7 @@ pub mod prompt;
 pub mod types;
 
 pub use agent::{
-    Agent, AgentConfig, AgentEvent, ChatProvider, RunOutcome, ToolExecutor, ToolOutcome,
+    Agent, AgentConfig, AgentEvent, ApproveFn, ChatProvider, RunOutcome, ToolExecutor, ToolOutcome,
     parse_tool_arguments, validate_pairing,
 };
 pub use clip::{MAX_RESULT, clip, clip_with_tail_status};

@@ -19,13 +19,13 @@ const DEFAULT_LIMIT: usize = 200;
 pub fn schema() -> ToolSchema {
     ToolSchema {
         name: "glob".to_string(),
-        description: "List files matching a glob pattern in the working directory (read-only). Respects .gitignore inside git repos unless include_ignored is true. Use instead of shell ls/find to discover files.".to_string(),
+        description: "List files matching a glob pattern in the working directory. Respects .gitignore unless include_ignored is true.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Glob pattern relative to path (e.g. '**/*', 'src/**/*.ts', '*.urdf')"},
-                "path": {"type": "string", "description": "Subdirectory to search in, relative to working directory (default '.')"},
-                "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of file paths to return (default 200)"},
+                "pattern": {"type": "string", "description": "Glob pattern relative to path (e.g. '**/*', 'src/**/*.ts')"},
+                "path": {"type": "string", "description": "Subdirectory to search (default '.')"},
+                "limit": {"type": "integer", "minimum": 1, "description": "Max file paths to return (default 200)"},
                 "include_ignored": {"type": "boolean", "description": "Include git-ignored files (default false)"}
             },
             "required": ["pattern"]

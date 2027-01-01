@@ -3,6 +3,8 @@
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
+use std::sync::Arc;
+use std::task::Poll;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,7 +75,13 @@ pub trait ChatProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>>;
 }
 
-/// Sequential tool executor. The agent owns ordering, argument parsing and result settlement.
+/// Approval callback for mutating tools. Returning `Err(reason)` denies the call with
+/// `Error: denied: <reason>` without running the tool.
+pub type ApproveFn = Arc<dyn Fn(&ToolCall, &Value) -> Result<(), String> + Send + Sync>;
+
+const MAX_PARALLEL_READS: usize = 4;
+
+/// Tool executor. The agent owns ordering, argument parsing and result settlement.
 pub trait ToolExecutor {
     fn schemas(&self) -> Vec<ToolSchema>;
     fn has_tool(&self, name: &str) -> bool;
@@ -83,8 +91,23 @@ pub trait ToolExecutor {
         args: &'a Value,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>>;
+
+    /// Whether a tool mutates local state (approval / `/plan` read-only gate).
+    fn is_mutating(&self, name: &str) -> bool {
+        matches!(name, "edit" | "write" | "shell")
+    }
+
+    /// Whether a tool is read-only and safe to run concurrently with other read-only calls.
+    fn is_read_only_parallel(&self, name: &str) -> bool {
+        matches!(name, "read" | "search" | "glob")
+    }
 }
 
+/// Core loop configuration.
+///
+/// Runtime policy (`plan_mode`, approval callback) is set on [`Agent`] with
+/// [`Agent::with_plan_mode`] / [`Agent::with_approval`], keeping this struct literal-compatible
+/// with existing callers (for example the CLI and tests using `AgentConfig { max_turns, .. }`).
 #[derive(Clone, Debug)]
 pub struct AgentConfig {
     /// Hard turn limit (default 50).
@@ -114,6 +137,8 @@ pub struct Agent {
     system: Option<String>,
     config: AgentConfig,
     messages: Vec<Message>,
+    plan_mode: bool,
+    approve: Option<ApproveFn>,
 }
 
 impl Agent {
@@ -122,7 +147,40 @@ impl Agent {
             system,
             config,
             messages: Vec::new(),
+            plan_mode: false,
+            approve: None,
         }
+    }
+
+    /// Enable or disable `/plan` read-only mode (blocks mutating tools before approval/execution).
+    pub fn with_plan_mode(mut self, plan_mode: bool) -> Self {
+        self.plan_mode = plan_mode;
+        self
+    }
+
+    pub fn set_plan_mode(&mut self, plan_mode: bool) {
+        self.plan_mode = plan_mode;
+    }
+
+    pub fn plan_mode(&self) -> bool {
+        self.plan_mode
+    }
+
+    /// Install an approval callback for mutating tools. `None` (default) auto-approves.
+    pub fn with_approval(mut self, approve: ApproveFn) -> Self {
+        self.approve = Some(approve);
+        self
+    }
+
+    pub fn set_approval(&mut self, approve: Option<ApproveFn>) {
+        self.approve = approve;
+    }
+
+    /// Convenience constructor for both policy knobs at once (defaults: off / auto-approve).
+    pub fn with_policy(mut self, plan_mode: bool, approve: Option<ApproveFn>) -> Self {
+        self.plan_mode = plan_mode;
+        self.approve = approve;
+        self
     }
 
     pub fn messages(&self) -> &[Message] {
@@ -331,8 +389,10 @@ impl Agent {
                 break 'turns;
             }
 
-            for call in &calls {
+            let mut call_index = 0usize;
+            while call_index < calls.len() {
                 if cancel.is_cancelled() {
+                    let call = &calls[call_index];
                     let result = "aborted".to_string();
                     self.messages
                         .push(Message::tool(call.id.clone(), result.clone()));
@@ -344,13 +404,16 @@ impl Agent {
                             error: true,
                         },
                     );
+                    call_index += 1;
                     continue;
                 }
 
+                let call = &calls[call_index];
                 let args = match parse_tool_arguments(&call.function.arguments) {
                     Ok(args) => args,
                     Err(message) => {
                         settle_error(emit, &mut self.messages, call, message);
+                        call_index += 1;
                         continue;
                     }
                 };
@@ -361,27 +424,103 @@ impl Agent {
                         call,
                         format!("unknown tool: {}", call.function.name),
                     );
+                    call_index += 1;
+                    continue;
+                }
+                let name = call.function.name.as_str();
+                if self.plan_mode && tools.is_mutating(name) {
+                    settle_error(
+                        emit,
+                        &mut self.messages,
+                        call,
+                        format!("denied: read-only /plan mode blocks mutating tool \"{name}\""),
+                    );
+                    call_index += 1;
+                    continue;
+                }
+                if tools.is_mutating(name) {
+                    if let Some(approve) = &self.approve {
+                        if let Err(reason) = check_approval(approve, call, &args) {
+                            settle_error(
+                                emit,
+                                &mut self.messages,
+                                call,
+                                format!("denied: {reason}"),
+                            );
+                            call_index += 1;
+                            continue;
+                        }
+                    }
+                }
+
+                let parallel = tools.is_read_only_parallel(name) && !tools.is_mutating(name);
+                if !parallel {
+                    emit_event(emit, AgentEvent::ToolStart { call: call.clone() });
+                    let outcome = tools.execute(call, &args, cancel).await;
+                    settle_outcome(emit, &mut self.messages, call, outcome);
+                    call_index += 1;
                     continue;
                 }
 
-                emit_event(emit, AgentEvent::ToolStart { call: call.clone() });
-                let outcome = tools.execute(call, &args, cancel).await;
-                let raw_result = if outcome.result.is_empty() {
-                    "(no output)".to_string()
-                } else {
-                    outcome.result
-                };
-                let result = clip(&raw_result, MAX_RESULT);
-                self.messages
-                    .push(Message::tool(call.id.clone(), result.clone()));
-                emit_event(
-                    emit,
-                    AgentEvent::ToolEnd {
-                        call: call.clone(),
-                        result,
-                        error: outcome.is_error,
-                    },
-                );
+                // Collect the contiguous read-only run; parse/unknown errors or any other tool
+                // act as barriers and are handled in submission order by the next iteration.
+                let mut items: Vec<(&ToolCall, Value)> = vec![(call, args)];
+                let mut next_index = call_index + 1;
+                while next_index < calls.len() {
+                    let candidate = &calls[next_index];
+                    let candidate_name = candidate.function.name.as_str();
+                    if !tools.has_tool(candidate_name)
+                        || !tools.is_read_only_parallel(candidate_name)
+                        || tools.is_mutating(candidate_name)
+                    {
+                        break;
+                    }
+                    let Ok(candidate_args) = parse_tool_arguments(&candidate.function.arguments)
+                    else {
+                        break;
+                    };
+                    items.push((candidate, candidate_args));
+                    next_index += 1;
+                }
+                // Box arguments so their addresses stay stable while futures borrow them.
+                let boxed: Vec<(&ToolCall, Box<Value>)> = items
+                    .into_iter()
+                    .map(|(call, args)| (call, Box::new(args)))
+                    .collect();
+                for (call, _) in &boxed {
+                    emit_event(
+                        emit,
+                        AgentEvent::ToolStart {
+                            call: (*call).clone(),
+                        },
+                    );
+                }
+                let futures = boxed
+                    .iter()
+                    .map(|(call, args)| tools.execute(call, args.as_ref(), cancel))
+                    .collect::<Vec<_>>();
+                let outcomes = join_parallel(futures, cancel, MAX_PARALLEL_READS).await;
+                for ((call, _), outcome) in boxed.iter().zip(outcomes) {
+                    match outcome {
+                        Some(outcome) => {
+                            settle_outcome(emit, &mut self.messages, call, outcome);
+                        }
+                        None => {
+                            let result = "aborted".to_string();
+                            self.messages
+                                .push(Message::tool(call.id.clone(), result.clone()));
+                            emit_event(
+                                emit,
+                                AgentEvent::ToolEnd {
+                                    call: (*call).clone(),
+                                    result,
+                                    error: true,
+                                },
+                            );
+                        }
+                    }
+                }
+                call_index = next_index;
             }
 
             if cancel.is_cancelled() {
@@ -440,6 +579,90 @@ fn settle_error(
             error: true,
         },
     );
+}
+
+fn settle_outcome(
+    emit: &mut dyn FnMut(AgentEvent),
+    messages: &mut Vec<Message>,
+    call: &ToolCall,
+    outcome: ToolOutcome,
+) {
+    let raw_result = if outcome.result.is_empty() {
+        "(no output)".to_string()
+    } else {
+        outcome.result
+    };
+    let result = clip(&raw_result, MAX_RESULT);
+    messages.push(Message::tool(call.id.clone(), result.clone()));
+    emit_event(
+        emit,
+        AgentEvent::ToolEnd {
+            call: call.clone(),
+            result,
+            error: outcome.is_error,
+        },
+    );
+}
+
+fn check_approval(approve: &ApproveFn, call: &ToolCall, args: &Value) -> Result<(), String> {
+    match catch_unwind(AssertUnwindSafe(|| approve(call, args))) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(reason)) => {
+            let reason = reason.trim();
+            if reason.is_empty() {
+                Err("the user declined to run this tool".to_string())
+            } else {
+                Err(reason.to_string())
+            }
+        }
+        Err(_) => Err("approval failed; the tool was not run".to_string()),
+    }
+}
+
+/// Poll a bounded number of futures concurrently, preserving their submission-order result slots.
+/// Returns `None` for futures dropped because the cancellation token fired.
+async fn join_parallel<'a>(
+    mut futures: Vec<Pin<Box<dyn Future<Output = ToolOutcome> + 'a>>>,
+    cancel: &'a CancellationToken,
+    max_concurrent: usize,
+) -> Vec<Option<ToolOutcome>> {
+    let total = futures.len();
+    let mut results: Vec<Option<ToolOutcome>> = (0..total).map(|_| None).collect();
+    let limit = max_concurrent.max(1).min(total);
+    let mut active: Vec<usize> = (0..limit).collect();
+    let mut next = limit;
+    let mut completed = 0usize;
+    let cancel_fut = cancel.cancelled();
+    let mut cancel_fut = std::pin::pin!(cancel_fut);
+    std::future::poll_fn(|cx| {
+        if cancel_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(());
+        }
+        let mut index = 0usize;
+        while index < active.len() {
+            let future_index = active[index];
+            match futures[future_index].as_mut().poll(cx) {
+                Poll::Ready(outcome) => {
+                    results[future_index] = Some(outcome);
+                    completed += 1;
+                    if next < total {
+                        active[index] = next;
+                        next += 1;
+                    } else {
+                        active.remove(index);
+                    }
+                }
+                Poll::Pending => index += 1,
+            }
+        }
+        if completed == total {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    results
 }
 
 /// Parse tool arguments: empty/whitespace means `{}`; otherwise valid JSON object required.
@@ -1016,5 +1239,430 @@ mod tests {
         .unwrap();
         assert_eq!(err["type"], "error");
         assert_eq!(err["message"], "boom");
+    }
+
+    fn seven_schemas() -> Vec<ToolSchema> {
+        ["read", "edit", "write", "shell", "search", "glob", "web"]
+            .into_iter()
+            .map(|name| ToolSchema {
+                name: name.to_string(),
+                description: name.to_string(),
+                parameters: serde_json::json!({"type": "object"}),
+            })
+            .collect()
+    }
+
+    struct AllTools {
+        executed: Mutex<Vec<String>>,
+    }
+
+    impl AllTools {
+        fn new() -> Self {
+            Self {
+                executed: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ToolExecutor for AllTools {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            seven_schemas()
+        }
+        fn has_tool(&self, name: &str) -> bool {
+            seven_schemas().iter().any(|schema| schema.name == name)
+        }
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            _args: &'a Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+            Box::pin(async move {
+                self.executed
+                    .lock()
+                    .unwrap()
+                    .push(call.function.name.clone());
+                ToolOutcome::ok(format!("ran {}", call.function.name))
+            })
+        }
+    }
+
+    #[test]
+    fn tool_metadata_defaults() {
+        let tools = FakeTools::new();
+        for name in ["edit", "write", "shell"] {
+            assert!(tools.is_mutating(name), "{name}");
+            assert!(!tools.is_read_only_parallel(name), "{name}");
+        }
+        for name in ["read", "search", "glob"] {
+            assert!(tools.is_read_only_parallel(name), "{name}");
+            assert!(!tools.is_mutating(name), "{name}");
+        }
+        assert!(!tools.is_mutating("web"));
+        assert!(!tools.is_read_only_parallel("web"));
+    }
+
+    #[test]
+    fn plan_mode_blocks_mutating_tools_before_approval_and_execution() {
+        block_on(async {
+            let calls = vec![
+                ToolCall::new("c_read", "read", r#"{"id":"0"}"#),
+                ToolCall::new("c_edit", "edit", r#"{"path":"a.txt"}"#),
+                ToolCall::new("c_write", "write", r#"{"path":"a.txt","content":"x"}"#),
+                ToolCall::new("c_shell", "shell", r#"{"command":"echo hi"}"#),
+            ];
+            let provider = FakeProvider::new(vec![
+                Ok(reply(None, calls, FinishReason::ToolCalls, None)),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = AllTools::new();
+            let approval_called = Arc::new(AtomicUsize::new(0));
+            let approval_called_clone = Arc::clone(&approval_called);
+            let agent = Agent::new(None, AgentConfig::default())
+                .with_plan_mode(true)
+                .with_approval(Arc::new(move |_call, _args| {
+                    approval_called_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }));
+            let mut agent = agent;
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            let outcome = agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(!outcome.had_error);
+            assert!(validate_pairing(agent.messages()).is_ok());
+            assert_eq!(*tools.executed.lock().unwrap(), vec!["read".to_string()]);
+            assert_eq!(approval_called.load(Ordering::SeqCst), 0);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::ToolStart { call } if call.id != "c_read")),
+                "denied calls must not emit tool_start: {events:?}"
+            );
+            let ends: Vec<(&str, &str)> = events
+                .iter()
+                .filter_map(|e| match e {
+                    AgentEvent::ToolEnd {
+                        call,
+                        result,
+                        error,
+                    } => Some((call.id.as_str(), if *error { result.as_str() } else { "" })),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(ends[0], ("c_read", ""));
+            assert_eq!(
+                ends[1],
+                (
+                    "c_edit",
+                    "Error: denied: read-only /plan mode blocks mutating tool \"edit\""
+                )
+            );
+            assert_eq!(
+                ends[2],
+                (
+                    "c_write",
+                    "Error: denied: read-only /plan mode blocks mutating tool \"write\""
+                )
+            );
+            assert_eq!(
+                ends[3],
+                (
+                    "c_shell",
+                    "Error: denied: read-only /plan mode blocks mutating tool \"shell\""
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn approval_callback_denies_without_running_the_tool() {
+        block_on(async {
+            let calls = vec![
+                ToolCall::new("c_edit", "edit", r#"{"path":"a.txt"}"#),
+                ToolCall::new("c_shell", "shell", r#"{"command":"echo hi"}"#),
+            ];
+            let provider = FakeProvider::new(vec![
+                Ok(reply(None, calls, FinishReason::ToolCalls, None)),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = AllTools::new();
+            let mut agent =
+                Agent::new(None, AgentConfig::default()).with_approval(Arc::new(|call, _args| {
+                    if call.function.name == "shell" {
+                        Err("no shell".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }));
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert_eq!(*tools.executed.lock().unwrap(), vec!["edit".to_string()]);
+            assert!(events.iter().any(|e| matches!(
+                e,
+                AgentEvent::ToolEnd { call, result, error }
+                    if call.id == "c_shell" && *error && result == "Error: denied: no shell"
+            )));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, AgentEvent::ToolStart { call } if call.id == "c_shell"))
+            );
+            assert!(validate_pairing(agent.messages()).is_ok());
+        });
+    }
+
+    struct YieldN(usize);
+
+    impl Future for YieldN {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if self.0 == 0 {
+                std::task::Poll::Ready(())
+            } else {
+                self.0 -= 1;
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        }
+    }
+
+    struct ActiveGuard<'a> {
+        active: &'a AtomicUsize,
+    }
+
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    struct SlowTools {
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        started: Mutex<Vec<String>>,
+        order: Mutex<Vec<String>>,
+    }
+
+    impl SlowTools {
+        fn new() -> Self {
+            Self {
+                active: AtomicUsize::new(0),
+                max_active: AtomicUsize::new(0),
+                started: Mutex::new(Vec::new()),
+                order: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ToolExecutor for SlowTools {
+        fn schemas(&self) -> Vec<ToolSchema> {
+            seven_schemas()
+        }
+        fn has_tool(&self, name: &str) -> bool {
+            seven_schemas().iter().any(|schema| schema.name == name)
+        }
+        fn execute<'a>(
+            &'a self,
+            call: &'a ToolCall,
+            args: &'a Value,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let name = call.function.name.clone();
+            Box::pin(async move {
+                self.order.lock().unwrap().push(id.clone());
+                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut max = self.max_active.load(Ordering::SeqCst);
+                while active > max {
+                    match self.max_active.compare_exchange(
+                        max,
+                        active,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(current) => max = current,
+                    }
+                }
+                self.started.lock().unwrap().push(id.clone());
+                let _guard = ActiveGuard {
+                    active: &self.active,
+                };
+                if name == "shell" {
+                    return ToolOutcome::ok(format!("result-{id}"));
+                }
+                YieldN(3).await;
+                ToolOutcome::ok(format!("result-{id}"))
+            })
+        }
+    }
+
+    #[test]
+    fn parallel_read_only_calls_are_bounded_ordered_and_keep_barriers() {
+        block_on(async {
+            let read_calls: Vec<ToolCall> = (0..6)
+                .map(|index| {
+                    let name = ["read", "search", "glob"][index % 3];
+                    ToolCall::new(format!("c{index}"), name, format!(r#"{{"id":"c{index}"}}"#))
+                })
+                .collect();
+            let provider = FakeProvider::new(vec![
+                Ok(reply(None, read_calls, FinishReason::ToolCalls, None)),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = SlowTools::new();
+            let cancel = CancellationToken::new();
+            let mut agent = Agent::new(None, AgentConfig::default());
+            let mut events = Vec::new();
+            let outcome = agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(!outcome.had_error);
+            assert!(validate_pairing(agent.messages()).is_ok());
+            let max_active = tools.max_active.load(Ordering::SeqCst);
+            assert!(
+                (2..=4).contains(&max_active),
+                "bounded parallel concurrency expected, got {max_active}"
+            );
+            let starts: Vec<&str> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ToolStart { call } => Some(call.id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts, vec!["c0", "c1", "c2", "c3", "c4", "c5"]);
+            let ends: Vec<(&str, &str)> = events
+                .iter()
+                .filter_map(|event| match event {
+                    AgentEvent::ToolEnd {
+                        call,
+                        result,
+                        error: _,
+                    } => Some((call.id.as_str(), result.as_str())),
+                    _ => None,
+                })
+                .collect();
+            for (index, (id, result)) in ends.iter().enumerate() {
+                assert_eq!(*id, format!("c{index}"));
+                assert_eq!(*result, format!("result-c{index}"));
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, AgentEvent::ToolEnd { error: true, .. }))
+                );
+            }
+            let tool_messages: Vec<&str> = agent
+                .messages()
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .map(|message| message.tool_call_id.as_deref().unwrap_or(""))
+                .collect();
+            assert_eq!(tool_messages, vec!["c0", "c1", "c2", "c3", "c4", "c5"]);
+            // Started order is submission order; with 6 calls and limit 4 the last two start
+            // only after earlier slots free, but never out of order.
+            assert_eq!(
+                tools.started.lock().unwrap().as_slice(),
+                &["c0", "c1", "c2", "c3", "c4", "c5"]
+            );
+
+            // Barrier: [read, shell, read] must execute the shell between the two reads.
+            let barrier_tools = SlowTools::new();
+            let barrier_calls = vec![
+                ToolCall::new("b0", "read", r#"{"id":"b0"}"#),
+                ToolCall::new("b1", "shell", r#"{"id":"b1"}"#),
+                ToolCall::new("b2", "read", r#"{"id":"b2"}"#),
+            ];
+            let barrier_provider = FakeProvider::new(vec![
+                Ok(reply(None, barrier_calls, FinishReason::ToolCalls, None)),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            agent = Agent::new(None, AgentConfig::default());
+            let outcome = agent
+                .run(
+                    "go",
+                    &barrier_provider,
+                    &barrier_tools,
+                    &cancel,
+                    &mut |_| {},
+                )
+                .await;
+            assert!(!outcome.had_error);
+            assert_eq!(*barrier_tools.order.lock().unwrap(), vec!["b0", "b1", "b2"]);
+            assert_eq!(barrier_tools.max_active.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn parallel_cancellation_settles_unfinished_calls_as_aborted() {
+        block_on(async {
+            struct CancellingTools {
+                executed: AtomicUsize,
+            }
+            impl ToolExecutor for CancellingTools {
+                fn schemas(&self) -> Vec<ToolSchema> {
+                    seven_schemas()
+                }
+                fn has_tool(&self, name: &str) -> bool {
+                    name == "read" || name == "search"
+                }
+                fn execute<'a>(
+                    &'a self,
+                    _call: &'a ToolCall,
+                    _args: &'a Value,
+                    cancel: &'a CancellationToken,
+                ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+                    Box::pin(async move {
+                        self.executed.fetch_add(1, Ordering::SeqCst);
+                        cancel.cancel();
+                        YieldN(10).await;
+                        ToolOutcome::ok("never")
+                    })
+                }
+            }
+            let provider = FakeProvider::new(vec![Ok(reply(
+                None,
+                vec![
+                    ToolCall::new("c0", "read", r#"{"id":"0"}"#),
+                    ToolCall::new("c1", "search", r#"{"id":"1"}"#),
+                ],
+                FinishReason::ToolCalls,
+                None,
+            ))]);
+            let tools = CancellingTools {
+                executed: AtomicUsize::new(0),
+            };
+            let cancel = CancellationToken::new();
+            let mut agent = Agent::new(None, AgentConfig::default());
+            let mut events = Vec::new();
+            let outcome = agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(outcome.aborted);
+            assert!(validate_pairing(agent.messages()).is_ok());
+            let results: Vec<String> = agent
+                .messages()
+                .iter()
+                .filter(|message| message.role == Role::Tool)
+                .map(|message| message.content_text().to_string())
+                .collect();
+            assert_eq!(results, vec!["aborted", "aborted"]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, AgentEvent::ToolEnd { error: true, .. }))
+                    .count(),
+                2
+            );
+        });
     }
 }
