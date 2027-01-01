@@ -12,7 +12,7 @@ edition = "2024"
 version = "0.2.0"
 license = "MIT"
 repository = "https://github.com/bachlongvi/xlr"
-rust-version = "1.85"
+rust-version = "1.96"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

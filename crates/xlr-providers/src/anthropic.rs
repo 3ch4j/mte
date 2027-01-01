@@ -1,8 +1,7 @@
 //! Anthropic Messages (`POST {base}/messages`) streaming adapter.
 //!
-//! Translation follows `src/adapters/anthropic.ts`: system/tools/messages mapping with up to three
-//! ephemeral prompt-cache breakpoints, effort-based native thinking, signed thinking replay and
-//! normalized usage.
+//! Maps system instructions, tools, and messages to the Anthropic wire format, with up to three
+//! ephemeral prompt-cache breakpoints, signed thinking replay, and normalized usage.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -26,8 +25,7 @@ use crate::transport::{
 
 const OWNED_BODY: [&str; 5] = ["model", "messages", "tools", "stream", "system"];
 
-/// `anthropicMessagesUrl(baseUrl)`: drop one trailing `/messages`, append `/messages`, preserve
-/// subpaths and the query string, never add `/v1`.
+/// Append `/messages` once, preserving the base path and query. Never add `/v1`.
 pub fn anthropic_messages_url(base_url: &str) -> Result<Url, String> {
     let mut url = parse_base_url(base_url)?;
     let mut path = url.path().trim_end_matches('/').to_string();
@@ -125,11 +123,11 @@ impl TurnRole {
 }
 
 fn push_turn(turns: &mut Vec<Turn>, role: TurnRole, content: Vec<Value>) {
-    if let Some(last) = turns.last_mut() {
-        if last.role == role {
-            last.content.extend(content);
-            return;
-        }
+    if let Some(last) = turns.last_mut()
+        && last.role == role
+    {
+        last.content.extend(content);
+        return;
     }
     turns.push(Turn { role, content });
 }
@@ -223,10 +221,10 @@ fn translate(messages: &[Message], tools: &[ToolSchema]) -> (String, Vec<Turn>, 
                         _ => {}
                     }
                 }
-                if let Some(content) = &message.content {
-                    if !content.is_empty() {
-                        blocks.push(json!({ "type": "text", "text": content }));
-                    }
+                if let Some(content) = &message.content
+                    && !content.is_empty()
+                {
+                    blocks.push(json!({ "type": "text", "text": content }));
                 }
                 for call in message.tool_calls() {
                     blocks.push(json!({
@@ -265,10 +263,8 @@ fn translate(messages: &[Message], tools: &[ToolSchema]) -> (String, Vec<Turn>, 
                     .get("text")
                     .and_then(Value::as_str)
                     .is_some_and(|text| text.trim().is_empty());
-            if !blank {
-                if let Some(object) = last.as_object_mut() {
-                    object.insert("cache_control".into(), json!({ "type": "ephemeral" }));
-                }
+            if !blank && let Some(object) = last.as_object_mut() {
+                object.insert("cache_control".into(), json!({ "type": "ephemeral" }));
             }
         }
         break;
@@ -345,17 +341,15 @@ pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
     for (key, value) in thinking {
         body.insert(key, value);
     }
-    if is_none {
-        if let Some(Value::Object(mut output)) = body.remove("output_config") {
-            if output.remove("effort").is_some() {
-                if output.is_empty() {
-                    // Drop an emptied output_config object.
-                } else {
-                    body.insert("output_config".into(), Value::Object(output));
-                }
+    if is_none && let Some(Value::Object(mut output)) = body.remove("output_config") {
+        if output.remove("effort").is_some() {
+            if output.is_empty() {
+                // Drop an emptied output_config object.
             } else {
                 body.insert("output_config".into(), Value::Object(output));
             }
+        } else {
+            body.insert("output_config".into(), Value::Object(output));
         }
     }
     Value::Object(body)
@@ -615,10 +609,9 @@ impl StreamParser for AnthropicParser {
                     .and_then(Value::as_object)
                     .and_then(|delta| delta.get("stop_reason"))
                     .and_then(Value::as_str)
+                    && !reason.is_empty()
                 {
-                    if !reason.is_empty() {
-                        self.finish_reason = Some(map_stop_reason(reason));
-                    }
+                    self.finish_reason = Some(map_stop_reason(reason));
                 }
                 let usage = object.get("usage").filter(|usage| !usage.is_null());
                 self.absorb_usage(usage);
@@ -704,9 +697,7 @@ impl ChatProvider for AnthropicProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>> {
         Box::pin(async move {
             if self.config.model.trim().is_empty() {
-                return Err(ProviderError::failed(
-                    "No model selected. Run /model to choose one.",
-                ));
+                return Err(ProviderError::failed(crate::MISSING_MODEL));
             }
             let url = anthropic_messages_url(&self.config.base_url)
                 .map_err(|err| fail(&self.redactor, err))?;

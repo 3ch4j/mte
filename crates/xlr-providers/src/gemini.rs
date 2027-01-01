@@ -46,7 +46,7 @@ const CONTENT_FILTER_REASONS: [&str; 9] = [
     "MODEL_ARMOR",
 ];
 
-/// `encodeURIComponent` for one path segment.
+/// Percent-encode a model identifier as a single URL path segment.
 fn encode_uri_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -84,7 +84,7 @@ fn set_query_param(url: &mut Url, key: &str, value: &str) {
     query.clear().extend_pairs(pairs);
 }
 
-/// `geminiStreamUrl(baseUrl, model)`: drop one trailing `/models[/<id>]`, strip any leading
+/// Drop a trailing `/models[/<id>]` from the base URL, strip any leading
 /// `models/` from the model, append `/models/<encoded model>:streamGenerateContent`, and set
 /// `alt=sse` while preserving existing query parameters.
 pub fn gemini_stream_url(base_url: &str, model: &str) -> Result<Url, String> {
@@ -184,12 +184,11 @@ fn is_valid_gemini_thought_part(value: &Value) -> bool {
     if !is_thought && !has_signature {
         return false;
     }
-    if !is_thought {
-        if let Some(text) = object.get("text").and_then(Value::as_str) {
-            if !text.is_empty() {
-                return false;
-            }
-        }
+    if !is_thought
+        && let Some(text) = object.get("text").and_then(Value::as_str)
+        && !text.is_empty()
+    {
+        return false;
     }
     true
 }
@@ -209,11 +208,11 @@ struct Turn {
 }
 
 fn push_turn(turns: &mut Vec<Turn>, role: &'static str, parts: Vec<Value>) {
-    if let Some(last) = turns.last_mut() {
-        if last.role == role {
-            last.parts.extend(parts);
-            return;
-        }
+    if let Some(last) = turns.last_mut()
+        && last.role == role
+    {
+        last.parts.extend(parts);
+        return;
     }
     turns.push(Turn { role, parts });
 }
@@ -269,10 +268,10 @@ fn translate(messages: &[Message], tools: &[ToolSchema]) -> (String, Vec<Turn>, 
                         parts.push(raw.clone());
                     }
                 }
-                if let Some(content) = &message.content {
-                    if !content.is_empty() {
-                        parts.push(json!({ "text": content }));
-                    }
+                if let Some(content) = &message.content
+                    && !content.is_empty()
+                {
+                    parts.push(json!({ "text": content }));
                 }
                 for call in message.tool_calls() {
                     let mut function_call = Map::new();
@@ -384,7 +383,7 @@ pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
 
     apply_extra_body(&mut body, &config.extra_body, &OWNED_BODY);
     if let Some(thinking) = thinking_config(config.reasoning_effort.as_deref()) {
-        // Active `/thinking` wins `thinkingConfig` even when extra_body replaced or nulled generationConfig.
+        // Configured effort takes precedence even if extra_body replaced or removed generationConfig.
         body.remove("generation_config");
         let mut base_generation = body
             .get("generationConfig")
@@ -476,10 +475,10 @@ impl StreamParser for GeminiParser {
             };
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
                 self.native_blocks.push(Value::Object(part.clone()));
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    if !text.is_empty() {
-                        on_delta(StreamDelta::Reasoning(text.to_string()));
-                    }
+                if let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    on_delta(StreamDelta::Reasoning(text.to_string()));
                 }
                 continue;
             }
@@ -616,9 +615,7 @@ impl ChatProvider for GeminiProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>> {
         Box::pin(async move {
             if self.config.model.trim().is_empty() {
-                return Err(ProviderError::failed(
-                    "No model selected. Run /model to choose one.",
-                ));
+                return Err(ProviderError::failed(crate::MISSING_MODEL));
             }
             let url = gemini_stream_url(&self.config.base_url, &self.config.model)
                 .map_err(|err| fail(&self.redactor, err))?;

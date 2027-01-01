@@ -95,12 +95,13 @@ fn parse_scalar(raw: &str) -> String {
                 }
                 continue;
             }
-            if quote == '\'' && ch == '\'' {
-                if let Some((_, '\'')) = chars.peek() {
-                    out.push('\'');
-                    chars.next();
-                    continue;
-                }
+            if quote == '\''
+                && ch == '\''
+                && let Some((_, '\'')) = chars.peek()
+            {
+                out.push('\'');
+                chars.next();
+                continue;
             }
             if ch == quote {
                 let rest = s[1 + index + ch.len_utf8()..].trim();
@@ -248,10 +249,8 @@ fn scan_scope(base: &Path, root: &Path, scope: SkillScope) -> Vec<SkillEntry> {
                 if let Some(entry) = load_dir_skill(&real_root, &real, name, scope) {
                     insert_candidate(&mut found, entry, true);
                 }
-            } else if is_file {
-                if let Some(entry) = load_file_skill(&real_root, path, name, scope) {
-                    insert_candidate(&mut found, entry, false);
-                }
+            } else if is_file && let Some(entry) = load_file_skill(&real_root, path, name, scope) {
+                insert_candidate(&mut found, entry, false);
             }
             continue;
         }
@@ -259,10 +258,11 @@ fn scan_scope(base: &Path, root: &Path, scope: SkillScope) -> Vec<SkillEntry> {
             if let Some(entry) = load_dir_skill(&real_root, path, name, scope) {
                 insert_candidate(&mut found, entry, true);
             }
-        } else if metadata.is_file() && name.ends_with(".md") {
-            if let Some(entry) = load_file_skill(&real_root, path, name, scope) {
-                insert_candidate(&mut found, entry, false);
-            }
+        } else if metadata.is_file()
+            && name.ends_with(".md")
+            && let Some(entry) = load_file_skill(&real_root, path, name, scope)
+        {
+            insert_candidate(&mut found, entry, false);
         }
     }
     found.into_values().map(|(entry, _)| entry).collect()
@@ -321,10 +321,11 @@ fn load_dir_skill(
     if description.is_empty() {
         return None;
     }
-    if let Some(frontmatter_name) = data.get("name").map(|value| value.trim()) {
-        if !frontmatter_name.is_empty() && frontmatter_name != name {
-            return None;
-        }
+    if let Some(frontmatter_name) = data.get("name").map(|value| value.trim())
+        && !frontmatter_name.is_empty()
+        && frontmatter_name != name
+    {
+        return None;
     }
     let _ = body;
     Some(SkillEntry {
@@ -355,10 +356,11 @@ fn load_file_skill(
     }
     let text = fs::read_to_string(&real).ok()?;
     let (data, body) = parse_frontmatter(&text).ok()?;
-    if let Some(frontmatter_name) = data.get("name").map(|value| value.trim()) {
-        if !frontmatter_name.is_empty() && frontmatter_name != stem {
-            return None;
-        }
+    if let Some(frontmatter_name) = data.get("name").map(|value| value.trim())
+        && !frontmatter_name.is_empty()
+        && frontmatter_name != stem
+    {
+        return None;
     }
     let raw = normalize_line(data.get("description").map(String::as_str).unwrap_or(""));
     let description = if raw.is_empty() {

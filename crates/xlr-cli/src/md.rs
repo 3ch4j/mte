@@ -1,7 +1,7 @@
 //! Incremental streaming Markdown renderer for interactive replies.
 //!
-//! Unlike the old line-buffered TypeScript renderer, stable prose is emitted as soon as it is
-//! unambiguous: a single paragraph without a newline starts appearing on the very first delta.
+//! Stable prose is emitted as soon as it is unambiguous: a paragraph need not contain a newline
+//! to start appearing on the first delta.
 //! Only a short line-start prefix that could still become a block opener and unclosed inline
 //! delimiter spans (with a bounded lookahead) are held. Every char of model text passes through
 //! [`ControlFilter`] first: ANSI CSI/OSC/DCS sequences, C0/C1 controls and DEL are stripped
@@ -664,15 +664,15 @@ fn classify_prefix(prefix: &str) -> PrefixAction {
             if after_marker == rest_chars.len() {
                 return PrefixAction::Pending;
             }
-            if is_ws(rest_chars[after_marker]) {
-                if let Some((leading, marker, rest_content)) = parse_ol(prefix) {
-                    return PrefixAction::List {
-                        leading,
-                        marker,
-                        rest: rest_content,
-                        ordered: true,
-                    };
-                }
+            if is_ws(rest_chars[after_marker])
+                && let Some((leading, marker, rest_content)) = parse_ol(prefix)
+            {
+                return PrefixAction::List {
+                    leading,
+                    marker,
+                    rest: rest_content,
+                    ordered: true,
+                };
             }
             return PrefixAction::Prose;
         }
@@ -1125,7 +1125,7 @@ mod tests {
 
     #[test]
     fn fenced_code_blocks_backtick_and_tilde_render_with_rail() {
-        let input = "before\n```ts\nlet x = 1;\n  indented\n```\n~~~\nraw ~ tick`\n~~~\nafter\n";
+        let input = "before\n```rust\nlet x = 1;\n  indented\n```\n~~~\nraw ~ tick`\n~~~\nafter\n";
         let out = render(false, input);
         assert_eq!(
             out,

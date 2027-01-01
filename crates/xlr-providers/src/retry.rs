@@ -1,4 +1,4 @@
-//! Pure retry/backoff policy matching `docs/plan-provider-retry.md`.
+//! Retry/backoff policy for provider requests.
 //!
 //! Only HTTP `{408, 429, 502, 503, 504, 529}` are transient. `500` and connect-timeout failures
 //! are never retried. Backoff uses bounded 0.75–1.0 jitter, and `Retry-After` supports both

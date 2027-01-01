@@ -56,10 +56,10 @@ fn find_in_path(program: &str) -> Option<PathBuf> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&candidate) {
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return Some(candidate);
-                    }
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate);
                 }
             }
             #[cfg(not(unix))]
@@ -135,10 +135,10 @@ impl Utf8Stream {
                 }
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to]) {
-                            text.push_str(valid);
-                        }
+                    if valid_up_to > 0
+                        && let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to])
+                    {
+                        text.push_str(valid);
                     }
                     match err.error_len() {
                         Some(invalid_len) => {
@@ -387,10 +387,10 @@ mod tests {
             .await
         });
         let pid = loop {
-            if let Ok(text) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    break pid;
-                }
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };

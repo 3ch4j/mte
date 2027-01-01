@@ -146,7 +146,7 @@ fn percent_decode(value: &str) -> Option<String> {
     }
 }
 
-/// Sensitive query parameter names (case-insensitive), matching `urlSecretsOf` in `src/provider.ts`.
+/// Names of URL query parameters whose values are treated as credentials (case-insensitive).
 pub fn is_sensitive_query_param(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
@@ -171,10 +171,10 @@ fn push_secret_value(out: &mut Vec<String>, raw: &str) {
     if !out.iter().any(|existing| existing == raw) {
         out.push(raw.to_string());
     }
-    if let Some(decoded) = percent_decode(raw) {
-        if !out.iter().any(|existing| existing == &decoded) {
-            out.push(decoded);
-        }
+    if let Some(decoded) = percent_decode(raw)
+        && !out.iter().any(|existing| existing == &decoded)
+    {
+        out.push(decoded);
     }
 }
 

@@ -47,9 +47,9 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in message.chunks_exact(64) {
+    for chunk in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (index, bytes) in chunk.chunks_exact(4).enumerate() {
+        for (index, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[index] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
         for index in 16..64 {
@@ -136,8 +136,8 @@ fn encode_path_slug(normalized: &Path) -> String {
     }
 }
 
-/// Encode an already normalized (canonical, verbatim-stripped) project path the same way as the
-/// TypeScript runtime: `<slug>-<first 12 hex chars of sha256(normalized)>`.
+/// Encode a normalized project path as `<slug>-<first 12 hex chars of sha256(normalized)>`.
+/// The format preserves access to existing project memory and session directories.
 pub fn encode_normalized_path(normalized: &Path) -> String {
     let slug = encode_path_slug(normalized);
     let digest = sha256(normalized.to_string_lossy().as_bytes());
@@ -148,9 +148,8 @@ pub fn encode_normalized_path(normalized: &Path) -> String {
     format!("{slug}-{hex}")
 }
 
-/// Encode the canonical project path the same way as the TypeScript runtime:
-/// `<slug>-<first 12 hex chars of sha256(realpath)>`. Windows `\\?\` prefixes are stripped so the
-/// hashed string matches TypeScript's `fs.realpathSync` / `path.resolve` form (`C:\...`).
+/// Encode the canonical project path in the on-disk format. Strip Windows `\\?\` prefixes
+/// to keep the hashed path stable for existing directories.
 pub fn encode_project_path(cwd: &Path) -> String {
     let raw = fs::canonicalize(cwd).unwrap_or_else(|_| lexical_normalize(&absolute(cwd)));
     let normalized = strip_verbatim(&raw);
@@ -198,18 +197,18 @@ fn read_index_file(dir: &Path) -> Result<Option<String>, String> {
     }
 }
 
-fn js_len(text: &str) -> usize {
+fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
 fn clip_lines(text: &str, max: usize) -> String {
-    if js_len(text) <= max {
+    if utf16_len(text) <= max {
         return text.to_string();
     }
     let mut out = String::new();
     let mut out_len = 0usize;
     for line in text.split('\n') {
-        let line_len = js_len(line);
+        let line_len = utf16_len(line);
         let extra = if out.is_empty() {
             line_len
         } else {
@@ -240,7 +239,7 @@ pub fn combine_memory_index(
     if project_text.is_empty() {
         let global = global?;
         let header = "## Global\n";
-        let header_len = js_len(header);
+        let header_len = utf16_len(header);
         let room = max.saturating_sub(header_len);
         let global_text = if room > 0 {
             clip_lines(global, room)
@@ -254,8 +253,8 @@ pub fn combine_memory_index(
         }
     } else if let Some(global) = global {
         let sep = "\n\n## Global\n";
-        let sep_len = js_len(sep);
-        let room = max.saturating_sub(js_len(&project_text) + sep_len);
+        let sep_len = utf16_len(sep);
+        let room = max.saturating_sub(utf16_len(&project_text) + sep_len);
         if room == 0 {
             return Some(project_text);
         }
@@ -313,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn encode_normalized_path_matches_typescript_formula() {
+    fn encode_normalized_path_matches_on_disk_format() {
         let normalized = Path::new("/tmp/My Project!");
         let digest = sha256(b"/tmp/My Project!");
         let hex: String = digest

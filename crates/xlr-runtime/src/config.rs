@@ -888,7 +888,7 @@ pub fn resolve_config_in(
                 )));
             }
             return Err(ConfigError(format!(
-                "config file not found; use --setup to create it ({})",
+                "config file not found ({}); create the file and retry",
                 path.display()
             )));
         }
@@ -908,38 +908,38 @@ pub fn resolve_config_in(
     }
 
     let store = load_providers_file(&providers_file)?;
-    if let Some(store) = &store {
-        if let Some(active) = &store.active {
-            let profile = store
-                .profiles
-                .iter()
-                .find(|profile| &profile.name == active)
-                .ok_or_else(|| {
-                    ConfigError(format!(
-                        "{}: invalid schema: active names an unknown provider",
-                        providers_file.display()
-                    ))
+    if let Some(store) = &store
+        && let Some(active) = &store.active
+    {
+        let profile = store
+            .profiles
+            .iter()
+            .find(|profile| &profile.name == active)
+            .ok_or_else(|| {
+                ConfigError(format!(
+                    "{}: invalid schema: active names an unknown provider",
+                    providers_file.display()
+                ))
+            })?;
+        let env = match &install_env {
+            Some(path) => {
+                let text = fs::read_to_string(path).map_err(|_| {
+                    ConfigError(format!("cannot read config file ({})", path.display()))
                 })?;
-            let env = match &install_env {
-                Some(path) => {
-                    let text = fs::read_to_string(path).map_err(|_| {
-                        ConfigError(format!("cannot read config file ({})", path.display()))
-                    })?;
-                    parse_env_file(&text)
-                }
-                None => BTreeMap::new(),
-            };
-            let config = load_profile_config(&env, profile)
-                .map_err(|err| ConfigError(format!("provider profile: {}", err.0)))?;
-            return Ok(LoadedConfig {
-                config,
-                mode: ConfigMode::Profile,
-                env_file: install_env,
-                providers_file,
-                active_profile: Some(active.clone()),
-                xlr_dir,
-            });
-        }
+                parse_env_file(&text)
+            }
+            None => BTreeMap::new(),
+        };
+        let config = load_profile_config(&env, profile)
+            .map_err(|err| ConfigError(format!("provider profile: {}", err.0)))?;
+        return Ok(LoadedConfig {
+            config,
+            mode: ConfigMode::Profile,
+            env_file: install_env,
+            providers_file,
+            active_profile: Some(active.clone()),
+            xlr_dir,
+        });
     }
 
     if let Some(path) = &install_env {
@@ -959,8 +959,7 @@ pub fn resolve_config_in(
     }
 
     Err(ConfigError(
-        "config file not found; use --setup to create it or configure a provider profile"
-            .to_string(),
+        "config file not found; pass --config <file> or set an active provider profile".to_string(),
     ))
 }
 

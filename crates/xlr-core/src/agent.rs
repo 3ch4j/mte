@@ -216,25 +216,25 @@ impl Agent {
     /// Append a user turn, merging into an unanswered trailing user turn (strict chat templates
     /// reject two consecutive user messages).
     pub fn push_user(&mut self, text: &str) {
-        if let Some(last) = self.messages.last_mut() {
-            if last.role == Role::User {
-                let merged = match last.content.take() {
-                    Some(previous) if !previous.is_empty() => format!("{previous}\n\n{text}"),
-                    _ => text.to_string(),
-                };
-                last.content = Some(merged);
-                return;
-            }
+        if let Some(last) = self.messages.last_mut()
+            && last.role == Role::User
+        {
+            let merged = match last.content.take() {
+                Some(previous) if !previous.is_empty() => format!("{previous}\n\n{text}"),
+                _ => text.to_string(),
+            };
+            last.content = Some(merged);
+            return;
         }
         self.messages.push(Message::user(text));
     }
 
     fn request_messages(&self) -> Vec<Message> {
         let mut sent = Vec::with_capacity(self.messages.len() + 1);
-        if let Some(system) = &self.system {
-            if !system.trim().is_empty() {
-                sent.push(Message::system(system.clone()));
-            }
+        if let Some(system) = &self.system
+            && !system.trim().is_empty()
+        {
+            sent.push(Message::system(system.clone()));
         }
         sent.extend(self.messages.iter().cloned());
         sent
@@ -312,7 +312,6 @@ impl Agent {
                     break;
                 }
             };
-            drop(on_delta);
             turns += 1;
 
             if cancel.is_cancelled() {
@@ -456,19 +455,18 @@ impl Agent {
                     call_index += 1;
                     continue;
                 }
-                if tools.is_mutating(name) {
-                    if let Some(approve) = &self.approve {
-                        if let Err(reason) = check_approval(approve, call, &args) {
-                            let message = if reason.starts_with("denied") {
-                                reason
-                            } else {
-                                format!("denied: {reason}")
-                            };
-                            settle_error(emit, &mut self.messages, call, message);
-                            call_index += 1;
-                            continue;
-                        }
-                    }
+                if tools.is_mutating(name)
+                    && let Some(approve) = &self.approve
+                    && let Err(reason) = check_approval(approve, call, &args)
+                {
+                    let message = if reason.starts_with("denied") {
+                        reason
+                    } else {
+                        format!("denied: {reason}")
+                    };
+                    settle_error(emit, &mut self.messages, call, message);
+                    call_index += 1;
+                    continue;
                 }
                 if cancel.is_cancelled() {
                     let result = "aborted".to_string();
@@ -808,10 +806,10 @@ mod tests {
                     .unwrap_or_else(|| {
                         Err(ProviderError::failed("no more scripted provider replies"))
                     })?;
-                if let Some(content) = reply.message.content.as_deref() {
-                    if !content.is_empty() {
-                        on_delta(StreamDelta::Text(content.to_string()));
-                    }
+                if let Some(content) = reply.message.content.as_deref()
+                    && !content.is_empty()
+                {
+                    on_delta(StreamDelta::Text(content.to_string()));
                 }
                 Ok(reply)
             })

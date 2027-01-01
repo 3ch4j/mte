@@ -11,6 +11,8 @@ pub mod retry;
 pub mod sse;
 mod transport;
 
+const MISSING_MODEL: &str = "No model selected. Set MODEL in the config file, set model in the active provider profile, or pass --model <name>.";
+
 pub use anthropic::{AnthropicProvider, anthropic_messages_url};
 pub use chat_completions::{
     ChatCompletionsProvider, MAX_SSE_LINE_BYTES, MAX_TOKENS, ProviderConfig, build_body,

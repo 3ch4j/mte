@@ -4,7 +4,7 @@
 //! Only stdio servers are supported; entries with `url` (HTTP/SSE) or without a `command` are
 //! rejected with explicit diagnostics and no process is ever spawned until `activate` is called.
 //! Project-scoped servers are loaded only when `<xlr_dir>/trusted.json` contains a matching
-//! SHA-256 hash of the project's `.xlr` trust material (compatible with `src/trust.ts`).
+//! SHA-256 hash of the project's `.xlr` trust material in the v1 trust format.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -253,7 +253,7 @@ impl McpCallResult {
     }
 }
 
-// ---------- trust store (compatible with src/trust.ts) ----------
+// ---------- v1 trust store ----------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustEntry {
@@ -345,16 +345,16 @@ fn collect_trust_files(
         }
         if metadata.is_dir() {
             collect_trust_files(&full, &rel, base, out);
-        } else if metadata.is_file() {
-            if let Ok(data) = fs::read(&full) {
-                out.push((rel, data));
-            }
+        } else if metadata.is_file()
+            && let Ok(data) = fs::read(&full)
+        {
+            out.push((rel, data));
         }
     }
 }
 
 /// SHA-256 of `.xlr/mcp.json` plus every regular non-symlink file under `.xlr/tools/**` and
-/// `.xlr/skills/**`, matching `projectTrustHash` in `src/trust.ts`.
+/// `.xlr/skills/**`, preserving the v1 trust digest format.
 pub fn project_trust_hash(cwd: &Path) -> Result<String, String> {
     let base = strip_verbatim(&canonical_path(cwd));
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
@@ -895,24 +895,24 @@ pub fn load_mcp_config(cwd: &Path, xlr_dir: &Path) -> LoadedMcpConfig {
             (Some(project), Some(global)) => project == global,
             _ => canonical_path(&project_path) == canonical_path(&global_path),
         };
-        if !same_as_global {
-            if let Some(project_servers) = read_mcp_config_file(&project_path, &mut warnings) {
-                if is_project_trusted(cwd, xlr_dir) {
-                    for (name, raw) in project_servers {
-                        if merged.contains_key(&name) {
-                            warnings.push(format!(
-                                "project MCP server \"{name}\" shadows global server"
-                            ));
-                        }
-                        merged.insert(name, (raw, McpScope::Project));
-                    }
-                } else {
-                    for name in project_servers.keys() {
-                        untrusted_project_servers.insert(name.clone());
+        if !same_as_global
+            && let Some(project_servers) = read_mcp_config_file(&project_path, &mut warnings)
+        {
+            if is_project_trusted(cwd, xlr_dir) {
+                for (name, raw) in project_servers {
+                    if merged.contains_key(&name) {
                         warnings.push(format!(
-                            "project MCP server \"{name}\" disabled: project trust is missing or stale"
+                            "project MCP server \"{name}\" shadows global server"
                         ));
                     }
+                    merged.insert(name, (raw, McpScope::Project));
+                }
+            } else {
+                for name in project_servers.keys() {
+                    untrusted_project_servers.insert(name.clone());
+                    warnings.push(format!(
+                        "project MCP server \"{name}\" disabled: project trust is missing or stale"
+                    ));
                 }
             }
         }
@@ -1677,10 +1677,8 @@ impl StdioClient {
             exit_code: self.exit_code(),
         };
         fail_client(&self.pending, &self.closed, &self.failure, error);
-        if done {
-            if let Some(handle) = lock(&self.wait_handle).take() {
-                let _ = handle.join();
-            }
+        if done && let Some(handle) = lock(&self.wait_handle).take() {
+            let _ = handle.join();
         }
     }
 }
@@ -2350,7 +2348,7 @@ mod tests {
     }
 
     #[test]
-    fn project_trust_hash_matches_typescript_trust_v1_contract() {
+    fn project_trust_hash_matches_v1_contract() {
         let (_dir, cwd, _xlr_dir) = setup();
         let xlr = cwd.join(".xlr");
         fs::create_dir_all(xlr.join("tools")).unwrap();
@@ -2392,7 +2390,7 @@ mod tests {
             buffer.push(0);
         }
         assert_eq!(hash, sha256_hex(&buffer));
-        // Cross-checked against src/trust.ts projectTrustHash for this exact fixture.
+        // Expected digest for this fixture from the v1 trust store.
         assert_eq!(
             hash,
             "d5297827a2339da52c9ae8f115f379c526409ceb169b7b9b436b76965aca6c4f"
