@@ -9,16 +9,16 @@
 
 ## 1. Goal & Acceptance Criteria (Definition of Done)
 
-**Goal:** Build a production-grade, non-minimalist **Session + Memory + Context** subsystem for `mte` that:
-1. Persists sessions as an **append-only tree JSONL** (`pi`-style `id`/`parentId` DAG) outside the project repo (`~/.mte/sessions/<encoded-cwd>/`), integrated with **non-invasive git shadow snapshots** for `/undo` and `/resume`.
-2. Upgrades long-term memory into **tiered, sharded project memory** (`~/.mte/memory/<encoded-cwd>/`) with a compact `index.md` in the system prompt (preserving KV/prompt cache) and a sandboxed `memory` tool + `/remember`.
+**Goal:** Build a production-grade, non-minimalist **Session + Memory + Context** subsystem for `xlr` that:
+1. Persists sessions as an **append-only tree JSONL** (`pi`-style `id`/`parentId` DAG) outside the project repo (`~/.xlr/sessions/<encoded-cwd>/`), integrated with **non-invasive git shadow snapshots** for `/undo` and `/resume`.
+2. Upgrades long-term memory into **tiered, sharded project memory** (`~/.xlr/memory/<encoded-cwd>/`) with a compact `index.md` in the system prompt (preserving KV/prompt cache) and a sandboxed `memory` tool + `/remember`.
 3. Implements a **4-layer Context Engine** (`src/context.ts`) with real SSE `usage` tracking, cache-friendly selective tool pruning, **structured incremental & chunked (map-reduce) distillation** (`/compact [focus]`), and emergency fallback — optimizing token usage without degrading frontier model reasoning.
 4. Ships an opt-in **frontier eval harness** (`scripts/eval-context.ts`) to benchmark distillation and chunking quality directly against live frontier models (e.g., Gemini 4 Neon).
 
 **Done when all boxes are checked:**
 - [ ] `src/provider.ts` parses `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, `cached_tokens`) from SSE chunks and returns optional `usage` on the `done` event without breaking any existing provider tests.
-- [ ] `src/session.ts` persists append-only tree JSONL files under `~/.mte/sessions/<encoded-cwd>/`, reconstructs active lineage via `buildSessionContext()`, supports `/resume`, `/clear`, and git-integrated `/undo` using shadow `GIT_INDEX_FILE` snapshots (never touching the user's real `.git/index`, `HEAD`, `git stash`, or `.gitignore`d files).
-- [ ] `src/memory.ts` + `src/tools/memory.ts` + `src/prompt.ts` manage sharded project memory under `~/.mte/memory/<encoded-cwd>/` (`index.md` ≤ 2,000 chars injected into system prompt; topic shards read/written atomically via `replaceFile`, strictly scoped inside the memory directory).
+- [ ] `src/session.ts` persists append-only tree JSONL files under `~/.xlr/sessions/<encoded-cwd>/`, reconstructs active lineage via `buildSessionContext()`, supports `/resume`, `/clear`, and git-integrated `/undo` using shadow `GIT_INDEX_FILE` snapshots (never touching the user's real `.git/index`, `HEAD`, `git stash`, or `.gitignore`d files).
+- [ ] `src/memory.ts` + `src/tools/memory.ts` + `src/prompt.ts` manage sharded project memory under `~/.xlr/memory/<encoded-cwd>/` (`index.md` ≤ 2,000 chars injected into system prompt; topic shards read/written atomically via `replaceFile`, strictly scoped inside the memory directory).
 - [ ] `src/context.ts` implements token estimation + real `usage` tracking, duplicate-tool & selective tool pruning (~60% with hysteresis), structured 5-section incremental & chunked distillation (~80% or `/compact [focus]`, using the active model with `tools: []`), and emergency fallback — preserving all `reasoning*`/`extra_content` and `tool_calls`/`tool` pairing invariants.
 - [ ] `src/agent.ts`, `src/ui.ts`, `src/term.ts`, and `src/index.ts` wire `/resume`, `/clear`, `/undo`, `/compact`, `/remember`, `/memory`, and the TUI status-line context meter (`42.1k/128k · 33%`).
 - [ ] `scripts/eval-context.ts` runs via `bun run eval:context` (opt-in, never executed by `bun test`) to compare `full`, `pruned`, `distilled-single`, and `distilled-chunked` modes on planted-needle recall and token reduction.
@@ -33,7 +33,7 @@ Do **not** implement any of the following in this PR:
 - A separate `COMPACT_MODEL` config variable or secondary provider (compaction always uses the active `provider` + `model`).
 - Embeddings, vector databases, SQLite, or any external npm dependencies (Bun + git only).
 - Interactive `/tree` branch-switcher UI (the JSONL format supports tree branching natively so `/undo` preserves old branches, but a full branch-browser UI is deferred).
-- Storing session or memory files inside `<cwd>` (must stay under `~/.mte/` so git `/undo` and `git status` remain completely clean; `<cwd>/AGENTS.md` remains the only repo-local memory file).
+- Storing session or memory files inside `<cwd>` (must stay under `~/.xlr/` so git `/undo` and `git status` remain completely clean; `<cwd>/AGENTS.md` remains the only repo-local memory file).
 - Changing `src/system.md` core coding guidelines beyond mentioning the `memory` tool if needed.
 
 ---
@@ -41,7 +41,7 @@ Do **not** implement any of the following in this PR:
 ## 3. Storage Layout (`pi`-Inspired, Clean Outside Repo)
 
 ```text
-~/.mte/
+~/.xlr/
 ├── AGENTS.md                           # Tier 0: Global rules (existing)
 ├── sessions/
 │   └── <encoded-cwd>/                  # Isolated per project; never pollutes git status
@@ -216,7 +216,7 @@ export async function restoreGitSnapshot(
    - `captureGitSnapshot(cwd)`:
      - Check `git rev-parse --is-inside-work-tree` === `"true"`. If not a git repo, return `undefined`.
      - Read `head` (`git rev-parse HEAD`, or `""` if unborn HEAD) and `branch` (`git branch --show-current` / `git symbolic-ref --short HEAD`).
-     - Create a unique temp index path in `os.tmpdir()` (e.g. `mte-idx-<uuid>`). Note: do **not** pre-create an empty file (git rejects a 0-byte index file).
+     - Create a unique temp index path in `os.tmpdir()` (e.g. `xlr-idx-<uuid>`). Note: do **not** pre-create an empty file (git rejects a 0-byte index file).
      - Run `git add -A` with `GIT_INDEX_FILE=<tmpIdx>`, then `git write-tree` with `GIT_INDEX_FILE=<tmpIdx>` → captures exact working tree state (tracked + untracked non-ignored files) into a git tree object.
      - Always remove `<tmpIdx>` in `finally`.
    - `restoreGitSnapshot(cwd, snapshot, opts?)`:
@@ -236,7 +236,7 @@ export async function restoreGitSnapshot(
 ### 5.3 `src/memory.ts`, `src/tools/memory.ts`, `src/prompt.ts` — Sharded Project Memory
 
 #### Directory & Slug Rules
-- Root: `join(home, ".mte", "memory", encodeProjectPath(cwd))`.
+- Root: `join(home, ".xlr", "memory", encodeProjectPath(cwd))`.
 - Valid topic slug: `/^[a-z0-9][a-z0-9-]{0,47}$/` (rejects `index`, `..`, slashes, uppercase, spaces).
 - Default standard topics: `decisions`, `gotchas`, `architecture`, `preferences`.
 - Shard size cap: `MAX_SHARD_CHARS = 16_000` (16 KB per shard).
@@ -305,7 +305,7 @@ export async function distillMemoryFromSummary(
   - Deduplicates and ignores shard-full errors silently (best-effort; never breaks compaction).
 
 #### `src/tools/memory.ts` (Model Tool)
-- Tool name: `"memory"`, `dangerous: false` (strictly sandboxed inside `~/.mte/memory/<encoded-cwd>/`, cannot read/write anything outside it).
+- Tool name: `"memory"`, `dangerous: false` (strictly sandboxed inside `~/.xlr/memory/<encoded-cwd>/`, cannot read/write anything outside it).
 - Parameters:
   - `action`: `"list" | "read" | "save"` (required)
   - `topic`: `string` (required for `read` and `save`; must match `isValidTopic`)
@@ -544,12 +544,12 @@ export function findCutIndex(
   - Session JSONL and memory shards are written `0o600` on POSIX (and directories `0o700`).
   - `TAVILY_API_KEY` and `OPENAI_API_KEY` are never written into session metadata or memory.
   - All git subprocesses go through `spawnTool()` (`childEnv()` + cleared `GIT_*` vars).
-- **No repo pollution**: `~/.mte/sessions/` and `~/.mte/memory/` live strictly outside `<cwd>`.
+- **No repo pollution**: `~/.xlr/sessions/` and `~/.xlr/memory/` live strictly outside `<cwd>`.
 - **Terminal safety**: all session previews, shard names, shard contents, and git warnings printed to stdout/TUI pass through `clean()`.
 - **Reasoning replay invariant**: pruning and compaction NEVER strip `reasoning*` or `extra_content` from retained assistant messages, and NEVER orphan a `tool_call` from its `tool` result.
 - **Unborn git repo / detached HEAD / non-git folder**: `captureGitSnapshot` and `restoreGitSnapshot` handle all three cleanly without crashing.
 - **Busy-state guards**: `/clear`, `/undo`, `/resume`, `/compact` cannot race with an active `agent.prompt()` run.
-- **Test isolation**: all existing tests (`test/repl.test.ts`, `test/prompt.test.ts`, etc.) must pass an isolated `HOME`/`USERPROFILE` so host `~/.mte/sessions` and `~/.mte/memory` are never touched or read during `bun test`.
+- **Test isolation**: all existing tests (`test/repl.test.ts`, `test/prompt.test.ts`, etc.) must pass an isolated `HOME`/`USERPROFILE` so host `~/.xlr/sessions` and `~/.xlr/memory` are never touched or read during `bun test`.
 
 ---
 
@@ -561,7 +561,7 @@ Upon owner sign-off of this plan, update:
    - §1 Provider: document `usage` parsing (`Usage` type on `done`).
    - §2 Agent loop: document `usage` & `context` events, `beforeModelCall`/`onMessage`/`onUsage`, `replaceMessages`.
    - §3 Tools: add `memory` tool (7 tools total, or 8 including `glob`).
-   - §4–§5 Memory & Sessions: replace minimalist §5 with the `pi`-style append-only tree JSONL + git shadow snapshot design and sharded `~/.mte/memory/<encoded-cwd>/` + `index.md` design.
+   - §4–§5 Memory & Sessions: replace minimalist §5 with the `pi`-style append-only tree JSONL + git shadow snapshot design and sharded `~/.xlr/memory/<encoded-cwd>/` + `index.md` design.
    - §6 Context: replace minimalist §6 with the 4-layer pipeline (clip+dedup, hysteresis selective pruning, structured incremental & chunked distillation, emergency fallback).
    - §7c & §8: document status-line context meter and `/resume`, `/clear`, `/undo`, `/compact`, `/remember`, `/memory` commands.
 2. **`docs/roadmap.md`**:
@@ -585,7 +585,7 @@ Implement in this exact order; verify `bun run typecheck` and tests after each s
 
 ## 9. Test Plan (`L1`–`L4` + Hidden Holdout + Mutation Check + Eval)
 
-All test files follow `CLAUDE.md`'s mandatory level structure (`describe("L1 ...")`, `L2`, `L3`, `L4`), run 100% offline with fake providers/temp dirs/temp git repos, and never touch the user's real `~/.mte/`:
+All test files follow `CLAUDE.md`'s mandatory level structure (`describe("L1 ...")`, `L2`, `L3`, `L4`), run 100% offline with fake providers/temp dirs/temp git repos, and never touch the user's real `~/.xlr/`:
 
 - **`test/provider.test.ts`** (extend):
   - `L1`: usage-only final chunk populates `done.usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, `cached_tokens`).
@@ -621,5 +621,5 @@ All major decisions were resolved with the owner on 2026-12-05:
 - Scope: Sessions + Sharded Memory + Context Engine + Frontier Eval in one PR on `feat/memory-context`.
 - No `COMPACT_MODEL` in this PR (always use active model).
 - Git-integrated `/undo` and `/resume` via shadow `GIT_INDEX_FILE` snapshots.
-- `pi`-style `~/.mte/{sessions,memory}/<encoded-cwd>/` storage outside `<cwd>`.
+- `pi`-style `~/.xlr/{sessions,memory}/<encoded-cwd>/` storage outside `<cwd>`.
 - `docs/architecture.md` and `docs/roadmap.md` updated to reflect the upgraded design.

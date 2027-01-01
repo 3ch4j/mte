@@ -1,10 +1,10 @@
 # Plan: finish print-mode credential redaction (#75)
 
-**Coordinator sign-off:** approved as the completion plan for [issue #75](https://github.com/3ch4j/mte/issues/75). This is a plan, not verification or merge approval.
+**Coordinator sign-off:** approved as the completion plan for [issue #75](https://github.com/bachlongvi/xlr/issues/75). This is a plan, not verification or merge approval.
 
 ## Starting point and decision
 
-`fix/75-print-` starts at `47690d0`, the same commit as `main` at inspection. [PR #81](https://github.com/3ch4j/mte/pull/81) already targets this issue from `fix/75-print-redaction` on the same base. Its `d522cd5` contains the original plan and public tests; `83f63fe` is the proposed fix. **Reuse that work rather than write a second redactor or open a competing PR.**
+`fix/75-print-` starts at `47690d0`, the same commit as `main` at inspection. [PR #81](https://github.com/bachlongvi/xlr/pull/81) already targets this issue from `fix/75-print-redaction` on the same base. Its `d522cd5` contains the original plan and public tests; `83f63fe` is the proposed fix. **Reuse that work rather than write a second redactor or open a competing PR.**
 
 At implementation handoff, refresh the issue, PR head and merge base. If #81 is still open, use it as the single delivery PR: integrate this plan there, extend the contract tests and fix only uncovered gaps. Bring the verified change back to this branch from `main` after merge. If #81 has already landed, sync with `main` first and pursue only reproducible residual failures. If closed unmerged, port the test commit before the fix on this branch and verify anew. Do not assume a previous head's evidence applies.
 
@@ -46,6 +46,6 @@ Run `bun test test/print-secret-redaction.test.ts test/print-mode.test.ts test/s
 
 ## Stop conditions
 
-At inspection, [CI run 52096429103](https://github.com/3ch4j/mte/actions/runs/52096429103) for `83f63fe` passed Ubuntu and Windows but macOS was cancelled because a hosted runner was not acquired. This is missing coverage, not a test failure diagnosis. Re-run on the actual delivery head. The PR also reports platform skips; [#76](https://github.com/3ch4j/mte/issues/76) tracks coverage separately. Do not waive the zero-skip gate.
+At inspection, [CI run 52096429103](https://github.com/bachlongvi/xlr/actions/runs/52096429103) for `83f63fe` passed Ubuntu and Windows but macOS was cancelled because a hosted runner was not acquired. This is missing coverage, not a test failure diagnosis. Re-run on the actual delivery head. The PR also reports platform skips; [#76](https://github.com/bachlongvi/xlr/issues/76) tracks coverage separately. Do not waive the zero-skip gate.
 
 Before merge, satisfy all `CLAUDE.md` gates on the exact current SHA in isolated reviewer worktrees: no blocking findings, `bun run typecheck`, three consecutive full `bun test` runs, hidden holdouts, mutation checks, green three-OS CI, full log inspection and published Pass evidence with process audit. A new SHA invalidates earlier verification. Stop if any gate is unmet.

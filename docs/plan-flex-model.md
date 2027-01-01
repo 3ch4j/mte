@@ -10,14 +10,14 @@
 
 ## 1. Goal
 
-A session no longer depends on a `MODEL=` line in `.env`. mte asks the router for **every** model it lists,
+A session no longer depends on a `MODEL=` line in `.env`. xlr asks the router for **every** model it lists,
 shows the list inside the terminal, and lets the user choose one with a searchable picker. The chosen model
-is the session model and the new default in mte's own config file. The user can also save a different model
+is the session model and the new default in xlr's own config file. The user can also save a different model
 as the default with `Ctrl+S` without leaving the picker, or set one directly with `/model <name>`.
 
 Main use cases:
 
-- A fresh config: `mte` starts, loads `/models`, and opens the picker before the first prompt.
+- A fresh config: `xlr` starts, loads `/models`, and opens the picker before the first prompt.
 - A router with hundreds or thousands of models: every one is loaded and searchable; nothing is capped.
 - A quick switch: `/model <name>` (one token) works during a run too and remembers the choice for the next run.
 
@@ -181,18 +181,18 @@ All user-visible strings are English.
 
 ## 4. Config, Security, Edge Cases
 
-- The models request uses the same config source as chat: mte's own file only, never the project `.env` or
+- The models request uses the same config source as chat: xlr's own file only, never the project `.env` or
   `process.env`.
 - The API key travels only in the `Authorization` header. Error text redacts it. No warning, list row or
   picker label prints it. Pagination never follows a URL-like cursor to another origin: a different host,
   port or scheme is refused before the request, so the key cannot leak through a router-supplied page URL.
-- `MODEL` is written to mte's config with `0o600`; the atomic rename never leaves a half file or a unique
+- `MODEL` is written to xlr's config with `0o600`; the atomic rename never leaves a half file or a unique
   temp file. Saves to one config path run in call order (Ctrl+S then Enter cannot interleave), and a failed
   write removes its own temp file.
 - A read-only config is a warning, not a crash: the session model still changes for this run.
 - Models are arbitrary router data: every id printed in the picker or the line list goes through `clean()`
   (picker labels also through `flat()`), so an ANSI sequence cannot control the terminal.
-- A router that repeats the same cursor cannot loop mte. A router that returns `has_more` without a cursor is
+- A router that repeats the same cursor cannot loop xlr. A router that returns `has_more` without a cursor is
   reported. Duplicate ids across pages keep their first position.
 - A page count is never capped. Huge lists are memory-bound only by the router's answer, and the picker only
   renders `room - 2` rows.

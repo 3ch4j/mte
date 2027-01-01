@@ -18,7 +18,7 @@ Second and final PR of the #98 two-PR stack, built on `main` after PR #103 (#98 
 5. **Scoped Session Approvals, `-p --yes` Boundary & Redacted Audit Wiring** (`src/tools/guard.ts`, `src/agent.ts`, `src/runtime.ts`, `src/index.ts`, `src/print.ts`):
    - Upgrade `agent.ts` `"always"` map from bare `tool.name` to scoped approval key `(tool, capability, operation, normalizedTarget, fingerprint)` per session, preserving `alwaysable: false` on `edit`/`write`/`web`/`skill`/`mcp(activate)`/`device_read`/`third_party_app`/`physical_effect`/`sensitiveData: true`.
    - Enforce `nonInteractive` (`-p --yes`) fail-closed denial for `device_read`, `third_party_app`, hard-deny, `--plan`, and missing isolation.
-   - Record redacted policy decisions (`launch` and `call`) into `~/.mte/sessions/<encoded-cwd>/<sessionId>.audit.jsonl` (mode `0o600`, protected path, rejecting symlinks) when a session exists, and into an in-memory buffer + redacted `{ type: "policy_decision", ... }` NDJSON events in `--no-session` / `-p --json` mode (zero files written to `cwd`).
+   - Record redacted policy decisions (`launch` and `call`) into `~/.xlr/sessions/<encoded-cwd>/<sessionId>.audit.jsonl` (mode `0o600`, protected path, rejecting symlinks) when a session exists, and into an in-memory buffer + redacted `{ type: "policy_decision", ... }` NDJSON events in `--no-session` / `-p --json` mode (zero files written to `cwd`).
 6. **Offline Fake-Only Tests (`L1`–`L4` + Holdouts + Platform Manifest)**:
    - `test/safeguards.test.ts` covering denied launches, cross-path parity, stale/scoped approvals, missing host isolation, secret-redacted audit log, `-p --yes` boundary, cancellation/uncertain outcomes, and platform gaps.
 
@@ -121,7 +121,7 @@ export type ToolPolicyMeta = {
 - `PolicyAuditLogger` (`createPolicyAuditLogger`):
   - Redacts all configured secrets (`redactSecret`) and bounds string fields (`max 300 chars`).
   - Stores in-memory entries (capped ring buffer, e.g. 1000 entries, readable via `entries()`).
-  - Optional `filePath?: () => string | undefined`: when present (session mode, e.g. `sessionAuditPath(session.path)` -> `<sessionPathWithoutJsonl>.audit.jsonl` in `~/.mte/sessions/<encoded-cwd>/`, mode `0o600`, directory `0o700`, symlink-refused via `lstat`), appends one JSONL line per decision sequentially. Never writes to `cwd` when `filePath` is absent (`--no-session` / `-p`).
+  - Optional `filePath?: () => string | undefined`: when present (session mode, e.g. `sessionAuditPath(session.path)` -> `<sessionPathWithoutJsonl>.audit.jsonl` in `~/.xlr/sessions/<encoded-cwd>/`, mode `0o600`, directory `0o700`, symlink-refused via `lstat`), appends one JSONL line per decision sequentially. Never writes to `cwd` when `filePath` is absent (`--no-session` / `-p`).
   - Optional `onEntry?: (entry: PolicyAuditEntry) => void`: used by `print.ts --json` to emit redacted `{ type: "policy_decision", ... }` NDJSON events.
 
 ### 2.2 Shell Static Device Guard (`src/tools/shell.ts`)
@@ -163,7 +163,7 @@ export type ToolPolicyMeta = {
   - `clearApprovals()` clears all scoped approvals (called on `/clear`, `/resume`, `/tree`).
   - `evaluateToolPolicy(...)` checks `hard-deny` -> `isolation` -> `/plan` -> `nonInteractive` -> `autoApprove`/`bypass`/`scopedApproval` -> `approve()`.
   - Records every policy decision (allow, prompt outcome yes/no/always, deny) via `audit?.record(...)` with secret redaction.
-- `src/runtime.ts`: export `sessionAuditPath(sessionFilePath: string): string` (`sessionPath.replace(/\.jsonl$/, ".audit.jsonl")`) and include active session audit path in `protectedPaths` (or protect `~/.mte/sessions` audit files).
+- `src/runtime.ts`: export `sessionAuditPath(sessionFilePath: string): string` (`sessionPath.replace(/\.jsonl$/, ".audit.jsonl")`) and include active session audit path in `protectedPaths` (or protect `~/.xlr/sessions` audit files).
 - `src/index.ts`: create `PolicyAuditLogger` backed by `() => session ? sessionAuditPath(session.path) : undefined` + active secrets; pass to `createAgent` and `createMcpManager`; include `sessionAuditPath` in `protectedPaths`.
 - `src/print.ts`: create `PolicyAuditLogger` (file-less when `--no-session`, session-backed when session exists, NEVER writing to `cwd`); emit redacted `{ type: "policy_decision", ... }` NDJSON event when `--json` is set; pass `nonInteractive: true` and `audit` to `createAgent` and `createMcpManager`.
 

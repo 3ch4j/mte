@@ -9,7 +9,7 @@
 
 ## 1. Goal
 
-Models served by the same router can have wildly different context windows (e.g. 32k, 128k, 200k, 1M, 2M). Today mte assumes one static `CONTEXT_WINDOW` (default `128_000`) for every model, so a 1M-context model prunes at 76.8k and compacts at 102.4k, while a 32k model overflows before compaction ever triggers.
+Models served by the same router can have wildly different context windows (e.g. 32k, 128k, 200k, 1M, 2M). Today xlr assumes one static `CONTEXT_WINDOW` (default `128_000`) for every model, so a 1M-context model prunes at 76.8k and compacts at 102.4k, while a 32k model overflows before compaction ever triggers.
 
 With Flex Context:
 - `listModels` parses the model's context window from the router's `GET /models` metadata whenever the router reports one.
@@ -21,7 +21,7 @@ With Flex Context:
 
 ## 2. Out of Scope
 
-- Hardcoded model-name lookup tables or regex matching (e.g. guessing 1M from `"gemini"` or `"gpt-4.1"`). Router metadata only, keeping mte router-agnostic.
+- Hardcoded model-name lookup tables or regex matching (e.g. guessing 1M from `"gemini"` or `"gpt-4.1"`). Router metadata only, keeping xlr router-agnostic.
 - Writing `CONTEXT_WINDOW` back to `.env`. `/context` is session-only; `.env` is only edited by the user.
 - Dynamic `max_tokens` (output ceiling) adjustment from router metadata. `MAX_TOKENS` in `src/provider.ts` stays `64_000` for now.
 - Per-model secondary endpoints outside OpenAI-compatible `GET /models` (e.g. Ollama `/api/show` or llama.cpp `/props`).
@@ -134,7 +134,7 @@ export function extractContextWindow(item: unknown): number | undefined;
 
 ## 4. Config, Security, Edge Cases
 
-- **No config leakage:** background `listModels` uses the exact same `cfg` (mte's own `.env`, never cwd `.env` or `process.env`) and same-origin pagination guard as `/model`.
+- **No config leakage:** background `listModels` uses the exact same `cfg` (xlr's own `.env`, never cwd `.env` or `process.env`) and same-origin pagination guard as `/model`.
 - **Race conditions:** a monotonic `contextGen` counter ensures a slow background `listModels` from startup or an earlier `/model <name>` can never overwrite a later `/model`, `/context <value>`, or `/context auto`. Cache population still happens safely.
 - **Shutdown safety:** background `listModels` is aborted on `shutdown()` (via a shared `AbortController`) so a hanging `/models` endpoint never delays process exit.
 - **Sanitization:** every echoed `/context <arg>` value passes through `clean()`.

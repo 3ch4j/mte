@@ -2,7 +2,7 @@
 
 ## 1. Goal
 
-Replace `mte`'s §7c terminal UI (shaded grey tool blocks, `◆` assistant prefix, `hello guys !` header, top-border spinner, text-only approval prompt, raw unformatted assistant text) with a compact, monochrome, inline-scrollback UI based on Vercel's [`fx`](https://fx.sh) coding agent harness, while keeping:
+Replace `xlr`'s §7c terminal UI (shaded grey tool blocks, `◆` assistant prefix, `hello guys !` header, top-border spinner, text-only approval prompt, raw unformatted assistant text) with a compact, monochrome, inline-scrollback UI based on Vercel's [`fx`](https://fx.sh) coding agent harness, while keeping:
 - Zero external dependencies (Bun + git only).
 - `src/agent.ts` untouched (UI and agent loop meet only via `onEvent` / `approve`).
 - Inline terminal scrollback (no alternate screen).
@@ -37,7 +37,7 @@ Replace `mte`'s §7c terminal UI (shaded grey tool blocks, `◆` assistant prefi
 - Supported constructs: fenced code blocks (`` ``` `` / `~~~`), headings (`#`..`######`), unordered lists (`-`/`*`/`+` → `•`), ordered lists (`1.`), blockquotes (`>` → `│`), horizontal rules (`---`/`***`/`___`), inline `` `code` ``, `**bold**`, `*italic*`.
 
 ### 3.3 Pure UI Formatters (`src/ui.ts`)
-- `formatHeader(model, cwd, opts?)`: `mte · <model> · <cwd> [(<branch>)]` (with `~` home substitution, cleaned, no `hello guys !`).
+- `formatHeader(model, cwd, opts?)`: `xlr · <model> · <cwd> [(<branch>)]` (with `~` home substitution, cleaned, no `hello guys !`).
 - `formatUserCard(text, width, color?)`: wraps cleaned text to `max(1, width - 2)` and prefixes every row with `┃ `.
 - `formatToolActivity(call, cwd?)`: present-participle label for the live activity row (`Reading ...`, `Editing ...`, `Writing ...`, `Running ...`, `Searching ...`, `Fetching ...`).
 - `formatToolSummary(call, result, error, cwd?)`: compact single-line summary (`Read ...`, `Edited ... +A/-R`, `Wrote ... +N`, `Ran ...`, `Searched ...`, `Fetched ...`, `Searched web "..."`) plus concise error/shell detail when applicable.

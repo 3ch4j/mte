@@ -6,11 +6,11 @@
 
 ## 1. Goal & Acceptance Criteria (Definition of Done)
 
-Expand `mte` with four cohesive, zero-dependency agent capabilities delivered in one clean, modular PR:
+Expand `xlr` with four cohesive, zero-dependency agent capabilities delivered in one clean, modular PR:
 
 1. **6a — Task Tracking & Read-Only Plan Mode**: structured `task` tool (`set` | `update` | `clear`), `/tasks [clear]` view, session JSONL persistence (`type: "tasks"`) + `.live/tasks.json` mirror (surviving `/resume` & compaction, rolling back on `/undo`), and `/plan [on|off]` read-only mode blocking all dangerous tools fail-closed.
-2. **6b — Skills & Custom Slash Commands**: dual-scope `SKILL.md` + single-file `<name>.md` discovery (`~/.mte/skills/`, `<cwd>/.mte/skills/`), compact `# Available Skills` system-prompt catalog (KV-cache frozen until `/clear`/`/resume`), auto-approved `skill` tool (`list` | `read` | `save` | `delete`), `/<skill-name> [args]` + `/skill <name> [args]` + `/skills [list|reload|read <name>]`.
-3. **6c — Local Plugin Tools & Zero-Dep MCP Client**: dynamic Bun TS/JS plugin loading (`~/.mte/tools/`, `<cwd>/.mte/tools/`) + built-in JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, MCP Tools only, `mcp__<server>__<tool>` naming), SHA-256 content-hash project trust gate (`~/.mte/trusted.json`), dynamic tool registry, and `/mcp` + `/plugins` commands.
+2. **6b — Skills & Custom Slash Commands**: dual-scope `SKILL.md` + single-file `<name>.md` discovery (`~/.xlr/skills/`, `<cwd>/.xlr/skills/`), compact `# Available Skills` system-prompt catalog (KV-cache frozen until `/clear`/`/resume`), auto-approved `skill` tool (`list` | `read` | `save` | `delete`), `/<skill-name> [args]` + `/skill <name> [args]` + `/skills [list|reload|read <name>]`.
+3. **6c — Local Plugin Tools & Zero-Dep MCP Client**: dynamic Bun TS/JS plugin loading (`~/.xlr/tools/`, `<cwd>/.xlr/tools/`) + built-in JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, MCP Tools only, `mcp__<server>__<tool>` naming), SHA-256 content-hash project trust gate (`~/.xlr/trusted.json`), dynamic tool registry, and `/mcp` + `/plugins` commands.
 4. **6d — Subagents**: synchronous, sequential `subagent` tool with built-in `research` (read-only, auto-approved, allowed in `/plan`) and `worker` (full tools including `task` + MCP/plugins, excluding `subagent` for max depth 1, blocked in `/plan`, delegating mutating approvals to user) profiles, optional `model` / `SUBAGENT_MODEL` override, compact TUI progress events, and child transcripts under `<session>.live/subagents/`.
 
 **Definition of Done:**
@@ -114,7 +114,7 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
 - **Constants**: `SKILL_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/`, `MAX_SKILLS_INDEX_CHARS = 2_000`, `MAX_DESC_CHARS = 200`, `MAX_ARG_HINT_CHARS = 100`, `MAX_COMPANION_FILES = 50`.
 - **Frontmatter (`parseFrontmatter`)**: zero-dep `---\r?\n...\r?\n---(?:\r?\n|$)` parser supporting `key: value`, matching quotes, `#` comments, CRLF/LF. Unterminated `---` returns `{ error: "unterminated YAML frontmatter" }`.
 - **Discovery (`discoverSkills(cwd, { home })`)**:
-  - Scans `<home>/.mte/skills/` then `<cwd>/.mte/skills/` (deduplicated if `cwd === ~/.mte`). Project overrides global on identical `name`.
+  - Scans `<home>/.xlr/skills/` then `<cwd>/.xlr/skills/` (deduplicated if `cwd === ~/.xlr`). Project overrides global on identical `name`.
   - Supports `<name>/SKILL.md` (`description` required in frontmatter; `name` defaults to dir name) and `<name>.md` (`name` defaults to stem; `description` falls back to first non-empty line of body).
   - Within the same scope, `<name>/SKILL.md` beats `<name>.md` (with warning). Invalid/empty/unreadable/symlink-escaping files record a `SkillWarning` and are skipped (never crashing startup).
 - **`formatSkillsIndex(skills)`**: returns `undefined` if empty; formats `- <name>[ <hint>] [<scope>]: <desc>`, clipping on line boundaries at `MAX_SKILLS_INDEX_CHARS` with `\n... (<N> more skill(s); use the skill tool with action "list")`.
@@ -124,7 +124,7 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
 - **`expandSkillPrompt(entry, body, args)`**:
   - Trims `args`. If `body.includes("$ARGUMENTS")`, uses `body.replaceAll("$ARGUMENTS", () => trimmed)` (safe against `$&`/`$$`). Else appends `\n\nUser request:\n${trimmed}` when `trimmed !== ""`. Wraps as `[Skill: ${entry.name}]\n\n${expanded}`.
 - **`saveSkill` & `deleteSkill`**:
-  - Strictly sandboxed to `~/.mte/skills/` (`global`) or `<cwd>/.mte/skills/` (`project`, default). Refuses invalid names and symlink escapes; atomic write (`0o600` for global).
+  - Strictly sandboxed to `~/.xlr/skills/` (`global`) or `<cwd>/.xlr/skills/` (`project`, default). Refuses invalid names and symlink escapes; atomic write (`0o600` for global).
 
 #### `src/tools/skill.ts`, `src/prompt.ts`, `src/index.ts`
 - Auto-approved `skill` tool (`action: "list" | "read" | "save" | "delete"`, `name?`, `file?`, `scope?`, `description?`, `argument_hint?`, `content?`), triggers `ctx.onSkillsChanged?.()` after `save`/`delete`.
@@ -144,13 +144,13 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
 - Built-in tool names (`read`, `edit`, `write`, `shell`, `search`, `glob`, `web`, `memory`, `task`, `skill`, `subagent`) are reserved and can **never** be shadowed by any plugin or MCP tool.
 
 #### Project Trust Store (`src/trust.ts` or inside `src/plugins.ts`)
-- Global `~/.mte/mcp.json` and `~/.mte/tools/` auto-load.
-- Project `<cwd>/.mte/mcp.json` and `<cwd>/.mte/tools/*.{ts,js}` require explicit one-time user trust approval before any code is imported or any MCP server is spawned/contacted.
-- Trust is stored in `~/.mte/trusted.json` (`0o600`, atomic write, added to `protectedPaths` along with `~/.mte/mcp.json`), keyed by `realpath(cwd)` with a **SHA-256 content hash** of `<cwd>/.mte/mcp.json` + all `<cwd>/.mte/tools/*` files (sorted by relative path).
+- Global `~/.xlr/mcp.json` and `~/.xlr/tools/` auto-load.
+- Project `<cwd>/.xlr/mcp.json` and `<cwd>/.xlr/tools/*.{ts,js}` require explicit one-time user trust approval before any code is imported or any MCP server is spawned/contacted.
+- Trust is stored in `~/.xlr/trusted.json` (`0o600`, atomic write, added to `protectedPaths` along with `~/.xlr/mcp.json`), keyed by `realpath(cwd)` with a **SHA-256 content hash** of `<cwd>/.xlr/mcp.json` + all `<cwd>/.xlr/tools/*` files (sorted by relative path).
 - Any modification (e.g., edit or `git pull`) changes the hash and forces re-approval. In non-TTY mode, untrusted project configs/plugins are skipped with a warning (never blocking or auto-trusting).
 
 #### Local Plugin Tools (`src/plugins.ts`)
-- Loads `*.ts` and `*.js` files (1-level non-recursive) from `~/.mte/tools/` and (when trusted) `<cwd>/.mte/tools/` via Bun `import()` (cache-busted via `?t=<mtime>` on `/plugins reload`).
+- Loads `*.ts` and `*.js` files (1-level non-recursive) from `~/.xlr/tools/` and (when trusted) `<cwd>/.xlr/tools/` via Bun `import()` (cache-busted via `?t=<mtime>` on `/plugins reload`).
 - Accepts `export default tool`, `export default [tool1, ...]`, or `export const tools = [...]`.
 - Validates each tool (`name` matches `/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/`, non-empty `description`, object `parameters`, `typeof run === "function"`).
 - Rejects built-in name collisions and duplicate plugin tool names (recording a warning, skipping the colliding tool).
@@ -158,7 +158,7 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
 - Wraps `run()` so thrown errors become tool error results and outputs are clipped via `clip()`.
 
 #### Zero-Dep MCP Client (`src/mcp.ts`)
-- **Config (`~/.mte/mcp.json`, plus `<cwd>/.mte/mcp.json` when trusted)**:
+- **Config (`~/.xlr/mcp.json`, plus `<cwd>/.xlr/mcp.json` when trusted)**:
   ```json
   {
     "mcpServers": {
@@ -181,7 +181,7 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
     }
   }
   ```
-- `${VAR}` interpolation resolves **only** from `mte`'s own config env (never `cwd/.env`, never `process.env`); missing vars warn and leave unset/skip server cleanly. Secrets in `env`/`headers` are never printed in `/mcp` or error logs.
+- `${VAR}` interpolation resolves **only** from `xlr`'s own config env (never `cwd/.env`, never `process.env`); missing vars warn and leave unset/skip server cleanly. Secrets in `env`/`headers` are never printed in `/mcp` or error logs.
 - **Transports (JSON-RPC 2.0, zero deps)**:
   - **stdio**: spawns child via `spawnTool` (inheriting clean `childEnv()` + explicit `env`), speaks newline-delimited JSON-RPC 2.0 over stdin/stdout, captures stderr (capped ring buffer for diagnostics), kills process tree cleanly on `close()` / `SIGINT` / `SIGTERM`.
   - **Streamable HTTP**: `POST` JSON-RPC 2.0 with `Accept: application/json, text/event-stream`, tracks `Mcp-Session-Id` header, parses both direct JSON responses and `text/event-stream` SSE responses. Explicitly allows `localhost`/`127.0.0.1` for local MCP servers.
@@ -227,7 +227,7 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
     "required": ["task"]
   }
   ```
-- **Model resolution**: `args.model` → `cfg.subagentModel` (`SUBAGENT_MODEL` in `mte`'s `.env`) → active session model.
+- **Model resolution**: `args.model` → `cfg.subagentModel` (`SUBAGENT_MODEL` in `xlr`'s `.env`) → active session model.
 - **Abort & turn caps**:
   - Child agent shares a linked `AbortController` that aborts immediately when parent `ctx.signal` aborts (Ctrl+C cleanly terminates running child tools & streams).
   - `max_turns` defaults to `20`, clamped/validated `1..50`.
@@ -245,11 +245,11 @@ export type DiscoverResult = { skills: SkillEntry[]; warnings: SkillWarning[] };
 ## 4. Security, Compatibility & Edge Cases
 
 - **Fail-closed `/plan` mode**: blocks `edit`, `write`, `shell`, all `dangerous: true` plugin/MCP tools, and `subagent({ profile: "worker" })` even if `"always"` was previously approved, always returning a paired `role: "tool"` error result.
-- **No untrusted repo RCE**: `<cwd>/.mte/mcp.json` and `<cwd>/.mte/tools/*` never execute without explicit user trust keyed by SHA-256 content hash in `~/.mte/trusted.json`.
-- **Protected files**: `~/.mte/mcp.json` and `~/.mte/trusted.json` are added to `protectedPaths` alongside `.env` and `providers.json`.
+- **No untrusted repo RCE**: `<cwd>/.xlr/mcp.json` and `<cwd>/.xlr/tools/*` never execute without explicit user trust keyed by SHA-256 content hash in `~/.xlr/trusted.json`.
+- **Protected files**: `~/.xlr/mcp.json` and `~/.xlr/trusted.json` are added to `protectedPaths` alongside `.env` and `providers.json`.
 - **Symlink & path traversal**: `skill` companion reads/writes/deletes and `tasks.json` / `subagents/*.json` mirrors enforce `realpath` containment and `0o600` permissions.
 - **No orphaned child processes**: `shutdown()` in `src/index.ts` closes all stdio MCP clients (killing child process trees) and aborts any running subagent on `SIGINT`/`SIGTERM`/EOF.
-- **Backward compatibility**: existing `session.jsonl` files without `type: "tasks"` resume cleanly; existing `.env` files without `SUBAGENT_MODEL` work unchanged; missing `~/.mte/skills`, `~/.mte/tools`, `~/.mte/mcp.json` produce zero errors.
+- **Backward compatibility**: existing `session.jsonl` files without `type: "tasks"` resume cleanly; existing `.env` files without `SUBAGENT_MODEL` work unchanged; missing `~/.xlr/skills`, `~/.xlr/tools`, `~/.xlr/mcp.json` produce zero errors.
 - **KV-cache stability**: system prompt prefix (`system.md` + `AGENTS.md` + Memory Index + Available Skills) is built once at startup and stays frozen until `/clear`/`/resume`; live task state and plan mode are injected ephemerally via `formatContextMeter`.
 
 ---
@@ -269,7 +269,7 @@ Do **not** edit these in the PR unless the owner explicitly signs off:
 1. **Slice 1 — Core Seams (`src/tools/guard.ts`, `src/agent.ts`, `src/session.ts`)**: dynamic `tools: Tool[] | (() => Tool[])`, conditional `isToolDangerous`, `readOnlyMode` gate, `TaskBridge` / `onSkillsChanged` / `subagent` runner hooks on `ToolCtx`, `type: "tasks"` in `session.ts`, new `AgentEvent` variants.
 2. **Slice 2 — Step 6a (`src/tasks.ts`, `src/tools/task.ts`)**: task validation/formatting/mirroring, auto-approved `task` tool.
 3. **Slice 3 — Step 6b (`src/skills.ts`, `src/tools/skill.ts`, `src/prompt.ts`)**: zero-dep frontmatter parser, dual-scope discovery, `# Available Skills` injection, sandboxed `skill` tool, `$ARGUMENTS` expansion.
-4. **Slice 4 — Step 6c (`src/plugins.ts`, `src/mcp.ts`)**: SHA-256 project trust store (`~/.mte/trusted.json`), local Bun plugin loader, zero-dep JSON-RPC 2.0 MCP client (stdio + Streamable HTTP), clean shutdown.
+4. **Slice 4 — Step 6c (`src/plugins.ts`, `src/mcp.ts`)**: SHA-256 project trust store (`~/.xlr/trusted.json`), local Bun plugin loader, zero-dep JSON-RPC 2.0 MCP client (stdio + Streamable HTTP), clean shutdown.
 5. **Slice 5 — Step 6d (`src/subagent.ts`, `src/tools/subagent.ts`)**: sequential `research`/`worker` subagent runner, max depth 1, abort propagation, model override, `.live/subagents/` transcript persistence.
 6. **Slice 6 — Wiring & UI (`src/tools/index.ts`, `src/index.ts`, `src/ui.ts`, `src/system.md`)**: register `task`/`skill`/`subagent`, wire `/tasks`, `/plan`, `/skills`, `/skill`, `/<skill-name>`, `/mcp`, `/plugins`, status bar badges, ephemeral meter, shutdown cleanup, concise `system.md` updates.
 
@@ -286,13 +286,13 @@ All tests run offline under temp `HOME` and temp `cwd` (fake provider, fake SSE 
   - 6d: `subagent` `research` (read-only) and `worker` (full tools incl. `task`, excluding `subagent`), model override, transcript saved under `.live/subagents/`.
 - **L2 — Format, framing & bounds**:
   - 6a: `session.jsonl` `type: "tasks"` replay, atomic `0o600` `.live/tasks.json`, UTF-8/newline normalization, ephemeral meter without mutating `messages[]`.
-  - 6b: CRLF frontmatter, `MAX_SKILLS_INDEX_CHARS = 2000` line-boundary clip, verbatim `$&`/`$$` in `$ARGUMENTS`, `cwd === ~/.mte` dedup.
-  - 6c: chunked/multi-line stdio JSON-RPC framing, Streamable HTTP SSE + `Mcp-Session-Id` responses, `${VAR}` interpolation from `mte` env only, SHA-256 trust hash invalidation on file edit.
+  - 6b: CRLF frontmatter, `MAX_SKILLS_INDEX_CHARS = 2000` line-boundary clip, verbatim `$&`/`$$` in `$ARGUMENTS`, `cwd === ~/.xlr` dedup.
+  - 6c: chunked/multi-line stdio JSON-RPC framing, Streamable HTTP SSE + `Mcp-Session-Id` responses, `${VAR}` interpolation from `xlr` env only, SHA-256 trust hash invalidation on file edit.
   - 6d: compact TUI progress events, `clip()` on large subagent reports, `max_turns` clamping.
 - **L3 — Errors, security & recovery**:
   - 6a: every `task` validation error, corrupt `type: "tasks"` line tolerance, unwritable `.live/` resilience.
   - 6b: malformed/unterminated frontmatter skipped with warning, symlink escape & `..` traversal blocked in `readSkillFile`/`saveSkill`/`deleteSkill`, binary file rejection.
-  - 6c: untrusted project `.mte/mcp.json` / `.mte/tools/` blocked without approval (and skipped in non-TTY), built-in name shadowing rejected, dead/timing-out MCP server degrades cleanly with warning, `protectedPaths` blocks reading `mcp.json`/`trusted.json`.
+  - 6c: untrusted project `.xlr/mcp.json` / `.xlr/tools/` blocked without approval (and skipped in non-TTY), built-in name shadowing rejected, dead/timing-out MCP server degrades cleanly with warning, `protectedPaths` blocks reading `mcp.json`/`trusted.json`.
   - 6d: `worker` blocked in `/plan` mode while `research` succeeds, parent abort cancels child mid-stream/mid-tool, child max-turns / provider error returns clean error result.
 - **L4 — Real-world edges & E2E**:
   - 6a: `/plan on` blocks `shell` even after `"always"` approval while preserving `tool_call_id` pairing; tasks survive compaction and roll back on `/undo`.
@@ -309,6 +309,6 @@ All tests run offline under temp `HOME` and temp `cwd` (fake provider, fake SSE 
 1. **Single unified PR**: All 4 capabilities (6a + 6b + 6c + 6d) built together in one PR on branch `feat/step-6-capabilities` from this single spec.
 2. **Zero external runtime dependencies**: Strictly Bun APIs + `git` only across all 4 modules.
 3. **6a Tasks & Plan Mode**: Auto-approved `task` tool (`set`/`update`/`clear`), persisted in session JSONL (`type: "tasks"`) + `.live/tasks.json` mirror (survives `/resume` & compaction, rolls back on `/undo`), `/tasks [clear]`, `/plan [on|off]` fail-closed read-only gate.
-4. **6b Skills**: Minimal frontmatter (`SKILL.md` + `<name>.md`) in `~/.mte/skills/` and `<cwd>/.mte/skills/`, `$ARGUMENTS` verbatim expansion, built-in command precedence + `/skill <name>`, auto-approved `skill` tool (`list`/`read`/`save`/`delete` across both scopes), live registry refresh with KV-cache-frozen startup system prompt.
-5. **6c Plugins & MCP**: Local Bun TS/JS plugins (`default Tool | Tool[]` or `tools`, default `dangerous: true`) + zero-dep JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, Tools only, `mcp__<server>__<tool>`), `{ "mcpServers": { ... } }` with `${VAR}` from `mte` env only + `autoApprove`, SHA-256 content-hash project trust in `~/.mte/trusted.json`, `mcp.json` & `trusted.json` in `protectedPaths`, parallel startup connect with timeout + `/mcp` & `/plugins` commands.
+4. **6b Skills**: Minimal frontmatter (`SKILL.md` + `<name>.md`) in `~/.xlr/skills/` and `<cwd>/.xlr/skills/`, `$ARGUMENTS` verbatim expansion, built-in command precedence + `/skill <name>`, auto-approved `skill` tool (`list`/`read`/`save`/`delete` across both scopes), live registry refresh with KV-cache-frozen startup system prompt.
+5. **6c Plugins & MCP**: Local Bun TS/JS plugins (`default Tool | Tool[]` or `tools`, default `dangerous: true`) + zero-dep JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, Tools only, `mcp__<server>__<tool>`), `{ "mcpServers": { ... } }` with `${VAR}` from `xlr` env only + `autoApprove`, SHA-256 content-hash project trust in `~/.xlr/trusted.json`, `mcp.json` & `trusted.json` in `protectedPaths`, parallel startup connect with timeout + `/mcp` & `/plugins` commands.
 6. **6d Subagents**: Strictly sequential synchronous `subagent` tool (no automatic parallel fan-out), `research` (read-only, auto-approved, allowed in `/plan`) and `worker` (full tools including `task` & MCP/plugins, excluding `subagent` for max depth 1, blocked in `/plan`, delegates mutating approvals to user, runs in `cwd` for clean `/undo`), active model with optional `model`/`SUBAGENT_MODEL` override, compact TUI progress + `.live/subagents/` transcripts.

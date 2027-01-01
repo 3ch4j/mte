@@ -19,7 +19,7 @@
 
 - **Implementation**:
   - `src/win-job.ts`: Lazy `kernel32.dll` FFI (`FFIType.u64` handles, `FFIType.i32` Win32 `BOOL`, `FFIType.ptr` buffers), non-inheritable `SECURITY_ATTRIBUTES` (`nLength=24`, `bInheritHandle=0`), `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`0x2000`) ONLY (no `BREAKAWAY_OK` / `SILENT_BREAKAWAY_OK`), `OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess === STILL_ACTIVE` + `AssignProcessToJobObject` + `IsProcessInJob` verification before sending `GO`, `ActiveProcesses` read at x64 offset `40`, fail-closed setup cleanup with secret masking, and idempotent `closeTree()`.
-  - `src/win-job-shim.ts`: MTE-root trusted Bun IPC shim (`--no-env-file`, `--config=<empty>`, neutral `cwd`, minimal `buildShimEnv` without `BUN_OPTIONS`/secrets), out-of-band IPC control channel preserving MCP stdio framing and Unicode/spaces argv.
+  - `src/win-job-shim.ts`: XLR-root trusted Bun IPC shim (`--no-env-file`, `--config=<empty>`, neutral `cwd`, minimal `buildShimEnv` without `BUN_OPTIONS`/secrets), out-of-band IPC control channel preserving MCP stdio framing and Unicode/spaces argv.
   - `src/mcp.ts`: Async `createStdioTransport` wired to `launchWindowsSupervisedStdio` on `win32`, PID-only `taskkill` fallback completely deleted, unexpected fatal exit triggers idempotent `close()`, POSIX path and `#98` `HostIsolationProbe` / policy boundaries preserved unchanged.
   - `src/tools/guard.ts`: `spawnExactEnv` centralizes exact-env `Bun.spawn` calls per repository invariant (`test/repl.test.ts`).
 - **Windows CI Verification (`e0ffaa0`, Run `52984760486`, Bun 1.4.4)**:

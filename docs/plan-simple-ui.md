@@ -42,9 +42,9 @@ All distinctions work clearly both with 256-color ANSI enabled and under `NO_COL
 
 ### 3.3 Pure UI Formatters (`src/ui.ts`)
 - `formatHeader(model, cwd, o?)`:
-  - Parts: `["mte", clean(model) || "(no model)", displayPath(clean(cwd), o.home) + (o.branch ? \` (${clean(o.branch)})\` : "")]` joined with ` · `.
+  - Parts: `["xlr", clean(model) || "(no model)", displayPath(clean(cwd), o.home) + (o.branch ? \` (${clean(o.branch)})\` : "")]` joined with ` · `.
   - Truncated to `o.width` display columns with `…` if needed.
-  - Color on: `mte` in `bold + bright`, rest in `dim`.
+  - Color on: `xlr` in `bold + bright`, rest in `dim`.
 - `formatUserCard(text, width, color = true)`:
   - Line 0: `theme.badge(theme.palette.user, "YOU", color)`.
   - Body rows: `clean(text)` wrapped to `max(1, floor(width) - 2)` via `blockRows`, each prefixed with `${theme.user("│ ", color)}`.

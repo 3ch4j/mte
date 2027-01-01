@@ -11,7 +11,7 @@ Let users see the model's live reasoning/thinking stream across **all four proto
 
 - **No changes to reasoning wire replay or `AssistantMessage` fields.** `content` stays strictly the model's answer alone; `reasoning_content`, `reasoning`, `reasoning_details`, and `native_reasoning` continue to accumulate and replay verbatim exactly as before.
 - **No showing encrypted or redacted reasoning blobs.** Anthropic `redacted_thinking` / `signature_delta`, OpenAI Responses `encrypted_content`, OpenRouter `reasoning.encrypted` data, and Gemini `thoughtSignature` are **never** emitted as display text.
-- **No persistence of `/reasoning` toggle to `.env` or `providers.json`.** Like `/context` and `/plan`, `/reasoning` is session-only; `SHOW_REASONING` in mte's `.env` sets the startup default.
+- **No persistence of `/reasoning` toggle to `.env` or `providers.json`.** Like `/context` and `/plan`, `/reasoning` is session-only; `SHOW_REASONING` in xlr's `.env` sets the startup default.
 - **No changes to `/thinking` or `formatThinking` output.** `/thinking` continues to control the outbound effort level; `/reasoning` orthogonally controls UI display of inbound reasoning.
 - **No collapsible TUI widgets or subagent reasoning streaming.** Only the main agent turn's reasoning stream is rendered.
 - **No edits to `CLAUDE.md`, `docs/architecture.md`, or `docs/roadmap.md` in this PR.**

@@ -7,7 +7,7 @@
 ## 0. Nguyên tắc sản phẩm (V1)
 
 - **Cho mọi người, không riêng owner:** first-run setup tự hướng dẫn; không hard-code đường dẫn/key của owner; mỗi user dùng key của mình.
-- **Local-first, per-user:** mỗi người chạy mte trên máy mình với `.env`/`--config` của mình. Không shared key, không gửi key qua server trung gian.
+- **Local-first, per-user:** mỗi người chạy xlr trên máy mình với `.env`/`--config` của mình. Không shared key, không gửi key qua server trung gian.
 - **Onboarding đơn giản:** wizard hỏi router, model, Tavily key (kèm link tạo key); cho bỏ trống + warning; `url` mode chạy ngay, `query` bật khi có key.
 - **Secure defaults:** key file `0600`, env scrub, protected config path, fixed Tavily endpoint, no redirect, no log/telemetry; key không vào model/child/error.
 - **Cross-platform:** POSIX kiểm tra mode; Windows dùng ACL mặc định, ghi rõ giới hạn; V1 không phụ thuộc keychain.
@@ -132,8 +132,8 @@ Search "<query>" · <N> results
 | Offset sai | `offset must be a non-negative integer` |
 | Offset quá cuối | `offset <n> is past the end: the page has <m> characters` |
 | Offset với query | `offset only applies to url` |
-| Thiếu key search | `web search is not configured: set TAVILY_API_KEY in the mte .env` |
-| Key Tavily sai (401) | `search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)` |
+| Thiếu key search | `web search is not configured: set TAVILY_API_KEY in the xlr .env` |
+| Key Tavily sai (401) | `search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the xlr .env)` |
 | Key/plan không cho search (403) | `search failed: HTTP 403 (Tavily key or plan does not allow search)` |
 | Rate limit (429) | `search failed: HTTP 429 (rate limited)` |
 | Search HTTP lỗi khác | `search failed: HTTP <status>` |
@@ -149,7 +149,7 @@ Search "<query>" · <N> results
 - URL IPv6 đến dạng `[::1]`; bỏ ngoặc. Từ chối zone ID (`%`).
 - Redirect: `redirect: "manual"`. Chỉ 301/302/303/307/308 là redirect; tối đa 5 hop, resolve `Location` theo URL hiện tại, kiểm tra lại scheme/credential/địa chỉ ở **mọi** hop; huỷ body của response redirect. Các 3xx khác (300/304/305/306) trả về như response bình thường, không follow và không báo "redirect without a Location".
 - **Không approval:** tool tự chạy. Redirect không hỏi; mọi hop vẫn bị kiểm tra SSRF. Header kết quả hiện final URL + số redirect để người dùng thấy nó đã đi đâu. Vì không có lớp hỏi, exfiltration qua URL/query là rủi ro đã được owner chấp nhận; chỉ còn SSRF guard + system prompt "không đưa secret vào URL/query".
-- Request: GET, `credentials: "omit"`, không Authorization, `Accept` cho text/HTML/JSON, `User-Agent: mte-web/1`.
+- Request: GET, `credentials: "omit"`, không Authorization, `Accept` cho text/HTML/JSON, `User-Agent: xlr-web/1`.
 - Timeout tổng 30s **bao gồm DNS**. `dns.lookup` không nhận `AbortSignal`, nên phải race lookup với deadline; resolver treo không được vượt 30s. Nếu deadline thắng trong lúc lookup → `fetch timed out after <ms> ms`.
 - Body cap 2 MiB, đọc stream và huỷ reader khi vượt; không tin `Content-Length`. Body bị cắt được decode ở stream mode, nên ký tự nhiều byte bị cắt dở bị bỏ (không thành U+FFFD), với mọi charset. Thẻ HTML bị cắt dở ở cuối (`<a hre`) không thành text: `HTMLRewriter` tự bỏ.
 - Abort: nếu `ctx.signal` abort trong DNS/fetch/đọc body/search, tool throw; agent biến signal đã abort thành result `aborted`. Tool không được biến abort thành thông báo timeout.
@@ -169,7 +169,7 @@ Search "<query>" · <N> results
 - Response: `{ results: [{ title, url, content }] }`; thiếu `results` hoặc không phải array → `search returned invalid JSON`. `answer`, `images`, `score` bỏ qua; giữ nguyên thứ tự Tavily trả.
 - Thiếu key → lỗi cấu hình rõ ràng; `url` mode vẫn chạy bình thường. Query mode vẫn hiện trong schema; system prompt nói rõ cần `TAVILY_API_KEY`.
 - Redirect: `redirect: "manual"`; mọi 3xx → `search failed: HTTP <status> (redirect refused)`. Key chỉ đi tới `api.tavily.com`, không bao giờ theo redirect.
-- 401 → `search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the mte .env)`; 403 → `search failed: HTTP 403 (Tavily key or plan does not allow search)`; 429 → `search failed: HTTP 429 (rate limited)`; 400/5xx → `search failed: HTTP <status>`. Không retry/backoff; 429 có `Retry-After` nhưng V1 không tự chờ.
+- 401 → `search failed: HTTP 401 (Tavily rejected TAVILY_API_KEY; check the xlr .env)`; 403 → `search failed: HTTP 403 (Tavily key or plan does not allow search)`; 429 → `search failed: HTTP 429 (rate limited)`; 400/5xx → `search failed: HTTP <status>`. Không retry/backoff; 429 có `Retry-After` nhưng V1 không tự chờ.
 - Không cache; mỗi query gọi API một lần.
 
 | Phương án | Đánh giá |
@@ -197,7 +197,7 @@ Search "<query>" · <N> results
 
 ## 8. Config và wiring
 
-- `.env` mte (không phải `.env` của project):
+- `.env` xlr (không phải `.env` của project):
   - `TAVILY_API_KEY`: optional; thiếu thì chỉ `url` chạy.
   - Không có env endpoint: search luôn gọi `https://api.tavily.com/search`; test dùng `createWeb({ searchUrl })`.
 - `loadConfig` thêm `tavilyApiKey`; thiếu key không phải lỗi khởi động.
@@ -213,7 +213,7 @@ Search "<query>" · <N> results
   - `--setup` khi đã có key: `TAVILY_API_KEY (Tavily Search key — https://app.tavily.com/home; Enter keeps the old key): `
 - **Đã chốt:** first run **gợi ý tạo key** và cho bỏ trống. Nếu trống, in `web search off: TAVILY_API_KEY is not set (URL fetch still works). Create a key at https://app.tavily.com/home to enable web search.` rồi vẫn hoàn tất setup; `url` mode dùng được ngay.
 - `--setup` trên file đã có key: Enter **giữ key cũ**; gõ key mới thì thay; không tự xoá key vì một lần Enter. Muốn xoá hẳn thì sửa `.env` bằng tay.
-- Stdin hết (EOF) ở câu hỏi Tavily (câu tuỳ chọn) = Enter: giữ key cũ hoặc để trống, setup vẫn ghi file (`printf 'url\n\nmodel\n' | mte --config new.env --setup`). EOF ở ba câu bắt buộc vẫn là lỗi `stdin closed during setup`.
+- Stdin hết (EOF) ở câu hỏi Tavily (câu tuỳ chọn) = Enter: giữ key cũ hoặc để trống, setup vẫn ghi file (`printf 'url\n\nmodel\n' | xlr --config new.env --setup`). EOF ở ba câu bắt buộc vẫn là lỗi `stdin closed during setup`.
 - `TAVILY_API_KEY` vào `WIZARD_KEYS`; `render()` và các test setup trong `test/repl.test.ts` cập nhật theo 4 biến.
 - Không validate key bằng network lúc setup/khởi động (tốn credit/latency). Key thiếu → warning lúc khởi động (nếu cho phép trống); key sai → lỗi 401 rõ khi gọi `query`.
 - Startup warning chỉ một dòng, không lặp mỗi request; ở TTY đi qua writer hiện có để không phá prompt bar.
@@ -223,22 +223,22 @@ Search "<query>" · <N> results
 
 **Local — key chỉ nằm trên máy người dùng**
 
-- Key chỉ đọc từ file config của mte (`--config <file>` hoặc `.env` cạnh mte). **Không** đọc `process.env`, **không** đọc `.env` của project (Bun có thể nạp `.env` project vào process; mte cấm dùng nó cho config).
+- Key chỉ đọc từ file config của xlr (`--config <file>` hoặc `.env` cạnh xlr). **Không** đọc `process.env`, **không** đọc `.env` của project (Bun có thể nạp `.env` project vào process; xlr cấm dùng nó cho config).
 - Wizard ghi file mode `0600`; file tạm cũng `0600` và bị xoá nếu ghi/rename lỗi. Trên POSIX, startup kiểm tra mode: nếu group/other đọc được (`mode & 0o044`; bit ghi/chạy thôi không tính) → warning `config file is readable by other users; chmod 600 <file>`; không tự sửa file cũ (trừ `--setup` ghi lại).
 - Key chỉ đi theo chuỗi `loadConfig → ctx.env → Authorization header` tới `https://api.tavily.com`. Không vào `process.env`, không vào message gửi model, không vào tool output/URL/log/error body.
-- **V1 chỉ đọc key từ file config** (`--config <file>` hoặc `.env` mte). Không hỗ trợ key qua `process.env`: nếu user export `TAVILY_API_KEY`, `index.ts` xoá nó trước khi tools chạy — env injection **không dùng được** theo thiết kế, để tránh project `.env`/shell env đẩy key vào mte.
+- **V1 chỉ đọc key từ file config** (`--config <file>` hoặc `.env` xlr). Không hỗ trợ key qua `process.env`: nếu user export `TAVILY_API_KEY`, `index.ts` xoá nó trước khi tools chạy — env injection **không dùng được** theo thiết kế, để tránh project `.env`/shell env đẩy key vào xlr.
 - Nếu user export `TAVILY_API_KEY` trong shell, `index.ts` phải `delete process.env.TAVILY_API_KEY` sau khi load config và **trước khi** tạo agent/tools; cũng xoá mọi biến env có giá trị bằng key của config (cùng cách và cùng ngưỡng 8 ký tự như `OPENAI_API_KEY`), vì key có thể nằm dưới tên khác. `loadConfig` không đọc `process.env`, nên key export không được dùng làm config; nhưng phải xoá để shell child không thấy. Sau bước xoá đó, `childEnv()` không có key; test `shell printenv`/`env` không thấy `TAVILY_API_KEY`.
 - Endpoint cố định; search redirect bị từ chối; key không bao giờ đi sang host khác.
-- Nếu config nằm trong `cwd` (chạy mte trong chính repo mte), `read`/`search`/`write` phải từ chối file config. `shell` vẫn có thể đọc nếu user approve, nhưng approval hiện command; đây là giới hạn đã biết. Với `shell`, config trong `cwd`, hoặc một `.env`/`.env.*` trong `cwd` hay **thư mục cha bất kỳ** của nó là config (hay link tới config) → `bun exec`/Bun con dùng `--no-env-file` + `BUN_OPTIONS` để không auto-load config/project `.env` (`bun run` đi lên package.json gần nhất và nạp `.env` ở đó, nên chạy mte trong `<mte>/src` vẫn phải chặn `<mte>/.env`); config ở chỗ khác → project `.env` nạp bình thường. **Không đặt `TAVILY_API_KEY` trong project `.env`**: mte bỏ qua, nhưng shell child có thể thấy khi config ngoài `cwd`.
+- Nếu config nằm trong `cwd` (chạy xlr trong chính repo xlr), `read`/`search`/`write` phải từ chối file config. `shell` vẫn có thể đọc nếu user approve, nhưng approval hiện command; đây là giới hạn đã biết. Với `shell`, config trong `cwd`, hoặc một `.env`/`.env.*` trong `cwd` hay **thư mục cha bất kỳ** của nó là config (hay link tới config) → `bun exec`/Bun con dùng `--no-env-file` + `BUN_OPTIONS` để không auto-load config/project `.env` (`bun run` đi lên package.json gần nhất và nạp `.env` ở đó, nên chạy xlr trong `<xlr>/src` vẫn phải chặn `<xlr>/.env`); config ở chỗ khác → project `.env` nạp bình thường. **Không đặt `TAVILY_API_KEY` trong project `.env`**: xlr bỏ qua, nhưng shell child có thể thấy khi config ngoài `cwd`.
 - Không telemetry, không log key; message 401 không chứa key.
 - Optional tương lai: OS keychain qua `Bun.secrets` (Bun 1.4.5 có API) để không lưu plaintext. V1 chưa làm vì async/headless/platform; xem §13.
 
 **Deploy — không dùng key cá nhân cho instance dùng chung**
 
-- mte là **local-first**. Không deploy một key Tavily cá nhân cho nhiều người dùng.
-- Nếu deploy: mount **config/secret file** mode `0600` và chạy `mte --config /run/secrets/mte.env` cho instance một user. Không bake key vào image, CI artifact, repo hay `.env` trong build context; `.dockerignore` chứa `.env`; chạy non-root.
+- xlr là **local-first**. Không deploy một key Tavily cá nhân cho nhiều người dùng.
+- Nếu deploy: mount **config/secret file** mode `0600` và chạy `xlr --config /run/secrets/xlr.env` cho instance một user. Không bake key vào image, CI artifact, repo hay `.env` trong build context; `.dockerignore` chứa `.env`; chạy non-root.
 - Platform chỉ hỗ trợ env var (không mount file): **chưa hỗ trợ V1** vì key env bị xoá/không đọc. Cần quyết định riêng: opt-in `TAVILY_API_KEY` từ env, hoặc `TAVILY_API_KEY_FILE=/path` (key vẫn ở file), hoặc bắt buộc mount file. Đề xuất: mount file; nếu cần env-only thì thêm `TAVILY_API_KEY_FILE` sau, không đọc key trực tiếp từ env.
-- Multi-user: **không** dùng một container/key chung. Agent có `shell`; user có thể đọc `.env`/`env` hoặc tiêu key. Dùng mỗi user một container/key riêng, hoặc **search proxy** giữ Tavily key và cấp token scoped; mte không bao giờ thấy Tavily key. Proxy cần endpoint config (chưa có ở V1) hoặc proxy ở tầng mạng.
+- Multi-user: **không** dùng một container/key chung. Agent có `shell`; user có thể đọc `.env`/`env` hoặc tiêu key. Dùng mỗi user một container/key riêng, hoặc **search proxy** giữ Tavily key và cấp token scoped; xlr không bao giờ thấy Tavily key. Proxy cần endpoint config (chưa có ở V1) hoặc proxy ở tầng mạng.
 - Server bị compromise = key bị lộ; dùng key riêng có budget/quota, rotate/revoke khi nghi lộ. Không bao giờ gửi key xuống browser/client.
 - Không log request headers/body; không đưa key vào error/telemetry.
 
@@ -247,7 +247,7 @@ Search "<query>" · <N> results
 | Nơi lộ | Biện pháp |
 |---|---|
 | Git/repo | `.env` gitignored; `.env.example` để trống; không commit |
-| `.env` của project | mte bỏ qua; chỉ đọc config của mte |
+| `.env` của project | xlr bỏ qua; chỉ đọc config của xlr |
 | `process.env` / tiến trình con | Không set; `childEnv()` không có key; test `printenv` |
 | Message gửi model / log / error | Không đưa vào; 401 chỉ nêu tên biến |
 | URL / redirect | Chỉ header Authorization; endpoint cố định; redirect bị từ chối |
@@ -317,7 +317,7 @@ Test seam ở §4: chỉ `createWeb` (test) và `web` (production); helper priva
 - **L3 errors**: scheme `file/data/ftp`, credential, IP private IPv4/IPv6, DNS trả private, content-type lạ, thiếu key, HTTP 401, JSON lỗi, timeout, abort, redirect loop, redirect sang private, body cap.
 - **L4 edges**: numeric IP (`2130706433`, `127.1`, `0x7f.0.0.1`), IPv4-mapped/NAT64, trailing dot, 404 có body, 204, cắt 30k không tách surrogate, body >30k, search trả `javascript:`/control chars, DNS trả nhiều địa chỉ trong đó một private.
 - Key/setup: first run hiện prompt `TAVILY_API_KEY` (label + link tạo key); Enter để trống in warning và vẫn ghi file; `--setup` Enter giữ key cũ; key mới thay; file mode 0600; thiếu key → đúng lỗi cấu hình; 401 → đúng message "Tavily rejected TAVILY_API_KEY"; 403/429 → đúng message riêng.
-- Key isolation: `process.env.TAVILY_API_KEY` bị xoá dù user export trước khi chạy; key export **không** được dùng làm config; key chỉ đọc từ `--config`/`.env` mte; `shell printenv`/`env` không thấy key; config trong `cwd` → shell child không load config/project `.env`; config ngoài `cwd` → project `.env` vẫn thấy marker; 401/403/429/URL/log/error không chứa key; `read`/`search`/`write` từ chối config path khi nó nằm trong `cwd`; file config mode 0600; mode 0644 → warning (POSIX); `.env.example` để trống.
+- Key isolation: `process.env.TAVILY_API_KEY` bị xoá dù user export trước khi chạy; key export **không** được dùng làm config; key chỉ đọc từ `--config`/`.env` xlr; `shell printenv`/`env` không thấy key; config trong `cwd` → shell child không load config/project `.env`; config ngoài `cwd` → project `.env` vẫn thấy marker; 401/403/429/URL/log/error không chứa key; `read`/`search`/`write` từ chối config path khi nó nằm trong `cwd`; file config mode 0600; mode 0644 → warning (POSIX); `.env.example` để trống.
 - Bổ sung từ review: `web.dangerous` là falsy (không approval, không `[a]lways`); schema có `required: []`; lookup treo bị deadline 30s cắt; 304/300 trả response bình thường; abort giữa DNS/fetch/body không thành timeout; search 429 không retry; search dùng POST + Bearer + body Tavily; endpoint production cố định, `searchUrl` chỉ test.
 - Transport test: `Bun.serve({ port: 0 })` trên `127.0.0.1` + `createWeb({ allowPrivate: true })`.
 - SSRF/timeout/redirect-private: fake `fetchImpl`/`lookup`; không gọi internet.
@@ -355,7 +355,7 @@ Test seam ở §4: chỉ `createWeb` (test) và `web` (production); helper priva
 12. Wizard first run/`--setup` hỏi rõ `TAVILY_API_KEY` (label Tavily + link tạo key); first run gợi ý tạo key nhưng cho bỏ trống + warning; `--setup` Enter giữ key cũ; key sai (401/403) báo đúng lỗi key, không retry mù.
 13. Workflow "Research before extending": đọc local/đúng version trước, chỉ đọc section liên quan, tổng hợp API/invariant/extension point rồi mới code; không crawl cả site; thiếu docs/key thì báo, không đoán.
 14. `search_depth: "basic"` (1 credit), `max_results: 5`.
-15. Key chỉ local trên máy: **V1 chỉ đọc từ file config** (`--config`/`.env` mte), không từ `process.env`/`.env` project; `index.ts` `delete process.env.TAVILY_API_KEY` trước khi tools chạy (kể cả khi user export — env injection không dùng được); mode `0600` + warning nếu quyền rộng; không vào message/log/error/URL/child env; endpoint Tavily cố định, redirect bị từ chối; `read`/`search`/`write` chặn config path khi nằm trong `cwd`. Shell: config trong `cwd` → `--no-env-file`/`BUN_OPTIONS`, config ngoài `cwd` → project `.env` bình thường; không đặt key trong project `.env`.
+15. Key chỉ local trên máy: **V1 chỉ đọc từ file config** (`--config`/`.env` xlr), không từ `process.env`/`.env` project; `index.ts` `delete process.env.TAVILY_API_KEY` trước khi tools chạy (kể cả khi user export — env injection không dùng được); mode `0600` + warning nếu quyền rộng; không vào message/log/error/URL/child env; endpoint Tavily cố định, redirect bị từ chối; `read`/`search`/`write` chặn config path khi nằm trong `cwd`. Shell: config trong `cwd` → `--no-env-file`/`BUN_OPTIONS`, config ngoài `cwd` → project `.env` bình thường; không đặt key trong project `.env`.
 16. Deploy V1: local-only là chính; hosted **single-user** mount config file `0600` + `--config /run/secrets/...`; không bake key vào image/CI/repo. Multi-user không dùng shared key/container — ngoài V1, hướng dẫn per-user container/key hoặc proxy.
 17. PR: ba phần S (key isolation: env scrub, 0600, protected paths, tests) → A (fetch/SSRF/HTML/offset) → B (Tavily query/wizard key/tests), giao trong một PR (#33, branch `feat/web-tool`, một commit squash).
 

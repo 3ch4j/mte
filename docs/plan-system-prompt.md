@@ -13,12 +13,12 @@ Measured against `main` at commit `36fce59`:
 
 | Area | Current state on `main` | Gap to close |
 |---|---|---|
-| `src/prompt.ts` | `buildSystem()` takes no arguments and returns `Bun.file(join(import.meta.dir, "system.md")).text()` verbatim. | Add `isGitRepo(cwd)` and dynamic tail (`# Environment` + optional `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`). |
+| `src/prompt.ts` | `buildSystem()` takes no arguments and returns `Bun.file(join(import.meta.dir, "system.md")).text()` verbatim. | Add `isGitRepo(cwd)` and dynamic tail (`# Environment` + optional `~/.xlr/AGENTS.md` and `<cwd>/AGENTS.md`). |
 | `src/index.ts` | Line 375 calls `await buildSystem().catch((e) => die(e, " (system prompt)"))`. | Pass `cwd`: `buildSystem(cwd)`. |
 | `docs/roadmap.md` | Step 2 has 1 of 3 boxes checked (`system.md` + `prompt.ts` static). Step 2b has a hard gate: *"Do not start Step 3 while Step 2 is not fully ticked."* | Tick both remaining Step 2 checkboxes. |
 | `docs/architecture.md` | Directory tree line 12 and §4 line 199 state *"dynamic part later"* / *"still to come"*. | Update to reflect the shipped dynamic prompt and `AGENTS.md` loading. |
-| `test/repl.test.ts` | Line 351–364 asserts exact byte-for-byte equality `messages[0].content === system.md`. Lines 300 & 1471 forward host `HOME`/`USERPROFILE` to spawned `mte`. | Update the assertion to check the static prefix + `# Environment` block, and isolate `HOME`/`USERPROFILE` so a host `~/.mte/AGENTS.md` cannot break tests. |
-| Open PR #11 (`feat/system-prompt`) | Opened 12 days ago before the rename to `mte`. Uses `~/.harness/AGENTS.md` (wrong path), uses `import ... with { type: "text" }` + `src/text.d.ts` (violates `architecture.md` §4 under `bun check`), and conflicts with `main`. | Supersede via Path A or Path B (§2). |
+| `test/repl.test.ts` | Line 351–364 asserts exact byte-for-byte equality `messages[0].content === system.md`. Lines 300 & 1471 forward host `HOME`/`USERPROFILE` to spawned `xlr`. | Update the assertion to check the static prefix + `# Environment` block, and isolate `HOME`/`USERPROFILE` so a host `~/.xlr/AGENTS.md` cannot break tests. |
+| Open PR #11 (`feat/system-prompt`) | Opened 12 days ago before the rename to `xlr`. Uses `~/.harness/AGENTS.md` (wrong path), uses `import ... with { type: "text" }` + `src/text.d.ts` (violates `architecture.md` §4 under `bun check`), and conflicts with `main`. | Supersede via Path A or Path B (§2). |
 
 ---
 
@@ -38,19 +38,19 @@ Measured against `main` at commit `36fce59`:
 | Reading `system.md` | `Bun.file(join(import.meta.dir, "system.md")).text()` | `import system from "./system.md" with { type: "text" }` + `src/text.d.ts` | `docs/architecture.md` §4 explicitly forbids text imports because their type is unreliable under `bun check` (`bun run typecheck`). |
 | Git repo detection | `isGitRepo(cwd)`: walk upward from `resolve(cwd)` checking `existsSync(join(dir, ".git"))` | Reuse `checkGit(cwd)` (spawns `git rev-parse`) | Zero process spawn; works even when `git` is slow, broken, or missing; handles normal repos, subdirs, worktrees (`.git` file), and submodules (`.git` file); does not block agent creation on the 2 s `checkGit` race. |
 | Time & home injection for tests | Optional `opts?: { home?: string; now?: Date }` on `buildSystem` | Mutate `process.env.HOME` or mock `Date` globally | Pure dependency injection keeps unit tests parallel-safe and cross-platform (Windows uses `USERPROFILE`, POSIX uses `HOME`). |
-| Duplicate memory path (`cwd === ~/.mte`) | Compare `resolve(globalPath) === resolve(projectPath)`; if equal, emit only `# AGENTS.md (global)` | Load the same file twice under both headings | Prevents wasting tokens and confusing the model with duplicated instructions when the user runs `mte` inside `~/.mte`. (Confirm in §10 Open Decisions.) |
+| Duplicate memory path (`cwd === ~/.xlr`) | Compare `resolve(globalPath) === resolve(projectPath)`; if equal, emit only `# AGENTS.md (global)` | Load the same file twice under both headings | Prevents wasting tokens and confusing the model with duplicated instructions when the user runs `xlr` inside `~/.xlr`. (Confirm in §10 Open Decisions.) |
 | `AGENTS.md` size cap | No truncation in V1 (send whole file) | Clip at 30 KB like tool output | Matches `docs/architecture.md` §5 and `write`/`edit` V1 rules; context budgeting belongs to Roadmap Step 4. |
 
 ---
 
 ## 3. Goal & Acceptance Criteria (Definition of Done)
 
-**Goal (one sentence):** Append a session-scoped dynamic block (`# Environment` with `cwd`, OS, local date, git repo status; plus optional `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`) after the fixed `system.md` prefix in `buildSystem()`, built once at startup so the static prefix stays prompt-cacheable.
+**Goal (one sentence):** Append a session-scoped dynamic block (`# Environment` with `cwd`, OS, local date, git repo status; plus optional `~/.xlr/AGENTS.md` and `<cwd>/AGENTS.md`) after the fixed `system.md` prefix in `buildSystem()`, built once at startup so the static prefix stays prompt-cacheable.
 
 **Done when all boxes are checked:**
 - [ ] `buildSystem(cwd, opts?)` returns the fixed `system.md` head byte-identical to `src/system.md` (trimmed only at trailing whitespace before the separator) followed by `# Environment` and any non-empty `AGENTS.md` sections.
 - [ ] `isGitRepo(cwd)` returns `true` for a repo root, nested subdirectory, worktree (`.git` file), and submodule (`.git` file), and `false` outside any repo.
-- [ ] `~/.mte/AGENTS.md` (global) is loaded before `<cwd>/AGENTS.md` (project); missing or all-whitespace files add no section; non-`ENOENT` read errors throw `cannot read <path>: <reason>`.
+- [ ] `~/.xlr/AGENTS.md` (global) is loaded before `<cwd>/AGENTS.md` (project); missing or all-whitespace files add no section; non-`ENOENT` read errors throw `cannot read <path>: <reason>`.
 - [ ] `src/index.ts` passes `cwd` to `buildSystem(cwd)` once at startup before `createAgent(...)`; `/model` and `/thinking` do not rebuild or duplicate the system message.
 - [ ] `test/prompt.test.ts` (coordinator black-box L1–L4) passes, `test/repl.test.ts` passes, all existing tests pass, and `bun run typecheck` has 0 errors.
 - [ ] CI matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`) is green on the PR head commit, including the `Every test belongs to a level` check.
@@ -64,7 +64,7 @@ Measured against `main` at commit `36fce59`:
 Do **not** implement any of the following in this PR (discuss with coordinator first if needed):
 
 - Per-turn dynamic values (wall-clock time, `git status`, current branch, dirty file count, token count) — these bust provider prompt caches.
-- Walking parent directories for ancestor `AGENTS.md` files (monorepo inheritance); only `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md` are loaded in V1.
+- Walking parent directories for ancestor `AGENTS.md` files (monorepo inheritance); only `~/.xlr/AGENTS.md` and `<cwd>/AGENTS.md` are loaded in V1.
 - Supporting `CLAUDE.md`, `.cursorrules`, or other filenames.
 - A dedicated memory tool (the model uses `edit`/`write` directly per `docs/architecture.md` §5).
 - A `/reload` command to re-read `AGENTS.md` mid-session.
@@ -101,8 +101,8 @@ export async function buildSystem(
 
 1. Read with `Bun.file(path).text()`.
 2. On error `e`:
-   - If `(e as { code?: string })?.code === "ENOENT"`, return `undefined` (missing file or missing `~/.mte/` directory is normal).
-   - For **any other error** (e.g., `EISDIR` when `AGENTS.md` is a directory, `EACCES`/`EPERM` permission denied, `ENOTDIR` when `~/.mte` is a regular file), throw:
+   - If `(e as { code?: string })?.code === "ENOENT"`, return `undefined` (missing file or missing `~/.xlr/` directory is normal).
+   - For **any other error** (e.g., `EISDIR` when `AGENTS.md` is a directory, `EACCES`/`EPERM` permission denied, `ENOTDIR` when `~/.xlr` is a regular file), throw:
      ```ts
      throw new Error(`cannot read ${path}: ${errText(e)}`);
      ```
@@ -115,7 +115,7 @@ export async function buildSystem(
 
 1. Compute paths:
    - `const home = opts?.home ?? homedir();`
-   - `const globalPath = join(home, ".mte", "AGENTS.md");`
+   - `const globalPath = join(home, ".xlr", "AGENTS.md");`
    - `const projectPath = join(cwd, "AGENTS.md");`
    - `const sameMemory = resolve(globalPath) === resolve(projectPath);`
 2. Read `system.md` and memory files in parallel with `Promise.all`:
@@ -157,7 +157,7 @@ export async function buildSystem(
 
    # AGENTS.md (global)
 
-   <trimmed ~/.mte/AGENTS.md>
+   <trimmed ~/.xlr/AGENTS.md>
 
    # AGENTS.md (project)
 
@@ -184,20 +184,20 @@ export async function buildSystem(
 
 | Case | Expected behavior |
 |---|---|
-| Missing `~/.mte/` directory or missing `AGENTS.md` | `ENOENT` → silently omitted; no `# AGENTS.md` heading in prompt. |
+| Missing `~/.xlr/` directory or missing `AGENTS.md` | `ENOENT` → silently omitted; no `# AGENTS.md` heading in prompt. |
 | Empty or whitespace-only `AGENTS.md` (`""`, `"  \n\t\r\n"`) | Treated as absent; no `# AGENTS.md` heading in prompt. |
 | `AGENTS.md` is a directory (`EISDIR`) or unreadable (`EACCES`) | Startup fails with `Error: cannot read <path>: ... (system prompt)` and exit code 1. Never silently skipped. |
-| `~/.mte` is a regular file instead of a directory (`ENOTDIR`) | Startup fails with `cannot read <path>: ...` (not silently skipped, since error code is `ENOTDIR`, not `ENOENT`). |
-| `cwd` is `~/.mte` (same file for global and project) | Deduplicated via `resolve(globalPath) === resolve(projectPath)`; included once under `# AGENTS.md (global)`. |
+| `~/.xlr` is a regular file instead of a directory (`ENOTDIR`) | Startup fails with `cannot read <path>: ...` (not silently skipped, since error code is `ENOTDIR`, not `ENOENT`). |
+| `cwd` is `~/.xlr` (same file for global and project) | Deduplicated via `resolve(globalPath) === resolve(projectPath)`; included once under `# AGENTS.md (global)`. |
 | `cwd` is a relative path (e.g. `"."`, `"sub/dir"`) | `isGitRepo` resolves `cwd` before walking up; `- cwd: <cwd>` prints the `cwd` string passed in. |
 | `cwd` contains spaces, Unicode, or accented characters | Preserved verbatim in `- cwd: ...` and in `<cwd>/AGENTS.md` path lookup. |
 | `AGENTS.md` has UTF-8 BOM (`\uFEFF`) | `Bun.file().text()` strips BOM; leading text is clean. |
 | `AGENTS.md` has CRLF (`\r\n`) or internal blank lines | Outer whitespace trimmed; internal content preserved verbatim. |
 | Large `AGENTS.md` (e.g. 200 KB) | Included whole without clipping. |
 | Symlinked `AGENTS.md` | Followed normally by `Bun.file().text()`; dangling symlink produces `ENOENT` (treated as absent). |
-| `mte` config isolation (`--no-env-file`) | `buildSystem` does not read `.env` or any API keys; only reads `system.md` and the two `AGENTS.md` files. |
+| `xlr` config isolation (`--no-env-file`) | `buildSystem` does not read `.env` or any API keys; only reads `system.md` and the two `AGENTS.md` files. |
 | Cross-platform (Linux, macOS, Windows) | `node:path` `join`/`dirname`/`resolve` and `node:os` `homedir`/`platform`/`arch` handle Windows drive roots (`C:\`), backslashes, and `USERPROFILE` cleanly. |
-| Host contamination in `test/repl.test.ts` | `test/repl.test.ts` forwards host `HOME`/`USERPROFILE` to spawned `mte`. Tests that assert prompt content must isolate `HOME`/`USERPROFILE` to a temp dir so a developer's personal `~/.mte/AGENTS.md` never causes false failures. |
+| Host contamination in `test/repl.test.ts` | `test/repl.test.ts` forwards host `HOME`/`USERPROFILE` to spawned `xlr`. Tests that assert prompt content must isolate `HOME`/`USERPROFILE` to a temp dir so a developer's personal `~/.xlr/AGENTS.md` never causes false failures. |
 
 ---
 
@@ -225,7 +225,7 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
 ### Slice 3 — Update Existing REPL Test (`test/repl.test.ts`)
 1. Inspect `test/repl.test.ts` lines 351–364 (`the static system prompt is sent first and exactly once...`).
 2. Update the test so it:
-   - Isolates `HOME` and `USERPROFILE` to an empty temp directory (or verifies without host `~/.mte/AGENTS.md` interference).
+   - Isolates `HOME` and `USERPROFILE` to an empty temp directory (or verifies without host `~/.xlr/AGENTS.md` interference).
    - Asserts `r.bodies[0].messages[0].role === "system"`.
    - Asserts `r.bodies[0].messages[0].content.startsWith(md.trimEnd() + "\n\n# Environment\n")` (proves fixed `system.md` is first, byte-for-byte, for cacheability).
    - Asserts the dynamic block includes `- cwd: ${dir}` and `- git repo: yes`.
@@ -241,11 +241,11 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
 ### Slice 5 — Docs & Roadmap (Requires Owner Sign-Off)
 1. `docs/architecture.md`:
    - Line 12: update `prompt.ts` comment from `# buildSystem(): reads system.md at startup (dynamic part later)` to `# buildSystem(): system.md + dynamic environment & AGENTS.md`.
-   - §4 (line 199): update the paragraph to record that `buildSystem(cwd, opts?)` reads `system.md` via `Bun.file(...)`, appends `# Environment` (`cwd`, `os`, local `date`, `git repo` via `.git` walk), and appends non-blank `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md` once at startup.
+   - §4 (line 199): update the paragraph to record that `buildSystem(cwd, opts?)` reads `system.md` via `Bun.file(...)`, appends `# Environment` (`cwd`, `os`, local `date`, `git repo` via `.git` walk), and appends non-blank `~/.xlr/AGENTS.md` and `<cwd>/AGENTS.md` once at startup.
 2. `docs/roadmap.md`:
    - Under `## Step 2: System prompt and long-term memory`, tick both remaining boxes:
      - `- [x] buildSystem() dynamic part: cwd, OS, date, whether it is a git repo`
-     - `- [x] Load ~/.mte/AGENTS.md and <cwd>/AGENTS.md`
+     - `- [x] Load ~/.xlr/AGENTS.md and <cwd>/AGENTS.md`
 
 ### Slice 6 — Manual Hand-Test & Verification
 1. Run `bun run typecheck`.
@@ -260,7 +260,7 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
    ```
 4. Hand-test in a temp directory:
    - Create temp project dir with `AGENTS.md` containing a unique instruction (e.g. `"Always end replies with [PROJECT-OK]."`).
-   - Run `mte` and verify the model follows it, and verify startup fails cleanly with a 1-line `Error: cannot read ...` if `AGENTS.md` is replaced by a directory.
+   - Run `xlr` and verify the model follows it, and verify startup fails cleanly with a 1-line `Error: cannot read ...` if `AGENTS.md` is replaced by a directory.
 5. Commit cleanly (e.g. `feat(prompt): dynamic system prompt and AGENTS.md memory`), push branch, and open PR (referencing `Supersedes #11` if using Path A).
 
 ### Files Summary
@@ -284,7 +284,7 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
   - Fixed `system.md` text appears first, byte-for-byte (`.trimEnd()`), strictly before `# Environment`.
   - `# Environment` contains `- cwd: <cwd>`, `- os: <platform> <arch>`, `- date: YYYY-MM-DD`, `- git repo: no` (outside repo), and ends with `\n`.
   - `isGitRepo(cwd)` returns `true` and prompt contains `- git repo: yes` when `<cwd>/.git` exists.
-  - Both `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md` are loaded in order: `# AGENTS.md (global)` before `# AGENTS.md (project)`.
+  - Both `~/.xlr/AGENTS.md` and `<cwd>/AGENTS.md` are loaded in order: `# AGENTS.md (global)` before `# AGENTS.md (project)`.
   - **E2E (`describe("L1 end to end: index.ts sends it")`)**: spawn real `src/index.ts` with isolated `HOME`/`USERPROFILE` against a fake SSE server; verify the first request has exactly 1 `system` message containing `system.md`, `- cwd: <cwd>`, global `AGENTS.md`, and project `AGENTS.md`.
 - **`describe("L2 format and framing")`**
   - Local date is zero-padded (`2026-01-05` for `new Date(2026, 0, 5)`), and uses local calendar day (not UTC) around midnight boundary.
@@ -293,15 +293,15 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
   - Worktree (`.git` regular file) and nested subdirectory (`<repo>/src/deep`) both report `isGitRepo(...) === true`.
   - Global-only (no project file) and project-only (no global file) each render only their own heading.
 - **`describe("L3 errors and recovery")`**
-  - Unreadable memory file (e.g., `~/.mte/AGENTS.md` is a directory → `EISDIR`, or `<cwd>/AGENTS.md` is a directory) rejects with `/cannot read .*AGENTS\.md/`.
-  - `~/.mte` as a regular file (`ENOTDIR`) rejects with `/cannot read .*AGENTS\.md/` (not silently ignored).
+  - Unreadable memory file (e.g., `~/.xlr/AGENTS.md` is a directory → `EISDIR`, or `<cwd>/AGENTS.md` is a directory) rejects with `/cannot read .*AGENTS\.md/`.
+  - `~/.xlr` as a regular file (`ENOTDIR`) rejects with `/cannot read .*AGENTS\.md/` (not silently ignored).
   - Real `src/index.ts` E2E startup failure when `<cwd>/AGENTS.md` is a directory: exits with code `1`, stderr prints one `Error: cannot read ... (system prompt)` line without stack trace.
   - Determinism: calling `buildSystem(cwd, { home, now })` twice returns byte-identical strings.
 - **`describe("L4 real-world edges")`**
   - Large memory file (200 KB) is included whole, not clipped.
   - `cwd` with spaces and non-ASCII Unicode (e.g. `dự án có dấu cách`) survives verbatim.
   - Relative `cwd` (e.g. `"."` inside a repo subdir) still detects `isGitRepo` accurately.
-  - Deduplication: when `cwd` is `~/.mte`, `AGENTS.md` is included once (`# AGENTS.md (global)`), not duplicated.
+  - Deduplication: when `cwd` is `~/.xlr`, `AGENTS.md` is included once (`# AGENTS.md (global)`), not duplicated.
   - Multiple turns in E2E (including after `/model` switch): system message remains identical and appears exactly once per request.
 
 ### 8.2 Expected Mutants (100% Kill Target)
@@ -309,7 +309,7 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
 | # | Mutant (drawn from spec & real-world pitfalls) | Expected killer test |
 |---|---|---|
 | 1 | Put `# Environment` before `system.md` (breaks prompt caching) | L1 order check |
-| 2 | Read `~/.harness/AGENTS.md` instead of `~/.mte/AGENTS.md` | L1 global memory |
+| 2 | Read `~/.harness/AGENTS.md` instead of `~/.xlr/AGENTS.md` | L1 global memory |
 | 3 | Put project `AGENTS.md` before global `AGENTS.md` | L1 global-before-project |
 | 4 | Use `toISOString().slice(0, 10)` (UTC) instead of local date | L2 local date boundary |
 | 5 | Omit zero-padding on month/day (`2026-1-5`) | L2 zero-padded date |
@@ -320,7 +320,7 @@ Execute in this exact order. Run `bun run typecheck` and `bun test` after each s
 | 10 | Check `statSync(...).isDirectory()` instead of `existsSync` (breaks worktrees/submodules) | L2 `.git` file worktree |
 | 11 | Do not `resolve(cwd)` in `isGitRepo` (relative path misses parent `.git`) | L4 relative `cwd` |
 | 12 | Clip memory file at 30 KB | L4 200 KB file |
-| 13 | Duplicate `AGENTS.md` when `cwd === ~/.mte` | L4 dedupe |
+| 13 | Duplicate `AGENTS.md` when `cwd === ~/.xlr` | L4 dedupe |
 | 14 | Forget to pass `cwd` in `src/index.ts` | L1 E2E (`- cwd:`) |
 
 ---
@@ -347,5 +347,5 @@ Per `CLAUDE.md`:
 | # | Decision | Final choice |
 |---|---|---|
 | 1 | Branch / PR strategy (§2.1) | **Path A:** fresh branch `feat/system-prompt-dynamic` off `main`, close stale PR #11 after merge |
-| 2 | `cwd === ~/.mte` duplicate `AGENTS.md` | Deduplicate: emit `# AGENTS.md (global)` once |
+| 2 | `cwd === ~/.xlr` duplicate `AGENTS.md` | Deduplicate: emit `# AGENTS.md (global)` once |
 | 3 | Sign-off for `docs/architecture.md` + `docs/roadmap.md` updates | Approved to update both docs in this PR per Slice 5 |

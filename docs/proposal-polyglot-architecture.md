@@ -1,4 +1,4 @@
-# Proposal: optional engineering tools and native components for MTE
+# Proposal: optional engineering tools and native components for XLR
 
 **Status:** Draft for owner review. The [architecture](architecture.md) and [roadmap](roadmap.md) remain unchanged. Each implementation needs a separate plan under the [review workflow](review-workflow.md).
 
@@ -13,7 +13,7 @@ Most of the agent coordinates network requests, streaming, user input and tool c
 Two different needs justify experiments:
 
 - **Access to engineering libraries.** Python has mature packages for robotics, control, numerical analysis and computer vision. An extension can use the environment an engineer already maintains, including version constraints specific to a ROS distribution.
-- **Responsive code navigation.** Parsing a large workspace or ranking many results on the main thread can delay input and rendering. We have no measurements establishing a bottleneck in MTE today. Compare a worker, existing tools and a separate native process on the same workload before choosing a backend.
+- **Responsive code navigation.** Parsing a large workspace or ranking many results on the main thread can delay input and rendering. We have no measurements establishing a bottleneck in XLR today. Compare a worker, existing tools and a separate native process on the same workload before choosing a backend.
 
 Every extra runtime adds packaging, debugging, compatibility and security work. A subprocess also adds startup and serialization costs. Each proposed component needs an owner, supported platforms, a way to disable it and evidence that its benefit covers those costs.
 
@@ -30,7 +30,7 @@ Every extra runtime adds packaging, debugging, compatibility and security work. 
 
 ## 1. Establish the baseline and extension contract
 
-Trace a request from `src/agent.ts` through `src/mcp.ts` and back to the terminal. Document which guarantees MTE already enforces and which the server must enforce. Reuse MCP over stdio for local tools. Keep diagnostics on stderr and protocol messages on stdout. Introduce a new transport only if measurements identify a specific limitation.
+Trace a request from `src/agent.ts` through `src/mcp.ts` and back to the terminal. Document which guarantees XLR already enforces and which the server must enforce. Reuse MCP over stdio for local tools. Keep diagnostics on stderr and protocol messages on stdout. Introduce a new transport only if measurements identify a specific limitation.
 
 - Validate inputs and outputs against a versioned tool schema. Define limits for payload size, runtime and result size before implementation.
 - Preserve project trust, approval prompts, `/plan` restrictions and protected paths. Treat server output as untrusted data. Every call ends with exactly one tool result, including cancellation, malformed responses and server exit.
@@ -46,7 +46,7 @@ Trace a request from `src/agent.ts` through `src/mcp.ts` and back to the termina
 
 **Scope:** `inspect_urdf` tests interoperability only. Parsing XML and traversing a graph are straightforward in TypeScript and do not justify adding Python. A production Python tool would need a separate case, such as expanding ROS `xacro` files with the upstream library, including a new review of include and file access.
 
-**Location:** publish the optional Python MCP server from a separate companion repository, not a directory or submodule of `mte`. The companion owns Python dependencies, tooling, CI and releases. Core CI uses a TypeScript MCP test double and shared protocol examples, with no Python installation, companion checkout or change to core repository policy.
+**Location:** publish the optional Python MCP server from a separate companion repository, not a directory or submodule of `xlr`. The companion owns Python dependencies, tooling, CI and releases. Core CI uses a TypeScript MCP test double and shared protocol examples, with no Python installation, companion checkout or change to core repository policy.
 
 URDF (Unified Robot Description Format) describes robot links and the joints that connect them. A small, offline checker gives us known answers and needs no robot, simulator or ROS installation.
 
@@ -65,9 +65,9 @@ URDF (Unified Robot Description Format) describes robot links and the joints tha
 Proposed flow:
 
 1. The user installs the extension in an isolated Python environment and explicitly configures its MCP command. Document installation, version support, removal and recovery from a missing interpreter.
-2. MTE reads a permitted workspace file through its existing file checks and passes bounded XML text to the tool. Reject truncated input. The server accepts no file paths or URLs and never resolves external entities, mesh files, includes or macros.
+2. XLR reads a permitted workspace file through its existing file checks and passes bounded XML text to the tool. Reject truncated input. The server accepts no file paths or URLs and never resolves external entities, mesh files, includes or macros.
 3. The server checks duplicate link names, missing joint endpoints, cycles and disconnected links. Return deterministic findings for invalid models. Distinguish malformed XML, unsupported input and process failure from a valid model with no findings.
-4. MTE reports the affected names and suggests a fix. The pilot performs no writes, network requests, device I/O, firmware operations or motion commands.
+4. XLR reports the affected names and suggests a fix. The pilot performs no writes, network requests, device I/O, firmware operations or motion commands.
 
 Test a valid chain, broken `elbow`, duplicate links, a cycle, disconnected components, malformed and oversized XML, unavailable Python, denied approval, timeout, cancellation and reconnect. Compare results with expected findings and record setup effort. If the pilot is too costly to maintain, remove its configuration and keep the fixtures for evaluating alternatives.
 

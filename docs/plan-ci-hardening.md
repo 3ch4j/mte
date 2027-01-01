@@ -4,12 +4,12 @@ Branch: `ci/production-pipeline` (off `main` at `c35d5e2`)
 
 ## Goal
 
-Upgrade `mte`'s GitHub Actions CI pipeline to a production-grade, defense-in-depth merge gate while preserving every existing contract (zero runtime dependencies, Bun `1.4.4`, 3-OS `L1`–`L4` matrix, exact-SHA cross-platform coverage verification, and no changes to `src/` runtime behavior).
+Upgrade `xlr`'s GitHub Actions CI pipeline to a production-grade, defense-in-depth merge gate while preserving every existing contract (zero runtime dependencies, Bun `1.4.4`, 3-OS `L1`–`L4` matrix, exact-SHA cross-platform coverage verification, and no changes to `src/` runtime behavior).
 
 ## Scope
 
 1. **Static quality & formatting (`@biomejs/biome`, `devDependencies` only):**
-   - Configure `biome.json` matching `mte`'s existing style (2-space indent, double quotes, semicolons, 120-char line width).
+   - Configure `biome.json` matching `xlr`'s existing style (2-space indent, double quotes, semicolons, 120-char line width).
    - Enable bug-catching static lint rules (`correctness`, `suspicious`, `security`, `complexity`, `style`) while avoiding noisy rewrites in unrelated modules.
    - Add `format`, `format:check`, `lint`, `check:policy`, `smoke`, and `verify:fast` scripts to `package.json`.
    - Add `.git-blame-ignore-revs` if a bulk formatting pass is applied so `git blame` remains clean.
@@ -24,10 +24,10 @@ Upgrade `mte`'s GitHub Actions CI pipeline to a production-grade, defense-in-dep
    - Exit codes: `0` pass, `1` policy violation(s) printed with exact rule + file/line, `2` invalid CLI args.
 
 3. **Out-of-repo CLI smoke test (`scripts/ci-smoke.ts`):**
-   - Runs `mte` from a fresh temp directory outside the repository root with a fresh temp `HOME`/`USERPROFILE` and a decoy `.env` placed inside the target project directory:
-     - Verifies `mte --help` exits 0 with expected CLI usage.
-     - Verifies `mte providers presets` exits 0 on a clean home without creating unexpected artifacts.
-     - Verifies `mte -p` against a local fake HTTP/SSE server completes cleanly, prints the assistant response, and **never** loads or leaks the target project's decoy `.env`.
+   - Runs `xlr` from a fresh temp directory outside the repository root with a fresh temp `HOME`/`USERPROFILE` and a decoy `.env` placed inside the target project directory:
+     - Verifies `xlr --help` exits 0 with expected CLI usage.
+     - Verifies `xlr providers presets` exits 0 on a clean home without creating unexpected artifacts.
+     - Verifies `xlr -p` against a local fake HTTP/SSE server completes cleanly, prints the assistant response, and **never** loads or leaks the target project's decoy `.env`.
    - Works identically across Linux, macOS, and Windows.
 
 4. **Hardened GitHub Actions workflows:**
@@ -74,7 +74,7 @@ Upgrade `mte`'s GitHub Actions CI pipeline to a production-grade, defense-in-dep
   - `L3`: invalid CLI args exit 2; missing `package.json` or unreadable manifest exits 1 cleanly.
   - `L4`: real repository root passes `scripts/check-repo-policy.ts`; multiple simultaneous violations are all reported.
 - `test/ci-smoke.test.ts`:
-  - `L1`: smoke runner succeeds against the real `mte` entrypoint with isolated temp `HOME` and decoy `.env`.
+  - `L1`: smoke runner succeeds against the real `xlr` entrypoint with isolated temp `HOME` and decoy `.env`.
   - `L2`: stdout/stderr framing and clean exit code.
   - `L3`: fails with clear error when entrypoint is missing or returns non-zero.
   - `L4`: cross-platform path handling and subprocess cleanup without stray processes or files.

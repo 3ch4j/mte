@@ -77,7 +77,7 @@ Add exported pure helper `export function findDeleteCommand(command: string): st
 ```ts
 const hit = findDeleteCommand(command);
 if (hit) {
-  throw new Error(`blocked: file deletion is forbidden in mte (${hit}). Ask the user to delete files manually.`);
+  throw new Error(`blocked: file deletion is forbidden in xlr (${hit}). Ask the user to delete files manually.`);
 }
 ```
 

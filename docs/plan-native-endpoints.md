@@ -9,13 +9,13 @@
 
 ## 1. Goal
 
-Today `mte` speaks only OpenAI-compatible `POST /v1/chat/completions`. That blocks native-only endpoints and features:
+Today `xlr` speaks only OpenAI-compatible `POST /v1/chat/completions`. That blocks native-only endpoints and features:
 Anthropic `/v1/messages` (including Claude prompt caching and signed `thinking` blocks), OpenAI `/v1/responses` (including
 encrypted reasoning items for newer models), and Google Gemini native `:streamGenerateContent` (including native
 `thoughtSignature` replay and `v1beta/models` metadata).
 
 This feature adds first-class support for all three native streaming protocols alongside `chat-completions`, while keeping
-`mte`'s zero-dependency architecture (plain Bun `fetch` + SSE parsing, no provider SDKs), canonical internal `Message`
+`xlr`'s zero-dependency architecture (plain Bun `fetch` + SSE parsing, no provider SDKs), canonical internal `Message`
 format, and backward compatibility with all existing profiles, sessions, and transcripts:
 
 - **Explicit per-profile protocol:** every `ProviderProfile` has a fixed `protocol` (`chat-completions` | `responses` |
@@ -33,7 +33,7 @@ format, and backward compatibility with all existing profiles, sessions, and tra
 ## 2. Out of Scope
 
 - Per-model auto-routing (`protocol: "auto"`) within a single profile.
-- Stateful OpenAI Responses (`previous_response_id` / `store: true`): `mte` relies on local history mutation (`/undo`,
+- Stateful OpenAI Responses (`previous_response_id` / `store: true`): `xlr` relies on local history mutation (`/undo`,
   `/compact`, `/resume`, live editable `transcript.json`, `/providers` mid-session switching), so Responses runs
   **stateless** (`store: false`, full `input` every turn).
 - Rendering reasoning/thinking text in the terminal UI ("Show reasoning" remains a separate roadmap item).
@@ -89,8 +89,8 @@ export type ProviderProfile = {
 - **Env-only / `--config` support (`.env`):** optional `API_PROTOCOL` (case-insensitive, trimmed, default
   `"chat-completions"`). Invalid values fail startup with
   `API_PROTOCOL must be one of chat-completions, responses, anthropic, gemini (got "<val>")`.
-- **CLI & TUI (`/providers`, `mte providers`):**
-  - `mte providers add/edit` accepts `--protocol <protocol>` and prompts for protocol in the interactive wizard (defaulting
+- **CLI & TUI (`/providers`, `xlr providers`):**
+  - `xlr providers add/edit` accepts `--protocol <protocol>` and prompts for protocol in the interactive wizard (defaulting
     to the chosen preset's protocol or `"chat-completions"`). When a preset supplies `authHeader`, `authScheme`, or
     `headers`, `add` copies them onto the new profile unless overridden by flags.
   - When `protocol` is native (`responses`, `anthropic`, or `gemini`), `reasoningFormat` is unused on the wire: the
@@ -178,7 +178,7 @@ and dispatches to the matching protocol adapter:
   protocols.
 - Non-2xx HTTP errors always throw `httpError(status, body, hint)` with raw `err.status` and `err.body` (up to 4,000
   chars) preserved untouched for `isContextOverflowError` / `isReasoningRejectError`.
-- 400 reasoning hint names only what `mte` added for that protocol (e.g. `thinking` / `budget_tokens` for Anthropic,
+- 400 reasoning hint names only what `xlr` added for that protocol (e.g. `thinking` / `budget_tokens` for Anthropic,
   `reasoning.effort` for Responses, `thinkingConfig` for Gemini), staying silent when `/thinking` is `default`/unset.
 - Empty `tool_call.id` is normalized to `call_<uuidWithoutDashes>` across all protocols.
 
@@ -373,7 +373,7 @@ and dispatches to the matching protocol adapter:
 
 | Slice | Files | Responsibility |
 |---|---|---|
-| **Slice 1: Profile & Protocol Schema** | `src/providers.ts`, `src/ui.ts`, `src/index.ts`, `.env.example` | `PROTOCOLS` / `Protocol` type, `ProviderProfile.protocol`, 3 new presets (`anthropic`, `openai-responses`, `gemini-native`), `API_PROTOCOL` env var, CLI/TUI `/providers` & `mte providers` support, live `cfg.protocol` switch. |
+| **Slice 1: Profile & Protocol Schema** | `src/providers.ts`, `src/ui.ts`, `src/index.ts`, `.env.example` | `PROTOCOLS` / `Protocol` type, `ProviderProfile.protocol`, 3 new presets (`anthropic`, `openai-responses`, `gemini-native`), `API_PROTOCOL` env var, CLI/TUI `/providers` & `xlr providers` support, live `cfg.protocol` switch. |
 | **Slice 2: Shared Stream / URL / Model Discovery** | `src/provider.ts`, `src/context.ts` | `NativeReasoning` type on `AssistantMessage`, `responsesUrl` / `anthropicMessagesUrl` / `geminiStreamUrl`, `modelsUrl` + `supportsProtocolEndpoint` + Gemini `listModels` parsing, `stripReasoningFields` + `isReasoningRejectError` updates, protocol dispatch in `createProvider`. |
 | **Slice 3: Anthropic Messages Adapter** | `src/adapters/anthropic.ts` | Outbound translation (system, tools, 3-breakpoint ephemeral cache control, role merging, thinking budgets, signature replay) + SSE parser + usage normalization. |
 | **Slice 4: OpenAI Responses Adapter** | `src/adapters/responses.ts` | Stateless outbound translation (`store: false`, `instructions`, `input`, `reasoning.effort`, `include: ["reasoning.encrypted_content"]`, encrypted reasoning replay) + SSE parser + usage normalization. |
