@@ -6,13 +6,11 @@
 //! bracketed paste and cursor visibility. Non-TTY stdin (piped) uses a clean line mode that
 //! routes slash commands and prompts through the same agent loop and incremental renderer.
 
-use std::collections::VecDeque;
-use std::future::Future;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
-use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, Show};
@@ -28,10 +26,9 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use xlr_core::{
-    Agent, AgentConfig, AgentEvent, RunOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSchema,
-    Usage, build_system_prompt,
+    Agent, AgentConfig, AgentEvent, ApproveFn, RunOutcome, ToolCall, Usage, build_system_prompt,
 };
-use xlr_providers::{ChatCompletionsProvider, ProviderConfig};
+use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resolve_config};
 
 use crate::commands::{self, InputRoute, PlanSetting, SlashCommand, StatusInfo};
@@ -45,6 +42,9 @@ pub struct InteractiveOptions {
     pub config: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub max_turns: usize,
+    pub model: Option<String>,
+    pub plan: bool,
+    pub yes: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -64,66 +64,37 @@ impl UsageTotals {
     }
 }
 
-/// Wrap the real tool runtime and refuse every mutating tool while `/plan on` is active.
-struct PlanGuardedTools<'a, T: ToolExecutor> {
-    inner: &'a T,
-}
-
-fn is_mutating_tool(name: &str) -> bool {
-    matches!(name, "shell" | "write" | "edit")
-}
-
-impl<T: ToolExecutor> ToolExecutor for PlanGuardedTools<'_, T> {
-    fn schemas(&self) -> Vec<ToolSchema> {
-        self.inner.schemas()
-    }
-
-    fn has_tool(&self, name: &str) -> bool {
-        self.inner.has_tool(name)
-    }
-
-    fn execute<'a>(
-        &'a self,
-        call: &'a ToolCall,
-        args: &'a serde_json::Value,
-        cancel: &'a CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
-        if is_mutating_tool(&call.function.name) {
-            let name = call.function.name.clone();
-            return Box::pin(async move {
-                ToolOutcome::error(format!(
-                    "Error: denied: read-only /plan mode blocks mutating tool \"{name}\""
-                ))
-            });
-        }
-        self.inner.execute(call, args, cancel)
-    }
-}
-
 struct Session {
     cwd: PathBuf,
     model: String,
     protocol: String,
     system: String,
     agent_config: AgentConfig,
-    provider: ChatCompletionsProvider,
+    provider: UnifiedProvider,
     tools: ToolRuntime,
     agent: Agent,
-    plan_mode: bool,
+    approver: ApproveFn,
+    always_approved: Arc<Mutex<HashSet<String>>>,
     usage: UsageTotals,
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cwd: PathBuf,
         model: String,
         protocol: String,
         system: String,
         agent_config: AgentConfig,
-        provider: ChatCompletionsProvider,
+        provider: UnifiedProvider,
         tools: ToolRuntime,
+        approver: ApproveFn,
+        always_approved: Arc<Mutex<HashSet<String>>>,
+        plan_mode: bool,
     ) -> Self {
-        let agent = Agent::new(Some(system.clone()), agent_config.clone());
+        let agent = Agent::new(Some(system.clone()), agent_config.clone())
+            .with_approval(approver.clone())
+            .with_plan_mode(plan_mode);
         Self {
             cwd,
             model,
@@ -133,14 +104,18 @@ impl Session {
             provider,
             tools,
             agent,
-            plan_mode: false,
+            approver,
+            always_approved,
             usage: UsageTotals::default(),
         }
     }
 
     fn clear(&mut self) {
-        self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone());
-        self.plan_mode = false;
+        if let Ok(mut always) = self.always_approved.lock() {
+            always.clear();
+        }
+        self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
+            .with_approval(self.approver.clone());
         self.usage = UsageTotals::default();
     }
 
@@ -150,16 +125,9 @@ impl Session {
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
-        if self.plan_mode {
-            let guarded = PlanGuardedTools { inner: &self.tools };
-            self.agent
-                .run(prompt, &self.provider, &guarded, cancel, emit)
-                .await
-        } else {
-            self.agent
-                .run(prompt, &self.provider, &self.tools, cancel, emit)
-                .await
-        }
+        self.agent
+            .run(prompt, &self.provider, &self.tools, cancel, emit)
+            .await
     }
 
     fn status_info(&self) -> StatusInfo {
@@ -168,7 +136,7 @@ impl Session {
             protocol: self.protocol.clone(),
             cwd: self.cwd.to_string_lossy().into_owned(),
             messages: self.agent.messages().len(),
-            plan_mode: self.plan_mode,
+            plan_mode: self.agent.plan_mode(),
             prompt_tokens: self.usage.prompt,
             completion_tokens: self.usage.completion,
             cached_tokens: self.usage.cached,
@@ -199,11 +167,11 @@ fn execute_command(session: &mut Session, command: SlashCommand) -> CommandOutco
         }
         SlashCommand::Plan(setting) => {
             let enabled = match setting {
-                PlanSetting::Toggle => !session.plan_mode,
+                PlanSetting::Toggle => !session.agent.plan_mode(),
                 PlanSetting::On => true,
                 PlanSetting::Off => false,
             };
-            session.plan_mode = enabled;
+            session.agent.set_plan_mode(enabled);
             out(commands::format_plan_mode(enabled))
         }
         SlashCommand::Exit => CommandOutcome {
@@ -231,13 +199,16 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         Err(err) => return setup_error(&err, 1),
     };
     let system = build_system_prompt(&prompt_context);
-    let model = loaded.config.model.clone();
+    let model = options
+        .model
+        .clone()
+        .unwrap_or_else(|| loaded.config.model.clone());
     let protocol = loaded.config.protocol.as_str().to_string();
     let network = loaded.config.network.clone();
     let provider_config = ProviderConfig {
         base_url: loaded.config.base_url.clone(),
         api_key: loaded.config.api_key.clone(),
-        model: loaded.config.model.clone(),
+        model: model.clone(),
         protocol: loaded.config.protocol,
         auth_header: loaded.config.auth_header.clone(),
         auth_scheme: loaded.config.auth_scheme.clone(),
@@ -252,7 +223,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         reasoning_effort: None,
         prompt_cache_key: None,
     };
-    let provider = match ChatCompletionsProvider::new(provider_config) {
+    let provider = match UnifiedProvider::new(provider_config) {
         Ok(provider) => provider,
         Err(err) => return setup_error(&err.to_string(), 1),
     };
@@ -267,11 +238,35 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         max_turns: options.max_turns,
         recover_on_length: true,
     };
-    let mut session = Session::new(cwd, model, protocol, system, agent_config, provider, tools);
     let stdin_tty = io::stdin().is_terminal();
     let stdout_tty = io::stdout().is_terminal();
-    if stdin_tty && stdout_tty {
-        run_tty(&mut session).await
+    let tty = stdin_tty && stdout_tty;
+    let router = Arc::new(ApprovalRouter::default());
+    let always_approved = Arc::new(Mutex::new(HashSet::new()));
+    let approver: ApproveFn = if options.yes {
+        Arc::new(|_, _| Ok(()))
+    } else if tty {
+        let always = always_approved.clone();
+        let router = router.clone();
+        let color = !theme::no_color(true);
+        Arc::new(move |call, _args| prompt_tty_approval(call, &always, &router, color))
+    } else {
+        Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
+    };
+    let mut session = Session::new(
+        cwd,
+        model,
+        protocol,
+        system,
+        agent_config,
+        provider,
+        tools,
+        approver,
+        always_approved,
+        options.plan,
+    );
+    if tty {
+        run_tty(&mut session, router).await
     } else {
         run_line_mode(&mut session).await
     }
@@ -306,6 +301,7 @@ pub enum EditorKey {
     CtrlD,
     CtrlU,
     CtrlW,
+    Escape,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -506,6 +502,7 @@ impl LineEditor {
             self.ctrl_c_armed = false;
         }
         match key {
+            EditorKey::Escape => EditorEvent::None,
             EditorKey::Char(ch) => {
                 if !ch.is_control() {
                     let mut encoded = [0u8; 4];
@@ -775,7 +772,6 @@ impl ActivityIndicator {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalChoice {
     Yes,
@@ -784,7 +780,6 @@ pub enum ApprovalChoice {
 }
 
 /// Parse one approval answer. Empty input is always `No` so it can never run a tool.
-#[allow(dead_code)]
 pub fn parse_approval(input: &str) -> Option<ApprovalChoice> {
     match input.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Some(ApprovalChoice::Yes),
@@ -794,8 +789,112 @@ pub fn parse_approval(input: &str) -> Option<ApprovalChoice> {
     }
 }
 
+/// Parse one TTY key as an approval answer. Esc, Ctrl+C and Enter all fail closed to `No`.
+pub fn parse_approval_key(key: &EditorKey) -> Option<ApprovalChoice> {
+    match key {
+        EditorKey::Char(ch) => parse_approval(&ch.to_string()),
+        EditorKey::Enter | EditorKey::Escape | EditorKey::CtrlC => Some(ApprovalChoice::No),
+        _ => None,
+    }
+}
+
+/// Routes raw TTY keys to an active approval prompt instead of the line editor, so queued text
+/// and approval input can never mix.
+#[derive(Default)]
+struct ApprovalRouter {
+    sender: Mutex<Option<std::sync::mpsc::Sender<EditorKey>>>,
+}
+
+impl ApprovalRouter {
+    fn install(&self) -> std::sync::mpsc::Receiver<EditorKey> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut guard = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(tx);
+        rx
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    /// Returns true when the key was consumed by an active approval prompt.
+    fn route_key(&self, key: &EditorKey) -> bool {
+        let guard = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(key.clone());
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct ApprovalRouteGuard<'a> {
+    router: &'a ApprovalRouter,
+}
+
+impl Drop for ApprovalRouteGuard<'_> {
+    fn drop(&mut self) {
+        self.router.clear();
+    }
+}
+
+/// Prompt inline in the TTY and block until the user chooses `y`, `n`/Esc/Ctrl+C, or `a`.
+fn prompt_tty_approval(
+    call: &ToolCall,
+    always: &Mutex<HashSet<String>>,
+    router: &ApprovalRouter,
+    color: bool,
+) -> Result<(), String> {
+    let name = call.function.name.as_str();
+    if always
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(name)
+    {
+        return Ok(());
+    }
+    let detail = tool_arg_text(call);
+    let prompt = format_approval_prompt(name, &detail, true, color);
+    let receiver = router.install();
+    let _guard = ApprovalRouteGuard { router };
+    let mut out = io::stdout();
+    let _ = write_crlf(&mut out, &format!("\n{prompt} "));
+    let choice = loop {
+        match receiver.recv() {
+            Ok(key) => {
+                if let Some(choice) = parse_approval_key(&key) {
+                    break choice;
+                }
+            }
+            Err(_) => break ApprovalChoice::No,
+        }
+    };
+    let _ = write_crlf(&mut out, "\n");
+    match choice {
+        ApprovalChoice::Yes => Ok(()),
+        ApprovalChoice::No => Err(String::new()),
+        ApprovalChoice::Always => {
+            always
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(name.to_string());
+            Ok(())
+        }
+    }
+}
+
 /// Clean one-line approval prompt: `Allow <tool>: <detail>? [y/n/a]`.
-#[allow(dead_code)]
 pub fn format_approval_prompt(tool: &str, detail: &str, alwaysable: bool, color: bool) -> String {
     let clean = |text: &str| {
         sanitize_text(text)
@@ -833,6 +932,8 @@ struct TurnUi {
     md: MarkdownStream,
     activity: ActivityIndicator,
     tail: TailBuffer,
+    tail_call: Option<String>,
+    live_streamed: bool,
     usage: UsageTotals,
     live_cols: Option<Arc<AtomicUsize>>,
     applied_cols: usize,
@@ -847,6 +948,8 @@ impl TurnUi {
             md: MarkdownStream::new(color, cols),
             activity: ActivityIndicator::new(),
             tail: TailBuffer::new(3),
+            tail_call: None,
+            live_streamed: false,
             usage: UsageTotals::default(),
             live_cols: None,
             applied_cols: cols,
@@ -901,6 +1004,13 @@ impl TurnUi {
             AgentEvent::Reasoning { .. } => {}
             AgentEvent::ToolStart { call } => {
                 self.flush_markdown_line();
+                if call.function.name == "shell" {
+                    self.tail.clear();
+                    self.tail_call = Some(call.id.clone());
+                    self.live_streamed = false;
+                } else {
+                    self.tail_call = None;
+                }
                 let label = format_tool_activity(&call);
                 self.activity.set(&label);
                 self.activity.tick();
@@ -908,6 +1018,19 @@ impl TurnUi {
                 if !row.is_empty() {
                     self.write_text(&row);
                     self.write_text("\n");
+                }
+            }
+            AgentEvent::ToolOutput { call_id, chunk } => {
+                if self.tail_call.as_deref() != Some(call_id.as_str()) || chunk.is_empty() {
+                    return;
+                }
+                self.tail.push_chunk(&chunk);
+                self.live_streamed = true;
+                let mut preview = TailBuffer::new(8);
+                preview.push_chunk(&chunk);
+                let rail = theme::dim("│", self.color);
+                for line in preview.snapshot() {
+                    self.write_text(&format!("  {rail} {line}\n"));
                 }
             }
             AgentEvent::ToolEnd {
@@ -918,6 +1041,9 @@ impl TurnUi {
                 self.flush_markdown_line();
                 self.activity.clear();
                 if call.function.name == "shell" {
+                    let streamed = self.live_streamed;
+                    self.tail_call = None;
+                    self.live_streamed = false;
                     self.tail.clear();
                     self.tail.push_chunk(&result);
                     let lines = self.tail.snapshot();
@@ -940,7 +1066,7 @@ impl TurnUi {
                         );
                         self.write_text(&row);
                         self.write_text("\n");
-                    } else {
+                    } else if !streamed {
                         let start = lines.len().saturating_sub(3);
                         let rail = theme::dim("│", self.color);
                         for line in &lines[start..] {
@@ -1288,6 +1414,7 @@ fn map_key_event(key: KeyEvent) -> Option<EditorKey> {
                 Some(EditorKey::Enter)
             }
         }
+        KeyCode::Esc => Some(EditorKey::Escape),
         KeyCode::Backspace => Some(EditorKey::Backspace),
         KeyCode::Delete => Some(EditorKey::Delete),
         KeyCode::Left => Some(EditorKey::Left),
@@ -1302,6 +1429,7 @@ fn map_key_event(key: KeyEvent) -> Option<EditorKey> {
 
 fn spawn_input_reader(
     tx: UnboundedSender<LoopEvent>,
+    router: Arc<ApprovalRouter>,
 ) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -1310,14 +1438,22 @@ fn spawn_input_reader(
             match event::poll(Duration::from_millis(40)) {
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) => {
-                        if let Some(mapped) = map_key_event(key)
-                            && tx.send(LoopEvent::Key(mapped)).is_err()
-                        {
+                        let Some(mapped) = map_key_event(key) else {
+                            continue;
+                        };
+                        if router.route_key(&mapped) {
+                            continue;
+                        }
+                        if tx.send(LoopEvent::Key(mapped)).is_err() {
                             break;
                         }
                     }
                     Ok(Event::Paste(text)) => {
-                        if tx.send(LoopEvent::Key(EditorKey::Paste(text))).is_err() {
+                        let paste = EditorKey::Paste(text);
+                        if router.route_key(&paste) {
+                            continue;
+                        }
+                        if tx.send(LoopEvent::Key(paste)).is_err() {
                             break;
                         }
                     }
@@ -1357,7 +1493,7 @@ fn draw_prompt(
     out.flush()
 }
 
-async fn run_tty(session: &mut Session) -> i32 {
+async fn run_tty(session: &mut Session, router: Arc<ApprovalRouter>) -> i32 {
     let color = !theme::no_color(true);
     let mut guard = match TerminalGuard::enter() {
         Ok(guard) => guard,
@@ -1365,7 +1501,7 @@ async fn run_tty(session: &mut Session) -> i32 {
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
     spawn_signal_watcher(tx.clone(), LoopEvent::Signal);
-    let (stop, input_handle) = spawn_input_reader(tx);
+    let (stop, input_handle) = spawn_input_reader(tx, router);
     tokio::task::yield_now().await;
     let code = tty_loop(session, color, &mut rx, &mut guard).await;
     stop.store(true, Ordering::Relaxed);
@@ -1806,6 +1942,31 @@ mod tests {
         assert_eq!(parse_approval("a"), Some(ApprovalChoice::Always));
         assert_eq!(parse_approval("always"), Some(ApprovalChoice::Always));
         assert_eq!(parse_approval("maybe"), None);
+        assert_eq!(
+            parse_approval_key(&EditorKey::Char('y')),
+            Some(ApprovalChoice::Yes)
+        );
+        assert_eq!(
+            parse_approval_key(&EditorKey::Char('a')),
+            Some(ApprovalChoice::Always)
+        );
+        assert_eq!(
+            parse_approval_key(&EditorKey::Char('n')),
+            Some(ApprovalChoice::No)
+        );
+        assert_eq!(
+            parse_approval_key(&EditorKey::Escape),
+            Some(ApprovalChoice::No)
+        );
+        assert_eq!(
+            parse_approval_key(&EditorKey::CtrlC),
+            Some(ApprovalChoice::No)
+        );
+        assert_eq!(
+            parse_approval_key(&EditorKey::Enter),
+            Some(ApprovalChoice::No)
+        );
+        assert_eq!(parse_approval_key(&EditorKey::Char('x')), None);
         let prompt = format_approval_prompt("shell", "echo \x1b[31mhi\x07\nnow", true, false);
         assert_eq!(prompt, "Allow shell: echo hi now? [y/n/a]");
         assert!(!prompt.contains('\x1b'));
@@ -1852,12 +2013,6 @@ mod tests {
         assert_eq!(md.push("---\n"), format!("{}\n", "─".repeat(42)));
         md.set_cols(2);
         assert_eq!(md.push("---\n"), "───\n");
-        assert!(is_mutating_tool("shell"));
-        assert!(is_mutating_tool("write"));
-        assert!(is_mutating_tool("edit"));
-        assert!(!is_mutating_tool("read"));
-        assert!(!is_mutating_tool("search"));
-        assert!(!is_mutating_tool("glob"));
     }
 
     #[test]

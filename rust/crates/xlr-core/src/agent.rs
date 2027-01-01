@@ -34,6 +34,11 @@ pub enum AgentEvent {
         result: String,
         error: bool,
     },
+    /// Live output chunk from a running tool (currently `shell`); additive and best-effort.
+    ToolOutput {
+        call_id: String,
+        chunk: String,
+    },
     Usage {
         usage: Usage,
     },
@@ -91,6 +96,18 @@ pub trait ToolExecutor {
         args: &'a Value,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>>;
+
+    /// Optional streaming variant for tools that produce live output (`shell`). The default
+    /// ignores the sink and delegates to [`ToolExecutor::execute`].
+    fn execute_with_output<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a Value,
+        cancel: &'a CancellationToken,
+        _on_output: &'a mut dyn FnMut(&str),
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        self.execute(call, args, cancel)
+    }
 
     /// Whether a tool mutates local state (approval / `/plan` read-only gate).
     fn is_mutating(&self, name: &str) -> bool {
@@ -456,7 +473,21 @@ impl Agent {
                 let parallel = tools.is_read_only_parallel(name) && !tools.is_mutating(name);
                 if !parallel {
                     emit_event(emit, AgentEvent::ToolStart { call: call.clone() });
-                    let outcome = tools.execute(call, &args, cancel).await;
+                    let call_id = call.id.clone();
+                    let outcome = {
+                        let mut on_output = |chunk: &str| {
+                            emit_event(
+                                emit,
+                                AgentEvent::ToolOutput {
+                                    call_id: call_id.clone(),
+                                    chunk: chunk.to_string(),
+                                },
+                            );
+                        };
+                        tools
+                            .execute_with_output(call, &args, cancel, &mut on_output)
+                            .await
+                    };
                     settle_outcome(emit, &mut self.messages, call, outcome);
                     call_index += 1;
                     continue;
@@ -1239,6 +1270,14 @@ mod tests {
         .unwrap();
         assert_eq!(err["type"], "error");
         assert_eq!(err["message"], "boom");
+        let output = serde_json::to_value(AgentEvent::ToolOutput {
+            call_id: "call_1".into(),
+            chunk: "live".into(),
+        })
+        .unwrap();
+        assert_eq!(output["type"], "tool_output");
+        assert_eq!(output["call_id"], "call_1");
+        assert_eq!(output["chunk"], "live");
     }
 
     fn seven_schemas() -> Vec<ToolSchema> {

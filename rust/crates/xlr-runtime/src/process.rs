@@ -123,6 +123,19 @@ pub async fn run_supervised(
     cancel: CancellationToken,
     max_output_bytes: usize,
 ) -> Result<ProcessOutput, ProcessError> {
+    run_supervised_with_output(spec, timeout, cancel, max_output_bytes, |_| {}).await
+}
+
+/// Additive companion to [`run_supervised`] that forwards each stdout/stderr byte chunk to
+/// `on_chunk` as soon as it is read, for live tail previews. Supervision and output bounds are
+/// identical to [`run_supervised`].
+pub async fn run_supervised_with_output<F: FnMut(&[u8])>(
+    spec: ProcessSpec,
+    timeout: Option<Duration>,
+    cancel: CancellationToken,
+    max_output_bytes: usize,
+    mut on_chunk: F,
+) -> Result<ProcessOutput, ProcessError> {
     if cancel.is_cancelled() {
         return Ok(ProcessOutput {
             stdout: Vec::new(),
@@ -266,20 +279,30 @@ pub async fn run_supervised(
             }
             Wake::Chunk(event) => match event {
                 None => pipes_closed = true,
-                Some(ReadEvent::Stdout(bytes)) => append_bounded(
-                    &mut stdout_buf,
-                    &bytes,
-                    &mut total,
-                    max_output_bytes,
-                    &mut output_limit_reached,
-                ),
-                Some(ReadEvent::Stderr(bytes)) => append_bounded(
-                    &mut stderr_buf,
-                    &bytes,
-                    &mut total,
-                    max_output_bytes,
-                    &mut output_limit_reached,
-                ),
+                Some(ReadEvent::Stdout(bytes)) => {
+                    if !output_limit_reached {
+                        on_chunk(&bytes);
+                    }
+                    append_bounded(
+                        &mut stdout_buf,
+                        &bytes,
+                        &mut total,
+                        max_output_bytes,
+                        &mut output_limit_reached,
+                    );
+                }
+                Some(ReadEvent::Stderr(bytes)) => {
+                    if !output_limit_reached {
+                        on_chunk(&bytes);
+                    }
+                    append_bounded(
+                        &mut stderr_buf,
+                        &bytes,
+                        &mut total,
+                        max_output_bytes,
+                        &mut output_limit_reached,
+                    );
+                }
             },
             Wake::Exit(result) => {
                 wait_done = true;
