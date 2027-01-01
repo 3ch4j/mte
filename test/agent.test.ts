@@ -23,7 +23,7 @@ function script(...turns: Turn[]) {
 }
 
 const say = (text: string, finishReason: string | null = "stop"): Turn =>
-  async function* () {
+  async function* (_m, _t, _signal) {
     if (text) yield { type: "text", delta: text };
     yield { type: "done", message: { role: "assistant", content: text }, finishReason };
   };
@@ -35,7 +35,7 @@ const call = (name: string, args: string | object = {}, id = `call_${++idSeq}`):
   function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) },
 });
 const use = (calls: ToolCall[], text = ""): Turn =>
-  async function* () {
+  async function* (_m, _t, _signal) {
     if (text) yield { type: "text", delta: text };
     yield {
       type: "done",
