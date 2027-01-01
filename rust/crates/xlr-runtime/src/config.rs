@@ -200,9 +200,6 @@ pub fn installation_env_file(cwd: &Path, exe_dir: Option<&Path>) -> Option<PathB
             candidates.push(parent.join(".env"));
         }
     }
-    if let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3) {
-        candidates.push(root.join(".env"));
-    }
     let mut seen = Vec::new();
     for candidate in candidates {
         if seen.contains(&candidate) {
