@@ -179,7 +179,112 @@ jobs:
           name: coverage-${{ matrix.os }}
           path: reports/
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
+
+  rust-quality:
+    name: Rust Quality (rustfmt, clippy, Cargo.lock)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust workspace present?
+        id: rust-workspace
+        shell: bash
+        run: |
+          if [ ! -f rust/Cargo.toml ]; then
+            echo "rust/ workspace not present yet"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+      - name: Prepare Rust toolchain
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
+      - name: Cargo.lock check
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: |
+          if [ ! -f rust/Cargo.lock ]; then
+            echo "rust/Cargo.lock is missing; commit the workspace lockfile"
+            exit 1
+          fi
+          cargo metadata --manifest-path rust/Cargo.toml --locked --format-version 1 > /dev/null
+      - name: Format check (rustfmt)
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: cargo fmt --manifest-path rust/Cargo.toml --check
+      - name: Lint (clippy -D warnings)
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust Test (${{ matrix.os }})
+    needs: [rust-quality]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust workspace present?
+        id: rust-workspace
+        shell: bash
+        run: |
+          if [ ! -f rust/Cargo.toml ]; then
+            echo "rust/ workspace not present yet"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "present=true" >> "$GITHUB_OUTPUT"
+      - name: Prepare Rust toolchain
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: |
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
+      - name: Cargo test (workspace)
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: cargo test --manifest-path rust/Cargo.toml --locked --workspace
+      - name: Build release binary
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: cargo build --manifest-path rust/Cargo.toml --locked --workspace --release
+      - name: Release binary --version smoke check (no Bun required)
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidates=(rust/target/release/xlr rust/target/release/xlr-rs rust/target/release/xlr.exe rust/target/release/xlr-rs.exe)
+          binary=""
+          for candidate in "${candidates[@]}"; do
+            if [ -x "$candidate" ]; then
+              binary="$candidate"
+              break
+            fi
+          done
+          if [ -z "$binary" ]; then
+            binary="$(find rust/target/release -maxdepth 1 -type f \( -name '*.exe' -o -perm -111 \) ! -name '*.d' | head -n 1 || true)"
+          fi
+          if [ -z "$binary" ]; then
+            echo "rust-test: no release binary found under rust/target/release"
+            exit 1
+          fi
+          echo "rust-test: $binary --version"
+          "$binary" --version
 
   coverage:
     name: Platform test coverage
@@ -229,7 +334,7 @@ jobs:
 
   ci-gate:
     name: ci-gate
-    needs: [quality, security, test, coverage]
+    needs: [quality, security, test, coverage, rust-quality, rust-test]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -242,6 +347,8 @@ jobs:
           RES_SECURITY: ${{ needs.security.result }}
           RES_TEST: ${{ needs.test.result }}
           RES_COVERAGE: ${{ needs.coverage.result }}
+          RES_RUST_QUALITY: ${{ needs.rust-quality.result }}
+          RES_RUST_TEST: ${{ needs.rust-test.result }}
         run: |
           set -euo pipefail
           {
@@ -253,6 +360,8 @@ jobs:
             echo "| \`security\` (gitleaks, bun audit) | \`${RES_SECURITY}\` |"
             echo "| \`test\` (Linux / macOS 15 Intel / Windows × L1–L4 + CLI smoke) | \`${RES_TEST}\` |"
             echo "| \`coverage\` (12-report exact-SHA manifest) | \`${RES_COVERAGE}\` |"
+            echo "| \`rust-quality\` (rustfmt, clippy, Cargo.lock) | \`${RES_RUST_QUALITY}\` |"
+            echo "| \`rust-test\` (Linux / macOS 15 Intel / Windows cargo test + release smoke) | \`${RES_RUST_TEST}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
@@ -260,7 +369,9 @@ jobs:
             "quality:${RES_QUALITY}" \
             "security:${RES_SECURITY}" \
             "test:${RES_TEST}" \
-            "coverage:${RES_COVERAGE}"; do
+            "coverage:${RES_COVERAGE}" \
+            "rust-quality:${RES_RUST_QUALITY}" \
+            "rust-test:${RES_RUST_TEST}"; do
             name="${pair%%:*}"
             status="${pair#*:}"
             if [ "$status" != "success" ]; then

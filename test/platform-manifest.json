@@ -20310,5 +20310,68 @@
       "darwin",
       "win32"
     ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L2 format and framing > target command construction and peak RSS normalization keep binary argv direct and never fake zero",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L3 errors and recovery > --bin validation rejects mutual exclusion, missing binaries, and failing target startup cleanly",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/bench-baseline.test.ts",
+    "title": "L4 real-world edges > --bin targets a standalone temp executable with bin-arg prefix and records binary metadata",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L1 contract basics > Rust hook command selection runs cargo only for rust changes with a rust workspace and never for TS-only commits",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L3 errors and recovery > runRustHookCommands stops on the first failing cargo command and propagates output or thrown spawn errors",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/hooks.test.ts",
+    "title": "L4 real-world edges > listPrePushChangedFiles catches earlier rust commits on new branches and detached HEAD without origin/main",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/repo-policy.test.ts",
+    "title": "L1 contract basics > skips target, .venv, and __pycache__ build directories when walking repository files",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   }
 ]

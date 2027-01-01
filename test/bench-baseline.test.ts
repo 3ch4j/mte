@@ -1,13 +1,26 @@
 // Offline L1–L4 tests for the deterministic baseline benchmark harness.
 // Every test uses local loopback servers and temporary HOME/cwd fixtures only.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   BENCH_USAGE,
   type BenchReport,
+  type BenchTarget,
   buildIsolatedEnv,
+  buildTargetCommand,
   CANCELLATION_PARTIAL_TEXT,
   computeByteBreakdown,
   computeFixtureSha256,
@@ -28,6 +41,7 @@ import {
   LONG_NO_NEWLINE_PROSE,
   LONG_PROSE_CHUNK_PARTS,
   metricStats,
+  normalizePeakRssKb,
   parseBenchArgs,
   percentile,
   REASONING_DELTAS,
@@ -112,6 +126,30 @@ async function runBenchCli(
   }
 }
 
+function createStandaloneTargetBin(root: string): { bin: string; binArgs: string[] } {
+  const entry = join(REPO_ROOT, "src", "index.ts");
+  if (process.platform === "win32") {
+    const bin = join(root, "xlr-target.exe");
+    copyFileSync(process.execPath, bin);
+    return { bin, binArgs: ["--no-env-file", entry] };
+  }
+  const bin = join(root, "xlr-target");
+  const quote = (value: string) => `'${value.replace(/'/g, "'\\''")}'`;
+  writeFileSync(
+    bin,
+    [
+      "#!/bin/sh",
+      'if [ "$1" != "--xlr-bench-marker" ]; then echo "missing --bin-arg before xlr flags" >&2; exit 41; fi',
+      "shift",
+      `exec ${quote(process.execPath)} --no-env-file ${quote(entry)} "$@"`,
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+  chmodSync(bin, 0o755);
+  return { bin, binArgs: ["--xlr-bench-marker"] };
+}
+
 describe("L1 contract basics", () => {
   test("parseBenchArgs applies defaults, parses overrides, and rejects invalid flags", () => {
     expect(parseBenchArgs([])).toEqual({ ok: true, options: { runs: 30, json: false } });
@@ -127,6 +165,17 @@ describe("L1 contract basics", () => {
       options: { runs: 1, entry, json: false },
     });
 
+    const bin = join(tmpRoot, "fake-xl");
+    writeFileSync(bin, "#!/bin/sh\n", "utf8");
+    expect(parseBenchArgs(["--bin", bin])).toEqual({
+      ok: true,
+      options: { runs: 30, bin, json: false },
+    });
+    expect(parseBenchArgs(["--bin", bin, "--bin-arg", "--first", "--bin-arg", "second", "--runs", "1"])).toEqual({
+      ok: true,
+      options: { runs: 1, bin, binArgs: ["--first", "second"], json: false },
+    });
+
     for (const argv of [
       ["--runs", "0"],
       ["--runs", "-1"],
@@ -135,6 +184,12 @@ describe("L1 contract basics", () => {
       ["--runs"],
       ["--entry"],
       ["--entry", join(tmpRoot, "missing-entry.ts")],
+      ["--bin"],
+      ["--bin", join(tmpRoot, "missing-bin")],
+      ["--bin-arg", "orphan"],
+      ["--bin-arg"],
+      ["--entry", entry, "--bin", bin],
+      ["--bin", bin, "--entry", entry],
       ["--out"],
       ["--bogus"],
     ]) {
@@ -153,6 +208,14 @@ describe("L1 contract basics", () => {
     expect(report.harnessGitSha).toMatch(/^(?:[0-9a-f]{40}|unknown)$/);
     expect(report.gitSha).toBe(report.harnessGitSha);
     expect(report.startupMethod).toBe("version-first-stdout-byte");
+    expect(report.targetKind).toBe("bun");
+    expect(report.binarySizeBytes).toBeNull();
+    for (const value of [report.peakRssKb.p50, report.peakRssKb.p95]) {
+      expect(value === null || (Number.isInteger(value) && value > 0), `peakRssKb=${String(value)}`).toBe(true);
+    }
+    if (report.peakRssKb.p50 !== null) {
+      expect(report.peakRssKb.p95).toBeGreaterThanOrEqual(report.peakRssKb.p50);
+    }
     expect(report.bunVersion).toBe(Bun.version);
     expect(report.os).toBe(process.platform);
     expect(report.arch).toBe(process.arch);
@@ -313,6 +376,33 @@ describe("L2 format and framing", () => {
     for (const variant of variants) expect(computeFixtureSha256(variant)).not.toBe(FIXTURE_SHA256);
   });
 
+  test("target command construction and peak RSS normalization keep binary argv direct and never fake zero", () => {
+    const binary: BenchTarget = { kind: "binary", path: "/tmp/xlr-rs", prefixArgs: ["--alpha", "beta"] };
+    expect(buildTargetCommand(binary, ["--version"])).toEqual(["/tmp/xlr-rs", "--alpha", "beta", "--version"]);
+    expect(buildTargetCommand(binary, ["--config", "c.env", "-p"])).toEqual([
+      "/tmp/xlr-rs",
+      "--alpha",
+      "beta",
+      "--config",
+      "c.env",
+      "-p",
+    ]);
+
+    const bun: BenchTarget = { kind: "bun", path: "/tmp/index.ts", prefixArgs: [] };
+    expect(buildTargetCommand(bun, ["--version"])).toEqual([
+      process.execPath,
+      "--no-env-file",
+      "/tmp/index.ts",
+      "--version",
+    ]);
+
+    expect(normalizePeakRssKb(1_048_576)).toBe(1024);
+    expect(normalizePeakRssKb(32_837_632)).toBe(32068);
+    for (const invalid of [undefined, null, "1024", 0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1.5, 100]) {
+      expect(normalizePeakRssKb(invalid), String(invalid)).toBeNull();
+    }
+  });
+
   test("protocol byte breakdown separates static system, dynamic context/indexes, tool schemas, and tool results as bytes", () => {
     const system = "STATIC SYSTEM INSTRUCTIONS\n\n# Environment\n\n- cwd: /tmp/offline-fixture\n";
     const body = {
@@ -419,6 +509,7 @@ describe("L2 format and framing", () => {
 
     const human = formatHumanReport(stdoutReport);
     expect(human).toContain("bench-baseline: git=");
+    expect(human).toContain("bench-baseline: target kind=bun binarySizeBytes=unknown peakRssKb");
     expect(human).toContain("coldStartupMs");
     expect(human).toContain("providerWaitMs");
     expect(human).toContain("visibleTextLagMs");
@@ -435,12 +526,21 @@ describe("L2 format and framing", () => {
 
 describe("L3 errors and recovery", () => {
   test("CLI invalid arguments exit 2 with usage and no stdout", async () => {
+    const binPath = join(tmpRoot, "fake-bin");
+    writeFileSync(binPath, "#!/bin/sh\n", { mode: 0o755 });
+    const entryPath = join(REPO_ROOT, "src", "index.ts");
     const cases = [
       ["--runs", "0"],
       ["--runs", "abc"],
       ["--runs"],
       ["--entry"],
       ["--entry", join(tmpRoot, "missing-entry.ts")],
+      ["--bin"],
+      ["--bin", join(tmpRoot, "missing-bin")],
+      ["--bin-arg", "orphan"],
+      ["--bin", binPath, "--bin-arg"],
+      ["--entry", entryPath, "--bin", binPath],
+      ["--bin", binPath, "--entry", entryPath],
       ["--out"],
       ["--unknown"],
     ];
@@ -454,6 +554,8 @@ describe("L3 errors and recovery", () => {
     const help = await runBenchCli(["--help"]);
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toContain("--runs N");
+    expect(help.stdout).toContain("--bin <path>");
+    expect(help.stdout).toContain("--bin-arg <value>");
   });
 
   test("cancellation fixture aborts a hung stream and leaves a clean report", async () => {
@@ -491,6 +593,20 @@ describe("L3 errors and recovery", () => {
     expect(outErr.stdout).toBe("");
     expect(outErr.stderr).toContain("bench-baseline:");
     expect(outErr.stderr).not.toContain("at file:");
+  }, 30_000);
+
+  test("--bin validation rejects mutual exclusion, missing binaries, and failing target startup cleanly", async () => {
+    const missingBin = join(tmpRoot, "missing-bin");
+    await expect(runBenchmark({ runs: 1, bin: missingBin })).rejects.toThrow(/bin file not found/);
+    await expect(
+      runBenchmark({ runs: 1, entry: join(REPO_ROOT, "src", "index.ts"), bin: process.execPath }),
+    ).rejects.toThrow(/mutually exclusive/);
+
+    const failScript = join(tmpRoot, "fail-startup.ts");
+    writeFileSync(failScript, "process.exit(7);\n", "utf8");
+    await expect(
+      runBenchmark({ runs: 1, bin: process.execPath, binArgs: ["--no-env-file", failScript] }),
+    ).rejects.toThrow(/exited with code 7/);
   }, 30_000);
 });
 
@@ -631,7 +747,42 @@ describe("L4 real-world edges", () => {
     expect(report.harnessGitSha).toBe(harnessSha);
     expect(report.gitSha).not.toBe(report.harnessGitSha);
     expect(report.gitSha).toMatch(/^[0-9a-f]{40}$/);
+    expect(report.targetKind).toBe("bun");
+    expect(report.binarySizeBytes).toBeNull();
     expect(report.samples).toHaveLength(1);
     expect(report.scenarios.cancellation.ok).toBe(true);
+  }, 60_000);
+
+  test("--bin targets a standalone temp executable with bin-arg prefix and records binary metadata", async () => {
+    const { bin, binArgs } = createStandaloneTargetBin(tmpRoot);
+    const expectedSize = statSync(bin).size;
+    expect(expectedSize).toBeGreaterThan(0);
+    const argv = ["--bin", bin, ...binArgs.flatMap((value) => ["--bin-arg", value]), "--runs", "1", "--json"];
+
+    const res = await runBenchCli(argv, { timeoutMs: 60_000 });
+    expect(res.exitCode, res.stderr).toBe(0);
+    const report = JSON.parse(res.stdout) as BenchReport;
+    expect(report.targetKind).toBe("binary");
+    expect(report.binarySizeBytes).toBe(expectedSize);
+    expect(report.binarySizeBytes).toBeGreaterThan(0);
+    expect(report.samples).toHaveLength(1);
+    expect(report.samples[0]?.ok).toBe(true);
+    expect(report.samples[0]?.exitCode).toBe(0);
+    expect(report.metrics.coldStartupMs.p50).toBeGreaterThan(0);
+    expect(report.scenarios.eof.ok).toBe(true);
+    expect(report.scenarios.cancellation.ok).toBe(true);
+
+    const probe = Bun.spawn([bin, ...binArgs, "--version"], { stdout: "ignore", stderr: "ignore" });
+    await probe.exited;
+    const probeMaxRss = probe.resourceUsage()?.maxRSS;
+    const expectedRss = normalizePeakRssKb(probeMaxRss);
+    expect(expectedRss).not.toBeNull();
+    for (const value of [report.peakRssKb.p50, report.peakRssKb.p95]) {
+      expect(value, `peakRssKb=${String(value)}`).not.toBeNull();
+      expect(Number.isInteger(value)).toBe(true);
+      expect(value).toBeGreaterThan(0);
+    }
+    expect(report.peakRssKb.p95).toBeGreaterThanOrEqual(report.peakRssKb.p50!);
+    expect(JSON.stringify(report)).not.toContain("entry file not found");
   }, 60_000);
 });

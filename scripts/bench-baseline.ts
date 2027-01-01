@@ -7,7 +7,7 @@
 // It never reads ~/.xlr, a project .env, or any real provider endpoint.
 //
 // Usage:
-//   bun --no-env-file scripts/bench-baseline.ts [--runs N] [--entry <path>] [--json] [--out <path>]
+//   bun --no-env-file scripts/bench-baseline.ts [--runs N] (--entry <path> | --bin <path> [--bin-arg <value>]...) [--json] [--out <path>]
 //
 // Exit codes: 0 pass, 1 benchmark/runtime failure, 2 invalid arguments.
 import { createHash } from "node:crypto";
@@ -80,17 +80,21 @@ export const EXPECTED_VISIBLE_TEXT = FIXTURE_VISIBLE_CHUNKS.join("");
 const DEFAULT_ENTRY = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "index.ts");
 
 export const BENCH_USAGE = [
-  "usage: bun --no-env-file scripts/bench-baseline.ts [--runs N] [--entry <path>] [--json] [--out <path>]",
-  "  --runs N      measured runs (positive integer, default 30)",
-  "  --entry <path>  target CLI entrypoint to measure (default: this checkout's src/index.ts)",
-  "  --json        print the structured JSON report to stdout",
-  "  --out <path>  write the structured JSON report to a file",
-  "  --help        show this help text",
+  "usage: bun --no-env-file scripts/bench-baseline.ts [--runs N] (--entry <path> | --bin <path> [--bin-arg <value>]...) [--json] [--out <path>]",
+  "  --runs N       measured runs (positive integer, default 30)",
+  "  --entry <path> target CLI entrypoint run through Bun (default: this checkout's src/index.ts)",
+  "  --bin <path>   executable binary target launched directly (mutually exclusive with --entry)",
+  "  --bin-arg <value> repeatable argument passed to --bin before xlr flags",
+  "  --json         print the structured JSON report to stdout",
+  "  --out <path>   write the structured JSON report to a file",
+  "  --help         show this help text",
 ].join("\n");
 
 export type BenchCliOptions = {
   runs: number;
   entry?: string;
+  bin?: string;
+  binArgs?: string[];
   json: boolean;
   out?: string;
   help?: boolean;
@@ -125,6 +129,9 @@ export function parseBenchArgs(argv: readonly string[]): ParseBenchArgsResult {
       options.runs = n;
     } else if (arg === "--entry") {
       const next = argv[++i];
+      if (options.bin !== undefined) {
+        return { ok: false, error: "--entry and --bin are mutually exclusive" };
+      }
       if (next === undefined || next.trim() === "" || next.startsWith("-")) {
         return { ok: false, error: "--entry requires a file path" };
       }
@@ -132,6 +139,25 @@ export function parseBenchArgs(argv: readonly string[]): ParseBenchArgsResult {
         return { ok: false, error: `--entry file not found: ${next}` };
       }
       options.entry = next;
+    } else if (arg === "--bin") {
+      const next = argv[++i];
+      if (options.entry !== undefined) {
+        return { ok: false, error: "--entry and --bin are mutually exclusive" };
+      }
+      if (next === undefined || next.trim() === "" || next.startsWith("-")) {
+        return { ok: false, error: "--bin requires an executable path" };
+      }
+      if (!isExistingFile(resolve(next))) {
+        return { ok: false, error: `--bin file not found: ${next}` };
+      }
+      options.bin = next;
+    } else if (arg === "--bin-arg") {
+      const next = argv[++i];
+      if (next === undefined || next === "") {
+        return { ok: false, error: "--bin-arg requires a value" };
+      }
+      if (options.binArgs === undefined) options.binArgs = [];
+      options.binArgs.push(next);
     } else if (arg === "--json") {
       options.json = true;
     } else if (arg === "--out") {
@@ -145,6 +171,12 @@ export function parseBenchArgs(argv: readonly string[]): ParseBenchArgsResult {
     } else {
       return { ok: false, error: `unknown argument: ${arg}` };
     }
+  }
+  if (options.binArgs !== undefined && options.bin === undefined) {
+    return { ok: false, error: "--bin-arg requires --bin" };
+  }
+  if (options.entry !== undefined && options.bin !== undefined) {
+    return { ok: false, error: "--entry and --bin are mutually exclusive" };
   }
   return { ok: true, options };
 }
@@ -523,6 +555,9 @@ export type BenchReport = {
   gitSha: string;
   harnessGitSha: string;
   startupMethod: "version-first-stdout-byte";
+  targetKind: "bun" | "binary";
+  binarySizeBytes: number | null;
+  peakRssKb: { p50: number | null; p95: number | null };
   bunVersion: string;
   os: string;
   arch: string;
@@ -573,9 +608,57 @@ export type BenchReport = {
 export type RunBenchmarkOptions = {
   runs: number;
   entry?: string;
+  bin?: string;
+  binArgs?: readonly string[];
   timeoutMs?: number;
   cancellationTimeoutMs?: number;
 };
+
+export type BenchTarget = {
+  kind: "bun" | "binary";
+  path: string;
+  prefixArgs: string[];
+};
+
+export function resolveBenchTarget(options: Pick<RunBenchmarkOptions, "entry" | "bin" | "binArgs">): BenchTarget {
+  if (options.entry !== undefined && options.bin !== undefined) {
+    throw new Error("--entry and --bin are mutually exclusive");
+  }
+  if (options.bin !== undefined) {
+    const bin = resolve(options.bin);
+    if (!isExistingFile(bin)) throw new Error(`bin file not found: ${bin}`);
+    return { kind: "binary", path: bin, prefixArgs: [...(options.binArgs ?? [])] };
+  }
+  const entry = resolve(options.entry ?? DEFAULT_ENTRY);
+  if (!isExistingFile(entry)) throw new Error(`entry file not found: ${entry}`);
+  return { kind: "bun", path: entry, prefixArgs: [] };
+}
+
+export function buildTargetCommand(target: BenchTarget, args: readonly string[]): string[] {
+  if (target.kind === "binary") return [target.path, ...target.prefixArgs, ...args];
+  return [process.execPath, "--no-env-file", target.path, ...args];
+}
+
+export function normalizePeakRssKb(maxRSS: unknown): number | null {
+  if (typeof maxRSS !== "number" || !Number.isFinite(maxRSS) || !Number.isInteger(maxRSS) || maxRSS <= 0) {
+    return null;
+  }
+  // Bun's Subprocess.resourceUsage().maxRSS is documented in bytes on every platform:
+  // raw getrusage ru_maxrss is bytes on macOS and KiB on Linux/Windows, and Bun
+  // normalizes those platform units to bytes before exposing maxRSS. Convert to KiB.
+  const kib = Math.round(maxRSS / 1024);
+  return Number.isFinite(kib) && kib > 0 ? kib : null;
+}
+
+function targetBinarySizeBytes(target: BenchTarget): number | null {
+  if (target.kind !== "binary") return null;
+  try {
+    const stats = statSync(target.path);
+    return stats.isFile() ? stats.size : null;
+  } catch {
+    return null;
+  }
+}
 
 // ---------- SSE fixture stream ----------
 
@@ -777,10 +860,11 @@ type ChildOutcome = {
   toolEnds: number;
   stdoutBytes: number;
   stderrBytes: number;
+  peakRssKb: number | null;
 };
 
 type ChildRunOptions = {
-  entry: string;
+  target: BenchTarget;
   configPath: string;
   cwd: string;
   env: Record<string, string>;
@@ -808,13 +892,13 @@ function hasPrintableByte(chunk: Uint8Array): boolean {
 }
 
 async function measureVersionStartup(opts: {
-  entry: string;
+  target: BenchTarget;
   cwd: string;
   env: Record<string, string>;
   timeoutMs: number;
 }): Promise<number> {
   const startedAt = performance.now();
-  const proc = Bun.spawn([process.execPath, "--no-env-file", opts.entry, "--version"], {
+  const proc = Bun.spawn(buildTargetCommand(opts.target, ["--version"]), {
     cwd: opts.cwd,
     env: opts.env,
     stdin: "ignore",
@@ -896,17 +980,7 @@ function parseUsageEvent(event: unknown): ProviderUsageReport | undefined {
 async function runChild(opts: ChildRunOptions): Promise<ChildOutcome> {
   const spawnStart = performance.now();
   const proc = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      opts.entry,
-      "--config",
-      opts.configPath,
-      "-p",
-      "--json",
-      "--no-session",
-      FIXTURE_PROMPT,
-    ],
+    buildTargetCommand(opts.target, ["--config", opts.configPath, "-p", "--json", "--no-session", FIXTURE_PROMPT]),
     {
       cwd: opts.cwd,
       env: opts.env,
@@ -1040,6 +1114,14 @@ async function runChild(opts: ChildRunOptions): Promise<ChildOutcome> {
   await Promise.all([readStdout, readStderr]);
   const lastFlushAt = performance.now();
 
+  let peakRssKb: number | null = null;
+  try {
+    const usage = proc.resourceUsage();
+    peakRssKb = normalizePeakRssKb(usage?.maxRSS);
+  } catch {
+    peakRssKb = null;
+  }
+
   return {
     spawnStart,
     ...(firstPrintableAt !== undefined ? { firstPrintableAt } : {}),
@@ -1056,6 +1138,7 @@ async function runChild(opts: ChildRunOptions): Promise<ChildOutcome> {
     toolEnds,
     stdoutBytes,
     stderrBytes,
+    peakRssKb,
   };
 }
 
@@ -1179,19 +1262,20 @@ type MeasuredRun = {
   usage: ProviderUsageReport;
   eofClosed: boolean;
   result: ChildResultEvent | undefined;
+  peakRssKb: number | null;
 };
 
 async function runMeasuredRun(opts: {
   run: number;
   cold: boolean;
-  entry: string;
+  target: BenchTarget;
   sandbox: Sandbox;
   env: Record<string, string>;
   timeoutMs: number;
   state: ServerState;
 }): Promise<MeasuredRun> {
   const startupMs = await measureVersionStartup({
-    entry: opts.entry,
+    target: opts.target,
     cwd: opts.sandbox.cwd,
     env: opts.env,
     timeoutMs: opts.timeoutMs,
@@ -1201,7 +1285,7 @@ async function runMeasuredRun(opts: {
   opts.state.benchmarkRun = capture;
   try {
     const outcome = await runChild({
-      entry: opts.entry,
+      target: opts.target,
       configPath: opts.sandbox.configPath,
       cwd: opts.sandbox.cwd,
       env: opts.env,
@@ -1282,6 +1366,7 @@ async function runMeasuredRun(opts: {
       usage: outcome.usage,
       eofClosed: capture.turn2ClosedWithoutDone,
       result: outcome.result,
+      peakRssKb: outcome.peakRssKb,
     };
   } finally {
     opts.state.mode = "idle";
@@ -1294,10 +1379,8 @@ type CancellationOutcome = BenchReport["scenarios"]["cancellation"];
 export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchReport> {
   const runs = options.runs;
   if (!Number.isSafeInteger(runs) || runs < 1) throw new Error("runs must be a positive integer");
-  const entry = resolve(options.entry ?? DEFAULT_ENTRY);
-  if (!isExistingFile(entry)) {
-    throw new Error(`entry file not found: ${entry}`);
-  }
+  const target = resolveBenchTarget(options);
+  const binarySizeBytes = targetBinarySizeBytes(target);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const cancellationTimeoutMs = options.cancellationTimeoutMs ?? CANCELLATION_TIMEOUT_MS;
   const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -1369,6 +1452,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
     writeTempConfig(sandbox.configPath, `http://127.0.0.1:${server.port}/v1`);
     const env = buildIsolatedEnv(sandbox.home);
     const samples: BenchSample[] = [];
+    const peakRssSamples: number[] = [];
     let lastBreakdowns: RequestSnapshot[] = [];
     let lastUsage: ProviderUsageReport = {
       known: false,
@@ -1383,13 +1467,14 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
       const measured = await runMeasuredRun({
         run: i + 1,
         cold: i === 0,
-        entry,
+        target,
         sandbox,
         env,
         timeoutMs,
         state,
       });
       samples.push(measured.sample);
+      if (measured.peakRssKb !== null) peakRssSamples.push(measured.peakRssKb);
       lastBreakdowns = measured.breakdowns;
       lastUsage = measured.usage;
       lastEofClosed = measured.eofClosed;
@@ -1397,7 +1482,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
 
     // Cancellation fixture: run once against a stream that sends a partial delta and then stays open.
     const cancellation = await runCancellationWithKill({
-      entry,
+      target,
       sandbox,
       env,
       timeoutMs: cancellationTimeoutMs,
@@ -1425,9 +1510,15 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
     return {
       schemaVersion: BENCH_SCHEMA_VERSION,
       kind: "bench-baseline",
-      gitSha: gitSha(dirname(entry)),
+      gitSha: gitSha(dirname(target.path)),
       harnessGitSha: gitSha(repoRoot),
       startupMethod: "version-first-stdout-byte",
+      targetKind: target.kind,
+      binarySizeBytes,
+      peakRssKb: {
+        p50: percentile(peakRssSamples, 50),
+        p95: percentile(peakRssSamples, 95),
+      },
       bunVersion: Bun.version,
       os: platform(),
       arch: arch(),
@@ -1482,7 +1573,7 @@ export async function runBenchmark(options: RunBenchmarkOptions): Promise<BenchR
 // The cancellation run needs a handle to the child before the first text delta, so run it explicitly
 // rather than through the measured helper.
 async function runCancellationWithKill(opts: {
-  entry: string;
+  target: BenchTarget;
   sandbox: Sandbox;
   env: Record<string, string>;
   timeoutMs: number;
@@ -1494,17 +1585,14 @@ async function runCancellationWithKill(opts: {
   const startedAt = performance.now();
 
   const proc = Bun.spawn(
-    [
-      process.execPath,
-      "--no-env-file",
-      opts.entry,
+    buildTargetCommand(opts.target, [
       "--config",
       opts.sandbox.configPath,
       "-p",
       "--json",
       "--no-session",
       FIXTURE_PROMPT,
-    ],
+    ]),
     {
       cwd: opts.sandbox.cwd,
       env: opts.env,
@@ -1639,6 +1727,7 @@ const fmtStats = (stats: MetricStats): string => {
 export function formatHumanReport(report: BenchReport, outPath?: string): string {
   const lines = [
     `bench-baseline: git=${report.gitSha} harness=${report.harnessGitSha} bun=${report.bunVersion} ${report.os}/${report.arch} runs=${report.runs} fixture=${report.fixtureSha256}`,
+    `bench-baseline: target kind=${report.targetKind} binarySizeBytes=${report.binarySizeBytes ?? "unknown"} peakRssKb p50=${report.peakRssKb.p50 ?? "unknown"} p95=${report.peakRssKb.p95 ?? "unknown"}`,
     `bench-baseline: coldStartupMs ${fmtStats(report.metrics.coldStartupMs)}`,
     `bench-baseline: warmStartupMs ${fmtStats(report.metrics.warmStartupMs)}`,
     `bench-baseline: requestSentMs ${fmtStats(report.metrics.requestSentMs)}`,
@@ -1672,6 +1761,8 @@ if (import.meta.main) {
     const report = await runBenchmark({
       runs: options.runs,
       ...(options.entry !== undefined ? { entry: options.entry } : {}),
+      ...(options.bin !== undefined ? { bin: options.bin } : {}),
+      ...(options.binArgs !== undefined ? { binArgs: options.binArgs } : {}),
     });
     const json = `${JSON.stringify(report, null, 2)}\n`;
     if (options.out) {

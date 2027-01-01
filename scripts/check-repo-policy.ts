@@ -49,7 +49,18 @@ const ALLOWED_ENV_NAMES = new Set([".env.example", ".env.sample", ".env.template
 const FORBIDDEN_EXACT_NAMES = new Set(["providers.json", "trusted.json", "id_rsa", "id_ed25519"]);
 const FORBIDDEN_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"];
 
-const SKIP_DIRS = new Set([".git", "node_modules", "dist", "out", "coverage", "reports", "downloaded"]);
+const SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "dist",
+  "out",
+  "coverage",
+  "reports",
+  "downloaded",
+  "target",
+  ".venv",
+  "__pycache__",
+]);
 
 function normPath(p: string): string {
   return p.replace(/\\/g, "/").replace(/^\.\/+/, "");
