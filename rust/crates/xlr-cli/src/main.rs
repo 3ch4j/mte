@@ -1,4 +1,9 @@
-//! `xlr-rs` — Rust Vertical Slice 1 headless CLI (`-p`, `--json`, `--config`, `--version`).
+//! `xlr-rs` — Rust XLR CLI (`-p` print mode and inline interactive REPL).
+
+mod commands;
+mod md;
+mod theme;
+mod tui;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,6 +24,7 @@ usage:
   xlr-rs --help
   xlr-rs --config <env-file> -p [--json] [--cwd <dir>] [--max-turns <n>] [prompt]
   xlr-rs -p <prompt>
+  xlr-rs [--config <env-file>] [--cwd <dir>]
 
 options:
   --version, -v        Print the version and exit
@@ -29,6 +35,9 @@ options:
   --cwd <dir>          Working directory (default: current directory)
   --max-turns <n>      Positive integer turn limit (requires --print)
   --no-session         Accepted for compatibility; no session files are written
+
+Without --print, xlr-rs runs an inline interactive REPL on a TTY (or clean line mode when stdin
+is piped): slash commands /help, /status, /clear, /plan [on|off], /exit (/quit), and prompts.
 ";
 
 #[derive(Clone, Debug, Default)]
@@ -181,9 +190,6 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         if let Some(first) = flags.positionals.first() {
             return Err(format!("Unexpected argument '{first}'"));
         }
-        return Err(
-            "interactive mode is not implemented in xlr-rs Slice 1; use -p/--print".to_string(),
-        );
     }
     Ok(flags)
 }
@@ -543,14 +549,18 @@ fn main() -> ExitCode {
         let _ = stdout.flush();
         return ExitCode::SUCCESS;
     }
-    let prompt = match resolve_prompt(&flags) {
-        Ok(prompt) => prompt,
-        Err(message) => {
-            let mut stderr = std::io::stderr().lock();
-            let _ = writeln!(stderr, "Error: {message}");
-            let _ = stderr.flush();
-            return ExitCode::from(2);
+    let prompt = if flags.print {
+        match resolve_prompt(&flags) {
+            Ok(prompt) => Some(prompt),
+            Err(message) => {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "Error: {message}");
+                let _ = stderr.flush();
+                return ExitCode::from(2);
+            }
         }
+    } else {
+        None
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -564,6 +574,16 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let code = runtime.block_on(run_print(flags, prompt));
+    let code = match prompt {
+        Some(prompt) => runtime.block_on(run_print(flags, prompt)),
+        None => {
+            let options = tui::InteractiveOptions {
+                config: flags.config.clone(),
+                cwd: flags.cwd.clone(),
+                max_turns: flags.max_turns.unwrap_or(50),
+            };
+            runtime.block_on(tui::run_interactive(options))
+        }
+    };
     std::process::exit(code);
 }

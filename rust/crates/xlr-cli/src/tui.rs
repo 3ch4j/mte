@@ -1,0 +1,1875 @@
+//! Inline interactive REPL for `xlr-rs`.
+//!
+//! The default interactive mode never enters the alternate screen: all output flows into the
+//! native terminal scrollback so normal scrolling, selection and copy/paste keep working. TTY
+//! input uses crossterm raw mode behind an RAII guard that always restores the terminal mode,
+//! bracketed paste and cursor visibility. Non-TTY stdin (piped) uses a clean line mode that
+//! routes slash commands and prompts through the same agent loop and incremental renderer.
+
+use std::collections::VecDeque;
+use std::future::Future;
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use crossterm::cursor::{Hide, Show};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
+};
+use crossterm::execute;
+use crossterm::style::ResetColor;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio_util::sync::CancellationToken;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use xlr_core::{
+    Agent, AgentConfig, AgentEvent, RunOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSchema,
+    Usage, build_system_prompt,
+};
+use xlr_providers::{ChatCompletionsProvider, ProviderConfig};
+use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resolve_config};
+
+use crate::commands::{self, InputRoute, PlanSetting, SlashCommand, StatusInfo};
+use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
+use crate::theme;
+
+const MAX_TAIL_LINE_LEN: usize = 8192;
+const MIN_TERMINAL_COLS: usize = 20;
+
+pub struct InteractiveOptions {
+    pub config: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+    pub max_turns: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UsageTotals {
+    prompt: u64,
+    completion: u64,
+    cached: u64,
+    calls: usize,
+}
+
+impl UsageTotals {
+    fn add(&mut self, usage: &Usage) {
+        self.prompt = self.prompt.saturating_add(usage.prompt_tokens);
+        self.completion = self.completion.saturating_add(usage.completion_tokens);
+        self.cached = self.cached.saturating_add(usage.cached_tokens.unwrap_or(0));
+        self.calls += 1;
+    }
+}
+
+/// Wrap the real tool runtime and refuse every mutating tool while `/plan on` is active.
+struct PlanGuardedTools<'a, T: ToolExecutor> {
+    inner: &'a T,
+}
+
+fn is_mutating_tool(name: &str) -> bool {
+    matches!(name, "shell" | "write" | "edit")
+}
+
+impl<T: ToolExecutor> ToolExecutor for PlanGuardedTools<'_, T> {
+    fn schemas(&self) -> Vec<ToolSchema> {
+        self.inner.schemas()
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.inner.has_tool(name)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a serde_json::Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        if is_mutating_tool(&call.function.name) {
+            let name = call.function.name.clone();
+            return Box::pin(async move {
+                ToolOutcome::error(format!(
+                    "Error: denied: read-only /plan mode blocks mutating tool \"{name}\""
+                ))
+            });
+        }
+        self.inner.execute(call, args, cancel)
+    }
+}
+
+struct Session {
+    cwd: PathBuf,
+    model: String,
+    protocol: String,
+    system: String,
+    agent_config: AgentConfig,
+    provider: ChatCompletionsProvider,
+    tools: ToolRuntime,
+    agent: Agent,
+    plan_mode: bool,
+    usage: UsageTotals,
+}
+
+impl Session {
+    fn new(
+        cwd: PathBuf,
+        model: String,
+        protocol: String,
+        system: String,
+        agent_config: AgentConfig,
+        provider: ChatCompletionsProvider,
+        tools: ToolRuntime,
+    ) -> Self {
+        let agent = Agent::new(Some(system.clone()), agent_config.clone());
+        Self {
+            cwd,
+            model,
+            protocol,
+            system,
+            agent_config,
+            provider,
+            tools,
+            agent,
+            plan_mode: false,
+            usage: UsageTotals::default(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone());
+        self.plan_mode = false;
+        self.usage = UsageTotals::default();
+    }
+
+    async fn run_turn(
+        &mut self,
+        prompt: &str,
+        cancel: &CancellationToken,
+        emit: &mut dyn FnMut(AgentEvent),
+    ) -> RunOutcome {
+        if self.plan_mode {
+            let guarded = PlanGuardedTools { inner: &self.tools };
+            self.agent
+                .run(prompt, &self.provider, &guarded, cancel, emit)
+                .await
+        } else {
+            self.agent
+                .run(prompt, &self.provider, &self.tools, cancel, emit)
+                .await
+        }
+    }
+
+    fn status_info(&self) -> StatusInfo {
+        StatusInfo {
+            model: self.model.clone(),
+            protocol: self.protocol.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            messages: self.agent.messages().len(),
+            plan_mode: self.plan_mode,
+            prompt_tokens: self.usage.prompt,
+            completion_tokens: self.usage.completion,
+            cached_tokens: self.usage.cached,
+            usage_calls: self.usage.calls,
+        }
+    }
+}
+
+struct CommandOutcome {
+    output: String,
+    exit: bool,
+}
+
+fn out(text: String) -> CommandOutcome {
+    CommandOutcome {
+        output: text,
+        exit: false,
+    }
+}
+
+fn execute_command(session: &mut Session, command: SlashCommand) -> CommandOutcome {
+    match command {
+        SlashCommand::Help => out(commands::format_help()),
+        SlashCommand::Status => out(commands::format_status(&session.status_info())),
+        SlashCommand::Clear => {
+            session.clear();
+            out(commands::format_cleared())
+        }
+        SlashCommand::Plan(setting) => {
+            let enabled = match setting {
+                PlanSetting::Toggle => !session.plan_mode,
+                PlanSetting::On => true,
+                PlanSetting::Off => false,
+            };
+            session.plan_mode = enabled;
+            out(commands::format_plan_mode(enabled))
+        }
+        SlashCommand::Exit => CommandOutcome {
+            output: String::new(),
+            exit: true,
+        },
+        SlashCommand::Unknown { input } => out(commands::format_unknown_command(&input)),
+        SlashCommand::Usage { command } => out(commands::format_usage(command)),
+    }
+}
+
+/// Resolve cwd/config/provider/tools and run either the TTY REPL or the non-TTY line mode.
+pub async fn run_interactive(options: InteractiveOptions) -> i32 {
+    let cwd = match crate::resolve_cwd(options.cwd.as_deref()) {
+        Ok(cwd) => cwd,
+        Err(message) => return setup_error(&message, 2),
+    };
+    let loaded = match resolve_config(&ResolveConfigOptions::new(&cwd).with_config(options.config))
+    {
+        Ok(loaded) => loaded,
+        Err(err) => return setup_error(&err.to_string(), 1),
+    };
+    let prompt_context = match build_prompt_context(&cwd, &loaded.xlr_dir) {
+        Ok(context) => context,
+        Err(err) => return setup_error(&err, 1),
+    };
+    let system = build_system_prompt(&prompt_context);
+    let model = loaded.config.model.clone();
+    let protocol = loaded.config.protocol.as_str().to_string();
+    let network = loaded.config.network.clone();
+    let provider_config = ProviderConfig {
+        base_url: loaded.config.base_url.clone(),
+        api_key: loaded.config.api_key.clone(),
+        model: loaded.config.model.clone(),
+        protocol: loaded.config.protocol,
+        auth_header: loaded.config.auth_header.clone(),
+        auth_scheme: loaded.config.auth_scheme.clone(),
+        headers: loaded.config.headers.clone(),
+        extra_body: loaded.config.extra_body.clone(),
+        idle_timeout_ms: network.idle_timeout_ms,
+        connect_timeout_ms: network.connect_timeout_ms,
+        post_finish_drain_ms: network.post_finish_drain_ms,
+        max_retries: network.max_retries,
+        retry_base_delay_ms: network.retry_base_delay_ms,
+        retry_max_delay_ms: network.retry_max_delay_ms,
+        reasoning_effort: None,
+        prompt_cache_key: None,
+    };
+    let provider = match ChatCompletionsProvider::new(provider_config) {
+        Ok(provider) => provider,
+        Err(err) => return setup_error(&err.to_string(), 1),
+    };
+    let protected_paths = loaded.protected_paths(&cwd);
+    let api_key = if loaded.config.api_key.is_empty() {
+        None
+    } else {
+        Some(loaded.config.api_key.clone())
+    };
+    let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key);
+    let agent_config = AgentConfig {
+        max_turns: options.max_turns,
+        recover_on_length: true,
+    };
+    let mut session = Session::new(cwd, model, protocol, system, agent_config, provider, tools);
+    let stdin_tty = io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
+    if stdin_tty && stdout_tty {
+        run_tty(&mut session).await
+    } else {
+        run_line_mode(&mut session).await
+    }
+}
+
+fn setup_error(message: &str, code: i32) -> i32 {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "Error: {message}");
+    let _ = stderr.flush();
+    code
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pure line editor
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorKey {
+    Char(char),
+    Paste(String),
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+    Up,
+    Down,
+    Enter,
+    CtrlA,
+    CtrlE,
+    CtrlC,
+    CtrlD,
+    CtrlU,
+    CtrlW,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditorEvent {
+    None,
+    Submit(String),
+    Cleared,
+    ExitArmed,
+    Exit,
+    Abort,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LineEditor {
+    buffer: String,
+    cursor: usize,
+    history: Vec<String>,
+    history_index: Option<usize>,
+    draft: String,
+    ctrl_c_armed: bool,
+    busy: bool,
+}
+
+fn prev_boundary(text: &str, index: usize) -> usize {
+    text[..index]
+        .grapheme_indices(true)
+        .next_back()
+        .map(|(position, _)| position)
+        .unwrap_or(0)
+}
+
+fn next_boundary(text: &str, index: usize) -> usize {
+    text[index..]
+        .grapheme_indices(true)
+        .next()
+        .map(|(position, grapheme)| index + position + grapheme.len())
+        .unwrap_or(text.len())
+}
+
+fn sanitize_paste(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    sanitize_text(&normalized).replace('\t', "    ")
+}
+
+impl LineEditor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub fn with_history(history: Vec<String>) -> Self {
+        Self {
+            history,
+            ..Self::default()
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn buffer(&self) -> &str {
+        &self.buffer
+    }
+
+    #[allow(dead_code)]
+    pub fn cursor_position(&self) -> usize {
+        self.cursor
+    }
+
+    /// Display width of the text before the cursor, treating pasted newlines as one column
+    /// (matching `display_single_line`, which renders them as spaces). Width is measured per
+    /// extended grapheme cluster so combining marks, flags and ZWJ emoji stay one unit.
+    pub fn cursor_col(&self) -> usize {
+        self.buffer[..self.cursor]
+            .graphemes(true)
+            .map(|grapheme| {
+                if grapheme == "\n" {
+                    1
+                } else {
+                    let display: String = grapheme
+                        .chars()
+                        .map(|ch| if ch == '\n' { ' ' } else { ch })
+                        .collect();
+                    UnicodeWidthStr::width(display.as_str())
+                }
+            })
+            .sum()
+    }
+
+    pub fn display_single_line(&self) -> String {
+        self.buffer
+            .chars()
+            .map(|ch| if ch == '\n' { ' ' } else { ch })
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn set_busy(&mut self, busy: bool) {
+        if self.busy != busy {
+            self.busy = busy;
+            self.ctrl_c_armed = false;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.reset_input();
+        self.ctrl_c_armed = false;
+    }
+
+    fn reset_input(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+        self.history_index = None;
+        self.draft.clear();
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        self.buffer.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn delete_word_back(&mut self) {
+        let mut start = self.cursor;
+        while start > 0 {
+            let prev = prev_boundary(&self.buffer, start);
+            let grapheme = &self.buffer[prev..start];
+            if grapheme.chars().all(char::is_whitespace) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        while start > 0 {
+            let prev = prev_boundary(&self.buffer, start);
+            let grapheme = &self.buffer[prev..start];
+            if grapheme.chars().all(char::is_whitespace) {
+                break;
+            }
+            start = prev;
+        }
+        if start < self.cursor {
+            self.buffer.drain(start..self.cursor);
+            self.cursor = start;
+        }
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next_index = match self.history_index {
+            None => {
+                self.draft = self.buffer.clone();
+                self.history.len() - 1
+            }
+            Some(0) => return,
+            Some(index) => index - 1,
+        };
+        self.history_index = Some(next_index);
+        self.buffer = self.history[next_index].clone();
+        self.cursor = self.buffer.len();
+    }
+
+    fn history_next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 < self.history.len() {
+            let next = index + 1;
+            self.history_index = Some(next);
+            self.buffer = self.history[next].clone();
+        } else {
+            self.history_index = None;
+            self.buffer = std::mem::take(&mut self.draft);
+        }
+        self.cursor = self.buffer.len();
+    }
+
+    pub fn handle_key(&mut self, key: EditorKey) -> EditorEvent {
+        if self.busy {
+            return match key {
+                EditorKey::CtrlC => {
+                    if self.ctrl_c_armed {
+                        self.ctrl_c_armed = false;
+                        EditorEvent::Exit
+                    } else {
+                        self.ctrl_c_armed = true;
+                        EditorEvent::Abort
+                    }
+                }
+                _ => EditorEvent::None,
+            };
+        }
+        if !matches!(key, EditorKey::CtrlC) {
+            self.ctrl_c_armed = false;
+        }
+        match key {
+            EditorKey::Char(ch) => {
+                if !ch.is_control() {
+                    let mut encoded = [0u8; 4];
+                    self.insert_str(ch.encode_utf8(&mut encoded));
+                }
+                EditorEvent::None
+            }
+            EditorKey::Paste(text) => {
+                let cleaned = sanitize_paste(&text);
+                if !cleaned.is_empty() {
+                    self.insert_str(&cleaned);
+                }
+                EditorEvent::None
+            }
+            EditorKey::Backspace => {
+                if self.cursor > 0 {
+                    let prev = prev_boundary(&self.buffer, self.cursor);
+                    self.buffer.drain(prev..self.cursor);
+                    self.cursor = prev;
+                }
+                EditorEvent::None
+            }
+            EditorKey::Delete => {
+                if self.cursor < self.buffer.len() {
+                    let next = next_boundary(&self.buffer, self.cursor);
+                    self.buffer.drain(self.cursor..next);
+                }
+                EditorEvent::None
+            }
+            EditorKey::Left => {
+                if self.cursor > 0 {
+                    self.cursor = prev_boundary(&self.buffer, self.cursor);
+                }
+                EditorEvent::None
+            }
+            EditorKey::Right => {
+                if self.cursor < self.buffer.len() {
+                    self.cursor = next_boundary(&self.buffer, self.cursor);
+                }
+                EditorEvent::None
+            }
+            EditorKey::Home | EditorKey::CtrlA => {
+                self.cursor = 0;
+                EditorEvent::None
+            }
+            EditorKey::End | EditorKey::CtrlE => {
+                self.cursor = self.buffer.len();
+                EditorEvent::None
+            }
+            EditorKey::CtrlU => {
+                self.buffer.drain(0..self.cursor);
+                self.cursor = 0;
+                EditorEvent::None
+            }
+            EditorKey::CtrlW => {
+                self.delete_word_back();
+                EditorEvent::None
+            }
+            EditorKey::Up => {
+                self.history_prev();
+                EditorEvent::None
+            }
+            EditorKey::Down => {
+                self.history_next();
+                EditorEvent::None
+            }
+            EditorKey::Enter => {
+                let text = self.buffer.clone();
+                if text.trim().is_empty() {
+                    self.reset_input();
+                    return EditorEvent::None;
+                }
+                if self.history.last().map(String::as_str) != Some(text.as_str()) {
+                    self.history.push(text.clone());
+                }
+                self.reset_input();
+                self.ctrl_c_armed = false;
+                EditorEvent::Submit(text)
+            }
+            EditorKey::CtrlC => {
+                if !self.buffer.is_empty() {
+                    self.reset_input();
+                    self.ctrl_c_armed = true;
+                    EditorEvent::Cleared
+                } else if self.ctrl_c_armed {
+                    self.ctrl_c_armed = false;
+                    EditorEvent::Exit
+                } else {
+                    self.ctrl_c_armed = true;
+                    EditorEvent::ExitArmed
+                }
+            }
+            EditorKey::CtrlD => {
+                if self.buffer.is_empty() {
+                    EditorEvent::Exit
+                } else {
+                    if self.cursor < self.buffer.len() {
+                        let next = next_boundary(&self.buffer, self.cursor);
+                        self.buffer.drain(self.cursor..next);
+                    }
+                    EditorEvent::None
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Pure live shell tail ring buffer, activity indicator, approval helper
+
+/// Ring buffer keeping the last `limit` sanitized lines of running command output.
+#[derive(Clone, Debug)]
+pub struct TailBuffer {
+    limit: usize,
+    completed: VecDeque<String>,
+    partial: String,
+    filter: ControlFilter,
+    carry_cr: bool,
+}
+
+impl TailBuffer {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            completed: VecDeque::new(),
+            partial: String::new(),
+            filter: ControlFilter::new(),
+            carry_cr: false,
+        }
+    }
+
+    fn push_completed(&mut self, line: String) {
+        if self.completed.len() == self.limit {
+            self.completed.pop_front();
+        }
+        self.completed.push_back(line);
+    }
+
+    fn push_clean_char(&mut self, ch: char) {
+        if ch == '\n' {
+            let line = std::mem::take(&mut self.partial);
+            self.push_completed(line);
+            return;
+        }
+        self.partial.push(ch);
+        if self.partial.len() > MAX_TAIL_LINE_LEN {
+            let mut cut = self.partial.len() - MAX_TAIL_LINE_LEN;
+            while cut < self.partial.len() && !self.partial.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.partial.drain(..cut);
+        }
+    }
+
+    pub fn push_chunk(&mut self, chunk: &str) {
+        for ch in chunk.chars() {
+            if self.carry_cr {
+                self.carry_cr = false;
+                if ch == '\n' {
+                    if let Some(clean) = self.filter.feed('\n') {
+                        self.push_clean_char(clean);
+                    }
+                    continue;
+                }
+                if let Some(clean) = self.filter.feed('\r') {
+                    self.push_clean_char(clean);
+                }
+            }
+            if ch == '\r' {
+                self.carry_cr = true;
+                continue;
+            }
+            if let Some(clean) = self.filter.feed(ch) {
+                self.push_clean_char(clean);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_line(&mut self, line: &str) {
+        self.push_chunk(line);
+        self.push_chunk("\n");
+    }
+
+    /// Up to the last `limit` lines, including the current partial line when non-empty.
+    pub fn snapshot(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.completed.iter().cloned().collect();
+        if !self.partial.is_empty() {
+            lines.push(self.partial.clone());
+            if lines.len() > self.limit {
+                lines.remove(0);
+            }
+        }
+        lines
+    }
+
+    #[allow(dead_code)]
+    pub fn render(&self) -> String {
+        self.snapshot().join("\n")
+    }
+
+    #[allow(dead_code)]
+    pub fn flush_partial(&mut self) {
+        if !self.partial.is_empty() {
+            let line = std::mem::take(&mut self.partial);
+            self.push_completed(line);
+        }
+        self.filter.reset();
+        self.carry_cr = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.completed.clear();
+        self.partial.clear();
+        self.filter.reset();
+        self.carry_cr = false;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActivityIndicator {
+    label: Option<String>,
+    frame: usize,
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+impl ActivityIndicator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, label: &str) {
+        let clean = sanitize_text(label)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean = truncate_chars(&clean, 80);
+        self.label = if clean.is_empty() { None } else { Some(clean) };
+    }
+
+    pub fn clear(&mut self) {
+        self.label = None;
+    }
+
+    #[allow(dead_code)]
+    pub fn active(&self) -> bool {
+        self.label.is_some()
+    }
+
+    pub fn tick(&mut self) {
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    pub fn render(&self, color: bool) -> String {
+        match &self.label {
+            Some(label) => theme::activity_row(label, self.frame, color),
+            None => String::new(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalChoice {
+    Yes,
+    No,
+    Always,
+}
+
+/// Parse one approval answer. Empty input is always `No` so it can never run a tool.
+#[allow(dead_code)]
+pub fn parse_approval(input: &str) -> Option<ApprovalChoice> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => Some(ApprovalChoice::Yes),
+        "" | "n" | "no" => Some(ApprovalChoice::No),
+        "a" | "always" => Some(ApprovalChoice::Always),
+        _ => None,
+    }
+}
+
+/// Clean one-line approval prompt: `Allow <tool>: <detail>? [y/n/a]`.
+#[allow(dead_code)]
+pub fn format_approval_prompt(tool: &str, detail: &str, alwaysable: bool, color: bool) -> String {
+    let clean = |text: &str| {
+        sanitize_text(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let tool = clean(tool);
+    let detail = truncate_chars(&clean(detail), 60);
+    let choices = if alwaysable { "[y/n/a]" } else { "[y/n]" };
+    let question = if detail.is_empty() {
+        format!("Allow {tool}? {choices}")
+    } else {
+        format!("Allow {tool}: {detail}? {choices}")
+    };
+    if theme::no_color(color) {
+        return question;
+    }
+    let tool_part = theme::bold(&tool, color);
+    let choices_part = theme::accent(choices, color);
+    if detail.is_empty() {
+        format!("Allow {tool_part}? {choices_part}")
+    } else {
+        format!("Allow {tool_part}: {detail}? {choices_part}")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Turn rendering (incremental Markdown + tool/status lines)
+
+struct TurnUi {
+    out: io::Stdout,
+    crlf: bool,
+    color: bool,
+    md: MarkdownStream,
+    activity: ActivityIndicator,
+    tail: TailBuffer,
+    usage: UsageTotals,
+    live_cols: Option<Arc<AtomicUsize>>,
+    applied_cols: usize,
+}
+
+impl TurnUi {
+    fn new(color: bool, cols: usize, crlf: bool) -> Self {
+        Self {
+            out: io::stdout(),
+            crlf,
+            color,
+            md: MarkdownStream::new(color, cols),
+            activity: ActivityIndicator::new(),
+            tail: TailBuffer::new(3),
+            usage: UsageTotals::default(),
+            live_cols: None,
+            applied_cols: cols,
+        }
+    }
+
+    fn with_live_cols(mut self, live_cols: Arc<AtomicUsize>) -> Self {
+        self.live_cols = Some(live_cols);
+        self
+    }
+
+    fn sync_cols(&mut self) {
+        if let Some(shared) = &self.live_cols {
+            let cols = shared.load(Ordering::Relaxed);
+            if cols != self.applied_cols {
+                self.md.set_cols(cols);
+                self.applied_cols = cols;
+            }
+        }
+    }
+
+    /// Finish any open Markdown line before writing a tool/status/error row, so rows never glue
+    /// onto streaming prose that had no trailing newline yet.
+    fn flush_markdown_line(&mut self) {
+        let tail = self.md.flush();
+        if !tail.is_empty() {
+            self.write_text(&tail);
+            if !tail.ends_with('\n') {
+                self.write_text("\n");
+            }
+        }
+    }
+
+    fn write_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.crlf {
+            let _ = write_crlf(&mut self.out, text);
+        } else {
+            let _ = write_plain(&mut self.out, text);
+        }
+    }
+
+    fn handle_event(&mut self, event: AgentEvent) {
+        self.sync_cols();
+        match event {
+            AgentEvent::Text { delta } => {
+                let rendered = self.md.push(&delta);
+                self.write_text(&rendered);
+            }
+            AgentEvent::Reasoning { .. } => {}
+            AgentEvent::ToolStart { call } => {
+                self.flush_markdown_line();
+                let label = format_tool_activity(&call);
+                self.activity.set(&label);
+                self.activity.tick();
+                let row = self.activity.render(self.color);
+                if !row.is_empty() {
+                    self.write_text(&row);
+                    self.write_text("\n");
+                }
+            }
+            AgentEvent::ToolEnd {
+                call,
+                result,
+                error,
+            } => {
+                self.flush_markdown_line();
+                self.activity.clear();
+                if call.function.name == "shell" {
+                    self.tail.clear();
+                    self.tail.push_chunk(&result);
+                    let lines = self.tail.snapshot();
+                    if error {
+                        let last = lines
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| "failed".to_string());
+                        let clean = truncate_chars(
+                            &sanitize_text(&last)
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            120,
+                        );
+                        let row = format!(
+                            "{} {}",
+                            theme::error("✗", self.color),
+                            theme::error(&clean, self.color)
+                        );
+                        self.write_text(&row);
+                        self.write_text("\n");
+                    } else {
+                        let start = lines.len().saturating_sub(3);
+                        let rail = theme::dim("│", self.color);
+                        for line in &lines[start..] {
+                            self.write_text(&format!("  {rail} {line}\n"));
+                        }
+                    }
+                } else if error {
+                    let clean = truncate_chars(
+                        &sanitize_text(&result)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        120,
+                    );
+                    let row = format!(
+                        "{} {}",
+                        theme::error("✗", self.color),
+                        theme::error(&clean, self.color)
+                    );
+                    self.write_text(&row);
+                    self.write_text("\n");
+                }
+            }
+            AgentEvent::Usage { usage } => self.usage.add(&usage),
+            AgentEvent::Error { message } => {
+                self.flush_markdown_line();
+                let clean = sanitize_text(&message)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let row = format!("{} {}\n", theme::error("Error:", self.color), clean);
+                self.write_text(&row);
+            }
+            AgentEvent::End => {}
+        }
+    }
+
+    fn finish(&mut self) {
+        self.sync_cols();
+        let tail = self.md.flush();
+        self.write_text(&tail);
+    }
+}
+
+fn tool_arg_text(call: &ToolCall) -> String {
+    let key = match call.function.name.as_str() {
+        "shell" => "command",
+        "read" | "write" | "edit" => "path",
+        "search" | "glob" => "pattern",
+        "web" => "url",
+        _ => "",
+    };
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+        && !key.is_empty()
+        && let Some(text) = value.get(key).and_then(|item| item.as_str())
+    {
+        return text.to_string();
+    }
+    call.function.arguments.clone()
+}
+
+fn format_tool_activity(call: &ToolCall) -> String {
+    let verb = match call.function.name.as_str() {
+        "shell" => "Running",
+        "read" => "Reading",
+        "write" => "Writing",
+        "edit" => "Editing",
+        "search" => "Searching",
+        "glob" => "Finding",
+        "web" => "Fetching",
+        other => other,
+    };
+    let arg = sanitize_text(&tool_arg_text(call))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let arg = truncate_chars(&arg, 80);
+    if arg.is_empty() {
+        verb.to_string()
+    } else {
+        format!("{verb} {arg}")
+    }
+}
+
+fn write_plain(out: &mut impl Write, text: &str) -> io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
+}
+
+fn write_crlf(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut buffer = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '\n' => buffer.push_str("\r\n"),
+            '\r' => {}
+            other => buffer.push(other),
+        }
+    }
+    out.write_all(buffer.as_bytes())?;
+    out.flush()
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Non-TTY line mode
+
+enum LineInput {
+    Line(String),
+    Eof,
+    Error(String),
+}
+
+#[derive(Debug)]
+enum LoopEvent {
+    Key(EditorKey),
+    Resize(usize),
+    Signal,
+}
+
+fn clamp_terminal_cols(cols: usize) -> usize {
+    cols.max(MIN_TERMINAL_COLS)
+}
+
+fn apply_resize(cols: &mut usize, new_cols: usize) {
+    *cols = clamp_terminal_cols(new_cols);
+}
+
+#[cfg(unix)]
+fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
+    use tokio::signal::unix::{SignalKind, signal as unix_signal};
+    let sigterm = unix_signal(SignalKind::terminate()).ok();
+    let sighup = unix_signal(SignalKind::hangup()).ok();
+    tokio::spawn(async move {
+        let mut sigterm = sigterm;
+        let mut sighup = sighup;
+        tokio::select! {
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(stream) => { let _ = stream.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(stream) => { let _ = stream.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        let _ = tx.send(signal);
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = tx.send(signal);
+    });
+}
+
+async fn run_line_mode(session: &mut Session) -> i32 {
+    let color = io::stdout().is_terminal() && !theme::no_color(true);
+    let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<()>();
+    spawn_signal_watcher(signal_tx, ());
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<LineInput>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        loop {
+            let mut raw = Vec::new();
+            let read = {
+                let mut lock = stdin.lock();
+                lock.read_until(b'\n', &mut raw)
+            };
+            match read {
+                Ok(0) => {
+                    let _ = line_tx.send(LineInput::Eof);
+                    break;
+                }
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&raw);
+                    let line = line.trim_end_matches(['\r', '\n']).to_string();
+                    if line_tx.send(LineInput::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = line_tx.send(LineInput::Error(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    tokio::task::yield_now().await;
+    loop {
+        let input = tokio::select! {
+            biased;
+            _ = signal_rx.recv() => return 0,
+            maybe = line_rx.recv() => match maybe {
+                Some(input) => input,
+                None => return 0,
+            },
+        };
+        match input {
+            LineInput::Eof => return 0,
+            LineInput::Error(err) => {
+                let mut stderr = io::stderr().lock();
+                let _ = writeln!(stderr, "Error: {err}");
+                let _ = stderr.flush();
+                return 1;
+            }
+            LineInput::Line(line) => match commands::route_input(&line) {
+                InputRoute::Empty => continue,
+                InputRoute::Command(command) => {
+                    let outcome = execute_command(session, command);
+                    if !outcome.output.is_empty() {
+                        let mut out = io::stdout();
+                        let _ = write_plain(&mut out, &outcome.output);
+                    }
+                    if outcome.exit {
+                        return 0;
+                    }
+                }
+                InputRoute::Prompt(prompt) => {
+                    if run_line_turn(session, &prompt, color, &mut signal_rx).await {
+                        return 0;
+                    }
+                }
+            },
+        }
+    }
+}
+
+async fn run_line_turn(
+    session: &mut Session,
+    prompt: &str,
+    color: bool,
+    signal_rx: &mut UnboundedReceiver<()>,
+) -> bool {
+    let cancel = CancellationToken::new();
+    let mut ui = TurnUi::new(color, 80, false);
+    let mut interrupted = false;
+    let _outcome = {
+        let mut emit = |event: AgentEvent| ui.handle_event(event);
+        let turn = session.run_turn(prompt, &cancel, &mut emit);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut turn => break result,
+                maybe = signal_rx.recv(), if !interrupted => {
+                    let _ = maybe;
+                    interrupted = true;
+                    cancel.cancel();
+                }
+            }
+        }
+    };
+    ui.finish();
+    session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
+    session.usage.completion = session.usage.completion.saturating_add(ui.usage.completion);
+    session.usage.cached = session.usage.cached.saturating_add(ui.usage.cached);
+    session.usage.calls += ui.usage.calls;
+    interrupted
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Interactive TTY mode (inline, never alternate screen)
+
+struct TerminalGuard {
+    active: bool,
+}
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let guard = Self { active: true };
+        let mut out = io::stdout();
+        execute!(out, EnableBracketedPaste, Show)?;
+        out.flush()?;
+        Ok(guard)
+    }
+
+    fn hide_cursor(&mut self) -> io::Result<()> {
+        let mut out = io::stdout();
+        execute!(out, Hide)?;
+        out.flush()
+    }
+
+    fn show_cursor(&mut self) -> io::Result<()> {
+        let mut out = io::stdout();
+        execute!(out, Show)?;
+        out.flush()
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut out = io::stdout();
+        let _ = execute!(out, DisableBracketedPaste, Show, ResetColor);
+        let _ = out.flush();
+        let _ = disable_raw_mode();
+        self.active = false;
+    }
+}
+
+fn map_key_event(key: KeyEvent) -> Option<EditorKey> {
+    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+        return None;
+    }
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(ch) => {
+            if ctrl {
+                return match ch.to_ascii_lowercase() {
+                    'a' => Some(EditorKey::CtrlA),
+                    'c' => Some(EditorKey::CtrlC),
+                    'd' => Some(EditorKey::CtrlD),
+                    'e' => Some(EditorKey::CtrlE),
+                    'u' => Some(EditorKey::CtrlU),
+                    'w' => Some(EditorKey::CtrlW),
+                    _ => None,
+                };
+            }
+            match ch {
+                '\x01' => Some(EditorKey::CtrlA),
+                '\x03' => Some(EditorKey::CtrlC),
+                '\x04' => Some(EditorKey::CtrlD),
+                '\x05' => Some(EditorKey::CtrlE),
+                '\x15' => Some(EditorKey::CtrlU),
+                '\x17' => Some(EditorKey::CtrlW),
+                c if c.is_control() => None,
+                _ if alt => None,
+                c => Some(EditorKey::Char(c)),
+            }
+        }
+        KeyCode::Enter => {
+            if alt {
+                Some(EditorKey::Paste("\n".to_string()))
+            } else {
+                Some(EditorKey::Enter)
+            }
+        }
+        KeyCode::Backspace => Some(EditorKey::Backspace),
+        KeyCode::Delete => Some(EditorKey::Delete),
+        KeyCode::Left => Some(EditorKey::Left),
+        KeyCode::Right => Some(EditorKey::Right),
+        KeyCode::Home => Some(EditorKey::Home),
+        KeyCode::End => Some(EditorKey::End),
+        KeyCode::Up => Some(EditorKey::Up),
+        KeyCode::Down => Some(EditorKey::Down),
+        _ => None,
+    }
+}
+
+fn spawn_input_reader(
+    tx: UnboundedSender<LoopEvent>,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Relaxed) {
+            match event::poll(Duration::from_millis(40)) {
+                Ok(true) => match event::read() {
+                    Ok(Event::Key(key)) => {
+                        if let Some(mapped) = map_key_event(key)
+                            && tx.send(LoopEvent::Key(mapped)).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Event::Paste(text)) => {
+                        if tx.send(LoopEvent::Key(EditorKey::Paste(text))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Event::Resize(cols, _rows)) => {
+                        if tx.send(LoopEvent::Resize(cols as usize)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    (stop, handle)
+}
+
+fn draw_prompt(
+    out: &mut io::Stdout,
+    editor: &LineEditor,
+    prompt_styled: &str,
+    prompt_width: usize,
+) -> io::Result<()> {
+    let display = editor.display_single_line();
+    let column = prompt_width + editor.cursor_col();
+    let mut buffer = String::new();
+    buffer.push_str("\r\x1b[2K");
+    buffer.push_str(prompt_styled);
+    buffer.push_str(&display);
+    buffer.push('\r');
+    if column > 0 {
+        buffer.push_str(&format!("\x1b[{column}C"));
+    }
+    out.write_all(buffer.as_bytes())?;
+    out.flush()
+}
+
+async fn run_tty(session: &mut Session) -> i32 {
+    let color = !theme::no_color(true);
+    let mut guard = match TerminalGuard::enter() {
+        Ok(guard) => guard,
+        Err(err) => return setup_error(&format!("cannot enter terminal raw mode: {err}"), 1),
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
+    spawn_signal_watcher(tx.clone(), LoopEvent::Signal);
+    let (stop, input_handle) = spawn_input_reader(tx);
+    tokio::task::yield_now().await;
+    let code = tty_loop(session, color, &mut rx, &mut guard).await;
+    stop.store(true, Ordering::Relaxed);
+    let _ = input_handle.join();
+    drop(guard);
+    code
+}
+
+async fn tty_loop(
+    session: &mut Session,
+    color: bool,
+    rx: &mut UnboundedReceiver<LoopEvent>,
+    guard: &mut TerminalGuard,
+) -> i32 {
+    let mut cols = clamp_terminal_cols(
+        crossterm::terminal::size()
+            .map(|(width, _)| width as usize)
+            .unwrap_or(80),
+    );
+    let prompt_styled = format!("{} ", theme::accent(">", color));
+    let prompt_width = 2usize;
+    let mut editor = LineEditor::new();
+    let mut out = io::stdout();
+    let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+    loop {
+        let loop_event = match rx.recv().await {
+            Some(event) => event,
+            None => {
+                let _ = write_crlf(&mut out, "\n");
+                return 0;
+            }
+        };
+        let key = match loop_event {
+            LoopEvent::Signal => return 0,
+            LoopEvent::Resize(new_cols) => {
+                apply_resize(&mut cols, new_cols);
+                let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+                continue;
+            }
+            LoopEvent::Key(key) => key,
+        };
+        let event = editor.handle_key(key);
+        match event {
+            EditorEvent::None | EditorEvent::Cleared | EditorEvent::Abort => {
+                let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+            }
+            EditorEvent::ExitArmed => {
+                let _ = out.write_all(b"\r\x1b[2K");
+                let hint = theme::dim("press Ctrl+C again to exit", color);
+                let _ = write_crlf(&mut out, &format!("{hint}\n"));
+                let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+            }
+            EditorEvent::Exit => {
+                let _ = write_crlf(&mut out, "\n");
+                return 0;
+            }
+            EditorEvent::Submit(text) => {
+                if write_crlf(&mut out, "\n").is_err() {
+                    return 1;
+                }
+                match commands::route_input(&text) {
+                    InputRoute::Empty => {
+                        let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+                    }
+                    InputRoute::Command(command) => {
+                        let outcome = execute_command(session, command);
+                        if !outcome.output.is_empty() {
+                            let _ = write_crlf(&mut out, &outcome.output);
+                        }
+                        if outcome.exit {
+                            return 0;
+                        }
+                        let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+                    }
+                    InputRoute::Prompt(prompt) => {
+                        let quit = run_tty_turn(
+                            session,
+                            &prompt,
+                            color,
+                            &mut cols,
+                            &mut editor,
+                            rx,
+                            guard,
+                        )
+                        .await;
+                        if quit {
+                            let _ = write_crlf(&mut out, "\n");
+                            return 0;
+                        }
+                        let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_tty_turn(
+    session: &mut Session,
+    prompt: &str,
+    color: bool,
+    cols: &mut usize,
+    editor: &mut LineEditor,
+    rx: &mut UnboundedReceiver<LoopEvent>,
+    guard: &mut TerminalGuard,
+) -> bool {
+    editor.set_busy(true);
+    let cancel = CancellationToken::new();
+    let live_cols = Arc::new(AtomicUsize::new(*cols));
+    let mut ui = TurnUi::new(color, *cols, true).with_live_cols(live_cols.clone());
+    let live_for_select = live_cols.clone();
+    let mut exit_requested = false;
+    let _ = guard.hide_cursor();
+    let outcome = {
+        let mut emit = |event: AgentEvent| ui.handle_event(event);
+        let turn = session.run_turn(prompt, &cancel, &mut emit);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut turn => break result,
+                maybe = rx.recv() => {
+                    match maybe {
+                        Some(LoopEvent::Key(EditorKey::CtrlC)) => match editor.handle_key(EditorKey::CtrlC) {
+                            EditorEvent::Abort => cancel.cancel(),
+                            EditorEvent::Exit => {
+                                exit_requested = true;
+                                cancel.cancel();
+                            }
+                            _ => {}
+                        },
+                        Some(LoopEvent::Resize(new_cols)) => {
+                            let clamped = clamp_terminal_cols(new_cols);
+                            *cols = clamped;
+                            live_for_select.store(clamped, Ordering::Relaxed);
+                        }
+                        Some(LoopEvent::Signal) => {
+                            exit_requested = true;
+                            cancel.cancel();
+                        }
+                        Some(LoopEvent::Key(_)) => {}
+                        None => cancel.cancel(),
+                    }
+                }
+            }
+        }
+    };
+    ui.finish();
+    session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
+    session.usage.completion = session.usage.completion.saturating_add(ui.usage.completion);
+    session.usage.cached = session.usage.cached.saturating_add(ui.usage.cached);
+    session.usage.calls += ui.usage.calls;
+    editor.set_busy(false);
+    let _ = guard.show_cursor();
+    let _ = outcome;
+    exit_requested
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn type_text(editor: &mut LineEditor, text: &str) {
+        for ch in text.chars() {
+            editor.handle_key(EditorKey::Char(ch));
+        }
+    }
+
+    #[test]
+    fn editor_moves_by_unicode_width_and_edits_emoji_safely() {
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, "a🚀b");
+        assert_eq!(editor.buffer(), "a🚀b");
+        assert_eq!(editor.cursor_position(), "a🚀b".len());
+        assert_eq!(editor.cursor_col(), 4);
+        editor.handle_key(EditorKey::Home);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), 1);
+        assert_eq!(editor.cursor_col(), 1);
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), 5);
+        assert_eq!(editor.cursor_col(), 3);
+        editor.handle_key(EditorKey::CtrlE);
+        assert_eq!(editor.cursor_position(), editor.buffer().len());
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 5);
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "ab");
+        assert_eq!(editor.cursor_position(), 1);
+        editor.handle_key(EditorKey::Delete);
+        assert_eq!(editor.buffer(), "a");
+        editor.handle_key(EditorKey::End);
+        type_text(&mut editor, " 日本 🚀");
+        editor.handle_key(EditorKey::CtrlA);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::CtrlE);
+        editor.handle_key(EditorKey::CtrlU);
+        assert_eq!(editor.buffer(), "");
+        assert_eq!(editor.cursor_position(), 0);
+    }
+
+    #[test]
+    fn editor_combining_mark_moves_and_deletes_as_one_grapheme() {
+        let combining = "e\u{0301}";
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, combining);
+        assert_eq!(editor.buffer(), combining);
+        assert_eq!(editor.buffer().graphemes(true).count(), 1);
+        assert_eq!(editor.cursor_col(), 1);
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "");
+
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, &format!("{combining}x"));
+        editor.handle_key(EditorKey::Home);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), combining.len());
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), format!("{combining}x").len());
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), combining.len());
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Delete);
+        assert_eq!(editor.buffer(), "x");
+        assert_eq!(editor.cursor_position(), 0);
+    }
+
+    #[test]
+    fn editor_zwj_family_and_flag_are_single_graphemes() {
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(family.graphemes(true).count(), 1);
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, family);
+        assert_eq!(editor.buffer(), family);
+        assert_eq!(editor.buffer().graphemes(true).count(), 1);
+        assert_eq!(editor.cursor_col(), 2);
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), family.len());
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "");
+
+        let flag = "🇻🇳";
+        assert_eq!(flag.graphemes(true).count(), 1);
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, flag);
+        assert_eq!(editor.buffer().graphemes(true).count(), 1);
+        assert_eq!(editor.cursor_col(), 2);
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Delete);
+        assert_eq!(editor.buffer(), "");
+
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, &format!("{family}x"));
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), family);
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "");
+        assert_eq!(editor.cursor_col(), 0);
+    }
+
+    #[test]
+    fn editor_ctrl_w_deletes_previous_word() {
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, "one two three");
+        editor.handle_key(EditorKey::CtrlW);
+        assert_eq!(editor.buffer(), "one two ");
+        editor.handle_key(EditorKey::CtrlW);
+        assert_eq!(editor.buffer(), "one ");
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "one");
+    }
+
+    #[test]
+    fn editor_history_up_down_roundtrips_and_preserves_draft() {
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, "first");
+        assert_eq!(
+            editor.handle_key(EditorKey::Enter),
+            EditorEvent::Submit("first".to_string())
+        );
+        type_text(&mut editor, "second");
+        assert_eq!(
+            editor.handle_key(EditorKey::Enter),
+            EditorEvent::Submit("second".to_string())
+        );
+        assert_eq!(editor.history(), &["first", "second"]);
+        type_text(&mut editor, "draft");
+        editor.handle_key(EditorKey::Up);
+        assert_eq!(editor.buffer(), "second");
+        editor.handle_key(EditorKey::Up);
+        assert_eq!(editor.buffer(), "first");
+        editor.handle_key(EditorKey::Up);
+        assert_eq!(editor.buffer(), "first");
+        editor.handle_key(EditorKey::Down);
+        assert_eq!(editor.buffer(), "second");
+        editor.handle_key(EditorKey::Down);
+        assert_eq!(editor.buffer(), "draft");
+        editor.handle_key(EditorKey::Down);
+        assert_eq!(editor.buffer(), "draft");
+    }
+
+    #[test]
+    fn editor_bracketed_paste_is_atomic_and_sanitized() {
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, "ab");
+        editor.handle_key(EditorKey::Left);
+        editor.handle_key(EditorKey::Paste("X\x1b[31mY\x07\r\nZ\t!".to_string()));
+        assert_eq!(editor.buffer(), "aXY\nZ    !b");
+        assert_eq!(editor.cursor_position(), 1 + "XY\nZ    !".len());
+        let mut plain = LineEditor::new();
+        plain.handle_key(EditorKey::Paste("line1\r\nline2\rline3".to_string()));
+        assert_eq!(plain.buffer(), "line1\nline2\nline3");
+        assert_eq!(plain.display_single_line(), "line1 line2 line3");
+        assert_eq!(plain.cursor_col(), "line1 line2 line3".len());
+    }
+
+    #[test]
+    fn editor_ctrl_c_and_ctrl_d_exit_rules() {
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, "abc");
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::Cleared);
+        assert_eq!(editor.buffer(), "");
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::Exit);
+        let mut editor = LineEditor::new();
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::ExitArmed);
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::Exit);
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, "x");
+        assert_eq!(editor.handle_key(EditorKey::CtrlD), EditorEvent::None);
+        assert_eq!(editor.buffer(), "x");
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.handle_key(EditorKey::CtrlD), EditorEvent::Exit);
+    }
+
+    #[test]
+    fn editor_busy_ctrl_c_aborts_then_exits_and_ignores_other_keys() {
+        let mut editor = LineEditor::new();
+        editor.set_busy(true);
+        type_text(&mut editor, "ignored");
+        assert_eq!(editor.buffer(), "");
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::Abort);
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::Exit);
+        editor.set_busy(false);
+        assert_eq!(editor.handle_key(EditorKey::CtrlC), EditorEvent::ExitArmed);
+    }
+
+    #[test]
+    fn editor_enter_ignores_empty_and_clears_submitted_text() {
+        let mut editor = LineEditor::new();
+        assert_eq!(editor.handle_key(EditorKey::Enter), EditorEvent::None);
+        type_text(&mut editor, "   ");
+        assert_eq!(editor.handle_key(EditorKey::Enter), EditorEvent::None);
+        assert_eq!(editor.buffer(), "");
+        type_text(&mut editor, "hi");
+        editor.handle_key(EditorKey::Enter);
+        assert!(editor.buffer().is_empty());
+        assert_eq!(editor.history(), &["hi"]);
+    }
+
+    #[test]
+    fn tail_buffer_keeps_last_n_sanitized_lines() {
+        let mut tail = TailBuffer::new(2);
+        tail.push_chunk("one\n");
+        tail.push_chunk("\x1b[31mtwo\x1b[0m\r\n");
+        tail.push_chunk("three\npartial");
+        assert_eq!(
+            tail.snapshot(),
+            vec!["three".to_string(), "partial".to_string()]
+        );
+        assert_eq!(tail.render(), "three\npartial");
+        tail.push_chunk(" more\nfour\n");
+        assert_eq!(
+            tail.snapshot(),
+            vec!["partial more".to_string(), "four".to_string()]
+        );
+        assert!(!tail.render().contains('\x1b'));
+        tail.flush_partial();
+        assert_eq!(
+            tail.snapshot(),
+            vec!["partial more".to_string(), "four".to_string()]
+        );
+        tail.push_chunk("tail");
+        tail.flush_partial();
+        assert_eq!(
+            tail.snapshot(),
+            vec!["four".to_string(), "tail".to_string()]
+        );
+        tail.clear();
+        assert!(tail.snapshot().is_empty());
+    }
+
+    #[test]
+    fn tail_buffer_strips_controls_and_handles_osc_split_across_chunks() {
+        let mut tail = TailBuffer::new(4);
+        tail.push_chunk("safe \x1b]0;tit");
+        tail.push_chunk("le\x07 text\x00\x7f\u{9b}31m done\n");
+        assert_eq!(tail.snapshot(), vec!["safe  text done".to_string()]);
+        let mut tail = TailBuffer::new(4);
+        tail.push_line("line1");
+        tail.push_line("line2");
+        assert_eq!(
+            tail.snapshot(),
+            vec!["line1".to_string(), "line2".to_string()]
+        );
+    }
+
+    #[test]
+    fn activity_indicator_sanitizes_and_renders_plain_when_color_off() {
+        let mut activity = ActivityIndicator::new();
+        assert!(!activity.active());
+        assert_eq!(activity.render(false), "");
+        activity.set("Running \x1b[31mecho\x07 hi");
+        assert!(activity.active());
+        assert_eq!(activity.render(false), "• Running echo hi");
+        assert!(!activity.render(false).contains('\x1b'));
+        activity.tick();
+        if theme::no_color(true) {
+            assert!(!activity.render(true).contains('\x1b'));
+        } else {
+            assert!(activity.render(true).contains('\x1b'));
+        }
+        activity.clear();
+        assert!(!activity.active());
+    }
+
+    #[test]
+    fn approval_parser_and_prompt_are_pure_and_clean() {
+        assert_eq!(parse_approval("y"), Some(ApprovalChoice::Yes));
+        assert_eq!(parse_approval(" YES "), Some(ApprovalChoice::Yes));
+        assert_eq!(parse_approval(""), Some(ApprovalChoice::No));
+        assert_eq!(parse_approval("no"), Some(ApprovalChoice::No));
+        assert_eq!(parse_approval("a"), Some(ApprovalChoice::Always));
+        assert_eq!(parse_approval("always"), Some(ApprovalChoice::Always));
+        assert_eq!(parse_approval("maybe"), None);
+        let prompt = format_approval_prompt("shell", "echo \x1b[31mhi\x07\nnow", true, false);
+        assert_eq!(prompt, "Allow shell: echo hi now? [y/n/a]");
+        assert!(!prompt.contains('\x1b'));
+        let prompt = format_approval_prompt("write", "file.txt", false, false);
+        assert!(prompt.ends_with("[y/n]"), "{prompt}");
+        let colored = format_approval_prompt("shell", "ls", true, true);
+        if theme::no_color(true) {
+            assert_eq!(colored, "Allow shell: ls? [y/n/a]");
+        } else {
+            assert!(colored.contains("\x1b[1mshell\x1b[0m"), "{colored}");
+        }
+    }
+
+    #[test]
+    fn key_mapping_handles_ctrl_alt_enter_and_ignores_release() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(map_key_event(ctrl_c), Some(EditorKey::CtrlC));
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(map_key_event(ctrl_d), Some(EditorKey::CtrlD));
+        let raw_ctrl_u = KeyEvent::new(KeyCode::Char('\u{15}'), KeyModifiers::NONE);
+        assert_eq!(map_key_event(raw_ctrl_u), Some(EditorKey::CtrlU));
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        assert_eq!(
+            map_key_event(alt_enter),
+            Some(EditorKey::Paste("\n".to_string()))
+        );
+        let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        release.kind = KeyEventKind::Release;
+        assert_eq!(map_key_event(release), None);
+    }
+
+    #[test]
+    fn resize_updates_stored_width_and_markdown_rule_width() {
+        let mut cols = clamp_terminal_cols(120);
+        assert_eq!(cols, 120);
+        apply_resize(&mut cols, 64);
+        assert_eq!(cols, 64);
+        apply_resize(&mut cols, 5);
+        assert_eq!(cols, MIN_TERMINAL_COLS);
+
+        let mut md = MarkdownStream::new(false, cols);
+        apply_resize(&mut cols, 42);
+        md.set_cols(cols);
+        assert_eq!(md.push("---\n"), format!("{}\n", "─".repeat(42)));
+        md.set_cols(2);
+        assert_eq!(md.push("---\n"), "───\n");
+        assert!(is_mutating_tool("shell"));
+        assert!(is_mutating_tool("write"));
+        assert!(is_mutating_tool("edit"));
+        assert!(!is_mutating_tool("read"));
+        assert!(!is_mutating_tool("search"));
+        assert!(!is_mutating_tool("glob"));
+    }
+
+    #[test]
+    fn tool_activity_is_one_clean_bounded_line() {
+        let call = ToolCall::new(
+            "call_1",
+            "shell",
+            r#"{"command":"echo \u001b[31mhi\u0007 now\nnext"}"#,
+        );
+        let label = format_tool_activity(&call);
+        assert_eq!(label, "Running echo hi now next");
+        assert!(!label.contains('\x1b'));
+        assert!(!label.contains('\n'));
+    }
+}
