@@ -3,7 +3,7 @@
 // Levels (CLAUDE.md "Test and evidence standard"): L1 contract → L2 format → L3 errors → L4 real-world edges.
 // All providers here are scripted fakes; nothing talks to a real router.
 import { describe, expect, test } from "bun:test";
-import { createAgent, type AgentEvent } from "../src/agent.ts";
+import { type AgentEvent, createAgent } from "../src/agent.ts";
 import type { AssistantMessage, Message, Provider, ToolCall, ToolSchema } from "../src/provider.ts";
 import type { Tool } from "../src/tools/index.ts";
 
@@ -30,19 +30,27 @@ const say = (text: string, finishReason: string | null = "stop"): Turn =>
 
 let idSeq = 0;
 const call = (name: string, args: string | object = {}, id = `call_${++idSeq}`): ToolCall => ({
-  id, type: "function", function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) },
+  id,
+  type: "function",
+  function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) },
 });
 const use = (calls: ToolCall[], text = ""): Turn =>
   async function* () {
     if (text) yield { type: "text", delta: text };
-    yield { type: "done", message: { role: "assistant", content: text || null, tool_calls: calls }, finishReason: "tool_calls" };
+    yield {
+      type: "done",
+      message: { role: "assistant", content: text || null, tool_calls: calls },
+      finishReason: "tool_calls",
+    };
   };
 
 // A turn that streams some text, then hangs until aborted (like a real fetch under an AbortSignal).
 const hang = (text = "partial"): Turn =>
   async function* (_m, _t, signal) {
     yield { type: "text", delta: text };
-    await new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
+    await new Promise((_, reject) =>
+      signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }),
+    );
   };
 
 // ---------- fake tools ----------
@@ -51,26 +59,41 @@ function fakeTools() {
   const ran: { name: string; args: any; cwd: string }[] = [];
   const gates: Record<string, () => void> = {};
   const mk = (name: string, run: Tool["run"], dangerous = false): Tool => ({
-    name, description: `fake ${name} tool`, parameters: { type: "object", properties: {}, required: [] }, dangerous,
-    run: async (args, ctx) => { ran.push({ name, args, cwd: ctx.cwd }); return run(args, ctx); },
+    name,
+    description: `fake ${name} tool`,
+    parameters: { type: "object", properties: {}, required: [] },
+    dangerous,
+    run: async (args, ctx) => {
+      ran.push({ name, args, cwd: ctx.cwd });
+      return run(args, ctx);
+    },
   });
   const tools: Tool[] = [
     mk("echo", async (a) => `echo:${JSON.stringify(a)}`),
     mk("danger", async () => "danger ran", true),
     mk("danger2", async () => "danger2 ran", true),
-    mk("boom", async () => { throw new Error("kaboom-123"); }),
+    mk("boom", async () => {
+      throw new Error("kaboom-123");
+    }),
     mk("empty", async () => ""),
     mk("big", async () => "z".repeat(40_000)),
     // waits until the test opens its gate, or rejects when the run's signal aborts
-    mk("slow", (_a, { signal }) => new Promise((resolve, reject) => {
-      gates.slow = () => resolve("slow done");
-      signal.addEventListener("abort", () => reject(new Error("aborted by signal")), { once: true });
-    })),
+    mk(
+      "slow",
+      (_a, { signal }) =>
+        new Promise((resolve, reject) => {
+          gates.slow = () => resolve("slow done");
+          signal.addEventListener("abort", () => reject(new Error("aborted by signal")), { once: true });
+        }),
+    ),
   ];
   return { tools, ran, gates };
 }
 
-function setup(turns: Turn[], opts: { approve?: (c: ToolCall) => Promise<"yes" | "no" | "always">; system?: string; maxTurns?: number } = {}) {
+function setup(
+  turns: Turn[],
+  opts: { approve?: (c: ToolCall) => Promise<"yes" | "no" | "always">; system?: string; maxTurns?: number } = {},
+) {
   const { provider, calls } = script(...turns);
   const ft = fakeTools();
   const events: AgentEvent[] = [];
@@ -81,7 +104,10 @@ function setup(turns: Turn[], opts: { approve?: (c: ToolCall) => Promise<"yes" |
     cwd: "/fake/cwd",
     system: opts.system,
     maxTurns: opts.maxTurns,
-    approve: async (c) => { asked.push(c.function.name); return (opts.approve ?? (async () => "yes"))(c); },
+    approve: async (c) => {
+      asked.push(c.function.name);
+      return (opts.approve ?? (async () => "yes"))(c);
+    },
     onEvent: (e) => events.push(e),
   });
   return { agent, calls, events, asked, ...ft };
@@ -105,16 +131,22 @@ function expectValidHistory(messages: Message[]) {
     expect(answers.map((a) => (a as any).tool_call_id)).toEqual(ids);
   }
   expect(messages.filter((m) => m.role === "tool").length).toBe(
-    messages.reduce((n, m) => n + (m.role === "assistant" ? m.tool_calls?.length ?? 0 : 0), 0),
+    messages.reduce((n, m) => n + (m.role === "assistant" ? (m.tool_calls?.length ?? 0) : 0), 0),
   );
-  for (const m of messages) if (m.role === "assistant") expect(m.content !== "" || (m.tool_calls?.length ?? 0) > 0).toBe(true);
+  for (const m of messages)
+    if (m.role === "assistant") expect(m.content !== "" || (m.tool_calls?.length ?? 0) > 0).toBe(true);
 }
 
 describe("L1 contract basics", () => {
   test("a plain text reply streams, ends, and lands in history", async () => {
     const s = setup([say("Hello there")]);
     await s.agent.prompt("hi");
-    expect(s.events.filter((e) => e.type === "text").map((e: any) => e.delta).join("")).toBe("Hello there");
+    expect(
+      s.events
+        .filter((e) => e.type === "text")
+        .map((e: any) => e.delta)
+        .join(""),
+    ).toBe("Hello there");
     expect(types(s.events)).toEqual(["user", "end"]);
     expect(s.events[0]).toEqual({ type: "user", text: "hi", via: "prompt" });
     expect(s.agent.messages).toEqual([
@@ -155,7 +187,14 @@ describe("L1 contract basics", () => {
     expect(s.calls[0]!.messages[0]).toEqual({ role: "system", content: "You are a test." });
     expect(s.calls[0]!.messages[1]).toEqual({ role: "user", content: "hi" });
     const echo = s.calls[0]!.tools.find((t) => t.function.name === "echo");
-    expect(echo).toEqual({ type: "function", function: { name: "echo", description: "fake echo tool", parameters: { type: "object", properties: {}, required: [] } } });
+    expect(echo).toEqual({
+      type: "function",
+      function: {
+        name: "echo",
+        description: "fake echo tool",
+        parameters: { type: "object", properties: {}, required: [] },
+      },
+    });
     expect(s.calls[0]!.tools).toHaveLength(7);
   });
 
@@ -182,12 +221,23 @@ describe("L1 contract basics", () => {
 
 describe("L2 format and history", () => {
   test("several tool calls in one turn run in order, each answered once with its own id", async () => {
-    const a = call("echo", { n: 1 }), b = call("echo", { n: 2 }), c = call("echo", { n: 3 });
+    const a = call("echo", { n: 1 }),
+      b = call("echo", { n: 2 }),
+      c = call("echo", { n: 3 });
     const s = setup([use([a, b, c]), say("ok")]);
     await s.agent.prompt("go");
     expect(s.ran.map((r) => r.args.n)).toEqual([1, 2, 3]);
     expect(toolMsgs(s.agent.messages).map((m) => m.tool_call_id)).toEqual([a.id, b.id, c.id]);
-    expect(types(s.events)).toEqual(["user", "tool_start", "tool_end", "tool_start", "tool_end", "tool_start", "tool_end", "end"]);
+    expect(types(s.events)).toEqual([
+      "user",
+      "tool_start",
+      "tool_end",
+      "tool_start",
+      "tool_end",
+      "tool_start",
+      "tool_end",
+      "end",
+    ]);
     expectValidHistory(s.agent.messages);
   });
 
@@ -198,7 +248,12 @@ describe("L2 format and history", () => {
   });
 
   test("a long tool result keeps its END for the model (exit code, error, where it hung)", async () => {
-    const loud: Tool = { name: "loud", description: "long log then a failure line", parameters: { type: "object", properties: {}, required: [] }, run: async () => "log line\n".repeat(5_000) + "FATAL: build failed\nexit code: 3" };
+    const loud: Tool = {
+      name: "loud",
+      description: "long log then a failure line",
+      parameters: { type: "object", properties: {}, required: [] },
+      run: async () => "log line\n".repeat(5_000) + "FATAL: build failed\nexit code: 3",
+    };
     const { provider } = script(use([call("loud")]), say("ok"));
     const agent = createAgent({ provider, tools: [loud], cwd: "/x", approve: async () => "yes", onEvent: () => {} });
     await agent.prompt("go");
@@ -290,7 +345,9 @@ describe("L3 errors and recovery", () => {
   });
 
   test("approve() 'yes' runs the dangerous tool once and is not remembered", async () => {
-    const s = setup([use([call("danger")]), say("ok"), use([call("danger")]), say("ok2")], { approve: async () => "yes" });
+    const s = setup([use([call("danger")]), say("ok"), use([call("danger")]), say("ok2")], {
+      approve: async () => "yes",
+    });
     await s.agent.prompt("one");
     expect(s.ran.map((r) => r.name)).toEqual(["danger"]);
     expect(toolMsgs(s.agent.messages)[0]!.content).toBe("danger ran");
@@ -301,14 +358,18 @@ describe("L3 errors and recovery", () => {
 
   test("approve() 'no' is not remembered either: the next call asks again", async () => {
     const answers: ("no" | "yes")[] = ["no", "yes"];
-    const s = setup([use([call("danger")]), use([call("danger")]), say("ok")], { approve: async () => answers.shift()! });
+    const s = setup([use([call("danger")]), use([call("danger")]), say("ok")], {
+      approve: async () => answers.shift()!,
+    });
     await s.agent.prompt("go");
     expect(s.asked).toEqual(["danger", "danger"]);
     expect(s.ran.map((r) => r.name)).toEqual(["danger"]);
   });
 
   test("approve() 'always' is remembered for that tool for the rest of the session", async () => {
-    const s = setup([use([call("danger"), call("danger")]), say("ok"), use([call("danger")]), say("ok2")], { approve: async () => "always" });
+    const s = setup([use([call("danger"), call("danger")]), say("ok"), use([call("danger")]), say("ok2")], {
+      approve: async () => "always",
+    });
     await s.agent.prompt("one");
     await s.agent.prompt("two");
     expect(s.asked).toEqual(["danger"]);
@@ -322,7 +383,11 @@ describe("L3 errors and recovery", () => {
   });
 
   test("approve() throwing (UI closed, stdin EOF) becomes an error result; the history stays valid", async () => {
-    const s = setup([use([call("danger"), call("echo")]), say("ok")], { approve: async () => { throw new Error("stdin closed"); } });
+    const s = setup([use([call("danger"), call("echo")]), say("ok")], {
+      approve: async () => {
+        throw new Error("stdin closed");
+      },
+    });
     await s.agent.prompt("go");
     expect(s.ran.map((r) => r.name)).toEqual(["echo"]);
     const [first, second] = toolMsgs(s.agent.messages);
@@ -336,8 +401,16 @@ describe("L3 errors and recovery", () => {
     const { provider, calls } = script(use([call("echo"), call("echo")]), say("ok"), say("again"));
     let thrown = false;
     const agent = createAgent({
-      provider, tools: fakeTools().tools, cwd: "/fake/cwd", approve: async () => "yes",
-      onEvent: (e) => { if (e.type === "tool_start" && !thrown) { thrown = true; throw new Error("ui crashed"); } },
+      provider,
+      tools: fakeTools().tools,
+      cwd: "/fake/cwd",
+      approve: async () => "yes",
+      onEvent: (e) => {
+        if (e.type === "tool_start" && !thrown) {
+          thrown = true;
+          throw new Error("ui crashed");
+        }
+      },
     });
     await agent.prompt("go");
     expectValidHistory(agent.messages);
@@ -347,7 +420,12 @@ describe("L3 errors and recovery", () => {
   });
 
   test("a tool that returns a non-string still yields exactly one result", async () => {
-    const weird: Tool = { name: "weird", description: "returns undefined", parameters: { type: "object", properties: {}, required: [] }, run: async () => undefined as any };
+    const weird: Tool = {
+      name: "weird",
+      description: "returns undefined",
+      parameters: { type: "object", properties: {}, required: [] },
+      run: async () => undefined as any,
+    };
     const { provider } = script(use([call("weird")]), say("ok"));
     const agent = createAgent({ provider, tools: [weird], cwd: "/x", approve: async () => "yes", onEvent: () => {} });
     await agent.prompt("go");
@@ -364,19 +442,44 @@ describe("L3 errors and recovery", () => {
   });
 
   test("approve() and tool.run() that return plain values (not promises) still work", async () => {
-    const plain: Tool = { name: "plain", description: "sync tool", parameters: { type: "object", properties: {}, required: [] }, dangerous: true, run: (() => "plain result") as any };
+    const plain: Tool = {
+      name: "plain",
+      description: "sync tool",
+      parameters: { type: "object", properties: {}, required: [] },
+      dangerous: true,
+      run: (() => "plain result") as any,
+    };
     const { provider } = script(use([call("plain")]), say("ok"));
-    const agent = createAgent({ provider, tools: [plain], cwd: "/x", onEvent: () => {}, approve: (() => "yes") as any });
+    const agent = createAgent({
+      provider,
+      tools: [plain],
+      cwd: "/x",
+      onEvent: () => {},
+      approve: (() => "yes") as any,
+    });
     await agent.prompt("go");
     expect(toolMsgs(agent.messages)[0]!.content).toBe("plain result");
   });
 
   test("a UI onEvent that throws on ANY event never makes prompt() reject or break the history", async () => {
     for (const bad of ["user", "text", "tool_start", "tool_end", "error", "end"]) {
-      const failing: Turn = async function* () { throw new Error("router down"); };
+      const failing: Turn = async function* () {
+        throw new Error("router down");
+      };
       const { provider } = script(use([call("echo")], "hi"), failing);
-      const agent = createAgent({ provider, tools: fakeTools().tools, cwd: "/x", approve: async () => "yes", onEvent: (e) => { if (e.type === bad) throw new Error("ui bug on " + bad); } });
-      const r = await agent.prompt("go").then(() => "resolved", (e: Error) => "rejected: " + e.message);
+      const agent = createAgent({
+        provider,
+        tools: fakeTools().tools,
+        cwd: "/x",
+        approve: async () => "yes",
+        onEvent: (e) => {
+          if (e.type === bad) throw new Error("ui bug on " + bad);
+        },
+      });
+      const r = await agent.prompt("go").then(
+        () => "resolved",
+        (e: Error) => "rejected: " + e.message,
+      );
       expect(r).toBe("resolved");
       expectValidHistory(agent.messages);
     }
@@ -404,7 +507,9 @@ describe("L3 errors and recovery", () => {
 
   test("a run that fails before any reply is rolled back: history is exactly what it was before the run", async () => {
     // retyping after a 503 must not send the text twice; strict templates also reject two user turns in a row
-    const failing: Turn = async function* () { throw new Error("HTTP 503: overloaded"); };
+    const failing: Turn = async function* () {
+      throw new Error("HTTP 503: overloaded");
+    };
     const s = setup([say("hello"), failing, failing, say("finally")]);
     await s.agent.prompt("hi");
     const before = structuredClone(s.agent.messages);
@@ -416,7 +521,12 @@ describe("L3 errors and recovery", () => {
     expect(s.calls.at(-1)!.messages).toEqual([...before, { role: "user", content: "third question" }]);
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "finally" });
     // the UI was still told about every prompt, so it can show what failed and let the user retype it
-    expect(s.events.filter((e) => e.type === "user").map((e: any) => e.text)).toEqual(["hi", "first question", "second question", "third question"]);
+    expect(s.events.filter((e) => e.type === "user").map((e: any) => e.text)).toEqual([
+      "hi",
+      "first question",
+      "second question",
+      "third question",
+    ]);
   });
 
   test("Ctrl+C before any reply retracts the prompt: the model never sees it", async () => {
@@ -436,7 +546,9 @@ describe("L3 errors and recovery", () => {
       await new Promise<void>((r) => (release = r));
       yield { type: "done", message: { role: "assistant", content: "" }, finishReason: "stop" };
     };
-    const failing: Turn = async function* () { throw new Error("HTTP 502"); };
+    const failing: Turn = async function* () {
+      throw new Error("HTTP 502");
+    };
     const s = setup([emptyThenFail, failing, say("ok")]);
     const p = s.agent.prompt("go");
     await waitFor(() => !!release);
@@ -450,7 +562,9 @@ describe("L3 errors and recovery", () => {
 
   test("a steer that landed after a tool round but was never answered is retracted when the run is cancelled", async () => {
     // the run had a reply (the tool round stays), but Ctrl+C came before the model answered "s1": the user cancelled it
-    const failing: Turn = async function* () { throw new Error("HTTP 503"); };
+    const failing: Turn = async function* () {
+      throw new Error("HTTP 503");
+    };
     const s = setup([use([call("slow")]), hang("thin"), failing, say("ok")]);
     const p = s.agent.prompt("go");
     await waitFor(() => !!s.gates.slow);
@@ -517,7 +631,12 @@ describe("L3 errors and recovery", () => {
   });
 
   test("in one run, an answered steer keeps its skips while a later retracted steer's skips say cancelled", async () => {
-    const s = setup([use([call("slow"), call("echo", { n: 1 })]), use([call("slow"), call("echo", { n: 2 })]), hang("thin"), say("ok")]);
+    const s = setup([
+      use([call("slow"), call("echo", { n: 1 })]),
+      use([call("slow"), call("echo", { n: 2 })]),
+      hang("thin"),
+      say("ok"),
+    ]);
     const p = s.agent.prompt("go");
     await waitFor(() => !!s.gates.slow);
     const g1 = s.gates.slow!;
@@ -538,7 +657,9 @@ describe("L3 errors and recovery", () => {
   });
 
   test("a follow-up that started a new model call but failed is retracted, the answered part stays", async () => {
-    const failing: Turn = async function* () { throw new Error("HTTP 500"); };
+    const failing: Turn = async function* () {
+      throw new Error("HTTP 500");
+    };
     const s = setup([use([call("slow")]), say("first done"), failing, say("ok")]);
     const p = s.agent.prompt("go");
     await waitFor(() => !!s.gates.slow);
@@ -547,11 +668,18 @@ describe("L3 errors and recovery", () => {
     await p;
     expect(s.agent.messages.at(-1)).toEqual({ role: "assistant", content: "first done" });
     await s.agent.prompt("do Y");
-    expect(s.calls.at(-1)!.messages.filter((m) => m.role === "user").map((m) => m.content)).toEqual(["go", "do Y"]); // retyped once, not twice
+    expect(
+      s.calls
+        .at(-1)!
+        .messages.filter((m) => m.role === "user")
+        .map((m) => m.content),
+    ).toEqual(["go", "do Y"]); // retyped once, not twice
   });
 
   test("a run that got a reply before failing keeps it (only a run with NO reply is rolled back)", async () => {
-    const failing: Turn = async function* () { throw new Error("HTTP 500"); };
+    const failing: Turn = async function* () {
+      throw new Error("HTTP 500");
+    };
     const s = setup([use([call("echo", { text: "a" })]), failing, say("next")]);
     await s.agent.prompt("do it");
     expect(s.agent.messages[0]).toEqual({ role: "user", content: "do it" });
@@ -563,14 +691,20 @@ describe("L3 errors and recovery", () => {
   });
 
   test("a provider error emits error then end, resolves prompt(), and the next prompt still works", async () => {
-    const failing: Turn = async function* () { yield { type: "text", delta: "par" }; throw new Error("HTTP 500: router down"); };
+    const failing: Turn = async function* () {
+      yield { type: "text", delta: "par" };
+      throw new Error("HTTP 500: router down");
+    };
     const s = setup([failing, say("recovered")]);
     await s.agent.prompt("one");
     expect(types(s.events)).toEqual(["user", "error", "end"]);
     expect(String((s.events.find((e) => e.type === "error") as any).error)).toContain("router down");
     expect(s.agent.messages).toEqual([]); // no reply was stored, so "one" is rolled back
     await s.agent.prompt("two");
-    expect(s.agent.messages).toEqual([{ role: "user", content: "two" }, { role: "assistant", content: "recovered" }]);
+    expect(s.agent.messages).toEqual([
+      { role: "user", content: "two" },
+      { role: "assistant", content: "recovered" },
+    ]);
     expect(s.calls[1]!.messages).toEqual([{ role: "user", content: "two" }]);
   });
 
@@ -615,7 +749,9 @@ describe("L3 errors and recovery", () => {
 
 describe("L4 real-world edges", () => {
   test("steer() during a tool: the rest of the turn is skipped, the message goes in right after the results", async () => {
-    const a = call("slow"), b = call("echo"), c = call("danger");
+    const a = call("slow"),
+      b = call("echo"),
+      c = call("danger");
     const s = setup([use([a, b, c]), say("changed course")]);
     const p = s.agent.prompt("go");
     await waitFor(() => !!s.gates.slow);
@@ -625,7 +761,11 @@ describe("L4 real-world edges", () => {
     expect(s.ran.map((r) => r.name)).toEqual(["slow"]);
     expect(s.asked).toEqual([]); // a skipped dangerous tool is never even asked about
     const results = toolMsgs(s.agent.messages);
-    expect(results.map((r) => r.content)).toEqual(["slow done", "skipped: user sent a new message", "skipped: user sent a new message"]);
+    expect(results.map((r) => r.content)).toEqual([
+      "slow done",
+      "skipped: user sent a new message",
+      "skipped: user sent a new message",
+    ]);
     expect(s.calls[1]!.messages.at(-1)).toEqual({ role: "user", content: "stop, do X instead" });
     expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => e.error)).toEqual([false, true, true]); // anything that didn't run normally is flagged
     expect(s.events).toContainEqual({ type: "user", text: "stop, do X instead", via: "steer" });
@@ -646,7 +786,10 @@ describe("L4 real-world edges", () => {
     expect(last.role).toBe("user");
     expect(last.content).toBe("first\n\nsecond"); // joined by a blank line, as docs §2 says
     expect(s.calls[1]!.messages.at(-2)!.role).not.toBe("user");
-    expect(s.events.filter((e) => e.type === "user" && (e as any).via === "steer").map((e: any) => e.text)).toEqual(["first", "second"]); // the UI still sees each one
+    expect(s.events.filter((e) => e.type === "user" && (e as any).via === "steer").map((e: any) => e.text)).toEqual([
+      "first",
+      "second",
+    ]); // the UI still sees each one
   });
 
   test("a steer that arrives while the model is streaming text continues the run instead of ending it", async () => {
@@ -663,7 +806,10 @@ describe("L4 real-world edges", () => {
     release();
     await p;
     expect(s.calls).toHaveLength(2);
-    expect(s.calls[1]!.messages.slice(-2)).toEqual([{ role: "assistant", content: "thinking" }, { role: "user", content: "actually do Y" }]);
+    expect(s.calls[1]!.messages.slice(-2)).toEqual([
+      { role: "assistant", content: "thinking" },
+      { role: "user", content: "actually do Y" },
+    ]);
   });
 
   test("follow-ups wait until the agent would stop, then run one at a time, in order", async () => {
@@ -679,7 +825,11 @@ describe("L4 real-world edges", () => {
     expect(s.calls[2]!.messages.at(-1)).toEqual({ role: "user", content: "task 2" });
     expect(s.calls[3]!.messages.at(-1)).toEqual({ role: "user", content: "task 3" });
     expect(s.calls[3]!.messages.at(-2)).toEqual({ role: "assistant", content: "task 2 done" });
-    expect(s.events.filter((e) => e.type === "user").map((e: any) => e.via)).toEqual(["prompt", "follow_up", "follow_up"]);
+    expect(s.events.filter((e) => e.type === "user").map((e: any) => e.via)).toEqual([
+      "prompt",
+      "follow_up",
+      "follow_up",
+    ]);
     expect(s.events.filter((e) => e.type === "end")).toHaveLength(1);
   });
 
@@ -729,10 +879,23 @@ describe("L4 real-world edges", () => {
   });
 
   test("abort() ends the run even when the running tool ignores the signal", async () => {
-    const stuck: Tool = { name: "stuck", description: "never settles, ignores signal", parameters: { type: "object", properties: {}, required: [] }, run: () => new Promise(() => {}) };
+    const stuck: Tool = {
+      name: "stuck",
+      description: "never settles, ignores signal",
+      parameters: { type: "object", properties: {}, required: [] },
+      run: () => new Promise(() => {}),
+    };
     let started = false;
     const { provider, calls } = script(use([call("stuck"), call("stuck")]), say("after")); // the aborted run makes no 2nd call
-    const agent = createAgent({ provider, tools: [stuck], cwd: "/x", approve: async () => "yes", onEvent: (e) => { if (e.type === "tool_start") started = true; } });
+    const agent = createAgent({
+      provider,
+      tools: [stuck],
+      cwd: "/x",
+      approve: async () => "yes",
+      onEvent: (e) => {
+        if (e.type === "tool_start") started = true;
+      },
+    });
     const p = agent.prompt("go");
     await waitFor(() => started);
     agent.abort();
@@ -747,8 +910,14 @@ describe("L4 real-world edges", () => {
     let seen: AbortSignal | undefined;
     const { provider } = script(use([call("danger")]), say("never"));
     const agent = createAgent({
-      provider, tools: fakeTools().tools, cwd: "/x", onEvent: () => {},
-      approve: ((_c: ToolCall, _t: Tool, signal: AbortSignal) => { seen = signal; return new Promise(() => {}); }) as any,
+      provider,
+      tools: fakeTools().tools,
+      cwd: "/x",
+      onEvent: () => {},
+      approve: ((_c: ToolCall, _t: Tool, signal: AbortSignal) => {
+        seen = signal;
+        return new Promise(() => {});
+      }) as any,
     });
     const p = agent.prompt("go");
     await waitFor(() => !!seen);
@@ -762,7 +931,13 @@ describe("L4 real-world edges", () => {
     // a raw (non-async) approve, so its rejection is not delayed behind the abort by an extra wrapper
     let cancel!: (e: Error) => void;
     const { provider } = script(use([call("danger"), call("echo")]), say("never"));
-    const agent = createAgent({ provider, tools: fakeTools().tools, cwd: "/x", onEvent: () => {}, approve: () => new Promise((_, rej) => (cancel = rej)) });
+    const agent = createAgent({
+      provider,
+      tools: fakeTools().tools,
+      cwd: "/x",
+      onEvent: () => {},
+      approve: () => new Promise((_, rej) => (cancel = rej)),
+    });
     const p = agent.prompt("go");
     await waitFor(() => !!cancel);
     cancel(new Error("prompt cancelled")); // Ctrl+C: the UI tears its prompt down first...
@@ -774,12 +949,33 @@ describe("L4 real-world edges", () => {
   test("abort() lets a tool that is tearing down finish (briefly) before the run ends", async () => {
     let settledAt = 0;
     const slowStop: Tool = {
-      name: "slowstop", description: "takes 300ms to clean up after abort", parameters: { type: "object", properties: {}, required: [] },
-      run: (_a, { signal }) => new Promise((_, rej) => signal.addEventListener("abort", () => setTimeout(() => { settledAt = Date.now(); rej(new Error("killed")); }, 300), { once: true })),
+      name: "slowstop",
+      description: "takes 300ms to clean up after abort",
+      parameters: { type: "object", properties: {}, required: [] },
+      run: (_a, { signal }) =>
+        new Promise((_, rej) =>
+          signal.addEventListener(
+            "abort",
+            () =>
+              setTimeout(() => {
+                settledAt = Date.now();
+                rej(new Error("killed"));
+              }, 300),
+            { once: true },
+          ),
+        ),
     };
     let started = false;
     const { provider } = script(use([call("slowstop")]));
-    const agent = createAgent({ provider, tools: [slowStop], cwd: "/x", approve: async () => "yes", onEvent: (e) => { if (e.type === "tool_start") started = true; } });
+    const agent = createAgent({
+      provider,
+      tools: [slowStop],
+      cwd: "/x",
+      approve: async () => "yes",
+      onEvent: (e) => {
+        if (e.type === "tool_start") started = true;
+      },
+    });
     const p = agent.prompt("go");
     await waitFor(() => started);
     agent.abort();
@@ -796,7 +992,11 @@ describe("L4 real-world edges", () => {
     const racing: Turn = async function* () {
       yield { type: "text", delta: "done" };
       agentRef.abort();
-      yield { type: "done", message: { role: "assistant", content: "done", tool_calls: [call("echo")] }, finishReason: "tool_calls" };
+      yield {
+        type: "done",
+        message: { role: "assistant", content: "done", tool_calls: [call("echo")] },
+        finishReason: "tool_calls",
+      };
     };
     const s = setup([racing, say("never")]);
     agentRef = s.agent;
@@ -825,7 +1025,10 @@ describe("L4 real-world edges", () => {
 
   test("each run gets a fresh signal: a new prompt after abort is not born aborted", async () => {
     let seen: AbortSignal | undefined;
-    const peek: Turn = async function* (_m, _t, signal) { seen = signal; yield* say("ok")(_m, _t, signal); };
+    const peek: Turn = async function* (_m, _t, signal) {
+      seen = signal;
+      yield* say("ok")(_m, _t, signal);
+    };
     const s = setup([hang(), peek]);
     const p = s.agent.prompt("one");
     await waitFor(() => s.events.some((e) => e.type === "text"));
@@ -846,7 +1049,11 @@ describe("L4 real-world edges", () => {
 
   test("a tool call cut off by 'length' (broken JSON) still gets exactly one result", async () => {
     const cut: Turn = async function* () {
-      yield { type: "done", message: { role: "assistant", content: null, tool_calls: [call("echo", '{"path": "a')] }, finishReason: "length" };
+      yield {
+        type: "done",
+        message: { role: "assistant", content: null, tool_calls: [call("echo", '{"path": "a')] },
+        finishReason: "length",
+      };
     };
     const s = setup([cut, say("retrying")]);
     await s.agent.prompt("go");
@@ -890,18 +1097,39 @@ describe("L4 real-world edges", () => {
     await s.agent.prompt("real");
     expect(s.calls[0]!.messages).toEqual([{ role: "user", content: "real" }]);
     expect(s.calls).toHaveLength(1); // the idle follow-up was not queued for later
-    expect(s.agent.messages).toEqual([{ role: "user", content: "real" }, { role: "assistant", content: "ok" }]);
+    expect(s.agent.messages).toEqual([
+      { role: "user", content: "real" },
+      { role: "assistant", content: "ok" },
+    ]);
   });
 
   test("the loop never prints: all output goes through onEvent", async () => {
     // assumes bun runs test files one after another (its default), so nothing else prints in this window
-    const orig = { log: console.log, error: console.error, warn: console.warn, info: console.info, debug: console.debug, trace: console.trace };
-    const write = process.stdout.write, ewrite = process.stderr.write;
+    const orig = {
+      log: console.log,
+      error: console.error,
+      warn: console.warn,
+      info: console.info,
+      debug: console.debug,
+      trace: console.trace,
+    };
+    const write = process.stdout.write,
+      ewrite = process.stderr.write;
     const printed: unknown[] = [];
-    console.log = console.error = console.warn = console.info = console.debug = console.trace = (...a: unknown[]) => { printed.push(a); };
+    console.log =
+      console.error =
+      console.warn =
+      console.info =
+      console.debug =
+      console.trace =
+        (...a: unknown[]) => {
+          printed.push(a);
+        };
     process.stdout.write = process.stderr.write = ((c: unknown) => (printed.push(c), true)) as any;
     try {
-      const failing: Turn = async function* () { throw new Error("x"); };
+      const failing: Turn = async function* () {
+        throw new Error("x");
+      };
       const s = setup([use([call("boom"), call("nope"), call("echo", "{bad")], "Let me check"), failing]); // text, tools, then a provider error
       await s.agent.prompt("go");
     } finally {
@@ -935,6 +1163,70 @@ describe("L4 real-world edges (round 6)", () => {
     await s.agent.prompt("go");
     expect(s.ran.map((r) => r.name)).toEqual(["danger", "danger"]); // each call ran: "always" was a yes, never a denial
     expect(s.asked).toEqual(["danger", "danger"]); // and it was not remembered: the second call asked again
+    expectValidHistory(s.agent.messages);
+  });
+});
+
+// ---------- issue 121: cut-off replies must never execute tool calls ----------
+describe("L3 errors and recovery (issue 121: cut-off replies never run tools)", () => {
+  const cutOff = (calls: ToolCall[], finishReason: "length" | "content_filter"): Turn =>
+    async function* () {
+      yield { type: "done", message: { role: "assistant", content: null, tool_calls: calls }, finishReason };
+    };
+
+  test("finish_reason 'length' with a syntactically valid tool call runs nothing and returns an error result", async () => {
+    const c = call("echo", { x: 1 });
+    const s = setup([cutOff([c], "length"), say("retrying")]);
+    await s.agent.prompt("go");
+    expect(s.ran).toHaveLength(0);
+    expect(s.asked).toEqual([]);
+    const results = toolMsgs(s.agent.messages);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.tool_call_id).toBe(c.id);
+    expect(results[0]!.content).toMatch(/not executed.*reply ended early.*length/i);
+    expect(results[0]!.content).toMatch(/json/i);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => [e.call.id, e.error])).toEqual([[c.id, true]]);
+    expect(s.events.filter((e) => e.type === "tool_start")).toHaveLength(0);
+    expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/length/i);
+    expect(s.calls).toHaveLength(2); // the model gets the error result and can re-issue with complete arguments
+    expectValidHistory(s.agent.messages);
+  });
+
+  test("finish_reason 'length' with a multi-call batch runs none of them and settles every call in order", async () => {
+    const a = call("echo", { a: 1 });
+    const b = call("danger", { b: 2 }); // dangerous: reaching execute() would ask for approval
+    const s = setup([cutOff([a, b], "length"), say("retrying")]);
+    await s.agent.prompt("go");
+    expect(s.ran).toEqual([]);
+    expect(s.asked).toEqual([]); // no approval was requested either
+    const results = toolMsgs(s.agent.messages);
+    expect(results.map((m) => m.tool_call_id)).toEqual([a.id, b.id]);
+    for (const m of results) expect(m.content).toMatch(/not executed.*reply ended early.*length/i);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => [e.call.id, e.error])).toEqual([
+      [a.id, true],
+      [b.id, true],
+    ]);
+    expect(s.events.filter((e) => e.type === "tool_start")).toHaveLength(0);
+    expect(s.events.filter((e) => e.type === "error")).toHaveLength(1);
+    expect(s.calls).toHaveLength(2);
+    expectValidHistory(s.agent.messages);
+  });
+
+  test("finish_reason 'content_filter' with a syntactically valid tool call runs nothing and stops the loop", async () => {
+    const c = call("echo", { x: 1 });
+    const s = setup([cutOff([c], "content_filter"), say("must not be called")]);
+    await s.agent.prompt("go");
+    expect(s.ran).toHaveLength(0);
+    expect(s.asked).toEqual([]);
+    const results = toolMsgs(s.agent.messages);
+    expect(results).toHaveLength(1);
+    expect(results[0]!.tool_call_id).toBe(c.id);
+    expect(results[0]!.content).toMatch(/not executed.*reply ended early.*content_filter/i);
+    expect(s.events.filter((e) => e.type === "tool_end").map((e: any) => [e.call.id, e.error])).toEqual([[c.id, true]]);
+    expect(s.events.filter((e) => e.type === "tool_start")).toHaveLength(0);
+    expect(String((s.events.find((e) => e.type === "error") as any)?.error)).toMatch(/content_filter|filter/i);
+    expect(s.calls).toHaveLength(1); // no second model call after a content-filter cutoff
+    expect(s.events.at(-1)).toEqual({ type: "end" });
     expectValidHistory(s.agent.messages);
   });
 });

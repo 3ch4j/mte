@@ -555,7 +555,12 @@ export function createAgent(o: {
         let structured: unknown;
         let isError = true;
         let wasSkipped = false;
+        // A cut-off reply may carry truncated or filtered arguments, so no call in its batch is ever executed or
+        // approved: even syntactically valid JSON can have real side effects the model never finished asking for.
+        // Each call still gets an explicit error result so the 1 call = 1 result invariant holds.
         if (signal.aborted) result = "aborted";
+        else if (cutOff)
+          result = `Error: tool call "${c.function.name}" was not executed because the reply ended early (finish_reason "${finishReason}"); arguments may be truncated JSON — re-issue with complete arguments.`;
         else if (steers.length) {
           result = SKIPPED;
           wasSkipped = true;
@@ -583,6 +588,9 @@ export function createAgent(o: {
         notify(message);
       }
       if (signal.aborted) return;
+      // Never send another model request after a content-filter cutoff, even with queued steers/follow-ups: the
+      // filtered turn is settled above (history stays valid), but re-entering risks a retry loop on unsafe output.
+      if (finishReason === "content_filter") return;
 
       if (steers.length) {
         for (const q of steers.splice(0)) addUser(q, "steer"); // all queued steers at once, in order (they merge into one turn)
