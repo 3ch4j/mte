@@ -27,15 +27,15 @@ const MAX_CONTEXT: usize = 10;
 pub fn schema() -> ToolSchema {
     ToolSchema {
         name: "search".to_string(),
-        description: "Search file contents with a regular expression. Respects .gitignore and skips binary files. Returns file:line:text.".to_string(),
+        description: "Search file contents with a regular expression. Respects .gitignore and skips binary files; returns file:line:text.".to_string(),
         parameters: json!({
             "type": "object",
             "properties": {
                 "pattern": {"type": "string", "description": "Regular expression"},
-                "path": {"type": "string", "description": "Limit the search to this file or directory (relative to the working directory)"},
+                "path": {"type": "string", "description": "File or directory to search (relative to the working directory)"},
                 "ignore_case": {"type": "boolean", "description": "Case-insensitive matching (default false)"},
-                "glob": {"type": "string", "description": "Filter files by glob pattern (e.g. '*.ts', 'src/**/*.py')"},
-                "context": {"type": "integer", "minimum": 0, "maximum": MAX_CONTEXT, "description": "Number of context lines before and after each match (0-10, default 0)"}
+                "glob": {"type": "string", "description": "Filter files by glob (e.g. '*.ts', 'src/**/*.py')"},
+                "context": {"type": "integer", "minimum": 0, "maximum": MAX_CONTEXT, "description": "Context lines before and after (0-10, default 0)"}
             },
             "required": ["pattern"]
         }),

@@ -1,9 +1,12 @@
-//! XLR Slice 1 runtime: config/profile loading, canonical path guard, native process supervisor and
-//! the four Slice 1 tools (`read`, `search`, `glob`, `shell`).
+//! XLR runtime: config/profile loading, canonical path guard, native process supervisor,
+//! the seven built-in tools (`read`, `edit`, `write`, `shell`, `search`, `glob`, `web`),
+//! read-only memory index loading and file-based skill discovery.
 
 pub mod config;
 pub mod guard;
+pub mod memory;
 pub mod process;
+pub mod skills;
 pub mod tools;
 
 use std::fs;
@@ -19,9 +22,14 @@ pub use config::{
 };
 pub use guard::{
     canonical_path, child_env, is_inside, is_protected_basename, is_protected_path, real_target_in,
-    resolve_in,
+    real_target_in_with_opts, reject_special_file, replace_file, resolve_in,
+};
+pub use memory::{
+    combine_memory_index, encode_project_path, global_memory_dir, memory_dir,
+    read_combined_memory_index, read_combined_memory_index_with_budget,
 };
 pub use process::{ProcessError, ProcessOutput, ProcessSpec, StopReason, run_supervised};
+pub use skills::{SkillEntry, SkillScope, discover_skills, format_skills_index};
 pub use tools::ToolRuntime;
 
 /// Detect a git repository by walking up for `.git` (directory or worktree file), without spawning git.
@@ -76,7 +84,8 @@ fn read_agents_md(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Build the system prompt context: static environment + global/project AGENTS.md (read once).
+/// Build the system prompt context: static environment, global/project AGENTS.md, the read-only
+/// memory index and the file-based skills index (all read once at startup).
 pub fn build_prompt_context(cwd: &Path, xlr_dir: &Path) -> Result<SystemPromptContext, String> {
     let cwd_display = cwd.to_string_lossy().to_string();
     let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
@@ -94,6 +103,9 @@ pub fn build_prompt_context(cwd: &Path, xlr_dir: &Path) -> Result<SystemPromptCo
     } else {
         ctx.project_agents = read_agents_md(&project_path)?;
     }
+    ctx.memory_index = memory::read_combined_memory_index(cwd, xlr_dir)?;
+    let discovered = skills::discover_skills(cwd, xlr_dir);
+    ctx.skills_index = skills::format_skills_index(&discovered);
     Ok(ctx)
 }
 
@@ -133,9 +145,45 @@ mod tests {
         assert_eq!(ctx.project_agents.as_deref(), Some("project rules"));
         assert!(ctx.cwd.ends_with("work"));
         assert_eq!(ctx.date.len(), 10);
+        assert!(ctx.memory_index.is_none());
+        assert!(ctx.skills_index.is_none());
         // Running inside the xlr dir does not duplicate the same AGENTS.md.
         let ctx = build_prompt_context(&xlr_dir, &xlr_dir).unwrap();
         assert_eq!(ctx.global_agents.as_deref(), Some("global rules"));
         assert!(ctx.project_agents.is_none());
+    }
+
+    #[test]
+    fn prompt_context_injects_memory_index_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let xlr_dir = dir.path().join("xlr");
+        let cwd = dir.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let memory_dir = memory::memory_dir(&cwd, &xlr_dir);
+        fs::create_dir_all(&memory_dir).unwrap();
+        fs::write(
+            memory_dir.join("index.md"),
+            "- `decisions` (1 line): prefer rust\n",
+        )
+        .unwrap();
+        let skills_dir = xlr_dir.join("skills").join("demo");
+        fs::create_dir_all(&skills_dir).unwrap();
+        fs::write(
+            skills_dir.join("SKILL.md"),
+            "---\nname: demo\ndescription: Demo skill\n---\nDo the thing.\n",
+        )
+        .unwrap();
+        let ctx = build_prompt_context(&cwd, &xlr_dir).unwrap();
+        let memory_index = ctx.memory_index.as_deref().unwrap();
+        assert!(memory_index.contains("`decisions`"));
+        let skills_index = ctx.skills_index.as_deref().unwrap();
+        assert!(skills_index.starts_with("# Available Skills"));
+        assert!(skills_index.contains("<location>"));
+        let prompt = xlr_core::build_system_prompt(&ctx);
+        assert!(prompt.contains("# Project Memory Index"));
+        assert!(prompt.contains("# Available Skills"));
+        assert!(
+            prompt.find("# Environment").unwrap() < prompt.find("# Project Memory Index").unwrap()
+        );
     }
 }

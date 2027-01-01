@@ -1570,6 +1570,7 @@ dependencies = [
  "grep-searcher",
  "ignore",
  "libc",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
