@@ -15,6 +15,8 @@ pub struct Message {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_reasoning: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            native_reasoning: None,
         }
     }
 
@@ -44,6 +47,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            native_reasoning: None,
         }
     }
 
@@ -58,6 +62,7 @@ impl Message {
             },
             tool_call_id: None,
             reasoning_content: None,
+            native_reasoning: None,
         }
     }
 
@@ -68,6 +73,7 @@ impl Message {
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
             reasoning_content: None,
+            native_reasoning: None,
         }
     }
 
@@ -94,6 +100,8 @@ pub struct ToolCall {
     #[serde(rename = "type", default = "function_kind")]
     pub kind: String,
     pub function: FunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 fn function_kind() -> String {
@@ -113,6 +121,7 @@ impl ToolCall {
                 name: name.into(),
                 arguments: arguments.into(),
             },
+            extra_content: None,
         }
     }
 }
@@ -134,6 +143,8 @@ pub struct Usage {
     pub total_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Model stop reason. Unknown wire values are preserved in [`FinishReason::Other`].

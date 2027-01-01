@@ -416,6 +416,8 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         api_key: loaded.config.api_key.clone(),
         model: loaded.config.model.clone(),
         protocol: loaded.config.protocol,
+        reasoning_effort: None,
+        prompt_cache_key: None,
         auth_header: loaded.config.auth_header.clone(),
         auth_scheme: loaded.config.auth_scheme.clone(),
         headers: loaded.config.headers.clone(),

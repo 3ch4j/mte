@@ -616,6 +616,7 @@ mod tests {
                 tool_calls: if calls.is_empty() { None } else { Some(calls) },
                 tool_call_id: None,
                 reasoning_content: None,
+                native_reasoning: None,
             },
             finish_reason: Some(finish),
             usage,
@@ -628,6 +629,7 @@ mod tests {
             completion_tokens: 5,
             total_tokens: Some(15),
             cached_tokens: None,
+            cache_write_tokens: None,
         }
     }
 
