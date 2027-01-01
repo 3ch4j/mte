@@ -360,6 +360,40 @@ fn non_tty_line_mode_plan_on_denies_mutating_shell_tool() {
 }
 
 #[test]
+fn non_tty_line_mode_model_override_is_used_and_shown_in_status() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("override answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--model",
+            "override-model",
+        ],
+        "/status\nhello\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("model:    override-model"), "{stdout}");
+    assert!(stdout.contains("override answer"), "{stdout}");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "override-model");
+}
+
+#[test]
 fn non_tty_line_mode_eof_and_quit_exit_zero() {
     let server = FakeServer::start(|_req, _| {
         ResponseSpec::sse(vec![
@@ -619,4 +653,685 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
         "cursor visibility restore (?25h) missing after ?2004l: {:?}",
         String::from_utf8_lossy(&output)
     );
+}
+
+fn write_tool_handler()
+-> impl Fn(support::RequestRecord, usize) -> ResponseSpec + Send + Sync + 'static {
+    move |_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_write",
+                    "write",
+                    r#"{"path":"created.txt","content":"hello"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("write turn complete"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    }
+}
+
+#[test]
+fn non_tty_line_mode_denies_mutating_write_without_yes_and_plan_overrides_yes() {
+    let server = FakeServer::start(write_tool_handler());
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str()],
+        "write a file\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!sandbox.work.join("created.txt").exists());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains(
+            "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("write turn complete"), "{stdout}");
+
+    let server_yes = FakeServer::start(write_tool_handler());
+    let sandbox_yes = Sandbox::new(&server_yes.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox_yes,
+        &["--config", sandbox_yes.config_str(), "--yes"],
+        "write a file\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox_yes.work.join("created.txt")).unwrap(),
+        "hello"
+    );
+
+    let server_plan = FakeServer::start(write_tool_handler());
+    let sandbox_plan = Sandbox::new(&server_plan.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox_plan,
+        &["--config", sandbox_plan.config_str(), "--plan", "--yes"],
+        "write a file\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!sandbox_plan.work.join("created.txt").exists());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("denied: read-only /plan mode blocks mutating tool \"write\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("write turn complete"), "{stdout}");
+}
+
+#[test]
+fn non_tty_line_mode_streams_live_shell_output_before_tool_end() {
+    let command = if cfg!(windows) {
+        "[Console]::Out.Write('live-one'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 500; [Console]::Out.Write('live-two')"
+    } else {
+        "printf live-one; sleep 0.5; printf live-two"
+    };
+    let arguments = serde_json::json!({ "command": command }).to_string();
+    let server = FakeServer::start(move |_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_live_shell", "shell", &arguments, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("live done"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let mut cmd = cli_command(&sandbox);
+    cmd.args(["--config", sandbox.config_str(), "--yes"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut handle = child.stdin.take().unwrap();
+        handle.write_all(b"run live shell\n").unwrap();
+    }
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let first_seen = Arc::new(Mutex::new(None::<Instant>));
+    let stdout_pipe = child.stdout.take().unwrap();
+    let stderr_pipe = child.stderr.take().unwrap();
+    let buf_clone = Arc::clone(&buffer);
+    let seen_clone = Arc::clone(&first_seen);
+    let reader = thread::spawn(move || {
+        let mut stdout = stdout_pipe;
+        let mut chunk = [0u8; 2048];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                    let mut guard = buf_clone.lock().unwrap();
+                    guard.push_str(&text);
+                    if guard.contains("live-one") {
+                        let mut seen = seen_clone.lock().unwrap();
+                        if seen.is_none() {
+                            *seen = Some(Instant::now());
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr_pipe;
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let status = child.wait().unwrap();
+    let exit_time = Instant::now();
+    reader.join().unwrap();
+    let stderr = stderr_reader.join().unwrap();
+    assert!(status.success(), "exit={:?} stderr={stderr}", status.code());
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    let stdout = buffer.lock().unwrap().clone();
+    assert!(!stdout.contains('\x1b'), "ANSI leaked: {stdout:?}");
+    assert!(stdout.contains("live-one"), "{stdout}");
+    assert!(stdout.contains("live-two"), "{stdout}");
+    assert!(stdout.contains("live done"), "{stdout}");
+    let seen_at = first_seen
+        .lock()
+        .unwrap()
+        .expect("live shell output was never observed");
+    let lead = exit_time.saturating_duration_since(seen_at);
+    assert!(
+        lead >= Duration::from_millis(200),
+        "live shell output should stream before the command finishes (lead={lead:?})"
+    );
+    assert_eq!(server.request_count(), 2);
+}
+
+#[cfg(unix)]
+fn pty_write_all(fd: libc::c_int, bytes: &[u8]) {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let written =
+            unsafe { libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
+        if written <= 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("pty write failed: {err}");
+        }
+        offset += written as usize;
+    }
+}
+
+#[cfg(unix)]
+fn pty_wait_for(
+    fd: libc::c_int,
+    output: &mut Vec<u8>,
+    cursor: &mut usize,
+    needle: &[u8],
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let _ = drain_pty(fd, output);
+        if let Some(position) = output[*cursor..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            *cursor += position + needle.len();
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pollfd, 1, 20) };
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_interactive_approval_a_always_is_cleared_by_clear_and_n_denies() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call_chunk(
+                "call_write_1",
+                "write",
+                r#"{"path":"approved.txt","content":"hello1"}"#,
+                0,
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        1 => ResponseSpec::sse(vec![
+            text_delta("first approved"),
+            finish_chunk("stop"),
+            done_line(),
+        ]),
+        2 => ResponseSpec::sse(vec![
+            tool_call_chunk(
+                "call_write_2",
+                "write",
+                r#"{"path":"second.txt","content":"hello2"}"#,
+                0,
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => ResponseSpec::sse(vec![
+            text_delta("second handled"),
+            finish_chunk("stop"),
+            done_line(),
+        ]),
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+
+    let mut cmd = cli_command(&sandbox);
+    cmd.args(["--config", sandbox.config_str()]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let slave_fd = slave;
+    let master_fd = master;
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::close(master_fd);
+            if libc::dup2(slave_fd, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(slave_fd, 1) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(slave_fd, 2) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if slave_fd > 2 {
+                libc::close(slave_fd);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn xlr-rs in PTY");
+    drop(cmd);
+    let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+
+    let mut output = Vec::new();
+    let mut cursor = 0usize;
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"> ",
+            Duration::from_secs(5)
+        ),
+        "prompt never appeared: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    pty_write_all(master, b"write one\r");
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"Allow write: approved.txt? [y/n/a]",
+            Duration::from_secs(5),
+        ),
+        "approval prompt for first write missing: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    pty_write_all(master, b"a");
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"first approved",
+            Duration::from_secs(5),
+        ),
+        "first turn did not finish after 'a': {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("approved.txt")).unwrap(),
+        "hello1"
+    );
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"> ",
+            Duration::from_secs(5)
+        ),
+        "prompt did not return after first turn: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    pty_write_all(master, b"/clear\r");
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"session cleared",
+            Duration::from_secs(5),
+        ),
+        "/clear did not print confirmation: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"> ",
+            Duration::from_secs(5)
+        ),
+        "prompt did not return after /clear: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    pty_write_all(master, b"write two\r");
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"Allow write: second.txt? [y/n/a]",
+            Duration::from_secs(5),
+        ),
+        "approval prompt was not re-issued after /clear cleared 'always': {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    pty_write_all(master, b"n");
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"second handled",
+            Duration::from_secs(5),
+        ),
+        "second turn did not finish after 'n': {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(
+        !sandbox.work.join("second.txt").exists(),
+        "denied write must not create a file"
+    );
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"> ",
+            Duration::from_secs(5)
+        ),
+        "prompt did not return after second turn: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+
+    pty_write_all(master, b"/exit\r");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let _ = drain_pty(master, &mut output);
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = unsafe { libc::close(slave) };
+            let _ = unsafe { libc::close(master) };
+            panic!(
+                "xlr-rs did not exit after /exit; output={:?}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = unsafe { libc::close(slave) };
+    let _ = unsafe { libc::close(master) };
+    assert!(status.success(), "exit={:?}", status.code());
+}
+
+#[cfg(unix)]
+#[test]
+fn pty_sigterm_during_approval_restores_terminal_and_denies_write() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_write_sigterm",
+                    "write",
+                    r#"{"path":"blocked.txt","content":"nope"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("should not run"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let mut master: libc::c_int = -1;
+    let mut slave: libc::c_int = -1;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+    let mut initial = pty_tcgetattr(slave);
+    let required = libc::ECHO | libc::ICANON;
+    if initial.c_lflag & required != required {
+        initial.c_lflag |= required;
+        let rc = unsafe { libc::tcsetattr(slave, libc::TCSANOW, &initial) };
+        assert_eq!(
+            rc,
+            0,
+            "tcsetattr failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let mut cmd = cli_command(&sandbox);
+    cmd.args(["--config", sandbox.config_str()]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let slave_fd = slave;
+    let master_fd = master;
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::close(master_fd);
+            if libc::dup2(slave_fd, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(slave_fd, 1) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::dup2(slave_fd, 2) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if slave_fd > 2 {
+                libc::close(slave_fd);
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn xlr-rs in PTY");
+    drop(cmd);
+    let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
+    assert!(flags >= 0);
+    assert_eq!(
+        unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0
+    );
+
+    let mut output = Vec::new();
+    let mut cursor = 0usize;
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"> ",
+            Duration::from_secs(5)
+        ),
+        "prompt never appeared: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    pty_write_all(master, b"write blocked\r");
+    assert!(
+        pty_wait_for(
+            master,
+            &mut output,
+            &mut cursor,
+            b"Allow write: blocked.txt? [y/n/a]",
+            Duration::from_secs(5),
+        ),
+        "approval prompt missing: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    let raw = pty_tcgetattr(slave);
+    assert_eq!(raw.c_lflag & libc::ECHO, 0, "child should be in raw mode");
+
+    let sent = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(sent, 0, "kill SIGTERM failed");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        let _ = drain_pty(master, &mut output);
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = unsafe { libc::close(slave) };
+            let _ = unsafe { libc::close(master) };
+            panic!(
+                "xlr-rs did not exit within 2s after SIGTERM during approval; output={:?}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+        let mut pollfd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pollfd, 1, 20) };
+    };
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let _ = drain_pty(master, &mut output);
+        if pty_contains(&output, b"?2004l") && pty_contains(&output, b"?25h") {
+            break;
+        }
+        if Instant::now() >= drain_deadline {
+            break;
+        }
+        let mut pollfd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let _ = unsafe { libc::poll(&mut pollfd, 1, 20) };
+    }
+    let restored = pty_tcgetattr(slave);
+    let _ = unsafe { libc::close(slave) };
+    let _ = unsafe { libc::close(master) };
+
+    assert!(status.success(), "exit={:?}", status.code());
+    assert_ne!(restored.c_lflag & libc::ECHO, 0, "ECHO was not restored");
+    assert_ne!(
+        restored.c_lflag & libc::ICANON,
+        0,
+        "ICANON was not restored"
+    );
+    let paste_off = output
+        .windows(b"?2004l".len())
+        .position(|window| window == b"?2004l")
+        .expect("bracketed paste disable sequence (?2004l) missing");
+    assert!(
+        pty_contains(&output[paste_off..], b"?25h"),
+        "cursor visibility restore (?25h) missing after ?2004l: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(
+        !sandbox.work.join("blocked.txt").exists(),
+        "write must not execute when SIGTERM interrupts approval"
+    );
+    assert_eq!(server.request_count(), 1);
 }

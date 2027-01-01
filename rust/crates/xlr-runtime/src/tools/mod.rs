@@ -87,6 +87,29 @@ impl ToolExecutor for ToolRuntime {
         matches!(name, "read" | "search" | "glob")
     }
 
+    fn execute_with_output<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a Value,
+        cancel: &'a CancellationToken,
+        on_output: &'a mut dyn FnMut(&str),
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        if call.function.name == "shell" {
+            return Box::pin(async move {
+                shell::run_shell_streaming(
+                    &self.cwd,
+                    self.api_key.as_deref(),
+                    args,
+                    cancel,
+                    self.shell_max_output_bytes,
+                    on_output,
+                )
+                .await
+            });
+        }
+        self.execute(call, args, cancel)
+    }
+
     fn execute<'a>(
         &'a self,
         call: &'a ToolCall,

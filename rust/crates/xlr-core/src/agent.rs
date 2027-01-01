@@ -34,6 +34,11 @@ pub enum AgentEvent {
         result: String,
         error: bool,
     },
+    /// Live output chunk from a running tool (currently `shell`); additive and best-effort.
+    ToolOutput {
+        call_id: String,
+        chunk: String,
+    },
     Usage {
         usage: Usage,
     },
@@ -75,8 +80,9 @@ pub trait ChatProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>>;
 }
 
-/// Approval callback for mutating tools. Returning `Err(reason)` denies the call with
-/// `Error: denied: <reason>` without running the tool.
+/// Approval callback for mutating tools. Returning `Err(reason)` denies the call without running
+/// it: a reason already starting with `denied` is emitted verbatim, otherwise as
+/// `Error: denied: <reason>`.
 pub type ApproveFn = Arc<dyn Fn(&ToolCall, &Value) -> Result<(), String> + Send + Sync>;
 
 const MAX_PARALLEL_READS: usize = 4;
@@ -91,6 +97,18 @@ pub trait ToolExecutor {
         args: &'a Value,
         cancel: &'a CancellationToken,
     ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>>;
+
+    /// Optional streaming variant for tools that produce live output (`shell`). The default
+    /// ignores the sink and delegates to [`ToolExecutor::execute`].
+    fn execute_with_output<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a Value,
+        cancel: &'a CancellationToken,
+        _on_output: &'a mut dyn FnMut(&str),
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        self.execute(call, args, cancel)
+    }
 
     /// Whether a tool mutates local state (approval / `/plan` read-only gate).
     fn is_mutating(&self, name: &str) -> bool {
@@ -441,22 +459,51 @@ impl Agent {
                 if tools.is_mutating(name) {
                     if let Some(approve) = &self.approve {
                         if let Err(reason) = check_approval(approve, call, &args) {
-                            settle_error(
-                                emit,
-                                &mut self.messages,
-                                call,
-                                format!("denied: {reason}"),
-                            );
+                            let message = if reason.starts_with("denied") {
+                                reason
+                            } else {
+                                format!("denied: {reason}")
+                            };
+                            settle_error(emit, &mut self.messages, call, message);
                             call_index += 1;
                             continue;
                         }
                     }
                 }
+                if cancel.is_cancelled() {
+                    let result = "aborted".to_string();
+                    self.messages
+                        .push(Message::tool(call.id.clone(), result.clone()));
+                    emit_event(
+                        emit,
+                        AgentEvent::ToolEnd {
+                            call: call.clone(),
+                            result,
+                            error: true,
+                        },
+                    );
+                    call_index += 1;
+                    continue;
+                }
 
                 let parallel = tools.is_read_only_parallel(name) && !tools.is_mutating(name);
                 if !parallel {
                     emit_event(emit, AgentEvent::ToolStart { call: call.clone() });
-                    let outcome = tools.execute(call, &args, cancel).await;
+                    let call_id = call.id.clone();
+                    let outcome = {
+                        let mut on_output = |chunk: &str| {
+                            emit_event(
+                                emit,
+                                AgentEvent::ToolOutput {
+                                    call_id: call_id.clone(),
+                                    chunk: chunk.to_string(),
+                                },
+                            );
+                        };
+                        tools
+                            .execute_with_output(call, &args, cancel, &mut on_output)
+                            .await
+                    };
                     settle_outcome(emit, &mut self.messages, call, outcome);
                     call_index += 1;
                     continue;
@@ -1239,6 +1286,14 @@ mod tests {
         .unwrap();
         assert_eq!(err["type"], "error");
         assert_eq!(err["message"], "boom");
+        let output = serde_json::to_value(AgentEvent::ToolOutput {
+            call_id: "call_1".into(),
+            chunk: "live".into(),
+        })
+        .unwrap();
+        assert_eq!(output["type"], "tool_output");
+        assert_eq!(output["call_id"], "call_1");
+        assert_eq!(output["chunk"], "live");
     }
 
     fn seven_schemas() -> Vec<ToolSchema> {
@@ -1413,6 +1468,43 @@ mod tests {
                     .any(|e| matches!(e, AgentEvent::ToolStart { call } if call.id == "c_shell"))
             );
             assert!(validate_pairing(agent.messages()).is_ok());
+        });
+    }
+
+    #[test]
+    fn approval_denial_prefixed_with_denied_is_kept_verbatim() {
+        block_on(async {
+            let calls = vec![ToolCall::new(
+                "c_shell",
+                "shell",
+                r#"{"command":"echo hi"}"#,
+            )];
+            let provider = FakeProvider::new(vec![
+                Ok(reply(None, calls, FinishReason::ToolCalls, None)),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = AllTools::new();
+            let mut agent =
+                Agent::new(None, AgentConfig::default()).with_approval(Arc::new(|_call, _args| {
+                    Err(
+                        "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+                            .to_string(),
+                    )
+                }));
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(tools.executed.lock().unwrap().is_empty());
+            assert!(events.iter().any(|e| matches!(
+                e,
+                AgentEvent::ToolEnd { call, result, error }
+                    if call.id == "c_shell"
+                        && *error
+                        && result
+                            == "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+            )));
         });
     }
 

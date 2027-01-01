@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::{
-    FakeServer, RequestRecord, ResponseSpec, done_line, finish_chunk, reasoning_delta, text_delta,
-    tool_call_chunk, usage_chunk,
+    FakeServer, RequestRecord, ResponseSpec, data_line, done_line, finish_chunk, reasoning_delta,
+    text_delta, tool_call_chunk, usage_chunk,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_xlr-rs");
@@ -540,6 +540,7 @@ fn shell_timeout_kills_grandchild_tree_end_to_end() {
             sandbox.config_str(),
             "-p",
             "--json",
+            "--yes",
             "run slow command",
         ],
         None,
@@ -600,6 +601,7 @@ fn sigint_cancels_shell_and_kills_grandchild_tree() {
         sandbox.config_str(),
         "-p",
         "--json",
+        "--yes",
         "run long command",
     ]);
     cmd.stdin(Stdio::null())
@@ -936,6 +938,7 @@ fn shell_env_hides_provider_secrets_end_to_end() {
         sandbox.config_str(),
         "-p",
         "--json",
+        "--yes",
         "check env",
     ]);
     cmd.stdin(Stdio::null());
@@ -1083,4 +1086,473 @@ fn cwd_error_emits_matching_ndjson_exit_code_two() {
         result["exitCode"], 2,
         "NDJSON exitCode must match the actual process exit code"
     );
+}
+
+fn mutating_tool_calls_handler()
+-> impl Fn(RequestRecord, usize) -> ResponseSpec + Send + Sync + 'static {
+    move |_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_shell",
+                    "shell",
+                    r#"{"command":"echo shell > shell-marker.txt"}"#,
+                    0,
+                ),
+                tool_call_chunk(
+                    "call_write",
+                    "write",
+                    r#"{"path":"written.txt","content":"written"}"#,
+                    1,
+                ),
+                tool_call_chunk(
+                    "call_edit",
+                    "edit",
+                    r#"{"path":"edit-target.txt","old_text":"before","new_text":"after"}"#,
+                    2,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("mutation turn complete"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    }
+}
+
+#[test]
+fn print_without_yes_denies_shell_write_and_edit_fail_closed() {
+    let server = FakeServer::start(mutating_tool_calls_handler());
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    fs::write(sandbox.work.join("edit-target.txt"), "before\n").unwrap();
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "mutate files",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let starts: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_start")
+        .collect();
+    assert!(
+        starts.is_empty(),
+        "denied tools must not emit tool_start: {events:?}"
+    );
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 3, "{events:?}");
+    for end in &ends {
+        assert_eq!(end["error"], true, "{end}");
+        assert_eq!(
+            end["result"].as_str().unwrap(),
+            "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        );
+    }
+    assert!(!sandbox.work.join("shell-marker.txt").exists());
+    assert!(!sandbox.work.join("written.txt").exists());
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("edit-target.txt")).unwrap(),
+        "before\n"
+    );
+    assert_eq!(result_event(&events)["text"], "mutation turn complete");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let tool_messages: Vec<&Value> = requests[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(tool_messages.len(), 3);
+    for message in tool_messages {
+        assert_eq!(
+            message["content"].as_str().unwrap(),
+            "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        );
+    }
+}
+
+#[test]
+fn print_with_yes_allows_shell_write_and_edit() {
+    let server = FakeServer::start(mutating_tool_calls_handler());
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    fs::write(sandbox.work.join("edit-target.txt"), "before\n").unwrap();
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--yes",
+            "mutate files",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 3, "{events:?}");
+    for end in &ends {
+        assert_eq!(end["error"], false, "{end}");
+    }
+    assert!(sandbox.work.join("shell-marker.txt").exists());
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("written.txt")).unwrap(),
+        "written"
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("edit-target.txt")).unwrap(),
+        "after\n"
+    );
+    assert_eq!(result_event(&events)["text"], "mutation turn complete");
+}
+
+#[test]
+fn print_plan_overrides_yes_and_blocks_mutating_tools() {
+    let server = FakeServer::start(mutating_tool_calls_handler());
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    fs::write(sandbox.work.join("edit-target.txt"), "before\n").unwrap();
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--plan",
+            "--yes",
+            "mutate files",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 3, "{events:?}");
+    for end in &ends {
+        assert_eq!(end["error"], true, "{end}");
+        let result = end["result"].as_str().unwrap();
+        assert!(
+            result.contains("read-only /plan mode blocks mutating tool"),
+            "{result}"
+        );
+    }
+    assert!(!sandbox.work.join("shell-marker.txt").exists());
+    assert!(!sandbox.work.join("written.txt").exists());
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("edit-target.txt")).unwrap(),
+        "before\n"
+    );
+    assert_eq!(result_event(&events)["text"], "mutation turn complete");
+}
+
+#[test]
+fn print_json_uses_anthropic_protocol_from_profile() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            data_line(json!({
+                "type": "message_start",
+                "message": {"usage": {"input_tokens": 10, "output_tokens": 1}}
+            })),
+            data_line(json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""}
+            })),
+            data_line(json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "anthropic ok"}
+            })),
+            data_line(json!({"type": "content_block_stop", "index": 0})),
+            data_line(json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 4}
+            })),
+            data_line(json!({"type": "message_stop"})),
+        ])
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let xlr_home = sandbox.home.join("xlr-anthropic");
+    fs::create_dir_all(&xlr_home).unwrap();
+    let store = json!({
+        "version": 1,
+        "active": "local",
+        "providers": [{
+            "name": "local",
+            "baseUrl": server.base_url(),
+            "apiKey": "anthropic-profile-key",
+            "model": "claude-profile-model",
+            "protocol": "anthropic",
+            "reasoningFormat": "openai"
+        }]
+    });
+    fs::write(
+        xlr_home.join("providers.json"),
+        serde_json::to_string_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    let mut cmd = cli_command(&sandbox);
+    cmd.env("XLR_HOME", &xlr_home);
+    cmd.args(["-p", "--json", "anthropic profile prompt"]);
+    cmd.stdin(Stdio::null());
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "anthropic ok");
+    let usage: Vec<&Value> = events.iter().filter(|e| e["type"] == "usage").collect();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["usage"]["prompt_tokens"], 10);
+    assert_eq!(usage[0]["usage"]["completion_tokens"], 4);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/messages");
+    assert_eq!(
+        requests[0].headers.get("x-api-key").map(String::as_str),
+        Some("anthropic-profile-key")
+    );
+    assert_eq!(
+        requests[0]
+            .headers
+            .get("anthropic-version")
+            .map(String::as_str),
+        Some("2023-06-01")
+    );
+    assert_eq!(requests[0].body["model"], "claude-profile-model");
+    assert_eq!(requests[0].body["stream"], true);
+}
+
+#[test]
+fn print_json_uses_responses_protocol_and_model_override() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            data_line(json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "item_id": "msg_1",
+                "delta": "responses ok"
+            })),
+            data_line(json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "usage": {
+                        "input_tokens": 10,
+                        "output_tokens": 4,
+                        "total_tokens": 14
+                    }
+                }
+            })),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &["API_PROTOCOL=responses"]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--model",
+            "responses-override",
+            "responses prompt",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "responses ok");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "/v1/responses");
+    assert_eq!(requests[0].body["model"], "responses-override");
+    assert_eq!(requests[0].body["stream"], true);
+    assert_eq!(requests[0].body["store"], false);
+    let input = requests[0].body["input"].as_array().unwrap();
+    let serialized = Value::Array(input.clone()).to_string();
+    assert!(serialized.contains("responses prompt"), "{serialized}");
+}
+
+#[test]
+fn print_json_uses_gemini_protocol_and_model_override_in_url() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            data_line(json!({
+                "candidates": [{"content": {"parts": [{"text": "gemini ok"}]}}]
+            })),
+            data_line(json!({
+                "candidates": [{
+                    "content": {"parts": []},
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 4,
+                    "totalTokenCount": 14
+                }
+            })),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &["API_PROTOCOL=gemini"]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--model",
+            "gemini-override",
+            "gemini prompt",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "gemini ok");
+    let usage: Vec<&Value> = events.iter().filter(|e| e["type"] == "usage").collect();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["usage"]["prompt_tokens"], 10);
+    assert_eq!(usage[0]["usage"]["completion_tokens"], 4);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].path,
+        "/v1/models/gemini-override:streamGenerateContent?alt=sse"
+    );
+    let contents = requests[0].body["contents"].as_array().unwrap();
+    let serialized = Value::Array(contents.clone()).to_string();
+    assert!(serialized.contains("gemini prompt"), "{serialized}");
+}
+
+#[test]
+fn print_rejects_empty_model_override() {
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--model",
+            "   ",
+            "hi",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--model"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn print_plain_without_yes_denies_with_stderr_hint() {
+    let server = FakeServer::start(mutating_tool_calls_handler());
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    fs::write(sandbox.work.join("edit-target.txt"), "before\n").unwrap();
+    let output = run_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "-p", "mutate files"],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "mutation turn complete\n"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "shell: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "write: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "edit: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
+        "{stderr}"
+    );
+    assert!(!sandbox.work.join("written.txt").exists());
 }

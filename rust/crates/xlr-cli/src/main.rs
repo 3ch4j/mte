@@ -8,13 +8,16 @@ mod tui;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use xlr_core::{Agent, AgentConfig, AgentEvent, build_system_prompt};
-use xlr_providers::{ChatCompletionsProvider, ProviderConfig};
+use xlr_core::{Agent, AgentConfig, AgentEvent, ApproveFn, build_system_prompt};
+use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resolve_config};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const DENY_HINT: &str =
+    "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)";
 
 const HELP: &str = "\
 xlr-rs — XLR Rust Vertical Slice 1
@@ -22,15 +25,18 @@ xlr-rs — XLR Rust Vertical Slice 1
 usage:
   xlr-rs --version
   xlr-rs --help
-  xlr-rs --config <env-file> -p [--json] [--cwd <dir>] [--max-turns <n>] [prompt]
+  xlr-rs --config <env-file> -p [options] [prompt]
   xlr-rs -p <prompt>
-  xlr-rs [--config <env-file>] [--cwd <dir>]
+  xlr-rs [--config <env-file>] [options]
 
 options:
   --version, -v        Print the version and exit
   --help, -h           Show this help text and exit
   --config <file>      Explicit env config file (bypasses ~/.xlr/providers.json)
   -p, --print [prompt] Run one non-interactive turn and exit (stdin prompt when omitted)
+  --model <name>       Override the model for this invocation
+  --plan               Read-only plan mode (overrides --yes)
+  -y, --yes            Auto-approve dangerous tools
   --json               Emit NDJSON events on stdout (requires --print)
   --cwd <dir>          Working directory (default: current directory)
   --max-turns <n>      Positive integer turn limit (requires --print)
@@ -48,6 +54,9 @@ struct Flags {
     cwd: Option<PathBuf>,
     max_turns: Option<usize>,
     no_session: bool,
+    model: Option<String>,
+    plan: bool,
+    yes: bool,
     inline_prompt: Option<String>,
     positionals: Vec<String>,
     version: bool,
@@ -135,6 +144,29 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             index += 1;
             continue;
         }
+        if arg == "--plan" {
+            flags.plan = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--yes" || arg == "-y" {
+            flags.yes = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--model" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("Option '--model' needs a model name".to_string());
+            };
+            flags.model = Some(parse_model(value)?);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--model=") {
+            flags.model = Some(parse_model(value)?);
+            index += 1;
+            continue;
+        }
         if arg == "--cwd" {
             let Some(value) = args.get(index + 1) else {
                 return Err("Option '--cwd' needs a value".to_string());
@@ -192,6 +224,14 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         }
     }
     Ok(flags)
+}
+
+fn parse_model(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("Option '--model' needs a model name".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 fn parse_max_turns(value: &str) -> Result<usize, String> {
@@ -348,8 +388,13 @@ impl Output {
                     if let Ok(line) = serde_json::to_string(&value) {
                         self.write_line(&line);
                     }
+                } else if error && result.contains(DENY_HINT) {
+                    let mut stderr = std::io::stderr().lock();
+                    let _ = writeln!(stderr, "Error: {}: {DENY_HINT}", call.function.name);
+                    let _ = stderr.flush();
                 }
             }
+            AgentEvent::ToolOutput { .. } => {}
             AgentEvent::Usage { usage } => {
                 if self.json {
                     let value = serde_json::json!({"type": "usage", "usage": usage});
@@ -417,10 +462,14 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
     };
     let system = build_system_prompt(&prompt_context);
     let network = loaded.config.network.clone();
+    let model = flags
+        .model
+        .clone()
+        .unwrap_or_else(|| loaded.config.model.clone());
     let provider_config = ProviderConfig {
         base_url: loaded.config.base_url.clone(),
         api_key: loaded.config.api_key.clone(),
-        model: loaded.config.model.clone(),
+        model,
         protocol: loaded.config.protocol,
         reasoning_effort: None,
         prompt_cache_key: None,
@@ -435,7 +484,7 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         retry_base_delay_ms: network.retry_base_delay_ms,
         retry_max_delay_ms: network.retry_max_delay_ms,
     };
-    let provider = match ChatCompletionsProvider::new(provider_config) {
+    let provider = match UnifiedProvider::new(provider_config) {
         Ok(provider) => provider,
         Err(err) => return output.finalize_setup_error(&err.to_string(), 1),
     };
@@ -446,13 +495,20 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         Some(loaded.config.api_key.clone())
     };
     let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key);
+    let approve: ApproveFn = if flags.yes {
+        Arc::new(|_, _| Ok(()))
+    } else {
+        Arc::new(|_, _| Err(DENY_HINT.to_string()))
+    };
     let mut agent = Agent::new(
         Some(system),
         AgentConfig {
             max_turns: flags.max_turns.unwrap_or(50),
             recover_on_length: true,
         },
-    );
+    )
+    .with_plan_mode(flags.plan)
+    .with_approval(approve);
 
     let cancel = CancellationToken::new();
     spawn_signal_task(cancel.clone());
@@ -581,6 +637,9 @@ fn main() -> ExitCode {
                 config: flags.config.clone(),
                 cwd: flags.cwd.clone(),
                 max_turns: flags.max_turns.unwrap_or(50),
+                model: flags.model.clone(),
+                plan: flags.plan,
+                yes: flags.yes,
             };
             runtime.block_on(tui::run_interactive(options))
         }

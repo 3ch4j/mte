@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use xlr_core::{MAX_RESULT, ToolOutcome, ToolSchema, clip::clip_with_tail_status};
 
 use crate::guard::child_env;
-use crate::process::{ProcessSpec, StopReason, run_supervised};
+use crate::process::{ProcessSpec, StopReason, run_supervised_with_output};
 use crate::tools::{optional_number_arg, str_arg};
 
 pub const MAX_OUTPUT_BYTES: usize = 1_000_000;
@@ -110,6 +110,62 @@ pub async fn run_shell(
     cancel: &CancellationToken,
     max_output_bytes: usize,
 ) -> ToolOutcome {
+    run_shell_streaming(cwd, api_key, args, cancel, max_output_bytes, |_| {}).await
+}
+
+/// Incremental UTF-8 decoder for process chunks that may split a multi-byte character.
+#[derive(Default)]
+struct Utf8Stream {
+    pending: Vec<u8>,
+}
+
+impl Utf8Stream {
+    fn push(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut text = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&self.pending[..valid_up_to]) {
+                            text.push_str(valid);
+                        }
+                    }
+                    match err.error_len() {
+                        Some(invalid_len) => {
+                            text.push('\u{FFFD}');
+                            self.pending.drain(..valid_up_to + invalid_len);
+                        }
+                        None => {
+                            self.pending.drain(..valid_up_to);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        text
+    }
+}
+
+/// Run `shell` and forward decoded output chunks to `on_output` as they arrive.
+pub async fn run_shell_streaming<F: FnMut(&str)>(
+    cwd: &Path,
+    api_key: Option<&str>,
+    args: &Value,
+    cancel: &CancellationToken,
+    max_output_bytes: usize,
+    mut on_output: F,
+) -> ToolOutcome {
     let command = match str_arg(args, "command") {
         Ok(command) => command,
         Err(err) => return ToolOutcome::error(format!("Error: {err}")),
@@ -131,11 +187,18 @@ pub async fn run_shell(
         cwd: cwd.to_path_buf(),
         env: child_env(api_key),
     };
-    let result = run_supervised(
+    let mut decoder = Utf8Stream::default();
+    let result = run_supervised_with_output(
         spec,
         Some(Duration::from_secs_f64(timeout_secs)),
         cancel.clone(),
         max_output_bytes,
+        |bytes| {
+            let text = decoder.push(bytes);
+            if !text.is_empty() {
+                on_output(&text);
+            }
+        },
     )
     .await;
 
@@ -216,6 +279,16 @@ mod tests {
 
     fn cancel() -> CancellationToken {
         CancellationToken::new()
+    }
+
+    #[test]
+    fn utf8_stream_decodes_split_multibyte_chunks() {
+        let mut stream = Utf8Stream::default();
+        let bytes = "hi 🚀 ok".as_bytes();
+        let split = bytes.iter().position(|&b| b >= 0xf0).unwrap() + 2;
+        assert_eq!(stream.push(&bytes[..split]), "hi ");
+        assert_eq!(stream.push(&bytes[split..]), "🚀 ok");
+        assert_eq!(stream.push(&[0xff, b'a']), "\u{FFFD}a");
     }
 
     #[cfg(unix)]
