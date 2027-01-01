@@ -1,11 +1,15 @@
 //! XLR runtime: config/profile loading, canonical path guard, native process supervisor,
 //! the seven built-in tools (`read`, `edit`, `write`, `shell`, `search`, `glob`, `web`),
-//! read-only memory index loading and file-based skill discovery.
+//! read-only memory index loading, file-based skill discovery, fail-closed privacy engine,
+//! append-only JSONL session store and lazy stdio-only MCP client.
 
 pub mod config;
 pub mod guard;
+pub mod mcp;
 pub mod memory;
+pub mod privacy;
 pub mod process;
+pub mod session;
 pub mod skills;
 pub mod tools;
 
@@ -24,11 +28,37 @@ pub use guard::{
     canonical_path, child_env, is_inside, is_protected_basename, is_protected_path, real_target_in,
     real_target_in_with_opts, reject_special_file, replace_file, resolve_in,
 };
+pub use mcp::{
+    BUILTIN_TOOL_NAMES, DEFAULT_MCP_REQUEST_TIMEOUT_MS, LoadedMcpConfig, MAX_MCP_INDEX_BYTES,
+    MAX_MCP_LINE_BYTES, McpCallResult, McpError, McpManager, McpManagerOptions, McpScope,
+    McpServerConfig, McpTool, TrustEntry, TrustStore, build_mcp_stdio_env, format_mcp_index,
+    is_builtin_tool_name, is_project_trusted, load_mcp_config, load_trusted_store, mcp_tool_name,
+    process_is_alive, project_trust_hash, project_trust_key, sanitize_mcp_part, save_trusted_store,
+    trust_project, trusted_store_path, validate_mcp_tool_names,
+};
 pub use memory::{
     combine_memory_index, encode_normalized_path, encode_project_path, global_memory_dir,
     memory_dir, read_combined_memory_index, read_combined_memory_index_with_budget,
 };
+pub use privacy::{
+    DEFAULT_DENIED_FIELDS, DataClassification, DestinationFingerprint, DestinationIdentity,
+    DestinationSwitchDenial, NormalizedEndpoint, PersistKind, PrivacyDenial, PrivacyError,
+    PrivacyErrorCode, PrivacyGrantKind, PrivacyGrants, PrivacyLoadOptions, PrivacyPolicy,
+    PrivacySessionState, PrivacyStatusSummary, ResolvedLocalPath, SendPurpose,
+    SessionPrivacyMetadata, StructuredSummaryPolicy, compute_destination_fingerprint,
+    load_privacy_policy, load_privacy_policy_with_options, merge_privacy_policies,
+    normalize_endpoint, privacy_policy_path, project_privacy_policy_path,
+};
 pub use process::{ProcessError, ProcessOutput, ProcessSpec, StopReason, run_supervised};
+pub use session::{
+    CompactionData, HeadReason, LegacyEntry, SUMMARY_HEADER, SessionContext, SessionCreateOptions,
+    SessionEntry, SessionEntryKind, SessionError, SessionGitInfo, SessionHeader, SessionStorage,
+    SessionStore, SessionSummary, build_session_context, create_session,
+    create_session_with_options, drop_unanswered_user_turn, encoded_project_dir,
+    format_compaction_message, has_unanswered_user_turn, import_legacy_session, inspect_session,
+    is_legacy_session_path, legacy_session_dir, list_legacy_sessions, list_sessions,
+    list_v2_sessions, load_session, resolve_session_summary, session_dir, session_v2_dir,
+};
 pub use skills::{SkillEntry, SkillScope, discover_skills, format_skills_index};
 pub use tools::ToolRuntime;
 
