@@ -19,7 +19,7 @@
 - [ ] `scripts/eval/scoring.ts`: `scoreProbe`, `checkStructuralInvariants`, `judgeQualitative` (strict JSON, fenced output, graceful degradation), `diffReports` (§3.6).
 - [ ] `scripts/eval/runner.ts`: instrumented provider (latency/calls/usage), fresh temp `HOME` + temp `cwd` per suite with cleanup in `finally`, sequential default + `--concurrency N` worker pool, per-suite error isolation, gate evaluation, JSON report loading (§3.7).
 - [ ] `scripts/eval/report.ts`: Markdown (single target + A/B matrix + baseline diff), zero-dependency HTML (strict escaping), JSON serialization and secret redaction (§3.8).
-- [ ] Strict sandboxing: every memory-writing suite uses `mkdtemp` `HOME` + `cwd` and never touches the user's real `~/.mte/memory/` or sessions; all tests run 100% offline with scripted fake providers.
+- [ ] Strict sandboxing: every memory-writing suite uses `mkdtemp` `HOME` + `cwd` and never touches the user's real `~/.xlr/memory/` or sessions; all tests run 100% offline with scripted fake providers.
 - [ ] No `apiKey`, auth header value or raw `.env` content appears in stdout, JSON or HTML (report-time redaction).
 - [ ] `test/eval-context-v2.test.ts` (`L1`–`L4`) passes; `bun test` passes 3 consecutive runs; `bun run typecheck` passes; `bun run eval:context --list` exits 0.
 - [ ] Runtime files `src/context.ts`, `src/memory.ts`, `src/session.ts`, `src/providers.ts`, `src/agent.ts`, `src/prompt.ts` are **not modified**.
@@ -31,7 +31,7 @@
 Do **not** implement any of the following:
 - Any runtime change to `src/context.ts`, `src/memory.ts`, `src/session.ts`, `src/providers.ts`, `src/agent.ts`, `src/prompt.ts`, or `src/index.ts` behavior.
 - New dependencies beyond Bun and git; no HTML template library, no CSS framework, no external judge SDK.
-- Network in `bun test`: no real router, no real session, no real `~/.mte`.
+- Network in `bun test`: no real router, no real session, no real `~/.xlr`.
 - Embeddings/vector stores, periodic eval scheduling, CI wiring, or a web dashboard.
 - New memory semantics: the suites exercise `distillMemoryFromSummary`, `recallMemory`, `appendMemoryNote`, `readCombinedMemoryIndex` exactly as they exist on `feat/memory-v2`.
 
@@ -46,7 +46,7 @@ Do **not** implement any of the following:
 | Flag | Contract |
 |---|---|
 | `--config <env>` | Custom `.env` file. Overrides the default `<repo>/.env` and bypasses `providers.json` unless `--profile`/`--profiles` is also given. |
-| `--profile <name>` | Select one provider profile from `~/.mte/providers.json` (overrides `--config`). |
+| `--profile <name>` | Select one provider profile from `~/.xlr/providers.json` (overrides `--config`). |
 | `--profiles <a,b>` | Select one or more profiles. `--profile` and `--profiles` combine and deduplicate. |
 | `--model <id>` | Model override. |
 | `--models <a,b>` | A/B matrix over models (cross product with profiles). `--model` and `--models` combine and deduplicate. |
@@ -91,9 +91,9 @@ export const EVAL_USAGE: string;
 ```
 
 **Precedence (exact):**
-1. If `opts.profiles` (or combined `--profile`) is non-empty: load `~/.mte/providers.json` via `loadProviders(providersPath(home))`, require every named profile to exist, read the repo `.env` when it exists (optional settings only; missing is `{}`), and build each target with `loadProfileConfig(env, profile)`. Missing profile → `unknown provider profile "<name>" in <providers path>`. A profile with no model and no `--model`/`--models` → `provider profile "<name>" has no model; pass --model <id>`.
+1. If `opts.profiles` (or combined `--profile`) is non-empty: load `~/.xlr/providers.json` via `loadProviders(providersPath(home))`, require every named profile to exist, read the repo `.env` when it exists (optional settings only; missing is `{}`), and build each target with `loadProfileConfig(env, profile)`. Missing profile → `unknown provider profile "<name>" in <providers path>`. A profile with no model and no `--model`/`--models` → `provider profile "<name>" has no model; pass --model <id>`.
 2. Else if `opts.config` is set: read that file (missing/unreadable → error naming the path), `loadConfig(parseEnv(text))`. Empty model → `no model selected: pass --model <id> or set MODEL in <config path>`.
-3. Else: try the active profile: `loadProviders(providersPath(home))` (missing store is empty; a corrupt store's own error propagates), `getActiveProvider()`. If active, repo `.env` is optional and `loadProfileConfig(env, active)` is used. If no active profile, the repo `.env` is required: `loadConfig(parseEnv(text))`; a missing file → `config file not found: <path> (run mte --setup or save a provider profile)`, any other read error names the path.
+3. Else: try the active profile: `loadProviders(providersPath(home))` (missing store is empty; a corrupt store's own error propagates), `getActiveProvider()`. If active, repo `.env` is optional and `loadProfileConfig(env, active)` is used. If no active profile, the repo `.env` is required: `loadConfig(parseEnv(text))`; a missing file → `config file not found: <path> (run xlr --setup or save a provider profile)`, any other read error names the path.
 4. Models: `opts.models` when non-empty, else `opts.model`, else the config's `model`. Every target's `cfg.model` is the effective model. Targets are the profile × model cross product, deduplicated by `targetId`.
 5. Empty model is always refused **before** any provider is created or any request is sent.
 
@@ -356,7 +356,7 @@ export function evaluateGates(report: EvalReport, opts: EvalCliOptions): { passe
 export async function runEval(opts: EvalCliOptions, deps?: RunnerDeps): Promise<EvalReport>;
 ```
 
-- `createSandbox` = `mkdtemp(join(root ?? tmpdir(), "mte-eval-"))`, `root/home`, `root/project`; `cleanup()` recursively removes `root` and is always called in `finally`.
+- `createSandbox` = `mkdtemp(join(root ?? tmpdir(), "xlr-eval-"))`, `root/home`, `root/project`; `cleanup()` recursively removes `root` and is always called in `finally`.
 - Every suite gets its own sandbox and a fresh provider instance: concurrent runs never share `HOME`/`cwd` or scripted-provider state.
 - Worker pool preserves result order, default `concurrency: 1`; a suite throw becomes `{ ok: false, score: 0, error }` with secrets redacted, and the remaining suites still run.
 - Suite score = `passed probes + passed invariants` / `(probes + invariants)` (1 when none). Target score = mean suite score. Gate failures: `regression: <target>/<suite> …` and `target <id> score <x> is below --min-score <y>`.
@@ -382,7 +382,7 @@ export function listSuiteLines(): string[];
 
 ## 4. Security, Compatibility & Edge Cases
 
-- **Sandbox:** `mkdtemp` `HOME` + `cwd` per suite; cleanup in `finally`; `session-replay` reads only the named JSONL and writes memory only under the temp `HOME`; the real `~/.mte/memory/` and real sessions are never read or written.
+- **Sandbox:** `mkdtemp` `HOME` + `cwd` per suite; cleanup in `finally`; `session-replay` reads only the named JSONL and writes memory only under the temp `HOME`; the real `~/.xlr/memory/` and real sessions are never read or written.
 - **Offline:** unit/E2E tests inject fake providers; `runEval` never calls `createProvider` when a factory is supplied. No test invokes `bun run eval:context` against a router.
 - **Secrets:** `EvalReport` carries no `apiKey`; report functions accept the resolved keys as `secrets` and redact recursively before Markdown/HTML/JSON; config errors name files only.
 - **Determinism:** seeded PRNG, fixed fixture dates, no wall-clock-dependent expected values; latency is the only wall-clock number and is never asserted exactly.

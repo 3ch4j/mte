@@ -9,11 +9,11 @@
 
 ## 1. Goal & Acceptance Criteria (Definition of Done)
 
-**Goal:** Upgrade mte's sharded memory from append-only project notes into a full lifecycle memory system (`project` + `_global` scopes) with exact-match `update`/`delete`, whole-shard `consolidate`, exact `search` + token-scored `recall`, a combined-budget `index.md` v2 in the system prompt, and structured `ADD` / `SUPERSEDE` durable memory flushing during compaction.
+**Goal:** Upgrade xlr's sharded memory from append-only project notes into a full lifecycle memory system (`project` + `_global` scopes) with exact-match `update`/`delete`, whole-shard `consolidate`, exact `search` + token-scored `recall`, a combined-budget `index.md` v2 in the system prompt, and structured `ADD` / `SUPERSEDE` durable memory flushing during compaction.
 
 **Done when all boxes are checked:**
 - [ ] **Dual-scope storage & CRUD (`src/memory.ts`)**:
-  - Supports `scope: "project" | "global"` (`"project"` default). Project shards live in `~/.mte/memory/<encoded-cwd>/`; global shards live in `~/.mte/memory/_global/` (`globalMemoryDir(home)`).
+  - Supports `scope: "project" | "global"` (`"project"` default). Project shards live in `~/.xlr/memory/<encoded-cwd>/`; global shards live in `~/.xlr/memory/_global/` (`globalMemoryDir(home)`).
   - Full CRUD + retrieval helpers: `listShards`, `readShard`, `appendMemoryNote`, `writeShard`, `updateMemoryNote`, `deleteMemoryNote`, `consolidateShard`, `deleteShard`, `searchMemory`, `recallMemory`.
   - `updateMemoryNote(cwd, topic, match, replacement, opts)`: unique case-sensitive substring match on whole logical bullet entries (the bullet line plus any continuation lines immediately following it until the next bullet, heading, or blank line); refuses `0` matches or `> 1` matches with actionable errors; replaces the matched entry with `- [YYYY-MM-DD] <replacement>` (refreshed to `now`), enforces `MAX_SHARD_CHARS`, writes atomically (`0o600`), and rebuilds `index.md`.
   - `deleteMemoryNote(cwd, topic, match, opts)`: unique case-sensitive substring match on whole logical bullet entries; removes the matched entry (or deletes the shard file if no non-heading content remains), writes atomically (`0o600`), and rebuilds `index.md`.
@@ -27,7 +27,7 @@
 - [ ] **Model-facing `memory` tool v2 (`src/tools/memory.ts`)**:
   - Actions: `"list" | "read" | "save" | "update" | "delete" | "consolidate" | "search" | "recall"`.
   - Optional `scope`: `"project" | "global" | "all"` (`"project"` default for single-shard ops `read`/`save`/`update`/`delete`/`consolidate`; `"all"` default for `list`/`search`/`recall` — with clean backward-compatible formatting when only project shards exist).
-  - Auto-approved (no `[y/n]` prompt) since all paths are strictly sandboxed under `~/.mte/memory/` outside `cwd`.
+  - Auto-approved (no `[y/n]` prompt) since all paths are strictly sandboxed under `~/.xlr/memory/` outside `cwd`.
 - [ ] **Compaction flush v2 (`src/context.ts`, `src/memory.ts`, `src/index.ts`)**:
   - Compaction distillation prompt adds a 6th section: `## Durable Memory Updates`, instructing the model to emit only high-signal durable changes using `- ADD [topic] <note>`, `- ADD [global:topic] <note>`, `- SUPERSEDE [topic] <old> => <new>`, or `- SUPERSEDE [global:topic] <old> => <new>` (or `- none` when nothing durable changed).
   - `distillMemoryFromSummary(cwd, summary, opts)` parses `## Durable Memory Updates` first:
@@ -185,7 +185,7 @@ export async function distillMemoryFromSummary(
 1. **Path resolution & symlink defense**:
    - `scope = opts.scope ?? "project"`.
    - `dirFor(cwd, scope, home)` returns `scope === "global" ? globalMemoryDir(home) : memoryDir(cwd, home)`.
-   - `globalMemoryDir(home)` returns `join(home ?? homedir(), ".mte", "memory", "_global")`.
+   - `globalMemoryDir(home)` returns `join(home ?? homedir(), ".xlr", "memory", "_global")`.
    - Note: `encodeProjectPath(cwd)` encodes real filesystem paths (always starting with `-` on POSIX or drive prefix on Windows), so `_global` never collides with any encoded project directory.
    - `shardPath` and `indexPath` still run `realTarget` + `isInside(realDir, real)` for both `project` and `global` scopes. Symlinks escaping the scope directory are refused on read/write and ignored during `listShards`/`searchMemory`/`recallMemory`.
 2. **Backward compatibility of `listShards` & `appendMemoryNote`**:
@@ -272,7 +272,7 @@ parameters: {
     scope: {
       type: "string",
       enum: ["project", "global", "all"],
-      description: "Memory scope: project (default for single-shard ops), global (~/.mte/memory/_global), or all (default for list/search/recall)",
+      description: "Memory scope: project (default for single-shard ops), global (~/.xlr/memory/_global), or all (default for list/search/recall)",
     },
     topic: {
       type: "string",
@@ -353,7 +353,7 @@ parameters: {
 
 ## 4. Security, Compatibility & Edge Cases
 
-- **Strict sandbox**: Both `project` (`~/.mte/memory/<encoded-cwd>/`) and `global` (`~/.mte/memory/_global/`) resolve every file via `realTarget` + `isInside(realDir, real)`. Symlinks escaping the scope directory are always rejected; `..`, `/`, `\`, null bytes, and `"index"` are rejected by `isValidTopic`.
+- **Strict sandbox**: Both `project` (`~/.xlr/memory/<encoded-cwd>/`) and `global` (`~/.xlr/memory/_global/`) resolve every file via `realTarget` + `isInside(realDir, real)`. Symlinks escaping the scope directory are always rejected; `..`, `/`, `\`, null bytes, and `"index"` are rejected by `isValidTopic`.
 - **File permissions**: All directories `0o700`, all shard & `index.md` files `0o600`, written atomically via temp+rename (`writePrivate` / `replaceFile`).
 - **No accidental data loss**:
   - `update` and `delete` require a **unique** match (`0` or `> 1` matches throw and never modify disk).

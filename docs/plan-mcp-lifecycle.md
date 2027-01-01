@@ -2,16 +2,16 @@
 
 ## 1. Goal
 
-Make MCP integrations in MTE **on-demand by default** and **strictly bounded** in process lifecycle, schema footprint, concurrency, timeouts, untrusted metadata handling, and structured outputs. An engineer with 20 configured servers starts **0 unused processes** and sends **0 unrelated server tool schemas** to the model until a server is explicitly selected or approved for activation.
+Make MCP integrations in XLR **on-demand by default** and **strictly bounded** in process lifecycle, schema footprint, concurrency, timeouts, untrusted metadata handling, and structured outputs. An engineer with 20 configured servers starts **0 unused processes** and sends **0 unrelated server tool schemas** to the model until a server is explicitly selected or approved for activation.
 
 ## 2. Stack & Scope
 
 - **Stack**: 100% TypeScript on Bun, zero new runtime dependencies, no MCP SDKs. Core installation remains **Bun + Git** only (`docs/proposal-polyglot-architecture.md`, `AGENTS.md`).
 - **In scope (`feat/97-mcp-lifecycle`)**:
-  - Compact offline catalog from global (`~/.mte/mcp.json`) and trusted project (`<cwd>/.mte/mcp.json`) configs without launching any server.
+  - Compact offline catalog from global (`~/.xlr/mcp.json`) and trusted project (`<cwd>/.xlr/mcp.json`) configs without launching any server.
   - Default `on-demand` startup for all servers (both interactive and `-p`), with opt-in per-server `"startup": "eager"`.
   - Hybrid activation: explicit `/mcp start <server>` (interactive), repeatable `--mcp <server>` (`-p`), and a model-callable `mcp` meta-tool (`action: "list" | "activate"`) gated by trust, `/plan`, `-p` policy, and per-activation approval (`alwaysable: false`) **before** any process launch or network discovery.
-  - Persistent user disable state at `~/.mte/mcp-state.json` (mode `0600`, atomic write, protected path) without mutating `mcp.json` or changing project trust hashes; `"disabled": true` in `mcp.json` acts as a **hard lock**.
+  - Persistent user disable state at `~/.xlr/mcp-state.json` (mode `0600`, atomic write, protected path) without mutating `mcp.json` or changing project trust hashes; `"disabled": true` in `mcp.json` acts as a **hard lock**.
   - Bounded lifecycle: idle cleanup (default 5 min for on-demand servers when `inFlight === 0`; eager servers stay connected unless configured otherwise), per-server concurrency cap (default `4`), result size & timeout bounds, `notifications/cancelled` + explicit uncertain-outcome reporting without transparent replay, malformed-reply teardown, and clean shutdown with zero orphan processes.
   - Untrusted metadata handling: `notifications/tools/list_changed` with debounce + rate limiting + JSON Schema validation; server config & tool capability fingerprinting; anti-rug-pull invalidation of both session `"always"` grants and per-tool `autoApprove` when schemas drift mid-session.
   - Full `/mcp` command suite: `list` / `status`, `inspect`, `start`, `stop`, `enable`, `disable`, `reconnect`, `reload`, `doctor` (offline, never launches untrusted code, never prints secrets).
@@ -59,7 +59,7 @@ export type ToolOutput = string | StructuredToolResult;
   - `description?: string` (trimmed, control chars cleaned, max 160 chars; treated as untrusted text; invalid non-string skips with warning).
   - `idleTimeoutMs?: number` (finite `>= 0`; `0` disables idle cleanup; default `300_000` for `on-demand` servers, `0` for `eager` servers).
   - `maxConcurrent?: number` (integer `1..64`; default `4`).
-- `mcpStatePath(home?: string): string` -> `join(home ?? homedir(), ".mte", "mcp-state.json")`.
+- `mcpStatePath(home?: string): string` -> `join(home ?? homedir(), ".xlr", "mcp-state.json")`.
   - Added to `extraProtectedPaths(cwd, home)` in `src/runtime.ts`.
   - File format: `{ "version": 1, "disabled": { "<key>": true } }` written atomically with mode `0o600` (`writePrivateFile`).
   - Key format:
@@ -189,7 +189,7 @@ export type McpActionResult = {
 
 - **No untrusted execution before trust/policy/approval**: `catalog()`, `inspect()`, `doctor()`, `mcp(action: "list")`, and startup with default `on-demand` servers NEVER spawn child processes or open HTTP connections.
 - **No secret leakage**: All statuses, errors, warnings, `inspect`, `doctor`, `StructuredToolResult` text & `structured`, and NDJSON outputs mask configured secrets. `inspect` prints env/header **key names only**.
-- **Protected state file**: `~/.mte/mcp-state.json` is in `protectedPaths`, written atomically with `0o600`, and never mutates `mcp.json` or project trust hashes.
+- **Protected state file**: `~/.xlr/mcp-state.json` is in `protectedPaths`, written atomically with `0o600`, and never mutates `mcp.json` or project trust hashes.
 - **Hard-lock disable**: `"disabled": true` in `mcp.json` cannot be bypassed by `/mcp enable`, `--mcp`, or `mcp(action: "activate")`.
 - **Stale trust & grants**: `start`, `reconnect`, and `reload` re-check `isProjectAllowed()`. Mid-session schema drift revokes both session `"always"` and config `autoApprove`.
 - **Uncertain cancellation**: Aborted or timed-out calls send `notifications/cancelled`, return exactly one terminal error stating server-side effects are unknown, and never auto-replay.

@@ -9,18 +9,18 @@
 
 ## 1. Goal & Acceptance Criteria (Definition of Done)
 
-**Goal:** Harden `mte`'s automatic context engine into a resilient, KV-cache-friendly safety net that survives long single-user-turn tool loops, prevents context rot on large-window models, recovers automatically from API overflow and cross-model reasoning rejection, and never silently loses large tool outputs.
+**Goal:** Harden `xlr`'s automatic context engine into a resilient, KV-cache-friendly safety net that survives long single-user-turn tool loops, prevents context rot on large-window models, recovers automatically from API overflow and cross-model reasoning rejection, and never silently loses large tool outputs.
 
 **Done when all boxes are checked:**
 - [ ] **Split-turn compaction (`src/context.ts`)**: `findCutPoint()` can cut inside a long single user turn (at any `assistant` boundary with zero pending tool calls), summarizing `history` (5-section format) and `prefix` (`SPLIT_FORMAT`) cleanly without violating chat-template alternation or orphaning `tool_calls`.
 - [ ] **Anti-context-rot `softCap` & `/context cap` (`src/context.ts`, `src/ui.ts`, `src/index.ts`)**: `effectiveCompactLimit()` computes `min(window - RESERVE_TOKENS, floor(window * COMPACT_THRESHOLD), softCap)` where default `softCap = 200_000` applies when `window > 250_000`. `/context cap <val|off>` overrides or disables it for the session; `/context` reports the active cap and cache hit rate when available.
 - [ ] **KV-cache preservation (`src/index.ts`)**: Remove automatic 60% in-place tool pruning from `beforeModelCall` so the prefix cache stays intact from 0% up to `effectiveCompactLimit`. (`pruneToolResults` and `PRUNE_THRESHOLD` remain exported for emergency fallback, oversized-chunk reduction, and existing tests.)
 - [ ] **Fingerprint-validated `ContextTracker` (`src/context.ts`)**: `recordUsage()` records a SHA-256 fingerprint of `messages.slice(0, count)` and request context (`model`, `system`, `tools`); `status()` falls back to estimation whenever the prefix or request metadata has diverged.
-- [ ] **Post-compaction sanity guard & archive (`src/context.ts`, `src/index.ts`)**: Reject compaction if `tokensAfter >= tokensBefore` (returning `skipped: true` with warning instead of replacing history). Before committing automatic compaction, archive the pre-compaction messages to `~/.mte/sessions/<encoded-cwd>/<session-id>.live/archives/compact-NNN.json` (`0o600`).
+- [ ] **Post-compaction sanity guard & archive (`src/context.ts`, `src/index.ts`)**: Reject compaction if `tokensAfter >= tokensBefore` (returning `skipped: true` with warning instead of replacing history). Before committing automatic compaction, archive the pre-compaction messages to `~/.xlr/sessions/<encoded-cwd>/<session-id>.live/archives/compact-NNN.json` (`0o600`).
 - [ ] **Reactive overflow & reasoning-strip recovery (`src/context.ts`, `src/agent.ts`, `src/index.ts`)**:
   - `isContextOverflowError(err)` detects HTTP 413 / `context_length_exceeded` / multi-router overflow messages (strictly excluding rate-limit / throttling errors) → triggers `onModelError` force-compaction + 1 automatic retry.
   - `isReasoningRejectError(err)` detects HTTP 400 reasoning/signature/thought errors (e.g. after `/model` switch) → strips opaque `reasoning*` / `tool_calls[].extra_content` via `stripReasoningFields()` + 1 automatic retry.
-- [ ] **Tool output spillover (`src/tools/guard.ts`, `src/agent.ts`, `src/index.ts`)**: When a tool result exceeds `MAX_RESULT` (30,000 chars), write the full output atomically (`0o600`) to `~/.mte/sessions/<encoded-cwd>/<session-id>.live/outputs/tNNN_cK.txt` and include the exact path in `clip()`'s middle truncation marker.
+- [ ] **Tool output spillover (`src/tools/guard.ts`, `src/agent.ts`, `src/index.ts`)**: When a tool result exceeds `MAX_RESULT` (30,000 chars), write the full output atomically (`0o600`) to `~/.xlr/sessions/<encoded-cwd>/<session-id>.live/outputs/tNNN_cK.txt` and include the exact path in `clip()`'s middle truncation marker.
 - [ ] **Docs & Tests**: Update `docs/architecture.md` and `docs/roadmap.md` (requires owner sign-off on this plan). All coordinator public tests (`L1`–`L4`), hidden holdout tests, 3 consecutive `bun test` runs, `bun run typecheck`, CI, and 100% mutation check pass with clean logs.
 
 ---
@@ -227,7 +227,7 @@ Extend `AgentEvent`:
   - No longer runs 60% in-place `pruneToolResults`.
   - Checks `status.used >= status.compactLimit`.
   - When triggered:
-    1. Archives `messages` to `~/.mte/sessions/<encoded-cwd>/<session.id>.live/archives/compact-<NNN>.json` (`0o600`, best-effort).
+    1. Archives `messages` to `~/.xlr/sessions/<encoded-cwd>/<session.id>.live/archives/compact-<NNN>.json` (`0o600`, best-effort).
     2. Calls `compactMessages(messages, { provider, contextWindow: cfg.contextWindow, system, previousSummary, signal, allowFallback: true })`.
     3. If `res.skipped` (sanity guard) or `res.chunks === 0 && !res.fallback`: emits warning if any, returns `undefined` (keeps original messages).
     4. Otherwise persists compaction entry in `session.jsonl`, runs `distillMemoryFromSummary`, resets tracker, emits `context` event, returns `res.messages`.
@@ -236,17 +236,17 @@ Extend `AgentEvent`:
   - If `!attempt.reasoningRetried && isReasoningRejectError(err)`: runs `stripReasoningFields(messages)`; if `strippedCount > 0`, emits `{ type: "context", action: "reasoning_strip", ... }`, returns `{ action: "retry", messages: stripped, kind: "reasoning" }`.
   - Otherwise returns `{ action: "fail" }`.
 - **`spillOutput` (`src/index.ts`)**:
-  - Writes full tool output to `~/.mte/sessions/<encoded-cwd>/<session.id>.live/outputs/t<turn:03d>_c<callIdx>.txt` (`0o700` dir, `0o600` file, atomic via `writeFile` / `replaceFile`).
+  - Writes full tool output to `~/.xlr/sessions/<encoded-cwd>/<session.id>.live/outputs/t<turn:03d>_c<callIdx>.txt` (`0o700` dir, `0o600` file, atomic via `writeFile` / `replaceFile`).
 
 ---
 
 ## 4. Security & Edge Cases
 
 - **Permissions**: `.live/`, `outputs/`, and `archives/` directories are created `0o700` on POSIX; all files inside are `0o600` (tool outputs and archived transcripts may contain sensitive code/logs).
-- **No repo pollution**: All `.live/` artifacts live under `~/.mte/sessions/<encoded-cwd>/`, never inside `<cwd>`.
+- **No repo pollution**: All `.live/` artifacts live under `~/.xlr/sessions/<encoded-cwd>/`, never inside `<cwd>`.
 - **Zero infinite retry loops**: Each reactive recovery path (`overflowRetried`, `reasoningRetried`) executes at most once per model call. Rate-limit errors (HTTP 429 or body matching `rate limit`/`throttl`) NEVER trigger overflow compaction.
 - **Abort safety**: If `signal.aborted` during `onModelError` or compaction, abort immediately without mutating `messages` or retrying.
-- **Test isolation**: All new tests use temp `HOME` directories and fake providers; never touch host `~/.mte/`.
+- **Test isolation**: All new tests use temp `HOME` directories and fake providers; never touch host `~/.xlr/`.
 - **Backward compatibility**: `findCutIndex`, `PRUNE_THRESHOLD`, `pruneToolResults`, and `clip(s, max)` keep their existing signatures and contracts so all existing tests stay green.
 
 ---

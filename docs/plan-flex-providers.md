@@ -4,7 +4,7 @@ Target: `docs/plan-flex-providers.md` on `upgrade-flex-providers`. Scope: design
 
 ## Outcome
 
-From `/providers` or interactive `mte providers add`, choose **Custom**, paste a provider API base URL and masked key, inspect the available models and save a default. A gateway such as Vilao AI can use the generic flow if its API matches a supported protocol. Its URL, response schema and available models require verification from documentation or a sanitized sample before adding vendor-specific mappings. No dedicated preset, model-name inference, automatic protocol switching, external registry, SDK, paid generation probes or remote key validation service.
+From `/providers` or interactive `xlr providers add`, choose **Custom**, paste a provider API base URL and masked key, inspect the available models and save a default. A gateway such as Vilao AI can use the generic flow if its API matches a supported protocol. Its URL, response schema and available models require verification from documentation or a sanitized sample before adding vendor-specific mappings. No dedicated preset, model-name inference, automatic protocol switching, external registry, SDK, paid generation probes or remote key validation service.
 
 ## Interaction contract
 
@@ -41,7 +41,7 @@ Trim labels and strip terminal controls. Accept positive safe integers for new t
 
 ## Settings and runtime
 
-Use existing `~/.mte/providers.json` profiles with one optional boolean. Example fragment with synthetic values:
+Use existing `~/.xlr/providers.json` profiles with one optional boolean. Example fragment with synthetic values:
 
 ```json
 {
@@ -54,7 +54,7 @@ Reject non-boolean values with `autoDiscover must be a boolean` via the existing
 
 Resolve by current connection generation and exact model ID. Preserve existing context precedence: session override > env > router > 128000. Keep existing context resolution events and generation guards. Background catalog updates alone never change active context, reasoning settings, max tokens or an in-flight request.
 
-Keep advertised levels in provider order for display, with a separate `default` reset. If a complete list can be represented exactly by the active adapter, offer exactly those levels. Example DeepSeek format: `[low, high, max, none]` has no medium or xhigh. If an advertised level is unrepresentable, show it as advertised but unavailable (`not available with this protocol`); do not silently substitute another wire value. Preserve existing manual settings and their wire mappings. `none` uses the existing adapter behavior; `default` omits MTE's explicit effort setting and does not remove `extraBody` or existing replay fields. A max value alone cannot fill gaps. Explicit thinking=false offers reset only. With missing/incomplete levels, preserve manual controls and mark only the missing data `unknown`; keep an explicit thinking=true visible. Warn on an explicit incompatible effort (`reasoning effort <level> is not advertised for <id>`). Display token ceilings only. Keep output defaults, reasoning budgets and `extraBody` precedence unchanged.
+Keep advertised levels in provider order for display, with a separate `default` reset. If a complete list can be represented exactly by the active adapter, offer exactly those levels. Example DeepSeek format: `[low, high, max, none]` has no medium or xhigh. If an advertised level is unrepresentable, show it as advertised but unavailable (`not available with this protocol`); do not silently substitute another wire value. Preserve existing manual settings and their wire mappings. `none` uses the existing adapter behavior; `default` omits XLR's explicit effort setting and does not remove `extraBody` or existing replay fields. A max value alone cannot fill gaps. Explicit thinking=false offers reset only. With missing/incomplete levels, preserve manual controls and mark only the missing data `unknown`; keep an explicit thinking=true visible. Warn on an explicit incompatible effort (`reasoning effort <level> is not advertised for <id>`). Display token ceilings only. Keep output defaults, reasoning budgets and `extraBody` precedence unchanged.
 
 ## Change boundaries and review map
 
@@ -82,7 +82,7 @@ Regression-only boundaries: `src/reasoning.ts`, `src/adapters/{anthropic,gemini,
 - Capture immutable connection fields before page one. Each completion, error handler, cleanup and timer checks its generation and request identity. A → B → A creates three generations. A late `finally` must never clear B's controller or schedule a second timer.
 - Reuse a pending fetch for startup, picker, context and timer on the same connection. A context waiter captures connection generation, context generation and selected model before awaiting; it may apply context only if all three remain current and the waiter is still live. Keep the existing five-second provider-switch wait budget: timeout or Ctrl+C detaches the waiter and clears its own busy state, while shared consumers continue. A standalone canceled draft stops immediately.
 - Schedule the next tick from completion, once. On wake, issue at most one overdue request. Respect a server retry deadline for manual refresh too; show `model discovery: retry later` and keep stale rows. A transient failure includes network/timeout/5xx, invalid data and partial pagination. Other 4xx except 408/429 pause automatic retry pending explicit action. 401/403 here refer to the catalog endpoint only; preserve generation credentials and manual model entry.
-- `/thinking <level>` keeps existing validation for known MTE levels. An explicit known but unadvertised choice emits the warning above and remains a manual override. A level absent from the new picker stays visible as the current setting until user action; cycling from an unavailable level starts at `default`. Keyboard, confirmation and picker use one option function. Explicit false means only reset is offered. Unknown vendor levels cannot be sent as arbitrary request fields.
+- `/thinking <level>` keeps existing validation for known XLR levels. An explicit known but unadvertised choice emits the warning above and remains a manual override. A level absent from the new picker stays visible as the current setting until user action; cycling from an unavailable level starts at `default`. Keyboard, confirmation and picker use one option function. Explicit false means only reset is offered. Unknown vendor levels cannot be sent as arbitrary request fields.
 - Use a stable ID for selection through resorting. If the highlighted row disappears clear the selection and require a fresh choice (`model list changed; select again`). Apply the same generation and ID check to Enter and Ctrl+S. Recheck after awaited profile reads, before applying the model or dispatching a write; capture the selected profile identity so a pending save cannot target a new connection. Once a write starts, a later refresh does not roll it back; stale completions must not update the new picker or live profile. Manual ID entry remains exempt from membership checks. Empty success shows the manual path; empty success and fetch failure have different cache semantics.
 
 ## Edge-case register and expected results
@@ -151,12 +151,12 @@ Additional cases to include in the public matrix and independent holdout design:
 | Catalog only lists IDs; separate details endpoint, nonstandard schema or new vendor levels | Keep unknown values explicit. Require a sanitized real fixture, field semantics and protocol tests before extending parser or wire vocabulary. Avoid one request per model. |
 | Router exposes numeric budgets, adaptive thinking, per-tier prices, output shared with reasoning, variable windows by input size | Display only unambiguous metadata. Plan typed controls independently before translating a budget to a level or changing generation cost. |
 | Router requires OAuth refresh, expiring signed queries, region failover, self-signed certificate or multiple origins | Surface auth/transport error. Reconfigure explicitly. Separate credential lifecycle and destination trust design required. |
-| Multiple MTE processes poll the same key; per-page billing or low rate limits | At 60 s an idle one-page session can issue roughly 60 scheduled GETs/hour plus manual requests. Document opt-out. Consider configurable intervals, conditional GET and jitter if measured demand warrants it. Avoid shared credential caches. |
+| Multiple XLR processes poll the same key; per-page billing or low rate limits | At 60 s an idle one-page session can issue roughly 60 scheduled GETs/hour plus manual requests. Document opt-out. Consider configurable intervals, conditional GET and jitter if measured demand warrants it. Avoid shared credential caches. |
 | Providers add ETag, delta events, push notifications or server-defined TTL | Continue snapshot polling. Require version ordering, reconnect and full resync rules before enabling another transport. |
 | Huge or unbounded response body, compression expansion, pagination changing forever | Deadline limits elapsed time only. Review streaming parsing and byte budgets separately; large single responses remain a memory risk. |
 | External key rotation or simultaneous writers in different processes | Reload using session restart or explicit profile reactivation. Atomic rename protects file integrity; cross-process conflict prevention requires a lock or revision protocol. |
 | Renamed model ID, changing alias target, region-specific model, multimodal-only or tools disabled | Treat IDs as opaque, retain compatibility filters. No implicit substitution or promise of tool support. Revisit model migration and capability gating with documented metadata. |
-| Downgrade to older MTE that drops optional fields on save | Document re-enabling discovery after downgrade. Restore legacy behavior with `autoDiscover: false` and restart. No data migration required. |
+| Downgrade to older XLR that drops optional fields on save | Document re-enabling discovery after downgrade. Restore legacy behavior with `autoDiscover: false` and restart. No data migration required. |
 
 ## Delivery and verification
 

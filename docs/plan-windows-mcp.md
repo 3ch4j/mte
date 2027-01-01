@@ -2,7 +2,7 @@
 
 ## 1. Goal
 
-Verify and harden Windows stdio MCP process-tree cleanup in `mte` — including abrupt parent exit, hung children, and lingering grandchildren holding file locks or inherited stdio pipes — using a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with a trusted MTE-owned Bun trampoline shim, while keeping default core install strictly **Bun + Git** (zero new dependencies, no native binaries) and preserving `#98`'s fail-closed isolation boundaries.
+Verify and harden Windows stdio MCP process-tree cleanup in `xlr` — including abrupt parent exit, hung children, and lingering grandchildren holding file locks or inherited stdio pipes — using a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) with a trusted XLR-owned Bun trampoline shim, while keeping default core install strictly **Bun + Git** (zero new dependencies, no native binaries) and preserving `#98`'s fail-closed isolation boundaries.
 
 ## 2. Scope & Boundaries
 
@@ -12,7 +12,7 @@ Verify and harden Windows stdio MCP process-tree cleanup in `mte` — including 
   - Complete removal of the PID-only `taskkill /T /F /PID` fallback in `src/mcp.ts`.
   - Async Windows stdio startup handshake (`READY` -> verify identity + `AssignProcessToJobObject` + `IsProcessInJob` -> `GO` -> `SPAWNED`) with strict fail-closed cleanup and secret masking on any failure, EOF before `GO`, abort, or timeout.
   - Idempotent Windows `close()` sequence: close `stdin`, wait bounded grace window, tear down the Job Object (`TerminateJobObject` + bounded wait for `ActiveProcesses === 0` before `CloseHandle`) **even if the direct child already exited**.
-  - Unexpected fatal server exit triggers idempotent transport cleanup so orphaned grandchildren are not left alive while `mte` keeps running.
+  - Unexpected fatal server exit triggers idempotent transport cleanup so orphaned grandchildren are not left alive while `xlr` keeps running.
   - Preserve POSIX (`linux`/`darwin`) stdio behavior and all `#98` policy/isolation rules (`src/policy.ts` untouched).
   - Baseline measurement on `windows-latest` CI (Bun 1.4.4) before replacing the legacy cleanup path, followed by Job Object verification and before/after evidence in `docs/evidence/`.
   - Windows-native and cross-platform black-box tests (`L1`–`L4`) registered in `test/platform-manifest.json`, plus holdouts outside the implementation branch.
@@ -84,8 +84,8 @@ export function launchWindowsSupervisedStdio(opts: WindowsSupervisedSpawnOpts): 
   - `closeHandle(handle)`: calls `CloseHandle(handle)`.
   - Win32 ABI types: use `FFIType.u64` for all `HANDLE` arguments/returns and `FFIType.i32` for all Win32 `BOOL` arguments/returns (`!== 0`).
 - **Trusted Shim (`src/win-job-shim.ts`)**:
-  - Resolved strictly from MTE's own directory (`fileURLToPath(new URL("./win-job-shim.ts", import.meta.url))`), never relative to workspace `cwd`.
-  - Spawned via `spawnExactEnv` (`src/tools/guard.ts`) using `process.execPath` with `--no-env-file`, `--config=<empty-temp-bunfig>` (using `=` form because space-separated `--config <path>` skips the entrypoint on Bun 1.4.x; temp dir cleaned immediately after `READY`), neutral `cwd` (MTE's shim dir, not workspace `cwd`), and minimal `buildShimEnv(process.env)` (strips `BUN_OPTIONS` and all secrets; never passes `config.env` or target args on the shim command line).
+  - Resolved strictly from XLR's own directory (`fileURLToPath(new URL("./win-job-shim.ts", import.meta.url))`), never relative to workspace `cwd`.
+  - Spawned via `spawnExactEnv` (`src/tools/guard.ts`) using `process.execPath` with `--no-env-file`, `--config=<empty-temp-bunfig>` (using `=` form because space-separated `--config <path>` skips the entrypoint on Bun 1.4.x; temp dir cleaned immediately after `READY`), neutral `cwd` (XLR's shim dir, not workspace `cwd`), and minimal `buildShimEnv(process.env)` (strips `BUN_OPTIONS` and all secrets; never passes `config.env` or target args on the shim command line).
   - Uses a control channel completely separate from `stdin`/`stdout`/`stderr` (`Bun.spawn({ ipc })` on Bun 1.4.4, or named-pipe fallback if Windows CI spike uncovers an IPC quirk).
   - Protocol:
     1. Shim starts, performs no spawning, sends `{ type: "ready", pid: process.pid }`.
@@ -111,7 +111,7 @@ export function launchWindowsSupervisedStdio(opts: WindowsSupervisedSpawnOpts): 
      - Wait up to `graceMs` for `proc.exited` AND `job.activeProcesses() === 0`.
      - Even if `proc.exitCode !== null`, check `job.activeProcesses()`; if `> 0`, call `job.terminate(1)` and poll until `activeProcesses() === 0` (bounded by `terminateWaitMs`), then close the Job handle idempotently (`jobHandle = 0n` before `CloseHandle`).
   3. Cancel `outReader`/`errReader` and drain `pumpOut`/`pumpErr` (bounded).
-- **Fatal exit cleanup**: When `proc.exited` fires unexpectedly (`!closed`), trigger `void close()` so orphaned grandchildren are killed rather than lingering while `mte` stays alive.
+- **Fatal exit cleanup**: When `proc.exited` fires unexpectedly (`!closed`), trigger `void close()` so orphaned grandchildren are killed rather than lingering while `xlr` stays alive.
 - **Request cancellation vs server termination**: Single `tools/call` timeout/abort sends `notifications/cancelled`, settles with the uncertain-outcome error, and keeps the server & Job Object alive.
 
 ## 4. Security, Races, Restrictions & Edge Cases
@@ -121,7 +121,7 @@ export function launchWindowsSupervisedStdio(opts: WindowsSupervisedSpawnOpts): 
   - Target server & its grandchildren spawn only after `IsProcessInJob` succeeds, closing the target post-spawn race in design; we do not claim "zero-race" until verified empirically on Windows CI.
   - Remaining boundaries documented honestly: shim failure/EOF before `GO` (handled fail-closed), restrictive outer Job Objects blocking nested jobs (handled fail-closed — launch refused), and the fundamental Windows boundary that a Job Object does not confine already-running external COM applications, network sockets, files, or hardware devices.
 - **Secret hygiene**: Setup/runtime errors, shim spawn errors, and stderr tails pass through `maskSecrets`; shim never receives `config.env` on CLI or process env before `GO`.
-- **Unrelated processes**: Zero PID-based external `taskkill` calls exist; cleanup only acts on handles/Job Objects owned by `mte`.
+- **Unrelated processes**: Zero PID-based external `taskkill` calls exist; cleanup only acts on handles/Job Objects owned by `xlr`.
 
 ## 5. Affected Files
 

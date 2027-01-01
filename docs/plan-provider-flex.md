@@ -8,14 +8,14 @@
 
 ## 1. Goal
 
-mte talks to any OpenAI-compatible router. Two settings let the user add what a router needs without a code change:
+xlr talks to any OpenAI-compatible router. Two settings let the user add what a router needs without a code change:
 
 - **Extra HTTP headers:**
   - `.env` / `--config` mode: `EXTRA_HEADERS` (JSON object, header name → string value).
-  - Profile mode (`~/.mte/providers.json`): already supported via `profile.headers`.
+  - Profile mode (`~/.xlr/providers.json`): already supported via `profile.headers`.
 - **Extra top-level body fields:**
   - `.env` / `--config` mode: `EXTRA_BODY` (JSON object).
-  - Profile mode (`~/.mte/providers.json`): new per-profile `extraBody` field, exposed in `mte providers add/edit --extra-body`, `mte providers show` (keys only), and `/providers` TUI add/edit forms.
+  - Profile mode (`~/.xlr/providers.json`): new per-profile `extraBody` field, exposed in `xlr providers add/edit --extra-body`, `xlr providers show` (keys only), and `/providers` TUI add/edit forms.
   - `null` drops a default field (e.g. `stream_options`, `max_tokens`).
 
 Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow_fallbacks: false`) per profile or via `.env`, without leaking OpenRouter-specific fields when switching `/providers` to OpenAI or DeepSeek.
@@ -48,8 +48,8 @@ Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow
 ### 4.1 Mode Separation & Precedence
 
 - **Router-specific separation:**
-  - In **`profile` mode** (active profile in `~/.mte/providers.json`): `cfg.extraHeaders` comes strictly from `profile.headers`, and `cfg.extraBody` comes strictly from `profile.extraBody`. Any `EXTRA_HEADERS` / `EXTRA_BODY` in `.env` are ignored (same rule as `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `REASONING_FORMAT`).
-  - In **`env` / `--config` mode**: `cfg.extraHeaders` comes from `EXTRA_HEADERS`, and `cfg.extraBody` comes from `EXTRA_BODY` in mte's `.env` (read via `parseEnv`, never `process.env`).
+  - In **`profile` mode** (active profile in `~/.xlr/providers.json`): `cfg.extraHeaders` comes strictly from `profile.headers`, and `cfg.extraBody` comes strictly from `profile.extraBody`. Any `EXTRA_HEADERS` / `EXTRA_BODY` in `.env` are ignored (same rule as `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `REASONING_FORMAT`).
+  - In **`env` / `--config` mode**: `cfg.extraHeaders` comes from `EXTRA_HEADERS`, and `cfg.extraBody` comes from `EXTRA_BODY` in xlr's `.env` (read via `parseEnv`, never `process.env`).
   - Switching profiles via `/providers` updates both `cfg.extraHeaders` and `cfg.extraBody` in-place (clearing them when the new profile does not set them).
 - **Header precedence (`buildAuthHeaders` unchanged):**
   - Order stays `defaults` (`Content-Type` / `Accept`) → `cfg.headers` → `cfg.extraHeaders` → `authHeader` (case-insensitive replacement; `authHeader` wins when `apiKey` is non-empty).
@@ -95,7 +95,7 @@ Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow
 |---|---|
 | Not JSON | `EXTRA_BODY is not valid JSON (quote the value with single quotes, see .env.example)` |
 | Not a JSON object | `EXTRA_BODY must be a JSON object` |
-| Owned key `<key>` | `EXTRA_BODY cannot set "<key>": mte sets it on every request` |
+| Owned key `<key>` | `EXTRA_BODY cannot set "<key>": xlr sets it on every request` |
 | `__proto__` or `""` | `EXTRA_BODY key "<key>" is not allowed` |
 
 - Profile validation errors (`validateProfile` in `src/providers.ts`): same rules (must be plain JSON object, no owned keys, no `__proto__` or `""`), one-line error naming at most the key, never values.
@@ -112,11 +112,11 @@ Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow
 
 ### 4.4 CLI & TUI Exposure (`providers`)
 
-- **CLI (`mte providers add` / `mte providers edit`):**
+- **CLI (`xlr providers add` / `xlr providers edit`):**
   - New flag `--extra-body <json>` (in `parseProviderArgs` and `PROVIDERS_USAGE`).
   - Passing `""` or `"{}"` clears `extraBody` on `edit` (and is a no-op on `add`).
   - Invalid JSON or invalid keys fail with a single-line error naming at most the key, never values.
-- **`mte providers show` (`formatProviderDetail` in `src/ui.ts`):**
+- **`xlr providers show` (`formatProviderDetail` in `src/ui.ts`):**
   - When `profile.extraBody` is non-empty, prints key names only (e.g. `extraBody: max_tokens, provider`), never values.
 - **TUI (`/providers add` / `/providers edit` in `src/index.ts`):**
   - Adds a prompt for `Extra body JSON` (optional; Enter keeps current on edit / skips on add; `{}` or `clear` / empty-when-explicitly-cleared — specifically: empty Enter keeps current on edit, `{}` clears it; on add, empty Enter skips).
@@ -125,8 +125,8 @@ Main use case: pin the upstream provider on OpenRouter (`provider.order`, `allow
 ### 4.5 Security
 
 - `EXTRA_HEADERS`, `EXTRA_BODY`, and `profile.extraBody` follow the same protection rules as `OPENAI_API_KEY`:
-  - Read only from mte's config file / `providers.json`, never from or copied into `process.env` (`childEnv()` never passes them to shell children).
-  - Values are never printed: not in banner, status line, `/thinking`, `mte providers show`, error text, or the HTTP 400 hint.
+  - Read only from xlr's config file / `providers.json`, never from or copied into `process.env` (`childEnv()` never passes them to shell children).
+  - Values are never printed: not in banner, status line, `/thinking`, `xlr providers show`, error text, or the HTTP 400 hint.
   - `0600` permission checks already cover `.env` and `providers.json`.
   - `--setup` preserves `EXTRA_HEADERS` and `EXTRA_BODY` lines in `.env` byte-for-byte.
 
@@ -145,7 +145,7 @@ On HTTP 400, when `cfg.extraBody` or `cfg.extraHeaders` has keys, append to `err
 |---|---|
 | `src/provider.ts` | Add `OWNED_BODY`, `parseExtraHeaders()`, `parseExtraBody()`, `validateExtraBody()` (pure, exported). Extend `createProvider` cfg with `extraBody?: Record<string, unknown>`, apply merge order §4.3, add 400 hint §4.6. |
 | `src/providers.ts` | Add `extraBody?: Record<string, unknown>` to `ProviderProfile`, validate in `validateProfile()`, preserve in `cleanProfile()` (including `null`-valued keys). |
-| `src/index.ts` | Parse `EXTRA_HEADERS` & `EXTRA_BODY` in `loadConfig()`; wire `profile.extraBody` in `loadProfileConfig()`, `withFields()`, `/providers` live switch, `mte providers add/edit` (`--extra-body`), and `/providers` TUI add/edit forms. |
+| `src/index.ts` | Parse `EXTRA_HEADERS` & `EXTRA_BODY` in `loadConfig()`; wire `profile.extraBody` in `loadProfileConfig()`, `withFields()`, `/providers` live switch, `xlr providers add/edit` (`--extra-body`), and `/providers` TUI add/edit forms. |
 | `src/ui.ts` | Display `extraBody` key names only in `formatProviderDetail()`. |
 | `test/provider-flex.test.ts` | NEW. L1–L4 tests covering `.env` mode, `profile` mode, CLI/TUI validation, merge order, `null` drop, owned keys, URL edges, 400 hint, security/redaction. |
 | `.env.example` | Commented `EXTRA_HEADERS` / `EXTRA_BODY` examples and quoting note. |
@@ -198,7 +198,7 @@ Uses a local `Bun.serve` fake (no real router calls):
 
 ## 8. Signed-Off Doc Changes
 
-- **`CLAUDE.md` (Conventions):** Add exception noting `EXTRA_HEADERS` / `EXTRA_BODY` (`.env`) and `profile.headers` / `profile.extraBody` (`providers.json`) may add headers or top-level body keys; `model`, `messages`, `tools`, and `stream` stay owned by mte.
+- **`CLAUDE.md` (Conventions):** Add exception noting `EXTRA_HEADERS` / `EXTRA_BODY` (`.env`) and `profile.headers` / `profile.extraBody` (`providers.json`) may add headers or top-level body keys; `model`, `messages`, `tools`, and `stream` stay owned by xlr.
 - **`docs/architecture.md` (§1, §8):** Document `extraBody` merge order (`defaults → extraBody → bodyFor`), `null` drop, owned keys, mode separation, `EXTRA_HEADERS`/`EXTRA_BODY` env vars and error rules, and `ProviderProfile.extraBody`.
 - **`docs/roadmap.md`:** Add `feat/provider-flex` step entry.
 
@@ -210,6 +210,6 @@ Uses a local `Bun.serve` fake (no real router calls):
 | D2 | Mode precedence (`profile` vs `.env`) | Strict router-specific separation: `profile` mode uses only `profile.headers` & `profile.extraBody`; `.env` extras apply only in `env` / `--config` mode. |
 | D3 | Header precedence (`Authorization` vs `EXTRA_HEADERS`) | Keep `buildAuthHeaders()` unchanged (`authHeader` wins; leave `OPENAI_API_KEY` empty in `.env` mode to set custom `Authorization`). Applies to both `GET /models` and `POST /chat/completions`. |
 | D4 | `extraBody` contract & field name | Shallow merge `defaults → extraBody → bodyFor`, `null` drops keys (`stream_options`, `max_tokens`), owned keys (`model`, `messages`, `tools`, `stream`) + `__proto__` + `""` rejected. Field name in `providers.json`: `extraBody`. |
-| D5 | CLI / TUI / `show` exposure | Full support: CLI `--extra-body '<json>'`, `mte providers show` (keys only), and TUI `/providers add/edit` JSON prompt. |
+| D5 | CLI / TUI / `show` exposure | Full support: CLI `--extra-body '<json>'`, `xlr providers show` (keys only), and TUI `/providers add/edit` JSON prompt. |
 | D6 | HTTP 400 hint | Yes — names only in `err.message`, never values, never mutating `err.body`. |
 | D7 | Branch & §8 sign-off | Fresh `feat/provider-flex` branch from `main` (`63792e1`); plan and §8 doc edits signed off. |

@@ -187,7 +187,7 @@ export function resolveIn(
   2. Else if `opts?.allowedDirs?.length`: find an `allowedDir` where `isInside(resolve(allowedDir), abs)` (or `isInside(realOr(allowedDir), abs)`); if found, resolve `real = realTarget(abs)`; valid iff `isInside(realOr(allowedDir), real)`.
   3. Else if `opts?.allowedPaths?.length`: resolve `real = realTarget(abs)` ONLY when `foldPath(abs)` matches `foldPath(resolve(ap))` or `foldPath(realOr(ap))` for some `ap` in `allowedPaths`; valid iff `foldPath(real) === foldPath(realOr(ap))` (so symlinks pointing elsewhere are rejected).
   4. If none matched → throw `new Error(\`path is outside the working directory: ${p}\`)`.
-  5. Always check `if (isProtectedReal(real, protectedPaths)) throw new Error(\`path is protected (mte config): ${p}\`)`.
+  5. Always check `if (isProtectedReal(real, protectedPaths)) throw new Error(\`path is protected (xlr config): ${p}\`)`.
   6. Return `real`.
 - Tool wiring:
   - `read.ts`: passes `{ allowedDirs: allowedReadDirs }` to `resolveIn`.
@@ -266,7 +266,7 @@ Extend `AgentEvent`:
 
 ## 4. Security & Edge Cases
 
-- **Strict write scoping**: `edit`/`write` outside `cwd` is allowed ONLY for the exact real path `<session>.live/transcript.json` — never `transcript.last_good.json`, `archives/*`, `outputs/*`, `~/.mte/.env`, `~/.mte/providers.json`, or any sibling session's `.live/` directory.
+- **Strict write scoping**: `edit`/`write` outside `cwd` is allowed ONLY for the exact real path `<session>.live/transcript.json` — never `transcript.last_good.json`, `archives/*`, `outputs/*`, `~/.xlr/.env`, `~/.xlr/providers.json`, or any sibling session's `.live/` directory.
 - **Symlink defense**: If a symlink is placed inside `.live/` pointing outside `.live/` (or to a `protectedPath`), `realTargetIn` rejects it.
 - **Permissions**: `.live/` stays `0o700`, `transcript.json` and `transcript.last_good.json` stay `0o600`, written atomically via temp+rename (`replaceFile` / `writePrivate`).
 - **Session switch isolation**: Using getters (`allowedReadDirs()`, `allowedWritePaths()`, `autoApproveWritePaths()`) guarantees that after `/clear` or `/resume`, the old session's `.live/` is immediately no longer accessible and the new session's `.live/` is active.

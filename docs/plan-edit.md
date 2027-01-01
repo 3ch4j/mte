@@ -98,7 +98,7 @@ Thứ tự này là **hợp đồng**: test kiểm tra lỗi nào thắng khi m�
 | 3b | `!newS.isWellFormed()` | `argument "new_string" is not valid UTF-16 text` |
 | 4 | `oldS === ""` | `argument "old_string" must not be empty` |
 | 5 | `oldS === newS` | `old_string and new_string are identical; nothing to change` |
-| 6 | `const real = realTargetIn(cwd, path, protectedPaths)` | `path is outside the working directory: <path>` hoặc `path is protected (mte config): <path>` (do `realTargetIn` ném); đọc và ghi đúng `real` trả về |
+| 6 | `const real = realTargetIn(cwd, path, protectedPaths)` | `path is outside the working directory: <path>` hoặc `path is protected (xlr config): <path>` (do `realTargetIn` ném); đọc và ghi đúng `real` trả về |
 | 7 | `stat` đích (§6.4) | `file not found: <path>` hoặc `not a file: <path>` |
 | 8 | Đọc và giải mã (§6.3) | `not a UTF-8 text file: <path>` |
 | 9 | Đếm số lần khớp (§6.5) | `old_string not found in <path> (…)` hoặc `old_string matches more than once in <path>; …` |
@@ -164,7 +164,7 @@ Tìm lần thứ hai từ `i + 1`, **không** từ `i + oldS.length`: `aa` trong
 
 ### 6.6 Ghi và kết quả
 
-- `replaceFile(real, newText)` ghi UTF-8 vào file tạm `.mte-<ngẫu nhiên>.tmp` cùng thư mục (tạo bằng `0o600`, chmod về `old.mode & 0o777` sau khi ghi xong) rồi `rename` đè lên đích (giữ quyền, bỏ `setuid`/`setgid`/sticky; xem architecture §3). Không thêm, không bỏ newline cuối file; không đổi `\r\n`.
+- `replaceFile(real, newText)` ghi UTF-8 vào file tạm `.xlr-<ngẫu nhiên>.tmp` cùng thư mục (tạo bằng `0o600`, chmod về `old.mode & 0o777` sau khi ghi xong) rồi `rename` đè lên đích (giữ quyền, bỏ `setuid`/`setgid`/sticky; xem architecture §3). Không thêm, không bỏ newline cuối file; không đổi `\r\n`.
 - `replaceFile` có tự tạo thư mục cha, nhưng bước 7 đã bảo đảm file tồn tại, nên `edit` không bao giờ tạo file mới.
 - Lỗi I/O lúc ghi (đĩa đầy, read-only) thì `throw` lên nguyên trạng; `agent.ts` biến nó thành tool result lỗi. File cũ vẫn nguyên vẹn vì chỉ file tạm bị ghi dở (và bị xoá).
 - Kết quả: `edited <path>` với `<path>` là chuỗi model gửi. Không kèm nội dung file, số byte hay diff.
@@ -249,7 +249,7 @@ edit src/app.ts
 | `src/tools/index.ts` | `import { edit } from "./edit.ts"`; `tools = [read, edit, write, shell, search]` (thứ tự này) |
 | `src/system.md` | Trong danh sách tool, ngay sau dòng `read`: `` - `edit`: replace one exact, unique piece of text in an existing file. Prefer it over `write` for changes to existing files. `` Dòng `The user approves \`write\` and \`shell\` calls` → `` `write`, `edit` and `shell` ``. Không đổi dòng khác (PR #11 không đụng file này, đã kiểm tra) |
 | `README.md` | Chỗ liệt kê tool: 4 → 5, thêm `edit` |
-| `docs/architecture.md` §3 | Hàng `edit` trong bảng tool khớp §6–§7 (thêm ý đọc bytes + `TextDecoder` nghiêm ngặt, `not a file`, `not a UTF-8 text file`); `realTargetIn(cwd, p, protectedPaths)` là nơi kiểm tra cả `cwd` lẫn mte config, và câu "tool mới cần đọc/ghi file phải đi qua `resolveIn`" giữ nguyên |
+| `docs/architecture.md` §3 | Hàng `edit` trong bảng tool khớp §6–§7 (thêm ý đọc bytes + `TextDecoder` nghiêm ngặt, `not a file`, `not a UTF-8 text file`); `realTargetIn(cwd, p, protectedPaths)` là nơi kiểm tra cả `cwd` lẫn xlr config, và câu "tool mới cần đọc/ghi file phải đi qua `resolveIn`" giữ nguyên |
 | `docs/architecture.md` §7c | Đầu khối và approval: thêm `edit` → `edit <đích thật>` + `-`/`+` như §8 |
 | `docs/roadmap.md` | Bước 1, ngay sau dòng `tools/`: `- [x] tools/edit.ts: thay đúng một chỗ (khớp chính xác, duy nhất)` |
 | `test/edit.test.ts` | **Không sửa.** Coordinator test |

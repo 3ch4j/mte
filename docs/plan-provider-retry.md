@@ -5,7 +5,7 @@
 
 ## 1. Goal
 
-Make `mte` resilient to transient upstream router failures (rate limits, overloaded backends, gateway blips, and pre-response connection drops) across **all four protocols** (`chat-completions`, `anthropic`, `responses`, `gemini`) with bounded exponential backoff, jitter, `Retry-After` support, immediate Ctrl+C abort, and clear one-line retry status feedback in the UI — while preserving zero extra dependencies and never duplicating partial streamed output.
+Make `xlr` resilient to transient upstream router failures (rate limits, overloaded backends, gateway blips, and pre-response connection drops) across **all four protocols** (`chat-completions`, `anthropic`, `responses`, `gemini`) with bounded exponential backoff, jitter, `Retry-After` support, immediate Ctrl+C abort, and clear one-line retry status feedback in the UI — while preserving zero extra dependencies and never duplicating partial streamed output.
 
 ## 2. Out of Scope
 
@@ -13,7 +13,7 @@ Make `mte` resilient to transient upstream router failures (rate limits, overloa
 - **No retrying `connectTimeoutMs` / `idleTimeoutMs` timeouts.** Those timers already represent the user's configured maximum wait; retrying a stalled router would multiply the hang duration.
 - **No retrying non-transient HTTP statuses.** Specifically `400`, `401`, `403`, `404`, `413`, `422`, and `500` fail immediately so auth errors, context-overflow recovery (`400`/`413`), reasoning-rejection recovery (`400`), and deterministic router bugs surface without delay.
 - **No retrying `listModels` (`GET /models`).** Model listing is non-fatal background metadata; keeping it single-attempt avoids slowing startup when a local router is offline.
-- **No per-profile retry fields in `providers.json` or new slash commands.** Retry settings live in mte's `.env` alongside `IDLE_TIMEOUT_MS` and `CONNECT_TIMEOUT_MS`.
+- **No per-profile retry fields in `providers.json` or new slash commands.** Retry settings live in xlr's `.env` alongside `IDLE_TIMEOUT_MS` and `CONNECT_TIMEOUT_MS`.
 - **No edits to `CLAUDE.md`, `docs/architecture.md`, or `docs/roadmap.md` in this PR.**
 
 ## 3. Exact Contract

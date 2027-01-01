@@ -11,16 +11,16 @@
 
 ## 1. Goal
 
-Switching between routers today means editing `.env` (URL, key, reasoning format) and restarting. mte should hold any
+Switching between routers today means editing `.env` (URL, key, reasoning format) and restarting. xlr should hold any
 number of named **provider profiles** — URL, key, auth header, auth scheme, extra headers, reasoning format, default
-model — keep them in mte's own store (`~/.mte/providers.json`, `0600`), and switch between them without losing history:
+model — keep them in xlr's own store (`~/.xlr/providers.json`, `0600`), and switch between them without losing history:
 
-- On disk: `mte providers list|presets|show|use|add|edit|remove` (a wizard for `add`/`edit` when run on a terminal).
+- On disk: `xlr providers list|presets|show|use|add|edit|remove` (a wizard for `add`/`edit` when run on a terminal).
 - In the session: `/providers …` with the same subcommands, plus an interactive menu and add/edit forms in the TUI.
 - An **active** profile drives a session: its URL, key, auth fields and format win over `.env`, which then only supplies the
   optional settings (`TAVILY_API_KEY`, timeouts, `CONTEXT_WINDOW`, `REASONING_EFFORT`). An explicit `--config` or an env-only
   setup still works exactly as before.
-- `mte` talks to routers whose auth is not `Authorization: Bearer`: `x-api-key`, `api-key`, a raw key with no scheme prefix,
+- `xlr` talks to routers whose auth is not `Authorization: Bearer`: `x-api-key`, `api-key`, a raw key with no scheme prefix,
   and gateway headers (`X-Org`, `X-Trace`).
 
 ## 2. Out of Scope
@@ -50,7 +50,7 @@ type ProviderProfile = {
 type ProvidersStore = { version: 1; active: string | null; providers: ProviderProfile[] };
 ```
 
-- `providersPath(home = homedir())` → `<home>/.mte/providers.json`.
+- `providersPath(home = homedir())` → `<home>/.xlr/providers.json`.
 - `loadProviders(file)`: `{ store, exists, warning? }`. A missing file is `emptyStore()` with `exists: false` (first run). A
   corrupt or invalid file is ONE error line `"<file>: <why>"` (invalid JSON, wrong version, `providers` not an array, an item
   that is not an object, a field that fails `validateProfile`, a duplicate name, `active` not a name/null, `active` naming an
@@ -119,14 +119,14 @@ The case-insensitive merge is what keeps `Content-Type` and `Accept` single-valu
 - The saved profiles reach the session in every non-`--config` case, so `/providers list`, `use`, `edit` and `remove` start from
   what is on disk instead of replacing it with an empty store.
 
-### 3.5 The CLI (`mte providers …`)
+### 3.5 The CLI (`xlr providers …`)
 
 ```
-usage: mte providers [list | presets | show [name] | use <name>]
-       mte providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]
+usage: xlr providers [list | presets | show [name] | use <name>]
+       xlr providers add [preset-or-name] [--url <url>] [--key <key>] [--auth-header <h>] [--auth-scheme <s>]
                                   [--header <k:v>] [--format <openai|deepseek|openrouter>] [--model <m>] [--use]
-       mte providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--format …] [--model …]
-       mte providers remove <name> [--yes]
+       xlr providers edit <name> [--url …] [--key …] [--auth-header …] [--auth-scheme …] [--header k:v] [--format …] [--model …]
+       xlr providers remove <name> [--yes]
 ```
 
 - No subcommand is `list`. `rm` is an alias of `remove`. `--help`/`help` prints the usage.
@@ -243,7 +243,7 @@ exactly like a title: an ESC is drawn as `\x1b`, never sent to the terminal.
 
 ### 4.7 The masked prompt (`readMasked`)
 
-In `mte providers add/edit` (a terminal only) the key is typed into a raw-mode reader: `setRawMode(true)` before the first byte
+In `xlr providers add/edit` (a terminal only) the key is typed into a raw-mode reader: `setRawMode(true)` before the first byte
 (so the terminal never echoes), keys decoded as one grapheme-aware stream (`TextDecoder({ stream: true })`, an unfinished
 escape waits 50 ms and a lone Esc cancels), `•` drawn per grapheme, `setRawMode(false)` and `pause()` in the exit path. The
 wizard's `readline` is closed first, so two readers never share the stream; the next `readLine` builds a fresh one.
@@ -296,7 +296,7 @@ the profile config → the live `/providers` command and the switch → the TUI 
 |---|---|---|---|---|
 | B1 | startup crash with an active profile and no `.env` | `.env` was stat'ed and `realpathSync`'d unconditionally | `stat` guarded with ENOENT; `realOrResolve` for the protected path | L3 "startup with an active provider and NO .env file" |
 | B2 | the API key was echoed in plain text | `readMasked` never called `setRawMode(true)`, and it read the stream while the wizard's `readline` still owned it | raw mode on, `readline` closed first (`closeWizard`), one listener set, streaming decoder, 50 ms lone-Esc | L1 "on a terminal the key is typed in raw mode" |
-| B3 | interactive `mte providers edit` ignored the typed format | `f.format` (always `undefined` there) was passed instead of the answer | validate and pass the typed `fmt` | L3 "interactive `mte providers edit` applies the typed format" |
+| B3 | interactive `xlr providers edit` ignored the typed format | `f.format` (always `undefined` there) was passed instead of the answer | validate and pass the typed `fmt` | L3 "interactive `xlr providers edit` applies the typed format" |
 | B4 | `authScheme: ""` reverted to `Bearer` | truthiness checks dropped `""` in `cleanProfile` and `withFields` | both use `!== undefined` | L2 "authScheme `""` round-trips" |
 | B5 | TUI `✕ Remove provider…` printed a usage line | `removeProviderCmd` returned on `!arg` before the picker | the usage line is line-mode only; TUI opens the picker (`no saved providers` when empty) | L4 "the TUI remove menu opens a picker" |
 | B6 | a stale limit and a `/models` call in `env`/`manual` mode | inverted condition and an unconditional lookup | `resolveModelContext()` always, `loadContextInBackground` only in auto mode | L4 "an env-pinned CONTEXT_WINDOW survives", "a manual /context limit survives", "auto mode after a switch" |

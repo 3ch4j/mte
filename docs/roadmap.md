@@ -7,7 +7,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `provider.ts`: streaming `/v1/chat/completions`, accumulating tool_calls from fragments
 - [x] `agent.ts`: loop, tool execution, steering, follow-up, abort
 - [x] `tools/`: `read`, `write`, `shell`, `search`, `web`
-- [x] `tools/web.ts`: fetch a URL + Tavily search (SSRF guard, HTML → text, offset; key only in mte's own config file)
+- [x] `tools/web.ts`: fetch a URL + Tavily search (SSRF guard, HTML → text, offset; key only in xlr's own config file)
 - [x] `tools/edit.ts`: replace exactly one place (exact, unique match)
 - [x] `index.ts` + `ui.ts`: minimal REPL, git check at startup, `[y/n]` confirmation (`[a]lways` for tools that can be remembered)
 - [x] Test: scripted fake provider (loop, steering, follow-up, abort); fake SSE server (tool_calls split into fragments)
@@ -18,7 +18,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 - [x] `system.md` + `prompt.ts`: `buildSystem()` sends the static system prompt first in every request
 - [x] `buildSystem()` dynamic part: cwd, OS, date, whether it is a git repo
-- [x] Load `~/.mte/AGENTS.md` and `<cwd>/AGENTS.md`
+- [x] Load `~/.xlr/AGENTS.md` and `<cwd>/AGENTS.md`
 
 ## Step 2b: Reasoning level (`/thinking`)
 
@@ -30,8 +30,8 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 ## Step 2d: Provider profiles (`feat/providers`)
 
-- [x] `providers.ts`: the `~/.mte/providers.json` store (`0600`, atomic write, corrupt file never rewritten), presets (incl. `commandcode`), validation, the case-insensitive auth-header builder, key masking, pure mutations
-- [x] `mte providers list | presets | show | use | add | edit | remove` (wizard when run on a terminal; the key typed in raw mode)
+- [x] `providers.ts`: the `~/.xlr/providers.json` store (`0600`, atomic write, corrupt file never rewritten), presets (incl. `commandcode`), validation, the case-insensitive auth-header builder, key masking, pure mutations
+- [x] `xlr providers list | presets | show | use | add | edit | remove` (wizard when run on a terminal; the key typed in raw mode)
 - [x] `/providers …` in the session: the TUI menu and add/edit forms (`term.pick` + `term.prompt`), the live switch, `provider:` line under the banner
 - [x] an active profile drives the session (`.env` only adds the optional settings); `--config` and env-only setups unchanged; `providers.json` protected like the `.env`
 - [x] `completionsUrl` and per-profile `authHeader`/`authScheme`/`headers`; `authScheme: ""` (a raw key) round-trips
@@ -47,7 +47,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 
 ## Step 3: Sessions (`feat/memory-context`)
 
-- [x] `session.ts`: append-only tree JSONL (`id`/`parentId`/`head`) under `~/.mte/sessions/<encoded-cwd>/`, `0o600` files
+- [x] `session.ts`: append-only tree JSONL (`id`/`parentId`/`head`) under `~/.xlr/sessions/<encoded-cwd>/`, `0o600` files
 - [x] `buildSessionContext()`: active lineage, last compaction, tool-call repair, consecutive-user merge
 - [x] Git shadow snapshots (`captureGitSnapshot`, `restoreGitSnapshot`) with a temporary `GIT_INDEX_FILE`; the real index, HEAD, stash and ignored files are never touched
 - [x] `/resume` (list/pick by id or unique prefix, git-drift warning), `/clear`, `/undo` (chat head + files)
@@ -59,7 +59,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] `context.ts`: token estimation + real `usage` tracking (`createContextTracker`)
 - [x] `context.ts`: cache-friendly selective tool pruning (~60% → 50%, dedup + superseded reads, stub format) and `findCutIndex()` user-turn boundaries
 - [x] `context.ts`: structured 5-section incremental distillation + chunked map-reduce (`tools: []`, active model) + emergency fallback; `/compact [focus]`
-- [x] `memory.ts` + `tools/memory.ts`: sharded project memory under `~/.mte/memory/<encoded-cwd>/`, atomic writes, `index.md` (≤ 2000 chars) in the system prompt, `memory` tool (`list`/`read`/`save`)
+- [x] `memory.ts` + `tools/memory.ts`: sharded project memory under `~/.xlr/memory/<encoded-cwd>/`, atomic writes, `index.md` (≤ 2000 chars) in the system prompt, `memory` tool (`list`/`read`/`save`)
 - [x] `/remember [topic:] <note>` and `/memory [list | read <topic>]`
 - [x] TUI status-line context meter (`42.1k/128k (33%)`, warn ≥ 75%, error ≥ 90%)
 - [x] `scripts/eval-context.ts` + `bun run eval:context`: opt-in live-router benchmark of `full`, `pruned`, `distilled-single`, `distilled-chunked` (never runs in `bun test`)
@@ -129,8 +129,8 @@ Build in order, each step must run and be hand-testable before moving on to the 
 > Plan: `docs/plan-step-6-capabilities.md`.
 
 - [x] `tasks.ts` + `tools/task.ts`: structured task tracking (`set`/`update`/`clear`), `/tasks [clear]`, JSONL persistence (`type: "tasks"`) + `.live/tasks.json` mirror, `/plan [on|off]` fail-closed read-only mode
-- [x] `skills.ts` + `tools/skill.ts`: dual-scope `SKILL.md` and `<name>.md` discovery (`~/.mte/skills/`, `<cwd>/.mte/skills/`), compact `# Available Skills` prompt catalog, `/<skill-name> [args]`, `/skill <name> [args]`, `/skills [list|reload|read <name>]`
-- [x] `plugins.ts` + `mcp.ts` + `trust.ts`: local Bun TS/JS plugin loader (`~/.mte/tools/`, `<cwd>/.mte/tools/`), zero-dep JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, Tools only, `mcp__<server>__<tool>`), SHA-256 project trust gate (`~/.mte/trusted.json`), `/plugins` & `/mcp` commands
+- [x] `skills.ts` + `tools/skill.ts`: dual-scope `SKILL.md` and `<name>.md` discovery (`~/.xlr/skills/`, `<cwd>/.xlr/skills/`), compact `# Available Skills` prompt catalog, `/<skill-name> [args]`, `/skill <name> [args]`, `/skills [list|reload|read <name>]`
+- [x] `plugins.ts` + `mcp.ts` + `trust.ts`: local Bun TS/JS plugin loader (`~/.xlr/tools/`, `<cwd>/.xlr/tools/`), zero-dep JSON-RPC 2.0 MCP client (`stdio` + Streamable HTTP, Tools only, `mcp__<server>__<tool>`), SHA-256 project trust gate (`~/.xlr/trusted.json`), `/plugins` & `/mcp` commands
 - [x] `subagent.ts` + `tools/subagent.ts`: sequential `research` (read-only, allowed in `/plan`) and `worker` (full tools, depth 1, blocked in `/plan`) subagents, `SUBAGENT_MODEL` / per-call `model` override, transcripts under `<session>.live/subagents/`
 - [x] Tests: `L1`–`L4` unit + E2E + review-finding regressions (`test/step6-*.test.ts`), offline under temp `HOME`
 
@@ -139,7 +139,7 @@ Build in order, each step must run and be hand-testable before moving on to the 
 - [x] Retry/backoff (PR #57, `docs/plan-provider-retry.md`)
 - [x] Show reasoning (PR #59, `docs/plan-show-reasoning.md`)
 - [x] Interactive `/tree` branch browser (PR #60, `docs/plan-tree-browser.md`)
-- [x] Headless print mode (`mte -p` / `--print`, PR #62, `docs/plan-print-mode.md`)
+- [x] Headless print mode (`xlr -p` / `--print`, PR #62, `docs/plan-print-mode.md`)
 - [x] CLI session continuation (`-c` / `--continue`, `-r` / `--resume <id>`)
 - [x] Core tool upgrades (`edit.replace_all`, `read` binary guard, `search` `ignore_case`/`glob`/`context`, `glob` `.gitignore` + `include_ignored`)
 - [x] REPL UX commands (`/help`, `/status`, `/diff [--stat|staged]`, `/export [path]`, slash-command Tab completion, `KEY_ARG` for all 11 tools)

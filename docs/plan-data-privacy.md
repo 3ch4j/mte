@@ -2,7 +2,7 @@
 
 ## 1. Goal
 
-Enforce strict separation across three independent privacy planes in MTE — **local processing**, **local persistence**, and **provider disclosure** — across both interactive and headless print (`-p`) sessions, covering built-in tools, MCP servers, plugins, subagents, retries, compaction, resume, and provider/endpoint/model switches.
+Enforce strict separation across three independent privacy planes in XLR — **local processing**, **local persistence**, and **provider disclosure** — across both interactive and headless print (`-p`) sessions, covering built-in tools, MCP servers, plugins, subagents, retries, compaction, resume, and provider/endpoint/model switches.
 
 A grant to read or analyze a restricted file locally MUST NOT implicitly grant permission to persist it to disk or disclose it to an LLM provider or external destination.
 
@@ -24,7 +24,7 @@ A grant to read or analyze a restricted file locally MUST NOT implicitly grant p
   - Interactive mode offers only `[Clean session / Cancel switch]`; there is no re-grant path to replay old restricted history to destination B.
 - **Fail Closed**:
   - Unknown classification or unknown destination for restricted/protected flows fails closed.
-  - Project config (`<cwd>/.mte/privacy.json`) may ONLY tighten rules; it can never weaken global `~/.mte/privacy.json` or grant any permission.
+  - Project config (`<cwd>/.xlr/privacy.json`) may ONLY tighten rules; it can never weaken global `~/.xlr/privacy.json` or grant any permission.
 - **In-RAM Path Aliasing (Filename Marker Protection)**:
   - Restricted file paths/filenames are replaced with ephemeral in-RAM aliases (`restricted://doc-1`, `restricted://doc-2`, ...) before entering `messages`, logs, session history, tool results, errors, or outbound payloads.
   - Local tools resolve aliases back to real paths ONLY inside local execution after verifying `processing` grant + canonical realpath inside `cwd` + outside `protectedPaths`.
@@ -129,8 +129,8 @@ export class PrivacySafeError extends Error {
 
 Required exports from `src/privacy.ts`:
 - `DEFAULT_DENIED_FIELDS`: includes `"operator"`, `"operator_name"`, `"operator_id"`, `"email"`, `"phone"`, `"ssn"`, `"patient"`, `"employee"`, `"user_name"`, `"full_name"`.
-- `privacyPolicyPath(home?: string): string` -> `join(home ?? homedir(), ".mte", "privacy.json")`
-- `projectPrivacyPolicyPath(cwd: string): string` -> `join(cwd, ".mte", "privacy.json")`
+- `privacyPolicyPath(home?: string): string` -> `join(home ?? homedir(), ".xlr", "privacy.json")`
+- `projectPrivacyPolicyPath(cwd: string): string` -> `join(cwd, ".xlr", "privacy.json")`
 - `normalizeEndpoint(rawUrl: string): { endpoint: string; isLoopback: boolean } | undefined`
 - `computeDestinationFingerprint(cfg: { baseUrl?: string; protocol?: string; model?: string }, opts?: { mode?: "profile" | "env"; profileName?: string }): DestinationFingerprint | undefined`
 - `loadPrivacyPolicy(cwd: string, opts?: { home?: string; forcePrivacyMode?: boolean }): Promise<{ policy: PrivacyPolicy; warnings: string[] }>`
@@ -253,7 +253,7 @@ Levels:
   - Three separate grants (`processing`, `persistence`, `disclosure`) independent; granting `processing` alone denies disclosure and persistence.
   - Approved summary with `processing` + `disclosure` for Provider A succeeds (`SUMMARY_SAFE_99_DELTA` reaches A), while zero forbidden markers (`MARKER_FILENAME_99_ALPHA`, `MARKER_OPERATOR_99_BRAVO`, `MARKER_RAW_RESULT_99_CHARLIE`) appear in requests to A or on disk.
   - Destination fingerprint includes `(profileId|"env", protocol, endpoint, model)`; loopback URL is NOT automatically trusted; changing `model` on same endpoint invalidates grant.
-  - Project `.mte/privacy.json` can tighten rules, cannot weaken global policy or grant permissions.
+  - Project `.xlr/privacy.json` can tighten rules, cannot weaken global policy or grant permissions.
   - Normal (non-restricted) coding session continues working without privacy interference.
 - **L2 (Format & Framing)**:
   - In-RAM path aliasing (`restricted://doc-1`) across user prompt, `glob`, `search`, `read`, and MCP arguments/results; real filename marker never enters `messages`, outbound requests, or `-p` JSON/text output.

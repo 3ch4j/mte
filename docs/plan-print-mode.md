@@ -1,11 +1,11 @@
-# Plan: Headless / Print Mode (`mte -p` / `--print`)
+# Plan: Headless / Print Mode (`xlr -p` / `--print`)
 
 **Status:** Signed off by Coordinator (standing mandate in `CLAUDE.md`)  
 **Branch:** `feat/print-mode`
 
 ## 1. Goal
 
-Add a non-interactive, single-turn print mode (`mte -p` / `--print`) for scripting, shell pipelines, editor integrations, and CI. It reuses the existing agent loop, config/profile resolution, tools, skills, plugins, MCP clients, context tracker, and session persistence without starting a TUI bar, readline prompt, setup wizard, or model picker.
+Add a non-interactive, single-turn print mode (`xlr -p` / `--print`) for scripting, shell pipelines, editor integrations, and CI. It reuses the existing agent loop, config/profile resolution, tools, skills, plugins, MCP clients, context tracker, and session persistence without starting a TUI bar, readline prompt, setup wizard, or model picker.
 
 ## 2. Out of Scope
 
@@ -20,7 +20,7 @@ Add a non-interactive, single-turn print mode (`mte -p` / `--print`) for scripti
 
 ### 3.1 CLI Flags & Parsing (`parseCliFlags`)
 
-`mte providers …` continues to be dispatched when `process.argv[2] === "providers"` before `parseCliFlags()`, so `mte providers --help` still prints `PROVIDERS_USAGE`.
+`xlr providers …` continues to be dispatched when `process.argv[2] === "providers"` before `parseCliFlags()`, so `xlr providers --help` still prints `PROVIDERS_USAGE`.
 
 Supported top-level flags (parsed strictly; unknown flags exit non-zero naming the flag):
 
@@ -34,7 +34,7 @@ Supported top-level flags (parsed strictly; unknown flags exit non-zero naming t
 | `-y`, `--yes` | boolean | Auto-approve dangerous tools in `-p` mode (except protected paths and `--plan` mode). |
 | `--json` | boolean | Emit NDJSON events to stdout instead of plain text. |
 | `--max-turns <n>` | string | Positive integer (`>= 1`) override for agent `maxTurns` (invalid fails with exit 2). |
-| `--no-session` | boolean | Do not create/write `~/.mte/sessions/` JSONL or `.live/` files for this run. |
+| `--no-session` | boolean | Do not create/write `~/.xlr/sessions/` JSONL or `.live/` files for this run. |
 | `-h`, `--help` | boolean | Print concise `USAGE` text to stdout and exit `0`. |
 
 Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trace):
@@ -69,7 +69,7 @@ Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trac
   - When a dangerous tool is denied because `--yes` was not passed, emit the clear hint `denied (non-interactive mode; pass --yes to auto-approve dangerous tools)` in the tool result (or return `{ decision: "no" }` and let `agent.ts` handle it if `src/agent.ts` accepts an optional denial message — minimal change: check whether `approve` returns `Approval` only; if so, keeping `approve` returning `"no"` is clean, **and** emit a one-line note to stderr in plain mode / in `tool_end` or accept a small optional `denyReason` on `agent.ts` — **spec decision**: let `createAgent` option or `agent.ts` keep its existing contract unless needed; better: in `src/agent.ts`, do NOT break existing tests; check if `tool_end` result is inspected: in `print.ts` plain mode write `denied (non-interactive mode; pass --yes to auto-approve dangerous tools)` to stderr when a dangerous tool is denied without `--yes`, and in `--json` mode emit the `tool_end` event with `result` containing `denied (non-interactive mode; pass --yes to auto-approve dangerous tools)`).
 - `--plan` always wins over `--yes`: `readOnlyMode: () => Boolean(flags.plan)`.
 - Protected paths (`.env`, `providers.json`, `mcp.json`, `trusted.json`) remain blocked by `agent.ts` / `tools/guard.ts` even when `--yes` is passed.
-- Untrusted project plugins / `.mte/mcp.json` are never prompted for trust in `-p` mode; they remain skipped and any warning goes to stderr (never stdout).
+- Untrusted project plugins / `.xlr/mcp.json` are never prompted for trust in `-p` mode; they remain skipped and any warning goes to stderr (never stdout).
 - Secrets share the provider's redaction rules. After config resolution succeeds, print output protects the API key, the Tavily key, existing full `extraHeaders` values, the provider-recognized header credential parts (`headerSecretsOf`) and `urlSecretsOf(cfg.baseUrl)` values; empty and duplicate values are ignored. Config warnings are replayed only after that list is collected, and config failures stay value-free at their source because no reliable credential list exists before resolution. No additional files or environment variables are read to discover secrets. Short secrets (`< 8` chars) are masked only when neither neighbor is ASCII alphanumeric; longer secrets (`>= 8` chars) are masked in literal, URI-component encoded, and JSON-escaped forms (`[REDACTED]`) across all stdout, stderr, and `--json` output written by print mode, without rematching generated markers. The provider's default `[redacted]` marker is unchanged. `process.env` scrubbing and MCP config-env filtering keep their original inputs (full API/Tavily keys and full header values), unchanged from interactive mode.
 
 ### 3.4 Config & Startup in `-p` Mode
@@ -130,13 +130,13 @@ Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trac
 ## 5. Test Plan
 
 - **L1 contract basics**:
-  - `mte -p "hello"` outputs only assistant text + trailing newline (no banner, no ANSI).
+  - `xlr -p "hello"` outputs only assistant text + trailing newline (no banner, no ANSI).
   - `--model <name>` overrides the sent `model` field without modifying `.env`.
   - `--json` emits valid NDJSON event stream ending with `{ type: "result", ok: true, text, exitCode: 0 }`.
-  - `-h` / `--help` prints usage and exits `0`; `mte providers --help` still prints `PROVIDERS_USAGE`.
-  - `--no-session` creates no files under `~/.mte/sessions/`.
+  - `-h` / `--help` prints usage and exits `0`; `xlr providers --help` still prints `PROVIDERS_USAGE`.
+  - `--no-session` creates no files under `~/.xlr/sessions/`.
 - **L2 format and framing**:
-  - Piped stdin alone (`echo "hi" | mte -p`).
+  - Piped stdin alone (`echo "hi" | xlr -p`).
   - Positional + piped stdin combined as `${positional}\n\n${stdin}`.
   - Multiple positional args joined with `" "`.
   - Multi-byte UTF-8 stdin and chunked SSE text deltas reassemble cleanly with exact trailing newline.
@@ -157,7 +157,7 @@ Validation rules (exit code `2` on stderr with `Error: <message>`, no stack trac
   - `--max-turns 1` stops after 1 model turn instead of looping indefinitely.
   - Stdin exceeding `MAX_STDIN_BYTES` exits `2` with a clear error.
   - `SIGTERM` mid-stream aborts cleanly with exit `1`.
-  - Untrusted project plugin (`.mte/tools/*.ts`) is skipped with warning on stderr and never hangs or leaks into stdout.
+  - Untrusted project plugin (`.xlr/tools/*.ts`) is skipped with warning on stderr and never hangs or leaks into stdout.
 
 ## 6. Resolved Design Decisions
 
