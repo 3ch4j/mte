@@ -501,11 +501,6 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
     unsafe {
         cmd.pre_exec(move || {
             libc::close(master_fd);
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            #[allow(clippy::unnecessary_cast)]
-            let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
             if libc::dup2(slave_fd, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
