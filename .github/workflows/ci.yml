@@ -6,7 +6,7 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: "17 3 * * 1" # Weekly Monday 03:17 UTC drift & advisory check on main
+    - cron: "17 3 * * 1" # Weekly Monday 03:17 UTC drift check on main
 
 permissions: {}
 
@@ -16,49 +16,36 @@ concurrency:
 
 jobs:
   quality:
-    name: Quality (lint, format, typecheck, policy)
+    name: Rust Quality (Cargo.lock, rustfmt, clippy)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - name: Static lint (Biome)
-        run: ./node_modules/.bin/biome lint --diagnostic-level=error --reporter=github src scripts test
-      - name: Format check (CI configs, policy & smoke suites)
-        run: >-
-          ./node_modules/.bin/biome format --reporter=github
-          biome.json package.json
-          scripts/check-repo-policy.ts scripts/ci-smoke.ts
-          scripts/hooks/git-hooks.ts scripts/hooks/agent-hooks.ts
-          test/repo-policy.test.ts test/ci-smoke.test.ts test/hooks.test.ts
-      - name: Format check (PR changed files)
-        if: ${{ github.event_name == 'pull_request' }}
-        run: >-
-          ./node_modules/.bin/biome format --changed --no-errors-on-unmatched
-          --since="${{ github.event.pull_request.base.sha }}"
-          --reporter=github
-      - name: Typecheck
-        run: bun run typecheck
-      - name: Repository policy checks
-        run: bun run check:policy
-      - name: Fast unlevelled test check
+      - name: Prepare Rust toolchain
         shell: bash
         run: |
-          set -euo pipefail
-          out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
-          printf '%s\n' "$out"
-          grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
-          if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi
+          rustc --version
+          cargo --version
+          rustup component add rustfmt clippy
+      - name: Cargo.lock check
+        shell: bash
+        run: |
+          if [ ! -f Cargo.lock ]; then
+            echo "Cargo.lock is missing; commit the workspace lockfile"
+            exit 1
+          fi
+          cargo metadata --locked --format-version 1 > /dev/null
+      - name: Format check (rustfmt)
+        shell: bash
+        run: cargo fmt --check
+      - name: Lint (clippy -D warnings)
+        shell: bash
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   security:
-    name: Security (secret scan, audit)
+    name: Security (secret scan)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -71,163 +58,10 @@ jobs:
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - name: Dependency vulnerability audit
-        run: bun audit --audit-level=moderate
 
   test:
-    name: Test (${{ matrix.os }})
-    needs: [quality]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel] # tools kill processes and resolve links differently per OS; use x64 pool off congested arm64 runners
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10 # a hung shell test must not hold a runner for GitHub's 6h default
-    permissions:
-      contents: read
-    env:
-      REPORT_OS: ${{ startsWith(matrix.os, 'ubuntu') && 'linux' || startsWith(matrix.os, 'macos') && 'darwin' || 'win32' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - name: Resolve checked-out commit (pull-request merge ref included)
-        shell: bash
-        # actions/checkout checks out GitHub's refs/pull/<n>/merge commit for pull_request events;
-        # record the exact checked-out HEAD so every report and the final verifier use the same SHA.
-        run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      # One step per test level (docs/review-workflow.md), so each level reports its own status and time.
-      # `!cancelled()`: a failing level must not hide the result of the next one.
-      - name: "L1 contract basics"
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p reports
-          printf '{\n  "os": "%s",\n  "level": "L1",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L1.json"
-          set +e
-          bun test -t "^L1 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L1.xml" > "reports/${REPORT_OS}-L1.log" 2>&1
-          code=$?
-          set -e
-          cat "reports/${REPORT_OS}-L1.log"
-          exit "$code"
-      - name: "L2 format"
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p reports
-          printf '{\n  "os": "%s",\n  "level": "L2",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L2.json"
-          set +e
-          bun test -t "^L2 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L2.xml" > "reports/${REPORT_OS}-L2.log" 2>&1
-          code=$?
-          set -e
-          cat "reports/${REPORT_OS}-L2.log"
-          exit "$code"
-      - name: "L3 errors"
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p reports
-          printf '{\n  "os": "%s",\n  "level": "L3",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L3.json"
-          set +e
-          bun test -t "^L3 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L3.xml" > "reports/${REPORT_OS}-L3.log" 2>&1
-          code=$?
-          set -e
-          cat "reports/${REPORT_OS}-L3.log"
-          exit "$code"
-      - name: "L4 real-world edges"
-        if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p reports
-          printf '{\n  "os": "%s",\n  "level": "L4",\n  "sha": "%s"\n}\n' "$REPORT_OS" "$HEAD_SHA" > "reports/${REPORT_OS}-L4.json"
-          set +e
-          bun test -t "^L4 " --reporter=junit --reporter-outfile="reports/${REPORT_OS}-L4.xml" > "reports/${REPORT_OS}-L4.log" 2>&1
-          code=$?
-          set -e
-          cat "reports/${REPORT_OS}-L4.log"
-          exit "$code"
-      - name: "Every test belongs to a level"
-        if: ${{ !cancelled() }}
-        shell: bash
-        # Pass ONLY on bun's "matched 0 tests" message. Inverting the exit code was wrong: a failing
-        # unleveled test also exits non-zero, which the inversion turned into a green step.
-        run: |
-          mkdir -p reports
-          out=$(bun test -t '^(?!L[1-4] )' 2>&1 || true)
-          printf '%s\n' "$out" | tee "reports/${REPORT_OS}-unlevelled.log"
-          # bun's exact message for this filter, and no "Ran N tests" summary (a test that printed the phrase still ran);
-          # here-strings, so no SIGPIPE under pipefail
-          grep -qF 'error: regex "^(?!L[1-4] )" matched 0 tests' <<<"$out"
-          if grep -qE '^Ran [0-9]+ tests?' <<<"$out"; then echo "unleveled tests ran"; exit 1; fi  # explicit: set -e ignores a negated '!' command
-      - name: Out-of-repo CLI smoke test
-        if: ${{ !cancelled() }}
-        run: bun run smoke
-      - name: Upload coverage reports and logs
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-${{ matrix.os }}
-          path: reports/
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 7
-
-  rust-quality:
-    name: Rust Quality (rustfmt, clippy, Cargo.lock)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust workspace present?
-        id: rust-workspace
-        shell: bash
-        run: |
-          if [ ! -f rust/Cargo.toml ]; then
-            echo "rust/ workspace not present yet"
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "present=true" >> "$GITHUB_OUTPUT"
-      - name: Prepare Rust toolchain
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
-        shell: bash
-        run: |
-          rustc --version
-          cargo --version
-          rustup component add rustfmt clippy
-      - name: Cargo.lock check
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
-        shell: bash
-        run: |
-          if [ ! -f rust/Cargo.lock ]; then
-            echo "rust/Cargo.lock is missing; commit the workspace lockfile"
-            exit 1
-          fi
-          cargo metadata --manifest-path rust/Cargo.toml --locked --format-version 1 > /dev/null
-      - name: Format check (rustfmt)
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
-        shell: bash
-        run: cargo fmt --manifest-path rust/Cargo.toml --check
-      - name: Lint (clippy -D warnings)
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
-        shell: bash
-        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
-
-  rust-test:
     name: Rust Test (${{ matrix.os }})
-    needs: [rust-quality]
+    needs: [quality]
     strategy:
       fail-fast: false
       matrix:
@@ -238,103 +72,40 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Rust workspace present?
-        id: rust-workspace
-        shell: bash
-        run: |
-          if [ ! -f rust/Cargo.toml ]; then
-            echo "rust/ workspace not present yet"
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "present=true" >> "$GITHUB_OUTPUT"
       - name: Prepare Rust toolchain
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash
         run: |
           rustc --version
           cargo --version
           rustup component add rustfmt clippy
       - name: Cargo test (workspace)
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash
-        run: cargo test --manifest-path rust/Cargo.toml --locked --workspace
+        run: cargo test --locked --workspace
       - name: Build release binary
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash
-        run: cargo build --manifest-path rust/Cargo.toml --locked --workspace --release
-      - name: Release binary --version smoke check (no Bun required)
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        run: cargo build --locked --workspace --release
+      - name: Release binary smoke check
         shell: bash
         run: |
           set -euo pipefail
-          candidates=(rust/target/release/xlr rust/target/release/xlr-rs rust/target/release/xlr.exe rust/target/release/xlr-rs.exe)
           binary=""
-          for candidate in "${candidates[@]}"; do
+          for candidate in target/release/xlr target/release/xlr.exe; do
             if [ -x "$candidate" ]; then
               binary="$candidate"
               break
             fi
           done
           if [ -z "$binary" ]; then
-            binary="$(find rust/target/release -maxdepth 1 -type f \( -name '*.exe' -o -perm -111 \) ! -name '*.d' | head -n 1 || true)"
-          fi
-          if [ -z "$binary" ]; then
-            echo "rust-test: no release binary found under rust/target/release"
+            echo "ci: no release binary found under target/release"
             exit 1
           fi
-          echo "rust-test: $binary --version"
+          echo "ci: $binary --version"
           "$binary" --version
-
-  coverage:
-    name: Platform test coverage
-    needs: [test]
-    if: ${{ always() && (needs.test.result == 'success' || needs.test.result == 'failure') }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version: 1.4.4
-      - name: Resolve checked-out commit (pull-request merge ref included)
-        shell: bash
-        run: echo "HEAD_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - name: Download coverage artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: coverage-*
-          path: downloaded
-          merge-multiple: true
-      - name: Verify complete platform coverage
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +e
-          bun --no-env-file scripts/check-platform-coverage.ts \
-            --manifest test/platform-manifest.json \
-            --sha "$HEAD_SHA" \
-            --reports downloaded | tee coverage-summary.txt
-          code=${PIPESTATUS[0]}
-          set -e
-          {
-            echo "### Cross-Platform Test Coverage"
-            echo '```text'
-            cat coverage-summary.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" -ne 0 ]; then exit "$code"; fi
-          if [ "${{ needs.test.result }}" != "success" ]; then
-            echo "coverage: test matrix result is ${{ needs.test.result }} [all/all] test"
-            exit 1
-          fi
+          "$binary" --help > /dev/null
 
   ci-gate:
     name: ci-gate
-    needs: [quality, security, test, coverage, rust-quality, rust-test]
+    needs: [quality, security, test]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -346,9 +117,6 @@ jobs:
           RES_QUALITY: ${{ needs.quality.result }}
           RES_SECURITY: ${{ needs.security.result }}
           RES_TEST: ${{ needs.test.result }}
-          RES_COVERAGE: ${{ needs.coverage.result }}
-          RES_RUST_QUALITY: ${{ needs.rust-quality.result }}
-          RES_RUST_TEST: ${{ needs.rust-test.result }}
         run: |
           set -euo pipefail
           {
@@ -356,22 +124,16 @@ jobs:
             echo ""
             echo "| Gate | Status |"
             echo "|---|---|"
-            echo "| \`quality\` (lint, format, typecheck, policy) | \`${RES_QUALITY}\` |"
-            echo "| \`security\` (gitleaks, bun audit) | \`${RES_SECURITY}\` |"
-            echo "| \`test\` (Linux / macOS 15 Intel / Windows × L1–L4 + CLI smoke) | \`${RES_TEST}\` |"
-            echo "| \`coverage\` (12-report exact-SHA manifest) | \`${RES_COVERAGE}\` |"
-            echo "| \`rust-quality\` (rustfmt, clippy, Cargo.lock) | \`${RES_RUST_QUALITY}\` |"
-            echo "| \`rust-test\` (Linux / macOS 15 Intel / Windows cargo test + release smoke) | \`${RES_RUST_TEST}\` |"
+            echo "| \`quality\` (Cargo.lock, rustfmt, clippy) | \`${RES_QUALITY}\` |"
+            echo "| \`security\` (gitleaks) | \`${RES_SECURITY}\` |"
+            echo "| \`test\` (Linux / macOS 15 Intel / Windows cargo test + release smoke) | \`${RES_TEST}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed=0
           for pair in \
             "quality:${RES_QUALITY}" \
             "security:${RES_SECURITY}" \
-            "test:${RES_TEST}" \
-            "coverage:${RES_COVERAGE}" \
-            "rust-quality:${RES_RUST_QUALITY}" \
-            "rust-test:${RES_RUST_TEST}"; do
+            "test:${RES_TEST}"; do
             name="${pair%%:*}"
             status="${pair#*:}"
             if [ "$status" != "success" ]; then

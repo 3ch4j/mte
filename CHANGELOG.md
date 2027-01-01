@@ -4,42 +4,48 @@ All notable changes to `xlr` (formerly `mte`) are documented here. The project
 follows a [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style and
 uses [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2027-01-02
 
-Planned as `0.2.0` once the rebrand and migration guide are finalized. No git
-tag or npm publication is made for this entry.
+Complete v2 runtime cutover to a single-binary **100% Rust** workspace (`xlr`).
 
 ### Changed
 
+- **100% Rust v2 runtime**: promoted the 4-crate Rust workspace (`xlr-core`,
+  `xlr-providers`, `xlr-runtime`, `xlr-cli`) to repository root as binary `xlr`
+  and removed the legacy TypeScript/Bun runtime, test suite, and scripts.
+- **Lean 7-tool core**: `read`, `edit` (with atomic `edits[]` multi-edit),
+  `write`, `shell` (native POSIX process-group / Windows Job Object
+  supervision), `search` (`ignore`/`grep-regex`/`grep-searcher`), `glob`, and
+  `web` (SSRF + DNS pinning + per-hop redirect guard + charset decoding).
+  Reduced initial static prompt + tool schema payload by ~51% (`5,834 B`).
 - **Breaking rename**: `mte` → `xlr`, home data `~/.mte` → `~/.xlr`,
   project-local configuration `<cwd>/.mte` → `<cwd>/.xlr`, and shell
   environment variables `MTE_*` → `XLR_*`. Existing `~/.mte` data is not read
   automatically.
-- **Small cleanup (C1–C3)**: removed unused imports and dead bookkeeping in
-  `src/commands.ts`, `src/mcp.ts`, `src/provider.ts`, and `src/tools/web.ts`;
-  `src/term.ts` formatting debt is deferred. No behavior or protocol changes.
-- **Documentation archival**: archived six unreferenced planning and incident
-  documents under `docs/archive/` with an index README; historical records are
-  retained for context only.
+- **Truncation safety**: cut-off assistant replies (`finish_reason` `length` or
+  `content_filter`) execute zero tool calls and settle each call 1:1 with an
+  explicit error result.
 
 ### Added
 
-- **One-time `mte` → `xlr` migration script** (`scripts/migrate-mte-to-xlr.ts`):
-  read-only `--dry-run` by default with a separate `--apply`; default allowlist
-  of `sessions/`, `memory/`, and `privacy.json`; independent opt-ins
-  `--include-providers` (`providers.json`, secrets) and `--include-agents-md`
-  (`AGENTS.md`, instructions); hard exclusions requiring manual review
-  (`trusted.json`, `mcp.json`, `mcp-state.json`, `tools/`, `skills/`); private
-  `0700`/`0600` backup of selected items only; SHA-256 verification; symlink
-  rejection; and refusal to overwrite an existing `~/.xlr`. Source `~/.mte`
-  stays intact.
-- **Offline deterministic baseline harness** (`scripts/bench-baseline.ts`):
-  loopback fake SSE fixtures with temporary `HOME`/`USERPROFILE`, explicit
-  config, and `--no-env-file`; default 30 runs with cold/warm startup and
-  streaming timing boundaries, provider-wait vs UI-lag separation, structured
-  byte breakdown, cancellation checks, and unknown usage reported as unknown.
-  Established the 30-run offline parity baseline comparing `47cac43` with
-  `4fd0f86` (harness head `b725056`).
+- **All 4 native streaming protocols**: OpenAI Chat Completions, OpenAI
+  Responses (stateless + opt-in `prompt_cache_key`), Anthropic Messages (3 cache
+  breakpoints + signed thinking replay), and Google Gemini native
+  (`thoughtSignature` round-trip) dispatched strictly by profile protocol via
+  `UnifiedProvider`.
+- **Incremental streaming Markdown & inline TUI**: non-alt-screen REPL with
+  grapheme-cluster editing, `Event::Resize`, live sanitized shell tail preview,
+  policy-enforced `/plan` read-only mode, inline `[y/n/a]` approval prompts, and
+  guaranteed terminal restoration on exit, `SIGTERM`/`SIGHUP`/`SIGINT`, or PTY
+  hangup.
+- **Runtime security & persistence modules**: fail-closed `privacy.json` v1
+  engine (`xlr-runtime::privacy`), append-only JSONL session store
+  (`xlr-runtime::session`, read-compatible with v1, isolated `sessions-v2/`
+  writes), and lazy stdio-only MCP client (`xlr-runtime::mcp`, 0 tokens / 0
+  processes until activated, SHA-256 project trust).
+- **Pure Rust 3-OS CI & hooks**: `rustfmt`, `clippy -D warnings`, locked
+  `Cargo.lock`, Gitleaks, and full workspace tests + release smoke checks on
+  Linux, macOS 15 Intel, and Windows MSVC.
 
 ## [0.1.0] - 2026-12-30
 

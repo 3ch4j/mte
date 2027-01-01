@@ -1,4 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 ROOT=$(git rev-parse --show-toplevel)
-exec bun --no-env-file "$ROOT/scripts/hooks/git-hooks.ts" pre-commit "$ROOT"
+cd "$ROOT"
+
+if git diff --cached --name-only -- '*.rs' 'Cargo.toml' 'Cargo.lock' | grep -q .; then
+  cargo fmt --check
+fi
