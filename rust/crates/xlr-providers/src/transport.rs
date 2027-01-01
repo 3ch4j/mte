@@ -31,7 +31,6 @@ pub(crate) trait StreamParser {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<(), String>;
     fn is_ended(&self) -> bool;
-    fn finish_reason(&self) -> Option<&FinishReason>;
     fn finish(&mut self) -> ModelReply;
 }
 
@@ -302,9 +301,7 @@ async fn read_stream_response<P: StreamParser>(
                 if saw_done {
                     break 'stream;
                 }
-                if (parser.is_ended() || parser.finish_reason().is_some())
-                    && finish_deadline.is_none()
-                {
+                if parser.is_ended() && finish_deadline.is_none() {
                     let drain = Duration::from_millis(effective_drain_ms(config));
                     finish_deadline = Some(tokio::time::Instant::now() + drain);
                 }
@@ -353,7 +350,7 @@ async fn read_stream_response<P: StreamParser>(
         }
     }
 
-    let ended = saw_done || parser.is_ended() || parser.finish_reason().is_some();
+    let ended = saw_done || parser.is_ended();
     if !ended {
         if saw_data {
             return Err(fail(

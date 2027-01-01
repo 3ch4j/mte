@@ -633,10 +633,6 @@ impl StreamParser for AnthropicParser {
         self.ended
     }
 
-    fn finish_reason(&self) -> Option<&FinishReason> {
-        self.finish_reason.as_ref()
-    }
-
     fn finish(&mut self) -> ModelReply {
         let slots = std::mem::take(&mut self.slots);
         for (_, slot) in slots {

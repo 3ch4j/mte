@@ -673,10 +673,6 @@ impl StreamParser for ResponsesParser {
         self.ended
     }
 
-    fn finish_reason(&self) -> Option<&FinishReason> {
-        self.finish_reason.as_ref()
-    }
-
     fn finish(&mut self) -> ModelReply {
         let entries = std::mem::take(&mut self.calls);
         let calls = entries

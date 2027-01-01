@@ -1,7 +1,8 @@
 //! Google Gemini native (`POST {base}/models/{model}:streamGenerateContent?alt=sse`) adapter.
 //!
 //! Level-based thinking (`thinkingLevel`), v1beta schema sanitization, `functionResponse` name
-//! resolution by `tool_call_id` and opaque thought/`thoughtSignature` replay via `native_reasoning`.
+//! resolution by `tool_call_id`, native thinking config, `native_reasoning` thought replay and
+//! `functionCall` `thoughtSignature` round-tripping through `ToolCall.extra_content`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -280,7 +281,22 @@ fn translate(messages: &[Message], tools: &[ToolSchema]) -> (String, Vec<Turn>, 
                     }
                     function_call.insert("name".into(), json!(call.function.name));
                     function_call.insert("args".into(), parse_tool_args(&call.function.arguments));
-                    parts.push(json!({ "functionCall": function_call }));
+                    // Gemini 3+ thought signature travels on the `functionCall` part itself.
+                    let signature = call
+                        .extra_content
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|extra| extra.get("google"))
+                        .and_then(Value::as_object)
+                        .and_then(|google| google.get("thought_signature"))
+                        .and_then(Value::as_str)
+                        .filter(|signature| !signature.is_empty());
+                    let mut part = Map::new();
+                    part.insert("functionCall".into(), Value::Object(function_call));
+                    if let Some(signature) = signature {
+                        part.insert("thoughtSignature".into(), json!(signature));
+                    }
+                    parts.push(Value::Object(part));
                 }
                 if !parts.is_empty() {
                     push_turn(&mut contents, "model", parts);
@@ -483,13 +499,13 @@ impl StreamParser for GeminiParser {
                     Some(value) => value.clone(),
                 };
                 let arguments = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+                let mut call = ToolCall::new(id, name, arguments);
                 if let Some(signature) = part.get("thoughtSignature").and_then(Value::as_str) {
-                    if !signature.is_empty() {
-                        self.native_blocks
-                            .push(json!({ "thoughtSignature": signature }));
-                    }
+                    call.extra_content = Some(json!({
+                        "google": { "thought_signature": signature }
+                    }));
                 }
-                self.calls.push(ToolCall::new(id, name, arguments));
+                self.calls.push(call);
                 continue;
             }
             if let Some(text) = part.get("text").and_then(Value::as_str) {
@@ -536,10 +552,6 @@ impl StreamParser for GeminiParser {
 
     fn is_ended(&self) -> bool {
         self.ended
-    }
-
-    fn finish_reason(&self) -> Option<&FinishReason> {
-        self.finish_reason.as_ref()
     }
 
     fn finish(&mut self) -> ModelReply {

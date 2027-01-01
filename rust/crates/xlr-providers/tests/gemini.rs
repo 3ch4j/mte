@@ -245,15 +245,20 @@ async fn streams_thoughts_function_calls_and_replays_thought_signatures() {
     assert_eq!(calls[0].id, "call_1");
     assert_eq!(calls[0].function.name, "read");
     assert_eq!(calls[0].function.arguments, "{\"path\":\"a.txt\"}");
+    assert_eq!(
+        calls[0].extra_content.as_ref().unwrap()["google"]["thought_signature"],
+        "sig-fc"
+    );
     let native = reply.message.native_reasoning.clone().unwrap();
     assert_eq!(native["protocol"], "gemini");
     let blocks = native["blocks"].as_array().unwrap();
     assert_eq!(blocks[0]["thought"], true);
     assert_eq!(blocks[0]["text"], "plan");
+    // The functionCall signature belongs on the ToolCall, never as a sibling native block.
     assert!(
         blocks
             .iter()
-            .any(|block| block["thoughtSignature"] == "sig-fc")
+            .all(|block| block["thoughtSignature"] != "sig-fc")
     );
     assert!(
         blocks
@@ -280,10 +285,12 @@ async fn streams_thoughts_function_calls_and_replays_thought_signatures() {
             .iter()
             .any(|part| part["thought"] == true && part["text"] == "plan")
     );
+    // thoughtSignature is attached to the functionCall part itself, not a sibling part.
     assert!(
         model_parts
             .iter()
-            .any(|part| part["thoughtSignature"] == "sig-fc")
+            .all(|part| !(part["thoughtSignature"] == "sig-fc"
+                && part.get("functionCall").is_none()))
     );
     assert!(
         model_parts
@@ -295,6 +302,7 @@ async fn streams_thoughts_function_calls_and_replays_thought_signatures() {
         part["functionCall"]["id"] == "call_1"
             && part["functionCall"]["name"] == "read"
             && part["functionCall"]["args"] == json!({"path": "a.txt"})
+            && part["thoughtSignature"] == "sig-fc"
     }));
     let response = contents[2]["parts"][0]["functionResponse"].clone();
     assert_eq!(response["id"], "call_1");
@@ -326,6 +334,8 @@ async fn streams_multiple_tool_calls_and_synthetic_id() {
     assert_eq!(calls[0].function.arguments, "{\"path\":\"a\"}");
     assert_eq!(calls[1].id, "call_2");
     assert_eq!(calls[1].function.name, "write");
+    assert!(calls[0].extra_content.is_none());
+    assert!(calls[1].extra_content.is_none());
 }
 
 #[test]

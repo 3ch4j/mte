@@ -180,9 +180,20 @@ pub fn build_request_headers(config: &ProviderConfig) -> Result<HeaderMap, Strin
 pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
     let mut body = Map::new();
     body.insert("model".to_string(), Value::String(config.model.clone()));
+    // `native_reasoning` is opaque vendor data owned by the native adapters; never serialize it
+    // onto the `chat-completions` wire (clone so caller history is never mutated).
+    let wire_messages: Vec<Message> = request
+        .messages
+        .iter()
+        .cloned()
+        .map(|mut message| {
+            message.native_reasoning = None;
+            message
+        })
+        .collect();
     body.insert(
         "messages".to_string(),
-        serde_json::to_value(&request.messages).unwrap_or_else(|_| Value::Array(Vec::new())),
+        serde_json::to_value(&wire_messages).unwrap_or_else(|_| Value::Array(Vec::new())),
     );
     if !request.tools.is_empty() {
         body.insert(
@@ -1036,6 +1047,27 @@ mod tests {
         assert_eq!(body["temperature"], 0.2);
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["name"], "read");
+    }
+
+    #[test]
+    fn body_strips_native_reasoning_from_chat_completions_messages() {
+        let config = ProviderConfig::new("http://h/v1", "k", "test-model");
+        let mut assistant = Message::assistant(Some("answer".into()), vec![]);
+        assistant.native_reasoning = Some(json!({
+            "protocol": "anthropic",
+            "blocks": [{"type": "thinking", "thinking": "t", "signature": "s"}]
+        }));
+        let request = ChatRequest {
+            model: String::new(),
+            messages: vec![Message::user("hi"), assistant],
+            tools: vec![],
+        };
+        let body = build_body(&config, &request);
+        assert!(!body.to_string().contains("native_reasoning"));
+        assert!(
+            request.messages[1].native_reasoning.is_some(),
+            "caller history must not be mutated"
+        );
     }
 
     #[test]

@@ -641,7 +641,7 @@ async fn truncated_stream_and_non_sse_are_rejected() {
     );
     assert!(error.contains("cut off"), "{error}");
 
-    // A terminal stop_reason without message_stop is accepted at EOF.
+    // `message_delta` with stop_reason is not `message_stop`: EOF before `message_stop` is cut off.
     let stop_only = FakeServer::start(Box::new(|_req, _| {
         ResponseSpec::sse(vec![sse_event(
             "message_delta",
@@ -650,7 +650,9 @@ async fn truncated_stream_and_non_sse_are_rejected() {
     }));
     let provider = AnthropicProvider::new(config(&stop_only, "claude-test")).unwrap();
     let (result, _) = run_turn(&provider, &request(vec![Message::user("hi")], vec![])).await;
-    assert!(result.is_ok());
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("message_stop"), "{error}");
+    assert!(error.contains("cut off"), "{error}");
 
     let secret = dummy_key("anthropic");
     let secret_clone = secret.clone();

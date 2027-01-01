@@ -100,6 +100,8 @@ pub struct ToolCall {
     #[serde(rename = "type", default = "function_kind")]
     pub kind: String,
     pub function: FunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_content: Option<Value>,
 }
 
 fn function_kind() -> String {
@@ -119,6 +121,7 @@ impl ToolCall {
                 name: name.into(),
                 arguments: arguments.into(),
             },
+            extra_content: None,
         }
     }
 }
