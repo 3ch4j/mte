@@ -21,9 +21,9 @@ use crate::sse::{SseEventAccumulator, SseLineDecoder};
 
 pub const MAX_TOKENS: u64 = 64_000;
 pub const MAX_SSE_LINE_BYTES: usize = crate::sse::MAX_SSE_LINE_BYTES;
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-const JSON_BODY_LIMIT: usize = 64 * 1024;
-const RAW_CAPTURE_LIMIT: usize = 64 * 1024;
+pub(crate) const ERROR_BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const JSON_BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const RAW_CAPTURE_LIMIT: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct ProviderConfig {
@@ -31,6 +31,8 @@ pub struct ProviderConfig {
     pub api_key: String,
     pub model: String,
     pub protocol: Protocol,
+    pub reasoning_effort: Option<String>,
+    pub prompt_cache_key: Option<String>,
     pub auth_header: Option<String>,
     pub auth_scheme: Option<String>,
     pub headers: BTreeMap<String, String>,
@@ -50,6 +52,8 @@ impl Default for ProviderConfig {
             api_key: String::new(),
             model: String::new(),
             protocol: Protocol::ChatCompletions,
+            reasoning_effort: None,
+            prompt_cache_key: None,
             auth_header: None,
             auth_scheme: None,
             headers: BTreeMap::new(),
@@ -76,6 +80,21 @@ impl ProviderConfig {
             model: model.into(),
             ..Self::default()
         }
+    }
+
+    pub fn with_protocol(mut self, protocol: Protocol) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: impl Into<String>) -> Self {
+        self.reasoning_effort = Some(effort.into());
+        self
+    }
+
+    pub fn with_prompt_cache_key(mut self, key: impl Into<String>) -> Self {
+        self.prompt_cache_key = Some(key.into());
+        self
     }
 }
 
@@ -192,7 +211,7 @@ pub fn build_body(config: &ProviderConfig, request: &ChatRequest) -> Value {
     Value::Object(body)
 }
 
-fn collect_secrets(config: &ProviderConfig) -> Vec<String> {
+pub(crate) fn collect_secrets(config: &ProviderConfig) -> Vec<String> {
     let mut secrets = Vec::new();
     if !config.api_key.is_empty() {
         secrets.push(config.api_key.clone());
@@ -571,12 +590,12 @@ impl ChatProvider for ChatCompletionsProvider {
     }
 }
 
-enum SendFailure {
+pub(crate) enum SendFailure {
     TimedOut(u128),
     Http(String),
 }
 
-fn classify_send_error(err: reqwest::Error) -> Result<Response, SendFailure> {
+pub(crate) fn classify_send_error(err: reqwest::Error) -> Result<Response, SendFailure> {
     if err.is_timeout() {
         Err(SendFailure::TimedOut(0))
     } else {
@@ -584,7 +603,7 @@ fn classify_send_error(err: reqwest::Error) -> Result<Response, SendFailure> {
     }
 }
 
-async fn sleep_abortable(ms: u64, cancel: &CancellationToken) -> bool {
+pub(crate) async fn sleep_abortable(ms: u64, cancel: &CancellationToken) -> bool {
     if ms == 0 {
         return !cancel.is_cancelled();
     }
@@ -594,7 +613,7 @@ async fn sleep_abortable(ms: u64, cancel: &CancellationToken) -> bool {
     }
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     response: Response,
     limit: usize,
     idle: Option<Duration>,
@@ -630,11 +649,11 @@ async fn read_bounded_body(
     Ok(out)
 }
 
-fn collapse_whitespace(text: &str) -> String {
+pub(crate) fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn clip_chars(text: &str, max_chars: usize) -> String {
+pub(crate) fn clip_chars(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_string()
     } else {
@@ -642,7 +661,7 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn collect_non_sse_raw(raw: &mut String, line: &str, saw_data: bool) {
+pub(crate) fn collect_non_sse_raw(raw: &mut String, line: &str, saw_data: bool) {
     if saw_data || raw.len() >= RAW_CAPTURE_LIMIT {
         return;
     }
@@ -879,6 +898,7 @@ impl StreamState {
             } else {
                 Some(self.reasoning)
             },
+            native_reasoning: None,
         };
         ModelReply {
             message,
@@ -906,6 +926,7 @@ fn parse_usage(value: &Value) -> Option<Usage> {
         completion_tokens,
         total_tokens,
         cached_tokens,
+        cache_write_tokens: None,
     })
 }
 

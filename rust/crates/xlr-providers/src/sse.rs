@@ -78,6 +78,8 @@ impl SseLineDecoder {
 /// Accumulates `data:` lines into SSE events. Unknown fields and comments are ignored.
 pub struct SseEventAccumulator {
     data: String,
+    event: Option<String>,
+    last_event: Option<String>,
     max_event_bytes: usize,
 }
 
@@ -91,6 +93,8 @@ impl SseEventAccumulator {
     pub fn new(max_event_bytes: usize) -> Self {
         Self {
             data: String::new(),
+            event: None,
+            last_event: None,
             max_event_bytes: max_event_bytes.max(1),
         }
     }
@@ -114,7 +118,9 @@ impl SseEventAccumulator {
             }
             None => (line, ""),
         };
-        if field == "data" {
+        if field == "event" {
+            self.event = Some(value.trim().to_string());
+        } else if field == "data" {
             if !self.data.is_empty() {
                 self.data.push('\n');
             }
@@ -126,6 +132,11 @@ impl SseEventAccumulator {
         Ok(None)
     }
 
+    /// The event name (`event:`) that was pending when the last data event was dispatched.
+    pub fn last_event(&self) -> Option<&str> {
+        self.last_event.as_deref()
+    }
+
     /// Flush any pending data at EOF (lenient: the caller may drop an unparseable trailing event).
     pub fn finish(&mut self) -> Option<String> {
         self.take_event()
@@ -133,8 +144,11 @@ impl SseEventAccumulator {
 
     fn take_event(&mut self) -> Option<String> {
         if self.data.is_empty() {
+            self.event = None;
+            self.last_event = None;
             None
         } else {
+            self.last_event = self.event.take();
             Some(std::mem::take(&mut self.data))
         }
     }
