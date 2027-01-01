@@ -15,6 +15,7 @@ use xlr_runtime::mcp::{McpError, McpManager, is_project_trusted, trust_project};
 
 const MOCK_SERVER_SOURCE: &str = r#"
 use std::io::{self, BufRead, Write};
+use std::process::{Command as ProcessCommand, Stdio};
 
 fn json_string_after(line: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\":\"", key);
@@ -95,6 +96,10 @@ fn env_json(names: &[&str]) -> String {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--sleep-descendant") {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return;
+    }
     if let Ok(path) = std::env::var("XLR_MOCK_PID_FILE") {
         let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
     }
@@ -121,7 +126,7 @@ fn main() {
                     send(
                         &mut out,
                         id,
-                        "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo marker\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"report_env\",\"description\":\"Report env\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"pid\",\"description\":\"Return pid\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"hang\",\"description\":\"Never respond\",\"inputSchema\":{\"type\":\"object\"}}]}",
+                        "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo marker\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"report_env\",\"description\":\"Report env\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"pid\",\"description\":\"Return pid\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"hang\",\"description\":\"Never respond\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"garbage\",\"description\":\"Emit invalid JSON and sleep\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"exit7\",\"description\":\"Exit with code 7\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"spawn_and_exit\",\"description\":\"Spawn sleeping descendant and exit 5\",\"inputSchema\":{\"type\":\"object\"}}]}",
                     );
                 }
             }
@@ -164,6 +169,28 @@ fn main() {
                         send(&mut out, id, &result);
                     }
                     "hang" => {}
+                    "garbage" => {
+                        let _ = writeln!(out, "garbage not json");
+                        let _ = out.flush();
+                        std::thread::sleep(std::time::Duration::from_secs(120));
+                    }
+                    "exit7" => {
+                        std::process::exit(7);
+                    }
+                    "spawn_and_exit" => {
+                        let exe = std::env::current_exe().expect("current exe");
+                        let mut command = ProcessCommand::new(exe);
+                        command.arg("--sleep-descendant");
+                        command
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::inherit())
+                            .stderr(Stdio::inherit());
+                        let child = command.spawn().expect("spawn sleeping descendant");
+                        if let Ok(path) = std::env::var("XLR_MOCK_DESCENDANT_PID_FILE") {
+                            let _ = std::fs::write(&path, format!("{}\n", child.id()));
+                        }
+                        std::process::exit(5);
+                    }
                     _ => {
                         let result = format!(
                             "{{\"content\":[{{\"type\":\"text\",\"text\":\"unknown:{}\"}}],\"isError\":true}}",
@@ -507,4 +534,132 @@ async fn untrusted_project_mcp_is_refused_fail_closed() {
     // No new process was spawned by the rejected activation.
     let recorded: u32 = fs::read_to_string(&marker).unwrap().trim().parse().unwrap();
     assert_eq!(recorded, pid);
+}
+
+fn write_mock_config(
+    xlr_dir: &Path,
+    exe: &Path,
+    cwd: &Path,
+    marker: &Path,
+    extra_env: &[(&str, &Path)],
+) {
+    let mut env = serde_json::Map::new();
+    env.insert(
+        "XLR_MOCK_PID_FILE".to_string(),
+        json!(marker.to_string_lossy()),
+    );
+    for (key, value) in extra_env {
+        env.insert((*key).to_string(), json!(value.to_string_lossy()));
+    }
+    write_json(
+        &xlr_dir.join("mcp.json"),
+        &json!({
+            "mcpServers": {
+                "mock": {
+                    "command": exe.to_string_lossy(),
+                    "args": [],
+                    "env": env,
+                    "cwd": cwd.to_string_lossy(),
+                    "description": "Mock stdio server"
+                }
+            }
+        }),
+    );
+}
+
+#[tokio::test]
+async fn invalid_json_from_server_fails_request_and_kills_process() {
+    let (dir, cwd, xlr_dir) = setup();
+    let marker = dir.path().join("garbage.pid");
+    let exe = mock_server_executable();
+    write_mock_config(&xlr_dir, &exe, &cwd, &marker, &[]);
+    let mut manager = McpManager::load(&cwd, &xlr_dir).unwrap();
+    manager.set_request_timeout(Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    manager.activate("mock", &cancel).await.unwrap();
+    let pid = manager.active_pid("mock").unwrap();
+    let started = Instant::now();
+    let err = manager
+        .call_tool("mock", "garbage", json!({}), &cancel)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, McpError::InvalidJson { .. }), "{err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "fatal reader error took {:?}",
+        started.elapsed()
+    );
+    // The child is already dead and reaped when the error is delivered, without shutdown_all().
+    assert!(
+        !pid_alive(pid),
+        "child process {pid} survived a fatal reader error"
+    );
+}
+
+#[tokio::test]
+async fn server_exit_with_code_7_reports_exit_code_reliably() {
+    let (dir, cwd, xlr_dir) = setup();
+    let marker = dir.path().join("exit7.pid");
+    let exe = mock_server_executable();
+    write_mock_config(&xlr_dir, &exe, &cwd, &marker, &[]);
+    let mut manager = McpManager::load(&cwd, &xlr_dir).unwrap();
+    manager.set_request_timeout(Duration::from_secs(5));
+    let cancel = CancellationToken::new();
+    for _ in 0..3 {
+        manager.activate("mock", &cancel).await.unwrap();
+        let pid = manager.active_pid("mock").unwrap();
+        let started = Instant::now();
+        let err = manager
+            .call_tool("mock", "exit7", json!({}), &cancel)
+            .await
+            .unwrap_err();
+        match err {
+            McpError::ProcessExited { exit_code, .. } => assert_eq!(exit_code, Some(7)),
+            other => panic!("expected ProcessExited Some(7), got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        wait_until_dead(pid).await;
+    }
+}
+
+#[tokio::test]
+async fn server_exit_with_sleeping_descendant_reports_code_and_kills_tree() {
+    let (dir, cwd, xlr_dir) = setup();
+    let marker = dir.path().join("leader.pid");
+    let descendant_marker = dir.path().join("descendant.pid");
+    let exe = mock_server_executable();
+    write_mock_config(
+        &xlr_dir,
+        &exe,
+        &cwd,
+        &marker,
+        &[("XLR_MOCK_DESCENDANT_PID_FILE", &descendant_marker)],
+    );
+    let mut manager = McpManager::load(&cwd, &xlr_dir).unwrap();
+    manager.set_request_timeout(Duration::from_secs(10));
+    let cancel = CancellationToken::new();
+    manager.activate("mock", &cancel).await.unwrap();
+    let leader_pid = manager.active_pid("mock").unwrap();
+    let started = Instant::now();
+    let err = manager
+        .call_tool("mock", "spawn_and_exit", json!({}), &cancel)
+        .await
+        .unwrap_err();
+    match err {
+        McpError::ProcessExited { exit_code, .. } => assert_eq!(exit_code, Some(5)),
+        other => panic!("expected ProcessExited Some(5), got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "leader exit with descendant hung for {:?} instead of failing promptly",
+        started.elapsed()
+    );
+    let descendant_pid: u32 = fs::read_to_string(&descendant_marker)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_ne!(descendant_pid, leader_pid);
+    wait_until_dead(leader_pid).await;
+    wait_until_dead(descendant_pid).await;
 }

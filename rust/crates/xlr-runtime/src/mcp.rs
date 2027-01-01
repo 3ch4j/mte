@@ -1111,26 +1111,79 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::R
     }
 }
 
+fn record_failure(
+    closed: &AtomicBool,
+    failure: &Mutex<Option<McpError>>,
+    error: McpError,
+) -> McpError {
+    closed.store(true, Ordering::SeqCst);
+    let mut guard = lock(failure);
+    if guard.is_none() {
+        *guard = Some(error.clone());
+    }
+    guard.clone().unwrap_or(error)
+}
+
+fn drain_pending(pending: &PendingMap) -> Vec<PendingRequest> {
+    let mut map = lock(pending);
+    map.drain().map(|(_, request)| request).collect()
+}
+
+fn send_failure(requests: Vec<PendingRequest>, error: &McpError) {
+    for request in requests {
+        let _ = request.tx.send(Err(error.clone()));
+    }
+}
+
 fn fail_client(
     pending: &PendingMap,
     closed: &AtomicBool,
     failure: &Mutex<Option<McpError>>,
     error: McpError,
 ) {
-    closed.store(true, Ordering::SeqCst);
-    {
-        let mut guard = lock(failure);
-        if guard.is_none() {
-            *guard = Some(error.clone());
+    let stored = record_failure(closed, failure, error);
+    let drained = drain_pending(pending);
+    send_failure(drained, &stored);
+}
+
+fn wait_for_exit(exit_wait: &Arc<(Mutex<ExitState>, Condvar)>, timeout: Duration) -> Option<i32> {
+    let (exit_lock, exit_cv) = &**exit_wait;
+    let mut guard = lock(exit_lock);
+    if !guard.done {
+        let deadline = Instant::now() + timeout;
+        while !guard.done {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, wait) = exit_cv
+                .wait_timeout(guard, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next;
+            if wait.timed_out() {
+                break;
+            }
         }
     }
-    let drained: Vec<PendingRequest> = {
-        let mut map = lock(pending);
-        map.drain().map(|(_, request)| request).collect()
-    };
-    for request in drained {
-        let _ = request.tx.send(Err(error.clone()));
-    }
+    guard.code
+}
+
+/// Record a fatal stdout-reader error, kill the supervised process tree, wait briefly for the
+/// child to be reaped, then deliver the stored error to pending requests (so fatal reader errors
+/// win over the exit notification and callers observe a dead process immediately).
+fn fail_reader_and_kill(
+    pending: &PendingMap,
+    closed: &AtomicBool,
+    failure: &Mutex<Option<McpError>>,
+    tree: &sys::ProcessTree,
+    exit_wait: &Arc<(Mutex<ExitState>, Condvar)>,
+    error: McpError,
+) {
+    let stored = record_failure(closed, failure, error);
+    let drained = drain_pending(pending);
+    let _ = tree.kill();
+    let _ = wait_for_exit(exit_wait, Duration::from_millis(500));
+    send_failure(drained, &stored);
 }
 
 fn handle_server_message(value: Value, pending: &PendingMap, server: &str) {
@@ -1144,7 +1197,8 @@ fn handle_server_message(value: Value, pending: &PendingMap, server: &str) {
     let Some(request) = lock(pending).remove(&id) else {
         return;
     };
-    let outcome = if let Some(error) = object.get("error") {
+    // JSON-RPC 2.0 permits `"error": null` alongside a successful `result`; treat null as absent.
+    let outcome = if let Some(error) = object.get("error").filter(|value| !value.is_null()) {
         let code = error
             .get("code")
             .and_then(Value::as_i64)
@@ -1286,16 +1340,38 @@ impl StdioClient {
             Arc::new((Mutex::new(ExitState::default()), Condvar::new()));
 
         let wait_exit = Arc::clone(&exit_wait);
+        let wait_tree = Arc::clone(&tree);
+        let wait_pending = Arc::clone(&pending);
+        let wait_closed = Arc::clone(&closed);
+        let wait_failure = Arc::clone(&failure);
+        let wait_server = server.clone();
         let wait_handle = std::thread::Builder::new()
             .name("xlr-mcp-wait".to_string())
             .spawn(move || {
                 let mut child = child;
                 let status = child.wait().ok();
-                let (exit_lock, exit_cv) = &*wait_exit;
-                let mut guard = lock(exit_lock);
-                guard.done = true;
-                guard.code = status.and_then(|status| status.code());
-                exit_cv.notify_all();
+                let exit_code = status.and_then(|status| status.code());
+                {
+                    let (exit_lock, exit_cv) = &*wait_exit;
+                    let mut guard = lock(exit_lock);
+                    guard.done = true;
+                    guard.code = exit_code;
+                    exit_cv.notify_all();
+                }
+                // Terminate any descendant that inherited stdout and kept the pipes open (POSIX
+                // process group / Windows Kill-On-Close Job Object).
+                let _ = wait_tree.kill();
+                // Fail pending requests immediately with the real exit code instead of waiting
+                // for stdout EOF or per-request timeouts.
+                fail_client(
+                    &wait_pending,
+                    &wait_closed,
+                    &wait_failure,
+                    McpError::ProcessExited {
+                        server: wait_server,
+                        exit_code,
+                    },
+                );
             })
             .ok();
 
@@ -1312,16 +1388,17 @@ impl StdioClient {
                 loop {
                     match read_bounded_line(&mut reader, max_line_bytes) {
                         Ok(LineOutcome::Eof) => {
-                            let exit_code = {
-                                let (exit_lock, _) = &*reader_exit;
-                                let guard = lock(exit_lock);
-                                if guard.done { guard.code } else { None }
-                            };
+                            // Wait briefly for the waiter thread to record the exit code so a
+                            // fast exit (e.g. code 7) is reported instead of racing to None.
+                            let exit_code = wait_for_exit(&reader_exit, Duration::from_millis(500));
+                            let _ = reader_tree.kill();
                             if !reader_closed.load(Ordering::SeqCst) {
-                                fail_client(
+                                fail_reader_and_kill(
                                     &reader_pending,
                                     &reader_closed,
                                     &reader_failure,
+                                    &reader_tree,
+                                    &reader_exit,
                                     McpError::ProcessExited {
                                         server: reader_server.clone(),
                                         exit_code,
@@ -1331,11 +1408,12 @@ impl StdioClient {
                             break;
                         }
                         Ok(LineOutcome::TooLong) => {
-                            let _ = reader_tree.kill();
-                            fail_client(
+                            fail_reader_and_kill(
                                 &reader_pending,
                                 &reader_closed,
                                 &reader_failure,
+                                &reader_tree,
+                                &reader_exit,
                                 McpError::ResponseTooLarge {
                                     server: reader_server.clone(),
                                     limit: max_line_bytes,
@@ -1350,10 +1428,12 @@ impl StdioClient {
                             let text = match String::from_utf8(bytes) {
                                 Ok(text) => text,
                                 Err(_) => {
-                                    fail_client(
+                                    fail_reader_and_kill(
                                         &reader_pending,
                                         &reader_closed,
                                         &reader_failure,
+                                        &reader_tree,
+                                        &reader_exit,
                                         McpError::InvalidJson {
                                             server: reader_server.clone(),
                                             detail: "response is not valid UTF-8".to_string(),
@@ -1368,10 +1448,12 @@ impl StdioClient {
                             let value: Value = match serde_json::from_str(&text) {
                                 Ok(value) => value,
                                 Err(err) => {
-                                    fail_client(
+                                    fail_reader_and_kill(
                                         &reader_pending,
                                         &reader_closed,
                                         &reader_failure,
+                                        &reader_tree,
+                                        &reader_exit,
                                         McpError::InvalidJson {
                                             server: reader_server.clone(),
                                             detail: format!("invalid JSON from server: {err}"),
@@ -1383,10 +1465,12 @@ impl StdioClient {
                             handle_server_message(value, &reader_pending, &reader_server);
                         }
                         Err(err) => {
-                            fail_client(
+                            fail_reader_and_kill(
                                 &reader_pending,
                                 &reader_closed,
                                 &reader_failure,
+                                &reader_tree,
+                                &reader_exit,
                                 McpError::Transport {
                                     server: reader_server.clone(),
                                     detail: format!("stdout read failed: {err}"),
@@ -2468,5 +2552,29 @@ mod tests {
         assert_eq!(shared.scope, McpScope::Global);
         assert_eq!(shared.description.as_deref(), Some("global"));
         assert!(loaded.untrusted_project_servers.contains("shared"));
+    }
+
+    #[test]
+    fn json_rpc_response_with_null_error_uses_result() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = oneshot::channel();
+        lock(&pending).insert(
+            2,
+            PendingRequest {
+                method: "tools/list".to_string(),
+                tx,
+            },
+        );
+        handle_server_message(
+            json!({"jsonrpc": "2.0", "id": 2, "result": {"tools": []}, "error": null}),
+            &pending,
+            "srv",
+        );
+        let outcome = rx
+            .try_recv()
+            .expect("response should be delivered")
+            .unwrap();
+        assert_eq!(outcome, json!({"tools": []}));
+        assert!(lock(&pending).is_empty());
     }
 }

@@ -515,10 +515,12 @@ fn parse_policy_object(
         None => StructuredSummaryPolicy::default(),
         Some(raw_summary) => parse_summary_policy(path, raw_summary)?,
     };
+    let restricted_paths = parse_string_array(path, object, "restrictedPaths")?.unwrap_or_default();
+    validate_restricted_path_rules(path, &restricted_paths)?;
     Ok(PrivacyPolicy {
         version: 1,
         privacy_mode,
-        restricted_paths: parse_string_array(path, object, "restrictedPaths")?.unwrap_or_default(),
+        restricted_paths,
         restricted_mcp_servers: parse_string_array(path, object, "restrictedMcpServers")?
             .unwrap_or_default(),
         standard_mcp_servers,
@@ -944,14 +946,32 @@ fn is_glob_pattern(rule: &str) -> bool {
         .any(|ch| matches!(ch, '*' | '?' | '[' | ']' | '{' | '}'))
 }
 
-fn glob_match(pattern: &str, candidate: &str) -> bool {
-    match globset::GlobBuilder::new(pattern)
+fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
+    globset::GlobBuilder::new(pattern)
         .literal_separator(false)
         .build()
-    {
-        Ok(glob) => glob.compile_matcher().is_match(candidate),
-        Err(_) => false,
+        .ok()
+        .map(|glob| glob.compile_matcher())
+}
+
+/// Returns `None` when `pattern` is a malformed glob so callers can fail closed instead of
+/// silently treating the rule as unmatched.
+fn glob_match(pattern: &str, candidate: &str) -> Option<bool> {
+    compile_glob(pattern).map(|matcher| matcher.is_match(candidate))
+}
+
+fn validate_restricted_path_rules(path: &Path, rules: &[String]) -> Result<(), PrivacyError> {
+    for rule in rules {
+        let normalized = rule.replace('\\', "/");
+        if is_glob_pattern(&normalized) && compile_glob(&normalized).is_none() {
+            return Err(invalid_field(
+                path,
+                "restrictedPaths",
+                format!("malformed restricted path glob \"{rule}\""),
+            ));
+        }
     }
+    Ok(())
 }
 
 fn relative_posix(base: &Path, path: &Path) -> Option<String> {
@@ -1091,7 +1111,10 @@ impl PrivacySessionState {
     }
 
     pub fn is_guarded(&self) -> bool {
-        self.is_privacy_mode() || self.is_tainted() || self.has_restricted_path_rules()
+        self.is_privacy_mode()
+            || self.is_tainted()
+            || self.has_restricted_rules()
+            || self.policy.require_mcp_classification
     }
 
     pub fn grants(&self) -> PrivacyGrants {
@@ -1271,16 +1294,23 @@ impl PrivacySessionState {
             } else {
                 vec![normalized_rule.clone(), format!("**/{normalized_rule}")]
             };
+            // A malformed restricted glob must fail closed (Restricted), never silently compile
+            // to "no match" and downgrade the path to Standard.
+            for pattern in &patterns {
+                if compile_glob(pattern).is_none() {
+                    return true;
+                }
+            }
             for rel in &rels {
                 for pattern in &patterns {
-                    if glob_match(pattern, rel) {
+                    if glob_match(pattern, rel).unwrap_or(true) {
                         return true;
                     }
                 }
             }
             if !normalized_rule.contains('/') {
                 if let Some(basename) = real_path.file_name().and_then(|name| name.to_str()) {
-                    if glob_match(&normalized_rule, basename) {
+                    if glob_match(&normalized_rule, basename).unwrap_or(true) {
                         return true;
                     }
                 }
@@ -1423,16 +1453,15 @@ impl PrivacySessionState {
         if !self.is_guarded() && !self.tainted {
             return Ok(());
         }
-        if !self.tainted && !self.privacy_mode && !self.has_restricted_rules() {
-            return Ok(());
-        }
         let Some(dest) = dest else {
             return Err(denial(
                 PrivacyErrorCode::PrivacyDestinationUnknown,
                 "outbound destination is unknown; refusing restricted disclosure",
             ));
         };
-        if (!self.policy.restricted_mcp_servers.is_empty() || self.privacy_mode)
+        if (!self.policy.restricted_mcp_servers.is_empty()
+            || self.privacy_mode
+            || self.policy.require_mcp_classification)
             && dest.id.is_empty()
         {
             return Err(denial(
@@ -1563,7 +1592,12 @@ impl PrivacySessionState {
     }
 
     pub fn alias_for_path(&mut self, real_path: &Path) -> String {
-        let real = plain_canonical(real_path);
+        let resolved = if real_path.is_absolute() {
+            real_path.to_path_buf()
+        } else {
+            self.root_cwd.join(real_path)
+        };
+        let real = plain_canonical(&resolved);
         let key = path_key(&real);
         if let Some(existing) = self.path_to_alias.get(&key) {
             return existing.clone();
@@ -1612,6 +1646,13 @@ impl PrivacySessionState {
                     "restricted path is no longer valid inside the workspace",
                 ));
             }
+            if crate::guard::is_protected_path(&real, &self.protected_paths) {
+                return Err(denial(
+                    PrivacyErrorCode::PrivacyProcessingDenied,
+                    "path is protected",
+                ));
+            }
+            self.freeze_persistence_before_restricted();
             return Ok(ResolvedLocalPath {
                 real_path: real,
                 alias: Some(trimmed.to_string()),
@@ -2389,5 +2430,148 @@ mod tests {
         let mut state = PrivacySessionState::new(&cwd, PrivacyPolicy::default(), &[]);
         state.freeze_persistence_before_restricted();
         assert!(state.set_privacy_mode(false).is_err());
+    }
+
+    #[test]
+    fn alias_resolution_freezes_persistence_and_rejects_protected_aliases() {
+        let (_dir, cwd, xlr_dir) = setup();
+        fs::create_dir_all(cwd.join("restricted")).unwrap();
+        fs::write(cwd.join("restricted").join("secret.csv"), "secret").unwrap();
+        let mut state = restricted_state(&cwd, &xlr_dir);
+        state.grant_processing();
+        let alias = state
+            .attach_local_path(Path::new("restricted/secret.csv"), Some(&cwd))
+            .unwrap();
+        assert!(alias.starts_with("restricted://doc-"));
+        assert!(!state.is_tainted());
+        assert!(!state.is_persistence_frozen());
+        let resolved = state.resolve_local_alias(&alias, Some(&cwd), true).unwrap();
+        assert!(resolved.restricted);
+        assert_eq!(resolved.alias.as_deref(), Some(alias.as_str()));
+        assert!(state.is_tainted());
+        assert!(state.is_persistence_frozen());
+        assert!(!state.can_persist(PersistKind::Session));
+        assert!(!state.can_persist(PersistKind::Transcript));
+
+        let mut protected_state = restricted_state(&cwd, &xlr_dir);
+        let protected_alias = protected_state.alias_for_path(Path::new(".env"));
+        let err = protected_state
+            .resolve_local_alias(&protected_alias, Some(&cwd), false)
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyProcessingDenied);
+        assert!(err.message.contains("protected"), "{err}");
+        assert!(!protected_state.is_tainted());
+        assert!(!protected_state.is_persistence_frozen());
+    }
+
+    #[test]
+    fn restricted_mcp_only_policy_is_guarded_and_fails_closed() {
+        let (_dir, cwd, _xlr_dir) = setup();
+        let mut state = PrivacySessionState::new(
+            &cwd,
+            PrivacyPolicy {
+                version: 1,
+                restricted_mcp_servers: vec!["secret_mcp".to_string()],
+                ..PrivacyPolicy::default()
+            },
+            &[],
+        );
+        assert!(state.is_guarded());
+        let err = state
+            .can_call_http_mcp("secret_mcp", "https://api.example.com/mcp")
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyProcessingDenied);
+        let err = state
+            .can_call_http_mcp("other_mcp", "https://api.example.com/mcp")
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyClassificationUnknown);
+        let err = state
+            .check_before_send(None, SendPurpose::Turn)
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyDestinationUnknown);
+        assert!(!state.is_privacy_mode());
+        assert!(!state.is_tainted());
+        state.grant_processing();
+        let err = state
+            .can_call_http_mcp("secret_mcp", "https://api.example.com/mcp")
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyDisclosureDenied);
+
+        // requireMcpClassification alone guards and rejects unknown servers.
+        let mut classification_only = PrivacySessionState::new(
+            &cwd,
+            PrivacyPolicy {
+                version: 1,
+                require_mcp_classification: true,
+                ..PrivacyPolicy::default()
+            },
+            &[],
+        );
+        assert!(classification_only.is_guarded());
+        let err = classification_only
+            .can_call_http_mcp("anything", "https://api.example.com/mcp")
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyClassificationUnknown);
+        let err = classification_only
+            .check_before_send(None, SendPurpose::Turn)
+            .unwrap_err();
+        assert_eq!(err.code, PrivacyErrorCode::PrivacyDestinationUnknown);
+    }
+
+    #[test]
+    fn malformed_restricted_path_globs_fail_closed_in_parsing_and_classification() {
+        let (_dir, cwd, xlr_dir) = setup();
+        write_json(
+            &privacy_policy_path(&xlr_dir),
+            &json!({"version": 1, "restrictedPaths": ["restricted/["]}),
+        );
+        let err = load_privacy_policy(&cwd, &xlr_dir).unwrap_err();
+        assert!(matches!(err, PrivacyError::InvalidField { .. }), "{err}");
+
+        fs::remove_file(privacy_policy_path(&xlr_dir)).unwrap();
+        write_json(
+            &project_privacy_policy_path(&cwd),
+            &json!({"version": 1, "restrictedPaths": ["ok/**", "bad/["]}),
+        );
+        let err = load_privacy_policy(&cwd, &xlr_dir).unwrap_err();
+        assert!(matches!(err, PrivacyError::InvalidField { .. }), "{err}");
+
+        // Direct PrivacyPolicy construction bypassing parsing still fails closed when a rule
+        // cannot compile as a glob.
+        let state = PrivacySessionState::new(
+            &cwd,
+            PrivacyPolicy {
+                version: 1,
+                restricted_paths: vec!["restricted/[".to_string()],
+                ..PrivacyPolicy::default()
+            },
+            &[],
+        );
+        assert_eq!(
+            state.classify_path(Path::new("restricted/["), Some(&cwd)),
+            DataClassification::Restricted
+        );
+        assert_eq!(
+            state.classify_path(Path::new("restricted/anything.txt"), Some(&cwd)),
+            DataClassification::Restricted
+        );
+        assert_eq!(
+            state.classify_path(Path::new("normal.txt"), Some(&cwd)),
+            DataClassification::Restricted
+        );
+
+        let state = PrivacySessionState::new(
+            &cwd,
+            PrivacyPolicy {
+                version: 1,
+                restricted_paths: vec!["bad[".to_string()],
+                ..PrivacyPolicy::default()
+            },
+            &[],
+        );
+        assert_eq!(
+            state.classify_path(Path::new("normal.txt"), Some(&cwd)),
+            DataClassification::Restricted
+        );
     }
 }
