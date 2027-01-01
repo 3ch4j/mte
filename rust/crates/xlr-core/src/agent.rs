@@ -80,8 +80,9 @@ pub trait ChatProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>>;
 }
 
-/// Approval callback for mutating tools. Returning `Err(reason)` denies the call with
-/// `Error: denied: <reason>` without running the tool.
+/// Approval callback for mutating tools. Returning `Err(reason)` denies the call without running
+/// it: a reason already starting with `denied` is emitted verbatim, otherwise as
+/// `Error: denied: <reason>`.
 pub type ApproveFn = Arc<dyn Fn(&ToolCall, &Value) -> Result<(), String> + Send + Sync>;
 
 const MAX_PARALLEL_READS: usize = 4;
@@ -458,16 +459,31 @@ impl Agent {
                 if tools.is_mutating(name) {
                     if let Some(approve) = &self.approve {
                         if let Err(reason) = check_approval(approve, call, &args) {
-                            settle_error(
-                                emit,
-                                &mut self.messages,
-                                call,
-                                format!("denied: {reason}"),
-                            );
+                            let message = if reason.starts_with("denied") {
+                                reason
+                            } else {
+                                format!("denied: {reason}")
+                            };
+                            settle_error(emit, &mut self.messages, call, message);
                             call_index += 1;
                             continue;
                         }
                     }
+                }
+                if cancel.is_cancelled() {
+                    let result = "aborted".to_string();
+                    self.messages
+                        .push(Message::tool(call.id.clone(), result.clone()));
+                    emit_event(
+                        emit,
+                        AgentEvent::ToolEnd {
+                            call: call.clone(),
+                            result,
+                            error: true,
+                        },
+                    );
+                    call_index += 1;
+                    continue;
                 }
 
                 let parallel = tools.is_read_only_parallel(name) && !tools.is_mutating(name);
@@ -1452,6 +1468,43 @@ mod tests {
                     .any(|e| matches!(e, AgentEvent::ToolStart { call } if call.id == "c_shell"))
             );
             assert!(validate_pairing(agent.messages()).is_ok());
+        });
+    }
+
+    #[test]
+    fn approval_denial_prefixed_with_denied_is_kept_verbatim() {
+        block_on(async {
+            let calls = vec![ToolCall::new(
+                "c_shell",
+                "shell",
+                r#"{"command":"echo hi"}"#,
+            )];
+            let provider = FakeProvider::new(vec![
+                Ok(reply(None, calls, FinishReason::ToolCalls, None)),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = AllTools::new();
+            let mut agent =
+                Agent::new(None, AgentConfig::default()).with_approval(Arc::new(|_call, _args| {
+                    Err(
+                        "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+                            .to_string(),
+                    )
+                }));
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(tools.executed.lock().unwrap().is_empty());
+            assert!(events.iter().any(|e| matches!(
+                e,
+                AgentEvent::ToolEnd { call, result, error }
+                    if call.id == "c_shell"
+                        && *error
+                        && result
+                            == "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+            )));
         });
     }
 

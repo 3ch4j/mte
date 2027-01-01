@@ -1162,10 +1162,9 @@ fn print_without_yes_denies_shell_write_and_edit_fail_closed() {
     assert_eq!(ends.len(), 3, "{events:?}");
     for end in &ends {
         assert_eq!(end["error"], true, "{end}");
-        let result = end["result"].as_str().unwrap();
-        assert!(
-            result.contains("non-interactive mode; pass --yes to auto-approve dangerous tools"),
-            "{result}"
+        assert_eq!(
+            end["result"].as_str().unwrap(),
+            "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
         );
     }
     assert!(!sandbox.work.join("shell-marker.txt").exists());
@@ -1185,11 +1184,9 @@ fn print_without_yes_denies_shell_write_and_edit_fail_closed() {
         .collect();
     assert_eq!(tool_messages.len(), 3);
     for message in tool_messages {
-        assert!(
-            message["content"]
-                .as_str()
-                .unwrap()
-                .contains("non-interactive mode; pass --yes")
+        assert_eq!(
+            message["content"].as_str().unwrap(),
+            "Error: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
         );
     }
 }
@@ -1540,15 +1537,21 @@ fn print_plain_without_yes_denies_with_stderr_hint() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("shell: denied (non-interactive mode; pass --yes"),
+        stderr.contains(
+            "shell: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
         "{stderr}"
     );
     assert!(
-        stderr.contains("write: denied (non-interactive mode; pass --yes"),
+        stderr.contains(
+            "write: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
         "{stderr}"
     );
     assert!(
-        stderr.contains("edit: denied (non-interactive mode; pass --yes"),
+        stderr.contains(
+            "edit: denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"
+        ),
         "{stderr}"
     );
     assert!(!sandbox.work.join("written.txt").exists());

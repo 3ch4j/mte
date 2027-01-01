@@ -17,7 +17,7 @@ use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resol
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const DENY_HINT: &str =
-    "non-interactive mode; pass --yes to auto-approve dangerous tools";
+    "denied (non-interactive mode; pass --yes to auto-approve dangerous tools)";
 
 const HELP: &str = "\
 xlr-rs — XLR Rust Vertical Slice 1
@@ -390,11 +390,7 @@ impl Output {
                     }
                 } else if error && result.contains(DENY_HINT) {
                     let mut stderr = std::io::stderr().lock();
-                    let _ = writeln!(
-                        stderr,
-                        "Error: {}: denied ({DENY_HINT})",
-                        call.function.name
-                    );
+                    let _ = writeln!(stderr, "Error: {}: {DENY_HINT}", call.function.name);
                     let _ = stderr.flush();
                 }
             }

@@ -621,6 +621,8 @@ pub struct TailBuffer {
     partial: String,
     filter: ControlFilter,
     carry_cr: bool,
+    capture_live: bool,
+    live_lines: Vec<String>,
 }
 
 impl TailBuffer {
@@ -631,10 +633,29 @@ impl TailBuffer {
             partial: String::new(),
             filter: ControlFilter::new(),
             carry_cr: false,
+            capture_live: false,
+            live_lines: Vec::new(),
         }
     }
 
+    /// Reset and begin capturing completed lines for incremental live rendering.
+    pub fn begin_live(&mut self) {
+        self.clear();
+        self.capture_live = true;
+    }
+
+    pub fn take_live_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.live_lines)
+    }
+
+    pub fn partial(&self) -> &str {
+        &self.partial
+    }
+
     fn push_completed(&mut self, line: String) {
+        if self.capture_live {
+            self.live_lines.push(line.clone());
+        }
         if self.completed.len() == self.limit {
             self.completed.pop_front();
         }
@@ -719,7 +740,67 @@ impl TailBuffer {
         self.partial.clear();
         self.filter.reset();
         self.carry_cr = false;
+        self.capture_live = false;
+        self.live_lines.clear();
     }
+}
+
+/// Feed one live shell chunk through the persistent tail state and return only newly visible
+/// sanitized rows: completed lines first, then any appended partial-line delta.
+fn live_tail_rows(tail: &mut TailBuffer, partial_emitted: &mut String, chunk: &str) -> Vec<String> {
+    if chunk.is_empty() {
+        return Vec::new();
+    }
+    tail.push_chunk(chunk);
+    let mut rows = Vec::new();
+    for line in tail.take_live_lines() {
+        let remainder = if !partial_emitted.is_empty() && line.starts_with(partial_emitted.as_str())
+        {
+            line[partial_emitted.len()..].to_string()
+        } else {
+            line
+        };
+        partial_emitted.clear();
+        if !remainder.is_empty() {
+            rows.push(remainder);
+        }
+    }
+    let partial = tail.partial().to_string();
+    if !partial.is_empty() {
+        if partial.starts_with(partial_emitted.as_str()) {
+            if partial.len() > partial_emitted.len() {
+                let delta = partial[partial_emitted.len()..].to_string();
+                if !delta.is_empty() {
+                    rows.push(delta);
+                }
+                *partial_emitted = partial;
+            }
+        } else {
+            rows.push(partial.clone());
+            *partial_emitted = partial;
+        }
+    }
+    rows
+}
+
+/// Emit any still-unemitted trailing partial delta once when the tool ends.
+fn flush_live_tail(tail: &mut TailBuffer, partial_emitted: &mut String) -> Vec<String> {
+    let mut rows = Vec::new();
+    let partial = tail.partial().to_string();
+    if !partial.is_empty() {
+        if partial.starts_with(partial_emitted.as_str()) {
+            if partial.len() > partial_emitted.len() {
+                let delta = partial[partial_emitted.len()..].to_string();
+                if !delta.is_empty() {
+                    rows.push(delta);
+                }
+            }
+        } else {
+            rows.push(partial);
+        }
+    }
+    partial_emitted.clear();
+    rows
 }
 
 #[derive(Clone, Debug, Default)]
@@ -798,20 +879,29 @@ pub fn parse_approval_key(key: &EditorKey) -> Option<ApprovalChoice> {
     }
 }
 
+enum ApprovalInput {
+    Key(EditorKey),
+    Cancelled,
+}
+
 /// Routes raw TTY keys to an active approval prompt instead of the line editor, so queued text
-/// and approval input can never mix.
+/// and approval input can never mix. `abort_pending` wakes a blocked prompt on signals or EOF.
 #[derive(Default)]
 struct ApprovalRouter {
-    sender: Mutex<Option<std::sync::mpsc::Sender<EditorKey>>>,
+    sender: Mutex<Option<std::sync::mpsc::Sender<ApprovalInput>>>,
+    aborted: AtomicBool,
 }
 
 impl ApprovalRouter {
-    fn install(&self) -> std::sync::mpsc::Receiver<EditorKey> {
+    fn install(&self) -> std::sync::mpsc::Receiver<ApprovalInput> {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut guard = self
             .sender
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_aborted() {
+            let _ = tx.send(ApprovalInput::Cancelled);
+        }
         *guard = Some(tx);
         rx
     }
@@ -824,6 +914,21 @@ impl ApprovalRouter {
         *guard = None;
     }
 
+    fn abort_pending(&self) {
+        self.aborted.store(true, Ordering::SeqCst);
+        let guard = self
+            .sender
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(ApprovalInput::Cancelled);
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::SeqCst)
+    }
+
     /// Returns true when the key was consumed by an active approval prompt.
     fn route_key(&self, key: &EditorKey) -> bool {
         let guard = self
@@ -831,7 +936,9 @@ impl ApprovalRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(tx) = guard.as_ref() {
-            let _ = tx.send(key.clone());
+            if !self.is_aborted() {
+                let _ = tx.send(ApprovalInput::Key(key.clone()));
+            }
             true
         } else {
             false
@@ -849,6 +956,48 @@ impl Drop for ApprovalRouteGuard<'_> {
     }
 }
 
+/// Shared TTY signal/cancellation state so a signal immediately wakes a blocked approval prompt
+/// and cancels the in-flight turn instead of waiting for the event loop.
+struct TtyControl {
+    router: Arc<ApprovalRouter>,
+    signal_received: AtomicBool,
+    current_cancel: Mutex<Option<CancellationToken>>,
+}
+
+impl TtyControl {
+    fn new(router: Arc<ApprovalRouter>) -> Self {
+        Self {
+            router,
+            signal_received: AtomicBool::new(false),
+            current_cancel: Mutex::new(None),
+        }
+    }
+
+    fn on_signal(&self) {
+        self.signal_received.store(true, Ordering::SeqCst);
+        let token = self
+            .current_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.router.abort_pending();
+    }
+
+    fn signal_received(&self) -> bool {
+        self.signal_received.load(Ordering::SeqCst)
+    }
+
+    fn set_current_cancel(&self, token: Option<CancellationToken>) {
+        *self
+            .current_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = token;
+    }
+}
+
 /// Prompt inline in the TTY and block until the user chooses `y`, `n`/Esc/Ctrl+C, or `a`.
 fn prompt_tty_approval(
     call: &ToolCall,
@@ -856,13 +1005,20 @@ fn prompt_tty_approval(
     router: &ApprovalRouter,
     color: bool,
 ) -> Result<(), String> {
+    if router.is_aborted() {
+        return Err("aborted".to_string());
+    }
     let name = call.function.name.as_str();
     if always
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .contains(name)
     {
-        return Ok(());
+        return if router.is_aborted() {
+            Err("aborted".to_string())
+        } else {
+            Ok(())
+        };
     }
     let detail = tool_arg_text(call);
     let prompt = format_approval_prompt(name, &detail, true, color);
@@ -872,24 +1028,47 @@ fn prompt_tty_approval(
     let _ = write_crlf(&mut out, &format!("\n{prompt} "));
     let choice = loop {
         match receiver.recv() {
-            Ok(key) => {
+            Ok(ApprovalInput::Cancelled) | Err(_) => {
+                let _ = write_crlf(&mut out, "\n");
+                return Err("aborted".to_string());
+            }
+            Ok(ApprovalInput::Key(key)) => {
+                if router.is_aborted() {
+                    let _ = write_crlf(&mut out, "\n");
+                    return Err("aborted".to_string());
+                }
                 if let Some(choice) = parse_approval_key(&key) {
                     break choice;
                 }
             }
-            Err(_) => break ApprovalChoice::No,
         }
     };
     let _ = write_crlf(&mut out, "\n");
+    if router.is_aborted() {
+        return Err("aborted".to_string());
+    }
     match choice {
-        ApprovalChoice::Yes => Ok(()),
+        ApprovalChoice::Yes => {
+            if router.is_aborted() {
+                Err("aborted".to_string())
+            } else {
+                Ok(())
+            }
+        }
         ApprovalChoice::No => Err(String::new()),
         ApprovalChoice::Always => {
+            if router.is_aborted() {
+                return Err("aborted".to_string());
+            }
             always
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(name.to_string());
-            Ok(())
+            if router.is_aborted() {
+                Err("aborted".to_string())
+            } else {
+                Ok(())
+            }
         }
     }
 }
@@ -933,6 +1112,7 @@ struct TurnUi {
     activity: ActivityIndicator,
     tail: TailBuffer,
     tail_call: Option<String>,
+    tail_partial_emitted: String,
     live_streamed: bool,
     usage: UsageTotals,
     live_cols: Option<Arc<AtomicUsize>>,
@@ -949,6 +1129,7 @@ impl TurnUi {
             activity: ActivityIndicator::new(),
             tail: TailBuffer::new(3),
             tail_call: None,
+            tail_partial_emitted: String::new(),
             live_streamed: false,
             usage: UsageTotals::default(),
             live_cols: None,
@@ -994,6 +1175,15 @@ impl TurnUi {
         }
     }
 
+    fn write_tail_rows(&mut self, rows: &[String]) {
+        let rail = theme::dim("│", self.color);
+        for row in rows {
+            if !row.is_empty() {
+                self.write_text(&format!("  {rail} {row}\n"));
+            }
+        }
+    }
+
     fn handle_event(&mut self, event: AgentEvent) {
         self.sync_cols();
         match event {
@@ -1005,11 +1195,13 @@ impl TurnUi {
             AgentEvent::ToolStart { call } => {
                 self.flush_markdown_line();
                 if call.function.name == "shell" {
-                    self.tail.clear();
+                    self.tail.begin_live();
+                    self.tail_partial_emitted.clear();
                     self.tail_call = Some(call.id.clone());
                     self.live_streamed = false;
                 } else {
                     self.tail_call = None;
+                    self.tail_partial_emitted.clear();
                 }
                 let label = format_tool_activity(&call);
                 self.activity.set(&label);
@@ -1024,13 +1216,10 @@ impl TurnUi {
                 if self.tail_call.as_deref() != Some(call_id.as_str()) || chunk.is_empty() {
                     return;
                 }
-                self.tail.push_chunk(&chunk);
-                self.live_streamed = true;
-                let mut preview = TailBuffer::new(8);
-                preview.push_chunk(&chunk);
-                let rail = theme::dim("│", self.color);
-                for line in preview.snapshot() {
-                    self.write_text(&format!("  {rail} {line}\n"));
+                let rows = live_tail_rows(&mut self.tail, &mut self.tail_partial_emitted, &chunk);
+                if !rows.is_empty() {
+                    self.live_streamed = true;
+                    self.write_tail_rows(&rows);
                 }
             }
             AgentEvent::ToolEnd {
@@ -1041,7 +1230,13 @@ impl TurnUi {
                 self.flush_markdown_line();
                 self.activity.clear();
                 if call.function.name == "shell" {
-                    let streamed = self.live_streamed;
+                    let mut streamed = self.live_streamed;
+                    let flush_rows =
+                        flush_live_tail(&mut self.tail, &mut self.tail_partial_emitted);
+                    if !flush_rows.is_empty() {
+                        streamed = true;
+                        self.write_tail_rows(&flush_rows);
+                    }
                     self.tail_call = None;
                     self.live_streamed = false;
                     self.tail.clear();
@@ -1183,6 +1378,7 @@ enum LoopEvent {
     Key(EditorKey),
     Resize(usize),
     Signal,
+    Eof,
 }
 
 fn clamp_terminal_cols(cols: usize) -> usize {
@@ -1194,7 +1390,11 @@ fn apply_resize(cols: &mut usize, new_cols: usize) {
 }
 
 #[cfg(unix)]
-fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
+fn spawn_signal_watcher<T: Send + 'static>(
+    tx: UnboundedSender<T>,
+    signal: T,
+    on_signal: impl Fn() + Send + 'static,
+) {
     use tokio::signal::unix::{SignalKind, signal as unix_signal};
     let sigterm = unix_signal(SignalKind::terminate()).ok();
     let sighup = unix_signal(SignalKind::hangup()).ok();
@@ -1216,14 +1416,20 @@ fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
             } => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        on_signal();
         let _ = tx.send(signal);
     });
 }
 
 #[cfg(not(unix))]
-fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
+fn spawn_signal_watcher<T: Send + 'static>(
+    tx: UnboundedSender<T>,
+    signal: T,
+    on_signal: impl Fn() + Send + 'static,
+) {
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
+        on_signal();
         let _ = tx.send(signal);
     });
 }
@@ -1231,7 +1437,7 @@ fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
 async fn run_line_mode(session: &mut Session) -> i32 {
     let color = io::stdout().is_terminal() && !theme::no_color(true);
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<()>();
-    spawn_signal_watcher(signal_tx, ());
+    spawn_signal_watcher(signal_tx, (), || {});
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<LineInput>();
     std::thread::spawn(move || {
         let stdin = io::stdin();
@@ -1427,38 +1633,59 @@ fn map_key_event(key: KeyEvent) -> Option<EditorKey> {
     }
 }
 
+#[cfg(unix)]
+fn stdin_closed() -> bool {
+    let mut pollfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    ready > 0 && (pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+#[cfg(not(unix))]
+fn stdin_closed() -> bool {
+    false
+}
+
 fn spawn_input_reader(
     tx: UnboundedSender<LoopEvent>,
     router: Arc<ApprovalRouter>,
-) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+) -> Arc<AtomicBool> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    let handle = std::thread::spawn(move || {
+    let reader_tx = tx.clone();
+    let reader_router = router.clone();
+    std::thread::spawn(move || {
         while !stop_flag.load(Ordering::Relaxed) {
+            if stdin_closed() {
+                break;
+            }
             match event::poll(Duration::from_millis(40)) {
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) => {
                         let Some(mapped) = map_key_event(key) else {
                             continue;
                         };
-                        if router.route_key(&mapped) {
+                        if reader_router.route_key(&mapped) {
                             continue;
                         }
-                        if tx.send(LoopEvent::Key(mapped)).is_err() {
+                        if reader_tx.send(LoopEvent::Key(mapped)).is_err() {
                             break;
                         }
                     }
                     Ok(Event::Paste(text)) => {
                         let paste = EditorKey::Paste(text);
-                        if router.route_key(&paste) {
+                        if reader_router.route_key(&paste) {
                             continue;
                         }
-                        if tx.send(LoopEvent::Key(paste)).is_err() {
+                        if reader_tx.send(LoopEvent::Key(paste)).is_err() {
                             break;
                         }
                     }
                     Ok(Event::Resize(cols, _rows)) => {
-                        if tx.send(LoopEvent::Resize(cols as usize)).is_err() {
+                        if reader_tx.send(LoopEvent::Resize(cols as usize)).is_err() {
                             break;
                         }
                     }
@@ -1469,8 +1696,30 @@ fn spawn_input_reader(
                 Err(_) => break,
             }
         }
+        reader_router.abort_pending();
+        if !stop_flag.load(Ordering::Relaxed) {
+            let _ = reader_tx.send(LoopEvent::Eof);
+        }
     });
-    (stop, handle)
+    #[cfg(unix)]
+    {
+        let monitor_stop = stop.clone();
+        std::thread::spawn(move || {
+            while !monitor_stop.load(Ordering::Relaxed) {
+                if stdin_closed() {
+                    router.abort_pending();
+                    if !monitor_stop.load(Ordering::Relaxed) {
+                        let _ = tx.send(LoopEvent::Eof);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    drop(tx);
+    stop
 }
 
 fn draw_prompt(
@@ -1499,13 +1748,16 @@ async fn run_tty(session: &mut Session, router: Arc<ApprovalRouter>) -> i32 {
         Ok(guard) => guard,
         Err(err) => return setup_error(&format!("cannot enter terminal raw mode: {err}"), 1),
     };
+    let control = Arc::new(TtyControl::new(router.clone()));
     let (tx, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
-    spawn_signal_watcher(tx.clone(), LoopEvent::Signal);
-    let (stop, input_handle) = spawn_input_reader(tx, router);
+    {
+        let control = control.clone();
+        spawn_signal_watcher(tx.clone(), LoopEvent::Signal, move || control.on_signal());
+    }
+    let stop = spawn_input_reader(tx, router);
     tokio::task::yield_now().await;
-    let code = tty_loop(session, color, &mut rx, &mut guard).await;
+    let code = tty_loop(session, color, &mut rx, &mut guard, &control).await;
     stop.store(true, Ordering::Relaxed);
-    let _ = input_handle.join();
     drop(guard);
     code
 }
@@ -1515,6 +1767,7 @@ async fn tty_loop(
     color: bool,
     rx: &mut UnboundedReceiver<LoopEvent>,
     guard: &mut TerminalGuard,
+    control: &TtyControl,
 ) -> i32 {
     let mut cols = clamp_terminal_cols(
         crossterm::terminal::size()
@@ -1535,7 +1788,7 @@ async fn tty_loop(
             }
         };
         let key = match loop_event {
-            LoopEvent::Signal => return 0,
+            LoopEvent::Signal | LoopEvent::Eof => return 0,
             LoopEvent::Resize(new_cols) => {
                 apply_resize(&mut cols, new_cols);
                 let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
@@ -1585,6 +1838,7 @@ async fn tty_loop(
                             &mut editor,
                             rx,
                             guard,
+                            control,
                         )
                         .await;
                         if quit {
@@ -1599,6 +1853,7 @@ async fn tty_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tty_turn(
     session: &mut Session,
     prompt: &str,
@@ -1607,13 +1862,19 @@ async fn run_tty_turn(
     editor: &mut LineEditor,
     rx: &mut UnboundedReceiver<LoopEvent>,
     guard: &mut TerminalGuard,
+    control: &TtyControl,
 ) -> bool {
     editor.set_busy(true);
     let cancel = CancellationToken::new();
+    control.set_current_cancel(Some(cancel.clone()));
     let live_cols = Arc::new(AtomicUsize::new(*cols));
     let mut ui = TurnUi::new(color, *cols, true).with_live_cols(live_cols.clone());
     let live_for_select = live_cols.clone();
     let mut exit_requested = false;
+    if control.signal_received() {
+        exit_requested = true;
+        cancel.cancel();
+    }
     let _ = guard.hide_cursor();
     let outcome = {
         let mut emit = |event: AgentEvent| ui.handle_event(event);
@@ -1638,7 +1899,7 @@ async fn run_tty_turn(
                             *cols = clamped;
                             live_for_select.store(clamped, Ordering::Relaxed);
                         }
-                        Some(LoopEvent::Signal) => {
+                        Some(LoopEvent::Signal | LoopEvent::Eof) => {
                             exit_requested = true;
                             cancel.cancel();
                         }
@@ -1649,6 +1910,10 @@ async fn run_tty_turn(
             }
         }
     };
+    control.set_current_cancel(None);
+    if control.signal_received() {
+        exit_requested = true;
+    }
     ui.finish();
     session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
     session.usage.completion = session.usage.completion.saturating_add(ui.usage.completion);
@@ -1912,6 +2177,22 @@ mod tests {
             tail.snapshot(),
             vec!["line1".to_string(), "line2".to_string()]
         );
+    }
+
+    #[test]
+    fn live_tail_rows_preserve_split_osc_and_crlf_state() {
+        let mut tail = TailBuffer::new(8);
+        tail.begin_live();
+        let mut partial_emitted = String::new();
+        let mut rows = Vec::new();
+        for chunk in ["\x1b]0;tit", "le\x07safe\n", "abc\r", "\ndef\n"] {
+            rows.extend(live_tail_rows(&mut tail, &mut partial_emitted, chunk));
+        }
+        rows.extend(flush_live_tail(&mut tail, &mut partial_emitted));
+        assert_eq!(rows, vec!["safe", "abc", "def"]);
+        assert!(!rows.iter().any(|row| row.contains("le")));
+        let abc = rows.iter().position(|row| row == "abc").unwrap();
+        assert_eq!(rows.get(abc + 1).map(String::as_str), Some("def"));
     }
 
     #[test]
