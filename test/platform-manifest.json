@@ -20283,5 +20283,32 @@
       "darwin",
       "win32"
     ]
+  },
+  {
+    "file": "test/agent.test.ts",
+    "title": "L3 errors and recovery (issue 121: cut-off replies never run tools) > finish_reason 'length' with a syntactically valid tool call runs nothing and returns an error result",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/agent.test.ts",
+    "title": "L3 errors and recovery (issue 121: cut-off replies never run tools) > finish_reason 'length' with a multi-call batch runs none of them and settles every call in order",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
+  },
+  {
+    "file": "test/agent.test.ts",
+    "title": "L3 errors and recovery (issue 121: cut-off replies never run tools) > finish_reason 'content_filter' with a syntactically valid tool call runs nothing and stops the loop",
+    "os": [
+      "linux",
+      "darwin",
+      "win32"
+    ]
   }
 ]
