@@ -247,6 +247,35 @@ function runPreCommit(root: string): number {
   return 0;
 }
 
+export function resolvePrePushBaseRef(root: string, runner: HookCommandRunner = runCmd): string | null {
+  const rev = (ref: string): string | null => {
+    const res = runner(["git", "rev-parse", "--verify", "--quiet", ref], root);
+    if (res.exitCode !== 0) return null;
+    const sha = res.stdout.trim();
+    return sha.length > 0 ? sha : null;
+  };
+  const head = rev("HEAD");
+  if (!head) return null;
+  if (rev("@{upstream}")) return "@{upstream}";
+  if (rev("origin/main")) return "origin/main";
+  const localMain = rev("refs/heads/main");
+  if (localMain && localMain !== head) return "refs/heads/main";
+  if (rev("HEAD~1")) return "HEAD~1";
+  return null;
+}
+
+export function listPrePushChangedFiles(root: string, runner: HookCommandRunner = runCmd): string[] | null {
+  const baseRef = resolvePrePushBaseRef(root, runner);
+  const res = baseRef
+    ? runner(["git", "diff", "--name-only", `${baseRef}...HEAD`], root)
+    : runner(["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "HEAD"], root);
+  if (res.exitCode !== 0) return null;
+  return res.stdout
+    .split(/\r?\n/)
+    .map((s) => norm(s.trim()))
+    .filter(Boolean);
+}
+
 function runPrePush(root: string): number {
   const policy = runRepoPolicyChecks({ root, useGit: true });
   if (!policy.ok) {
@@ -274,17 +303,7 @@ function runPrePush(root: string): number {
     return 1;
   }
 
-  // Diff against upstream/main (falling back to HEAD~1) for Rust change detection and the manifest hint.
-  const baseRef =
-    runCmd(["git", "rev-parse", "--verify", "origin/main"], root).exitCode === 0 ? "origin/main" : "HEAD~1";
-  const diffFiles = runCmd(["git", "diff", "--name-only", `${baseRef}...HEAD`], root);
-  const changed =
-    diffFiles.exitCode === 0
-      ? diffFiles.stdout
-          .split(/\r?\n/)
-          .map((s) => norm(s.trim()))
-          .filter(Boolean)
-      : null;
+  const changed = listPrePushChangedFiles(root);
 
   const rustCheck = runRustHookCommands(root, rustPrePushCommands(root, changed));
   if (!rustCheck.ok) {

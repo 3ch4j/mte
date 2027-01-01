@@ -206,14 +206,6 @@ jobs:
           rustc --version
           cargo --version
           rustup component add rustfmt clippy
-      - name: Format check (rustfmt)
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
-        shell: bash
-        run: cargo fmt --manifest-path rust/Cargo.toml --check
-      - name: Lint (clippy -D warnings)
-        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
-        shell: bash
-        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Cargo.lock check
         if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash
@@ -223,6 +215,14 @@ jobs:
             exit 1
           fi
           cargo metadata --manifest-path rust/Cargo.toml --locked --format-version 1 > /dev/null
+      - name: Format check (rustfmt)
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: cargo fmt --manifest-path rust/Cargo.toml --check
+      - name: Lint (clippy -D warnings)
+        if: ${{ steps.rust-workspace.outputs.present == 'true' }}
+        shell: bash
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --workspace --all-targets -- -D warnings
 
   rust-test:
     name: Rust Test (${{ matrix.os }})
@@ -257,11 +257,11 @@ jobs:
       - name: Cargo test (workspace)
         if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash
-        run: cargo test --manifest-path rust/Cargo.toml --workspace
+        run: cargo test --manifest-path rust/Cargo.toml --locked --workspace
       - name: Build release binary
         if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash
-        run: cargo build --manifest-path rust/Cargo.toml --workspace --release
+        run: cargo build --manifest-path rust/Cargo.toml --locked --workspace --release
       - name: Release binary --version smoke check (no Bun required)
         if: ${{ steps.rust-workspace.outputs.present == 'true' }}
         shell: bash

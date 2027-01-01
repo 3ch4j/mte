@@ -11,6 +11,8 @@ import {
 import {
   checkStagedFilesForErrors,
   isSensitiveStagedFile,
+  listPrePushChangedFiles,
+  resolvePrePushBaseRef,
   runRustHookCommands,
   rustPreCommitCommands,
   rustPrePushCommands,
@@ -267,6 +269,49 @@ describe("L4 real-world edges", () => {
       expect(post.exitCode).toBe(0);
       expect(JSON.parse(new TextDecoder().decode(post.stdout))).toEqual({});
       expect(readFileSync(messy, "utf8")).toContain("export const x = 1;");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("listPrePushChangedFiles catches earlier rust commits on new branches and detached HEAD without origin/main", () => {
+    const dir = mkdtempSync(join(tmpdir(), "xlr-prepush-base-"));
+    const git = (args: string[]) => {
+      const r = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      if (r.exitCode !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${new TextDecoder().decode(r.stderr)}`);
+      }
+    };
+    try {
+      mkdirSync(join(dir, "rust", "src"), { recursive: true });
+      writeFileSync(join(dir, "README.md"), "# base\n", "utf8");
+      git(["init", "-q", "-b", "main"]);
+      git(["config", "user.email", "t@e.invalid"]);
+      git(["config", "user.name", "T"]);
+      git(["add", "-A"]);
+      git(["commit", "-qm", "base"]);
+
+      git(["checkout", "-qb", "feature/multi"]);
+      writeFileSync(join(dir, "rust", "Cargo.toml"), "[workspace]\n", "utf8");
+      writeFileSync(join(dir, "rust", "src", "lib.rs"), "pub fn a() {}\n", "utf8");
+      git(["add", "-A"]);
+      git(["commit", "-qm", "rust change"]);
+
+      writeFileSync(join(dir, "tsfile.ts"), "export const x = 1;\n", "utf8");
+      git(["add", "-A"]);
+      git(["commit", "-qm", "ts change"]);
+
+      expect(resolvePrePushBaseRef(dir)).toBe("refs/heads/main");
+      const branchChanged = listPrePushChangedFiles(dir);
+      expect(branchChanged).toContain("rust/src/lib.rs");
+      expect(branchChanged).toContain("tsfile.ts");
+      expect(rustPrePushCommands(dir, branchChanged)).toHaveLength(2);
+
+      git(["checkout", "-q", "--detach", "HEAD"]);
+      expect(resolvePrePushBaseRef(dir)).toBe("refs/heads/main");
+      const detachedChanged = listPrePushChangedFiles(dir);
+      expect(detachedChanged).toContain("rust/src/lib.rs");
+      expect(rustPrePushCommands(dir, detachedChanged)).toHaveLength(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
