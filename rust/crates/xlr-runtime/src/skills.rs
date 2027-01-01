@@ -413,50 +413,113 @@ fn xml_escape(text: &str) -> String {
     out
 }
 
+fn take_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+fn clip_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn skill_block(name: &str, description: &str, location: &str) -> String {
+    format!(
+        "  <skill>\n    <name>{name}</name>\n    <description>{description}</description>\n    <location>{location}</location>\n  </skill>"
+    )
+}
+
+fn compact_skill_block(name: &str, description: &str, location: &str, max_chars: usize) -> String {
+    let overhead = skill_block("", "", "").chars().count();
+    if max_chars <= overhead {
+        return take_chars(&skill_block(name, description, location), max_chars);
+    }
+    let mut remaining = max_chars - overhead;
+    let name = clip_with_ellipsis(name, remaining.min(name.chars().count()));
+    remaining = remaining.saturating_sub(name.chars().count());
+    let desc_len = description.chars().count();
+    let loc_len = location.chars().count();
+    let desc_room = if desc_len == 0 {
+        0
+    } else if remaining >= desc_len.min(MAX_DESC_CHARS) + 16 || loc_len == 0 {
+        remaining.min(desc_len).min(MAX_DESC_CHARS)
+    } else {
+        remaining / 2
+    };
+    let description = clip_with_ellipsis(description, desc_room);
+    let location_room = remaining.saturating_sub(description.chars().count());
+    let location = clip_with_ellipsis(location, location_room);
+    skill_block(&name, &description, &location)
+}
+
+fn skills_trailer(remaining: usize) -> String {
+    if remaining == 0 {
+        String::new()
+    } else {
+        format!(
+            "\n... (+{remaining} more skill{})",
+            if remaining == 1 { "" } else { "s" }
+        )
+    }
+}
+
 /// Format the Pi-style `# Available Skills` section listing `<name>`, `<description>` and
-/// `<location>` for each skill. Returns `None` when there are no skills.
+/// `<location>` for each skill. Returns `None` when there are no skills. The whole section
+/// (including any omission trailer) always fits within [`MAX_SKILLS_INDEX_CHARS`].
 pub fn format_skills_index(skills: &[SkillEntry]) -> Option<String> {
     if skills.is_empty() {
         return None;
     }
     let header = "# Available Skills\n\nSkills provide specialized instructions. When a task matches a skill's description, open its file at the `<location>` path with the `read` tool and follow the instructions there.\n\n<available_skills>\n";
     let footer = "</available_skills>";
-    let mut blocks: Vec<String> = Vec::new();
-    for skill in skills {
-        blocks.push(format!(
-            "  <skill>\n    <name>{}</name>\n    <description>{}</description>\n    <location>{}</location>\n  </skill>",
-            xml_escape(&skill.name),
-            xml_escape(&skill.description),
-            xml_escape(&skill.location.to_string_lossy())
-        ));
-    }
+    let fixed_len = header.chars().count() + 1 + footer.chars().count();
+    let trailer_reserve = skills_trailer(skills.len()).chars().count();
+    let body_budget = MAX_SKILLS_INDEX_CHARS.saturating_sub(fixed_len + trailer_reserve);
+    let blocks: Vec<(String, String, String)> = skills
+        .iter()
+        .map(|skill| {
+            (
+                xml_escape(&skill.name),
+                xml_escape(&skill.description),
+                xml_escape(&skill.location.to_string_lossy()),
+            )
+        })
+        .collect();
     let mut body = String::new();
     let mut shown = 0usize;
-    for block in &blocks {
-        let candidate_len = header.chars().count()
-            + if body.is_empty() {
-                block.chars().count()
-            } else {
-                body.chars().count() + 1 + block.chars().count()
+    for (name, description, location) in &blocks {
+        let full = skill_block(name, description, location);
+        let separator = usize::from(!body.is_empty());
+        let current_len = body.chars().count();
+        if current_len + separator + full.chars().count() <= body_budget {
+            if !body.is_empty() {
+                body.push('\n');
             }
-            + 1
-            + footer.chars().count();
-        if candidate_len > MAX_SKILLS_INDEX_CHARS && shown > 0 {
-            break;
+            body.push_str(&full);
+            shown += 1;
+            continue;
         }
-        if !body.is_empty() {
-            body.push('\n');
+        if shown == 0 {
+            let compact = compact_skill_block(name, description, location, body_budget);
+            body.push_str(&compact);
+            shown = 1;
         }
-        body.push_str(block);
-        shown += 1;
+        break;
     }
     let remaining = skills.len().saturating_sub(shown);
-    let mut section = format!("{header}{body}\n{footer}");
-    if remaining > 0 {
-        section.push_str(&format!(
-            "\n({remaining} more skill{} not listed; read the skills directory to list them)",
-            if remaining == 1 { "" } else { "s" }
-        ));
+    let mut section = format!("{header}{body}\n{footer}{}", skills_trailer(remaining));
+    if section.chars().count() > MAX_SKILLS_INDEX_CHARS {
+        section = section.chars().take(MAX_SKILLS_INDEX_CHARS).collect();
     }
     Some(section)
 }
@@ -498,7 +561,7 @@ mod tests {
         let global_skills = xlr_dir.join("skills");
         fs::create_dir_all(global_skills.join("review")).unwrap();
         fs::write(
-            global_skills.join("review/SKILL.md"),
+            global_skills.join("review").join("SKILL.md"),
             "---\nname: review\ndescription: Global review skill\n---\nSteps\n",
         )
         .unwrap();
@@ -510,7 +573,7 @@ mod tests {
         let project_skills = cwd.join(".xlr").join("skills");
         fs::create_dir_all(project_skills.join("review")).unwrap();
         fs::write(
-            project_skills.join("review/SKILL.md"),
+            project_skills.join("review").join("SKILL.md"),
             "---\ndescription: Project review skill\n---\nSteps\n",
         )
         .unwrap();
@@ -526,7 +589,11 @@ mod tests {
         let review = skills.iter().find(|s| s.name == "review").unwrap();
         assert_eq!(review.scope, SkillScope::Project);
         assert_eq!(review.description, "Project review skill");
-        assert!(review.location.ends_with("review/SKILL.md"));
+        assert!(
+            review
+                .location
+                .ends_with(Path::new("review").join("SKILL.md"))
+        );
         let single = skills.iter().find(|s| s.name == "single").unwrap();
         assert_eq!(single.scope, SkillScope::Global);
         assert_eq!(single.description, "Single file skill");
@@ -537,7 +604,7 @@ mod tests {
         assert!(section.contains("<name>review</name>"));
         assert!(section.contains("<description>Project review skill</description>"));
         assert!(section.contains("<location>"));
-        assert!(section.contains("review/SKILL.md"));
+        assert!(section.contains(&xml_escape(&review.location.to_string_lossy())));
         assert!(format_skills_index(&[]).is_none());
     }
 
@@ -547,17 +614,79 @@ mod tests {
         let global_skills = xlr_dir.join("skills");
         fs::create_dir_all(global_skills.join("BadName")).unwrap();
         fs::write(
-            global_skills.join("BadName/SKILL.md"),
+            global_skills.join("BadName").join("SKILL.md"),
             "---\ndescription: x\n---\n",
         )
         .unwrap();
         fs::create_dir_all(global_skills.join("nodesc")).unwrap();
         fs::write(
-            global_skills.join("nodesc/SKILL.md"),
+            global_skills.join("nodesc").join("SKILL.md"),
             "---\nname: nodesc\n---\n",
         )
         .unwrap();
         assert!(discover_skills(&cwd, &xlr_dir).is_empty());
+    }
+
+    #[test]
+    fn skills_index_enforces_hard_budget_with_trailer_and_huge_entries() {
+        let ten: Vec<SkillEntry> = (0..10)
+            .map(|index| SkillEntry {
+                name: format!("skill-{index:02}"),
+                description: "d".repeat(200),
+                scope: SkillScope::Global,
+                location: PathBuf::from(format!("/tmp/skills/skill-{index:02}/SKILL.md")),
+            })
+            .collect();
+        let index = format_skills_index(&ten).unwrap();
+        assert!(
+            index.chars().count() <= MAX_SKILLS_INDEX_CHARS,
+            "len {}",
+            index.chars().count()
+        );
+        assert!(index.contains("more skill"), "{index}");
+
+        let giant = SkillEntry {
+            name: "giant".to_string(),
+            description: "d".repeat(5_000),
+            scope: SkillScope::Global,
+            location: PathBuf::from(format!("/tmp/{}/SKILL.md", "p".repeat(5_000))),
+        };
+        let index = format_skills_index(&[giant]).unwrap();
+        assert!(
+            index.chars().count() <= MAX_SKILLS_INDEX_CHARS,
+            "len {}",
+            index.chars().count()
+        );
+        assert!(index.contains("<name>giant</name>"), "{index}");
+    }
+
+    #[test]
+    fn discover_220_skills_index_stays_within_budget_with_trailer() {
+        let (_dir, cwd, xlr_dir) = setup();
+        let global_skills = xlr_dir.join("skills");
+        fs::create_dir_all(&global_skills).unwrap();
+        for index in 0..220 {
+            let name = format!("skill-{index:03}");
+            let dir = global_skills.join(&name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: Skill number {index} with a sufficiently long description\n---\nBody\n"
+                ),
+            )
+            .unwrap();
+        }
+        let skills = discover_skills(&cwd, &xlr_dir);
+        assert_eq!(skills.len(), 220);
+        let index = format_skills_index(&skills).unwrap();
+        assert!(
+            index.chars().count() <= MAX_SKILLS_INDEX_CHARS,
+            "len {}",
+            index.chars().count()
+        );
+        assert!(index.contains("more skill"), "trailer missing: {index}");
+        assert!(index.contains("(+"), "trailer missing: {index}");
     }
 
     #[cfg(unix)]
@@ -569,7 +698,7 @@ mod tests {
         let outside = dir.path().join("outside");
         fs::create_dir_all(outside.join("evil")).unwrap();
         fs::write(
-            outside.join("evil/SKILL.md"),
+            outside.join("evil").join("SKILL.md"),
             "---\ndescription: Escape\n---\n",
         )
         .unwrap();

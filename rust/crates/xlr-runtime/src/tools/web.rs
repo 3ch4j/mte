@@ -485,18 +485,22 @@ fn find_ci(bytes: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-fn collapse_text_line(line: &str) -> String {
-    let mut out = String::new();
-    let mut pending_space = false;
-    for ch in line.chars() {
-        if ch.is_whitespace() || ch == '\u{a0}' {
-            pending_space = !out.is_empty();
-        } else {
-            if pending_space {
+fn is_ascii_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000c}')
+}
+
+fn collapse_ascii_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    for ch in text.chars() {
+        if is_ascii_ws(ch) {
+            if !in_ws {
                 out.push(' ');
-                pending_space = false;
+                in_ws = true;
             }
+        } else {
             out.push(ch);
+            in_ws = false;
         }
     }
     out
@@ -535,22 +539,232 @@ const BLOCK_TAGS: [&str; 30] = [
     "main",
     "aside",
 ];
+const BREAKOUT_TAGS: &[&str] = &[
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "hr",
+    "i",
+    "img",
+    "li",
+    "listing",
+    "menu",
+    "meta",
+    "nobr",
+    "ol",
+    "p",
+    "pre",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "sup",
+    "table",
+    "tt",
+    "u",
+    "ul",
+    "var",
+];
 
 fn is_block_tag(tag: &str) -> bool {
-    BLOCK_TAGS.contains(&tag) || matches!(tag, "address" | "fieldset" | "legend" | "option" | "pre")
+    BLOCK_TAGS.contains(&tag) || matches!(tag, "address" | "fieldset" | "legend" | "option")
+}
+
+#[derive(Clone, Debug)]
+enum HtmlPiece {
+    Break,
+    Text { pre: bool, text: String },
+}
+
+struct HtmlTextBuilder {
+    parts: Vec<String>,
+    len: usize,
+    seen: bool,
+    first_content_pre: bool,
+    last_content_pre: bool,
+    last_pre_end: usize,
+    pending: String,
+    pre_pending: String,
+}
+
+fn byte_at_char(s: &str, char_index: usize) -> usize {
+    if char_index == 0 {
+        return 0;
+    }
+    s.char_indices()
+        .nth(char_index)
+        .map(|(index, _)| index)
+        .unwrap_or(s.len())
+}
+
+impl HtmlTextBuilder {
+    fn new() -> Self {
+        Self {
+            parts: Vec::new(),
+            len: 0,
+            seen: false,
+            first_content_pre: false,
+            last_content_pre: false,
+            last_pre_end: 0,
+            pending: String::new(),
+            pre_pending: String::new(),
+        }
+    }
+
+    fn add(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.len += text.chars().count();
+        self.parts.push(text);
+    }
+
+    fn ends_with(&self, suffix: &str) -> bool {
+        let need: Vec<char> = suffix.chars().collect();
+        if need.is_empty() {
+            return true;
+        }
+        if self.len < need.len() {
+            return false;
+        }
+        let mut tail: Vec<char> = Vec::with_capacity(need.len());
+        'outer: for part in self.parts.iter().rev() {
+            for ch in part.chars().rev() {
+                tail.push(ch);
+                if tail.len() == need.len() {
+                    break 'outer;
+                }
+            }
+        }
+        tail.reverse();
+        tail == need
+    }
+
+    fn trim_blank_tail(&mut self) {
+        while let Some(last) = self.parts.last_mut() {
+            let before = last.chars().count();
+            let trimmed_len = last.trim_end_matches([' ', '\t']).len();
+            let after = last[..trimmed_len].chars().count();
+            self.len -= before.saturating_sub(after);
+            if trimmed_len == 0 {
+                self.parts.pop();
+            } else {
+                last.truncate(trimmed_len);
+                return;
+            }
+        }
+    }
+
+    fn flush_pre(&mut self) {
+        if self.pre_pending.is_empty() {
+            return;
+        }
+        if !self.seen {
+            self.seen = true;
+            self.first_content_pre = true;
+        }
+        self.last_content_pre = true;
+        let normalized = self.pre_pending.replace("\r\n", "\n").replace('\r', "\n");
+        let decoded = decode_entities(&normalized).replace('\u{a0}', " ");
+        self.pre_pending.clear();
+        self.add(decoded);
+        self.last_pre_end = self.len;
+    }
+
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let decoded = decode_entities(&pending);
+        let mut text = collapse_ascii_whitespace(&decoded).replace('\u{a0}', " ");
+        if self.len == 0 {
+            text = text.trim_start_matches(' ').to_string();
+        } else if (self.ends_with(" ") || self.ends_with("\n")) && text.starts_with(' ') {
+            text.remove(0);
+        }
+        if text.is_empty() {
+            return;
+        }
+        if !self.seen {
+            self.seen = true;
+            self.first_content_pre = false;
+        }
+        self.last_content_pre = false;
+        self.add(text);
+    }
+
+    fn line(&mut self) {
+        self.flush_pre();
+        self.flush();
+        if self.len == 0 {
+            return;
+        }
+        if !self.last_content_pre {
+            self.trim_blank_tail();
+        }
+        if !self.ends_with("\n\n") {
+            self.add("\n".to_string());
+        }
+    }
+
+    fn finish(self) -> String {
+        let mut out: String = self.parts.concat();
+        if !self.first_content_pre {
+            out = out
+                .trim_start_matches(|ch: char| ch.is_whitespace())
+                .to_string();
+        }
+        let shift = self.len.saturating_sub(out.chars().count());
+        if self.last_content_pre {
+            let cut_chars = self
+                .last_pre_end
+                .saturating_sub(shift)
+                .min(out.chars().count());
+            let cut_byte = byte_at_char(&out, cut_chars);
+            let head = &out[..cut_byte];
+            let tail = out[cut_byte..].trim_end_matches(|ch: char| ch.is_whitespace());
+            format!("{head}{tail}")
+        } else {
+            out.trim_end_matches(|ch: char| ch.is_whitespace())
+                .to_string()
+        }
+    }
 }
 
 pub fn html_to_text(html: &str) -> (String, String) {
     let bytes = html.as_bytes();
-    let mut raw = String::new();
+    let mut pieces: Vec<HtmlPiece> = Vec::new();
     let mut title_raw = String::new();
     let mut i = 0usize;
     let mut skip_raw: Option<String> = None;
     let mut svg_depth = 0usize;
-    let mut in_title = false;
-    let mut title_done = false;
     let mut in_head = false;
+    let mut title_count = 0usize;
+    let mut title_depth = 0usize;
+    let mut title_capture = false;
     let mut pre_depth = 0usize;
+    let mut pre_start = false;
 
     while i < bytes.len() {
         if let Some(raw_tag) = skip_raw.clone() {
@@ -597,6 +811,9 @@ pub fn html_to_text(html: &str) -> (String, String) {
             let tag = name_part.to_ascii_lowercase();
             i = tag_end + 1;
 
+            if svg_depth > 0 && !closing && BREAKOUT_TAGS.contains(&tag.as_str()) {
+                svg_depth = 0;
+            }
             if svg_depth > 0 {
                 if tag == "svg" {
                     if closing {
@@ -629,37 +846,45 @@ pub fn html_to_text(html: &str) -> (String, String) {
                 }
                 if tag == "body" {
                     in_head = false;
-                    in_title = false;
                     continue;
                 }
                 if tag == "title" {
-                    if !title_done && !in_title {
-                        in_title = true;
+                    title_count += 1;
+                    if title_depth == 0 {
+                        title_capture = title_count == 1;
                     }
+                    title_depth += 1;
                     continue;
                 }
+                let closes_head =
+                    is_block_tag(&tag) || tag == "pre" || tag == "br" || tag == "td" || tag == "th";
+                if in_head && closes_head {
+                    in_head = false;
+                }
                 if in_head {
-                    if is_block_tag(&tag) || tag == "br" {
-                        in_head = false;
-                    } else {
-                        continue;
-                    }
+                    continue;
                 }
                 if tag == "pre" {
+                    pieces.push(HtmlPiece::Break);
                     pre_depth += 1;
-                    raw.push('\n');
+                    pre_start = true;
                 } else if tag == "br" {
-                    raw.push('\n');
+                    pieces.push(HtmlPiece::Break);
                 } else if tag == "td" || tag == "th" {
-                    raw.push(' ');
+                    pieces.push(HtmlPiece::Text {
+                        pre: false,
+                        text: " ".to_string(),
+                    });
                 } else if is_block_tag(&tag) {
-                    raw.push('\n');
+                    pieces.push(HtmlPiece::Break);
                 }
             } else {
                 if tag == "title" {
-                    if in_title {
-                        in_title = false;
-                        title_done = true;
+                    if title_depth > 0 {
+                        title_depth -= 1;
+                        if title_depth == 0 {
+                            title_capture = false;
+                        }
                     }
                     continue;
                 }
@@ -671,12 +896,13 @@ pub fn html_to_text(html: &str) -> (String, String) {
                     continue;
                 }
                 if tag == "pre" {
-                    pre_depth = pre_depth.saturating_sub(1);
-                    raw.push('\n');
-                } else if tag == "td" || tag == "th" {
-                    raw.push(' ');
-                } else if is_block_tag(&tag) || tag == "br" {
-                    raw.push('\n');
+                    if pre_depth > 0 {
+                        pre_depth -= 1;
+                        pre_start = false;
+                        pieces.push(HtmlPiece::Break);
+                    }
+                } else if is_block_tag(&tag) {
+                    pieces.push(HtmlPiece::Break);
                 }
             }
             continue;
@@ -690,27 +916,66 @@ pub fn html_to_text(html: &str) -> (String, String) {
         if svg_depth > 0 {
             continue;
         }
-        if in_title {
-            title_raw.push_str(text);
-        } else if in_head {
-            if !text.trim().is_empty() {
-                in_head = false;
-                raw.push_str(text);
+        if title_depth > 0 {
+            if title_count == 1 && title_capture {
+                title_raw.push_str(text);
+            }
+            continue;
+        }
+        if in_head {
+            if text.trim().is_empty() {
+                continue;
+            }
+            in_head = false;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        if pre_depth > 0 {
+            let mut chunk = text;
+            if pre_start && !chunk.is_empty() {
+                pre_start = false;
+                if let Some(rest) = chunk.strip_prefix("\r\n") {
+                    chunk = rest;
+                } else if let Some(rest) = chunk
+                    .strip_prefix('\n')
+                    .or_else(|| chunk.strip_prefix('\r'))
+                {
+                    chunk = rest;
+                }
+            }
+            if !chunk.is_empty() {
+                pieces.push(HtmlPiece::Text {
+                    pre: true,
+                    text: chunk.to_string(),
+                });
             }
         } else {
-            raw.push_str(text);
+            pieces.push(HtmlPiece::Text {
+                pre: false,
+                text: text.to_string(),
+            });
         }
     }
-    let _ = pre_depth;
 
-    let decoded = decode_entities(&raw);
-    let normalized_lines: Vec<String> = decoded
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .split('\n')
-        .map(collapse_text_line)
-        .filter(|line| !line.is_empty())
-        .collect();
+    let mut builder = HtmlTextBuilder::new();
+    for piece in pieces {
+        match piece {
+            HtmlPiece::Break => builder.line(),
+            HtmlPiece::Text { pre: true, text } => {
+                builder.flush();
+                builder.pre_pending.push_str(&text);
+            }
+            HtmlPiece::Text { pre: false, text } => {
+                builder.flush_pre();
+                builder.pending.push_str(&text);
+            }
+        }
+    }
+    builder.flush_pre();
+    builder.flush();
+    let text = builder.finish();
+
     let title_decoded = decode_entities(&title_raw);
     let title = title_decoded
         .split_whitespace()
@@ -721,7 +986,57 @@ pub fn html_to_text(html: &str) -> (String, String) {
     } else {
         title
     };
-    (normalized_lines.join("\n"), title)
+    (text, title)
+}
+
+fn header_charset(content_type: &str) -> Option<String> {
+    for part in content_type.split(';') {
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("charset") {
+            continue;
+        }
+        let mut value = value.trim();
+        if value.len() >= 2
+            && ((value.starts_with('"') && value.ends_with('"'))
+                || (value.starts_with('\'') && value.ends_with('\'')))
+        {
+            value = &value[1..value.len() - 1];
+        }
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&byte| {
+            if (0x80..=0x9f).contains(&byte) {
+                cp1252(u32::from(byte))
+            } else {
+                char::from(byte)
+            }
+        })
+        .collect()
+}
+
+fn decode_body(bytes: &[u8], charset: Option<&str>) -> String {
+    let single_byte = matches!(
+        charset,
+        Some(
+            "windows-1252" | "cp1252" | "iso-8859-1" | "latin1" | "latin-1" | "us-ascii" | "ascii"
+        )
+    );
+    if single_byte {
+        decode_windows_1252(bytes)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 async fn read_body(mut response: Response, final_url: &str) -> Result<(Vec<u8>, bool), String> {
@@ -786,7 +1101,8 @@ async fn fetch_page(
         return Err(format!("unsupported content type: {mime}"));
     }
     let (bytes, cut) = read_body(response, &final_url).await?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let charset = raw_content_type.as_deref().and_then(header_charset);
+    let text = decode_body(&bytes, charset.as_deref());
     let is_html = mime == "text/html" || mime == "application/xhtml+xml";
     let (page_text, title) = if is_html {
         html_to_text(&text)
@@ -1032,7 +1348,7 @@ mod tests {
         let html = r#"<!doctype html><html><head><title>Hello &amp; World</title><style>.x{color:red}</style></head><body><script>if (a < b) {}</script><h1>Heading</h1><p>First <b>bold</b> &amp; second&nbsp;part.</p><p>Next line&hellip;</p></body></html>"#;
         let (text, title) = html_to_text(html);
         assert_eq!(title, "Hello & World");
-        assert_eq!(text, "Heading\nFirst bold & second part.\nNext line…");
+        assert_eq!(text, "Heading\n\nFirst bold & second part.\n\nNext line…");
         assert_eq!(
             decode_entities("&#65;&#x42;&copy &amp; &#129;"),
             "AB© & \u{81}"
@@ -1043,6 +1359,76 @@ mod tests {
                 .0
                 .contains("no")
         );
+    }
+
+    #[test]
+    fn html_pre_whitespace_inline_collapse_nbsp_title_and_svg_match_ts() {
+        // <pre> keeps indentation, internal spaces and blank lines.
+        let (text, _) = html_to_text("<pre>  indented\n    code</pre>");
+        assert_eq!(text, "  indented\n    code");
+
+        // One optional newline right after <pre> is dropped; a second blank line is kept.
+        let (text, _) = html_to_text("<pre>\r\n\nkept</pre>");
+        assert_eq!(text, "\nkept");
+
+        // Source newlines inside inline text collapse to spaces; block breaks stay lines.
+        let (text, _) = html_to_text("<p>spaced    out\n text</p>");
+        assert_eq!(text, "spaced out text");
+
+        // A later <title> is still captured/suppressed from body and never becomes body text.
+        let (text, title) = html_to_text(
+            "<title>First</title><title>Second</title><p>Body</p><title>Third</title><p>End</p>",
+        );
+        assert_eq!(title, "First");
+        assert_eq!(text, "Body\n\nEnd");
+        assert!(!text.contains("Second"));
+        assert!(!text.contains("Third"));
+
+        // Unclosed <svg> does not swallow subsequent HTML after a breakout tag.
+        let (text, _) = html_to_text("<svg><text>svgSecret</text><p>shown</p>");
+        assert_eq!(text, "shown");
+        assert!(!text.contains("svgSecret"));
+        let (text, _) = html_to_text("<svg><text>svgSecret</text><div>shown</div></svg>");
+        assert_eq!(text, "shown");
+        assert!(!text.contains("svgSecret"));
+        let (text, _) = html_to_text("<svg><text>svgSecret</text><p>shown</p></svg><p>after</p>");
+        assert_eq!(text, "shown\n\nafter");
+        assert!(!text.contains("svgSecret"));
+
+        // Non-breaking space runs are not collapsed (they become spaces after ASCII collapsing).
+        let (text, _) = html_to_text("<p>a&nbsp;&nbsp;&nbsp;b</p>");
+        assert_eq!(text, "a   b");
+    }
+
+    #[test]
+    fn header_charset_parsing_handles_case_quotes_and_labels() {
+        assert_eq!(
+            header_charset("text/html; CHARSET=\"Windows-1252\"").as_deref(),
+            Some("windows-1252")
+        );
+        assert_eq!(
+            header_charset("text/html; charset='ISO-8859-1'").as_deref(),
+            Some("iso-8859-1")
+        );
+        assert_eq!(header_charset("text/plain"), None);
+        assert_eq!(decode_body(b"caf\xe9", Some("windows-1252")), "café");
+        assert_eq!(decode_body(b"ascii", Some("latin1")), "ascii");
+    }
+
+    #[tokio::test]
+    async fn decodes_windows_1252_charset_from_content_type() {
+        let base = serve(vec![response(
+            "200 OK",
+            "Content-Type: text/html; charset=windows-1252\r\n",
+            b"<p>caf\xe9</p>",
+        )]);
+        let opts = WebOptions {
+            allow_loopback: true,
+            timeout_ms: 5_000,
+        };
+        let out = run_web(&json!({"url": base}), &cancel(), &opts).await;
+        assert!(!out.is_error, "{}", out.result);
+        assert!(out.result.contains("café"), "{}", out.result);
     }
 
     #[tokio::test]

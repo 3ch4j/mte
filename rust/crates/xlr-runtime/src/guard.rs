@@ -78,7 +78,7 @@ pub fn canonical_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let stripped = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -91,7 +91,7 @@ fn strip_verbatim(path: &Path) -> PathBuf {
 }
 
 #[cfg(not(windows))]
-fn strip_verbatim(path: &Path) -> PathBuf {
+pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 

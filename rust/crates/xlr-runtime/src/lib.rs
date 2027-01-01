@@ -25,8 +25,8 @@ pub use guard::{
     real_target_in_with_opts, reject_special_file, replace_file, resolve_in,
 };
 pub use memory::{
-    combine_memory_index, encode_project_path, global_memory_dir, memory_dir,
-    read_combined_memory_index, read_combined_memory_index_with_budget,
+    combine_memory_index, encode_normalized_path, encode_project_path, global_memory_dir,
+    memory_dir, read_combined_memory_index, read_combined_memory_index_with_budget,
 };
 pub use process::{ProcessError, ProcessOutput, ProcessSpec, StopReason, run_supervised};
 pub use skills::{SkillEntry, SkillScope, discover_skills, format_skills_index};

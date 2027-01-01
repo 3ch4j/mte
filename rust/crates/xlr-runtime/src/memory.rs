@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::guard::{canonical_path, is_inside, lexical_normalize};
+use crate::guard::{canonical_path, is_inside, lexical_normalize, strip_verbatim};
 
 pub const MAX_INDEX_CHARS: usize = 2_000;
 pub const GLOBAL_DIR_NAME: &str = "_global";
@@ -136,17 +136,25 @@ fn encode_path_slug(normalized: &Path) -> String {
     }
 }
 
-/// Encode the canonical project path the same way as the TypeScript runtime:
-/// `<slug>-<first 12 hex chars of sha256(realpath)>`.
-pub fn encode_project_path(cwd: &Path) -> String {
-    let normalized = fs::canonicalize(cwd).unwrap_or_else(|_| lexical_normalize(&absolute(cwd)));
-    let slug = encode_path_slug(&normalized);
+/// Encode an already normalized (canonical, verbatim-stripped) project path the same way as the
+/// TypeScript runtime: `<slug>-<first 12 hex chars of sha256(normalized)>`.
+pub fn encode_normalized_path(normalized: &Path) -> String {
+    let slug = encode_path_slug(normalized);
     let digest = sha256(normalized.to_string_lossy().as_bytes());
     let mut hex = String::with_capacity(12);
     for byte in digest.iter().take(6) {
         hex.push_str(&format!("{byte:02x}"));
     }
     format!("{slug}-{hex}")
+}
+
+/// Encode the canonical project path the same way as the TypeScript runtime:
+/// `<slug>-<first 12 hex chars of sha256(realpath)>`. Windows `\\?\` prefixes are stripped so the
+/// hashed string matches TypeScript's `fs.realpathSync` / `path.resolve` form (`C:\...`).
+pub fn encode_project_path(cwd: &Path) -> String {
+    let raw = fs::canonicalize(cwd).unwrap_or_else(|_| lexical_normalize(&absolute(cwd)));
+    let normalized = strip_verbatim(&raw);
+    encode_normalized_path(&normalized)
 }
 
 /// Memory directory for one project (`<xlr_dir>/memory/<encoded-cwd>`).
@@ -305,28 +313,31 @@ mod tests {
     }
 
     #[test]
-    fn encode_project_path_matches_typescript_shape() {
-        let cwd = Path::new("/tmp/My Project!");
-        let normalized = "/tmp/My Project!";
-        let mut slug = String::new();
-        let mut last = false;
-        for ch in "my project!".chars() {
-            if ch.is_ascii_alphanumeric() {
-                slug.push(ch);
-                last = false;
-            } else if !last && !slug.is_empty() {
-                slug.push('-');
-                last = true;
-            }
-        }
-        let slug = slug.trim_matches('-');
-        let digest = sha256(normalized.as_bytes());
+    fn encode_normalized_path_matches_typescript_formula() {
+        let normalized = Path::new("/tmp/My Project!");
+        let digest = sha256(b"/tmp/My Project!");
         let hex: String = digest
             .iter()
             .take(6)
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        assert_eq!(encode_project_path(cwd), format!("{slug}-{hex}"));
+        assert_eq!(
+            encode_normalized_path(normalized),
+            format!("my-project-{hex}")
+        );
+    }
+
+    #[test]
+    fn encode_project_path_matches_real_tempdir_on_every_platform() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("My Project!");
+        fs::create_dir_all(&cwd).unwrap();
+        let canonical = fs::canonicalize(&cwd).unwrap();
+        let normalized = strip_verbatim(&canonical);
+        assert_eq!(
+            encode_project_path(&cwd),
+            encode_normalized_path(&normalized)
+        );
     }
 
     #[test]
