@@ -1,26 +1,8 @@
-# dependencies (bun install)
-node_modules
-
-# output
-out
-dist
-*.tgz
-
-# build artifacts
+# Rust build artifacts
+/target/
 target/
-.venv/
-__pycache__/
 
-# code coverage
-coverage
-*.lcov
-
-# logs
-logs
-_.log
-report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
-
-# dotenv environment variable files
+# Environment files
 .env
 .env.tmp
 .env.development.local
@@ -28,16 +10,10 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .env.production.local
 .env.local
 
-# caches
-.eslintcache
-.cache
-*.tsbuildinfo
+# Python helper environments (for out-of-core MCP servers)
+.venv/
+__pycache__/
 
-# IntelliJ based IDEs
-.idea
-
-# Finder (MacOS) folder config
+# OS & IDE
 .DS_Store
-
-# Local agent instructions
-/AGENTS.md
+.idea/
