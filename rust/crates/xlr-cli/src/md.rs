@@ -109,6 +109,10 @@ impl ControlFilter {
                         self.state = FilterState::Esc;
                     } else if c.is_ascii() && (0x20..=0x2f).contains(&(c as u32)) {
                         self.state = FilterState::EscIntermediate;
+                    } else if c.is_ascii() && (0x30..=0x7e).contains(&(c as u32)) {
+                        // Standard two-byte Fe/Fp/Fs ESC sequence (e.g. ESC 7, ESC 8, ESC c,
+                        // ESC =, ESC >, ESC D, ESC M, ESC E): consume both bytes.
+                        self.state = FilterState::Normal;
                     } else {
                         // A stray ESC not starting a known sequence: drop it and keep the char.
                         self.state = FilterState::Normal;
@@ -720,6 +724,11 @@ impl MarkdownStream {
         Self::new(color, 80)
     }
 
+    /// Update the rule width after a terminal resize; narrow widths clamp to at least 3 columns.
+    pub fn set_cols(&mut self, cols: usize) {
+        self.cols = cols.max(3);
+    }
+
     fn emit_code_line(&self, line: &str, out: &mut String) {
         out.push_str("  ");
         out.push_str(&theme::dim("│", self.color));
@@ -1290,6 +1299,33 @@ mod tests {
         let mut stream = MarkdownStream::new(false, 80);
         assert_eq!(stream.push("\n\n"), "\n\n");
         assert_eq!(stream.flush(), "");
+    }
+
+    #[test]
+    fn set_cols_updates_rule_width_and_clamps_narrow_widths() {
+        let mut stream = MarkdownStream::new(false, 80);
+        stream.set_cols(10);
+        assert_eq!(stream.push("---\n"), "──────────\n");
+        stream.set_cols(1);
+        assert_eq!(stream.push("---\n"), "───\n");
+        stream.set_cols(0);
+        assert_eq!(stream.push("---\n"), "───\n");
+    }
+
+    #[test]
+    fn control_filter_strips_two_byte_esc_sequences_including_split_deltas() {
+        assert_eq!(render(false, "a\x1b7b"), "ab\n");
+        assert_eq!(render(false, "a\x1b8b"), "ab\n");
+        assert_eq!(render(false, "a\x1bcb"), "ab\n");
+        assert_eq!(render(false, "a\x1b=b\x1b>c\x1bDd\x1bMe\x1bEf"), "abcdef\n");
+        let mut stream = MarkdownStream::new(false, 80);
+        let mut out = stream.push("a\x1b");
+        assert_eq!(out, "a");
+        out.push_str(&stream.push("7b\x1b"));
+        assert_eq!(out, "ab");
+        out.push_str(&stream.push("8c"));
+        out.push_str(&stream.flush());
+        assert_eq!(out, "abc\n");
     }
 
     #[test]

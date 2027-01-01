@@ -7,10 +7,12 @@
 //! routes slash commands and prompts through the same agent loop and incremental renderer.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crossterm::cursor::{Hide, Show};
@@ -23,8 +25,12 @@ use crossterm::style::ResetColor;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
-use unicode_width::UnicodeWidthChar;
-use xlr_core::{Agent, AgentConfig, AgentEvent, RunOutcome, ToolCall, Usage, build_system_prompt};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use xlr_core::{
+    Agent, AgentConfig, AgentEvent, RunOutcome, ToolCall, ToolExecutor, ToolOutcome, ToolSchema,
+    Usage, build_system_prompt,
+};
 use xlr_providers::{ChatCompletionsProvider, ProviderConfig};
 use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resolve_config};
 
@@ -33,6 +39,7 @@ use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
 use crate::theme;
 
 const MAX_TAIL_LINE_LEN: usize = 8192;
+const MIN_TERMINAL_COLS: usize = 20;
 
 pub struct InteractiveOptions {
     pub config: Option<PathBuf>,
@@ -54,6 +61,42 @@ impl UsageTotals {
         self.completion = self.completion.saturating_add(usage.completion_tokens);
         self.cached = self.cached.saturating_add(usage.cached_tokens.unwrap_or(0));
         self.calls += 1;
+    }
+}
+
+/// Wrap the real tool runtime and refuse every mutating tool while `/plan on` is active.
+struct PlanGuardedTools<'a, T: ToolExecutor> {
+    inner: &'a T,
+}
+
+fn is_mutating_tool(name: &str) -> bool {
+    matches!(name, "shell" | "write" | "edit")
+}
+
+impl<T: ToolExecutor> ToolExecutor for PlanGuardedTools<'_, T> {
+    fn schemas(&self) -> Vec<ToolSchema> {
+        self.inner.schemas()
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.inner.has_tool(name)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        args: &'a serde_json::Value,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+        if is_mutating_tool(&call.function.name) {
+            let name = call.function.name.clone();
+            return Box::pin(async move {
+                ToolOutcome::error(format!(
+                    "Error: denied: read-only /plan mode blocks mutating tool \"{name}\""
+                ))
+            });
+        }
+        self.inner.execute(call, args, cancel)
     }
 }
 
@@ -107,9 +150,16 @@ impl Session {
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
-        self.agent
-            .run(prompt, &self.provider, &self.tools, cancel, emit)
-            .await
+        if self.plan_mode {
+            let guarded = PlanGuardedTools { inner: &self.tools };
+            self.agent
+                .run(prompt, &self.provider, &guarded, cancel, emit)
+                .await
+        } else {
+            self.agent
+                .run(prompt, &self.provider, &self.tools, cancel, emit)
+                .await
+        }
     }
 
     fn status_info(&self) -> StatusInfo {
@@ -279,19 +329,18 @@ pub struct LineEditor {
 
 fn prev_boundary(text: &str, index: usize) -> usize {
     text[..index]
-        .char_indices()
+        .grapheme_indices(true)
         .next_back()
         .map(|(position, _)| position)
         .unwrap_or(0)
 }
 
 fn next_boundary(text: &str, index: usize) -> usize {
-    index
-        + text[index..]
-            .chars()
-            .next()
-            .map(char::len_utf8)
-            .unwrap_or(0)
+    text[index..]
+        .grapheme_indices(true)
+        .next()
+        .map(|(position, grapheme)| index + position + grapheme.len())
+        .unwrap_or(text.len())
 }
 
 fn sanitize_paste(text: &str) -> String {
@@ -323,15 +372,20 @@ impl LineEditor {
     }
 
     /// Display width of the text before the cursor, treating pasted newlines as one column
-    /// (matching `display_single_line`, which renders them as spaces).
+    /// (matching `display_single_line`, which renders them as spaces). Width is measured per
+    /// extended grapheme cluster so combining marks, flags and ZWJ emoji stay one unit.
     pub fn cursor_col(&self) -> usize {
         self.buffer[..self.cursor]
-            .chars()
-            .map(|ch| {
-                if ch == '\n' {
+            .graphemes(true)
+            .map(|grapheme| {
+                if grapheme == "\n" {
                     1
                 } else {
-                    UnicodeWidthChar::width(ch).unwrap_or(0)
+                    let display: String = grapheme
+                        .chars()
+                        .map(|ch| if ch == '\n' { ' ' } else { ch })
+                        .collect();
+                    UnicodeWidthStr::width(display.as_str())
                 }
             })
             .sum()
@@ -378,8 +432,8 @@ impl LineEditor {
         let mut start = self.cursor;
         while start > 0 {
             let prev = prev_boundary(&self.buffer, start);
-            let ch = self.buffer[prev..start].chars().next().unwrap_or(' ');
-            if ch.is_whitespace() {
+            let grapheme = &self.buffer[prev..start];
+            if grapheme.chars().all(char::is_whitespace) {
                 start = prev;
             } else {
                 break;
@@ -387,8 +441,8 @@ impl LineEditor {
         }
         while start > 0 {
             let prev = prev_boundary(&self.buffer, start);
-            let ch = self.buffer[prev..start].chars().next().unwrap_or(' ');
-            if ch.is_whitespace() {
+            let grapheme = &self.buffer[prev..start];
+            if grapheme.chars().all(char::is_whitespace) {
                 break;
             }
             start = prev;
@@ -778,6 +832,8 @@ struct TurnUi {
     activity: ActivityIndicator,
     tail: TailBuffer,
     usage: UsageTotals,
+    live_cols: Option<Arc<AtomicUsize>>,
+    applied_cols: usize,
 }
 
 impl TurnUi {
@@ -790,6 +846,35 @@ impl TurnUi {
             activity: ActivityIndicator::new(),
             tail: TailBuffer::new(3),
             usage: UsageTotals::default(),
+            live_cols: None,
+            applied_cols: cols,
+        }
+    }
+
+    fn with_live_cols(mut self, live_cols: Arc<AtomicUsize>) -> Self {
+        self.live_cols = Some(live_cols);
+        self
+    }
+
+    fn sync_cols(&mut self) {
+        if let Some(shared) = &self.live_cols {
+            let cols = shared.load(Ordering::Relaxed);
+            if cols != self.applied_cols {
+                self.md.set_cols(cols);
+                self.applied_cols = cols;
+            }
+        }
+    }
+
+    /// Finish any open Markdown line before writing a tool/status/error row, so rows never glue
+    /// onto streaming prose that had no trailing newline yet.
+    fn flush_markdown_line(&mut self) {
+        let tail = self.md.flush();
+        if !tail.is_empty() {
+            self.write_text(&tail);
+            if !tail.ends_with('\n') {
+                self.write_text("\n");
+            }
         }
     }
 
@@ -805,6 +890,7 @@ impl TurnUi {
     }
 
     fn handle_event(&mut self, event: AgentEvent) {
+        self.sync_cols();
         match event {
             AgentEvent::Text { delta } => {
                 let rendered = self.md.push(&delta);
@@ -812,6 +898,7 @@ impl TurnUi {
             }
             AgentEvent::Reasoning { .. } => {}
             AgentEvent::ToolStart { call } => {
+                self.flush_markdown_line();
                 let label = format_tool_activity(&call);
                 self.activity.set(&label);
                 self.activity.tick();
@@ -826,6 +913,7 @@ impl TurnUi {
                 result,
                 error,
             } => {
+                self.flush_markdown_line();
                 self.activity.clear();
                 if call.function.name == "shell" {
                     self.tail.clear();
@@ -876,6 +964,7 @@ impl TurnUi {
             }
             AgentEvent::Usage { usage } => self.usage.add(&usage),
             AgentEvent::Error { message } => {
+                self.flush_markdown_line();
                 let clean = sanitize_text(&message)
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -888,6 +977,7 @@ impl TurnUi {
     }
 
     fn finish(&mut self) {
+        self.sync_cols();
         let tail = self.md.flush();
         self.write_text(&tail);
     }
@@ -954,57 +1044,165 @@ fn write_crlf(out: &mut impl Write, text: &str) -> io::Result<()> {
 // ---------------------------------------------------------------------------------------------------------------------
 // Non-TTY line mode
 
+enum LineInput {
+    Line(String),
+    Eof,
+    Error(String),
+}
+
+#[derive(Debug)]
+enum LoopEvent {
+    Key(EditorKey),
+    Resize(usize),
+    Signal,
+}
+
+fn clamp_terminal_cols(cols: usize) -> usize {
+    cols.max(MIN_TERMINAL_COLS)
+}
+
+fn apply_resize(cols: &mut usize, new_cols: usize) {
+    *cols = clamp_terminal_cols(new_cols);
+}
+
+#[cfg(unix)]
+fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
+    use tokio::signal::unix::{SignalKind, signal as unix_signal};
+    let sigterm = unix_signal(SignalKind::terminate()).ok();
+    let sighup = unix_signal(SignalKind::hangup()).ok();
+    tokio::spawn(async move {
+        let mut sigterm = sigterm;
+        let mut sighup = sighup;
+        tokio::select! {
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(stream) => { let _ = stream.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(stream) => { let _ = stream.recv().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        let _ = tx.send(signal);
+    });
+}
+
+#[cfg(not(unix))]
+fn spawn_signal_watcher<T: Send + 'static>(tx: UnboundedSender<T>, signal: T) {
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = tx.send(signal);
+    });
+}
+
 async fn run_line_mode(session: &mut Session) -> i32 {
     let color = io::stdout().is_terminal() && !theme::no_color(true);
-    let stdin = io::stdin();
+    let (signal_tx, mut signal_rx) = mpsc::unbounded_channel::<()>();
+    spawn_signal_watcher(signal_tx, ());
+    let (line_tx, mut line_rx) = mpsc::unbounded_channel::<LineInput>();
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        loop {
+            let mut raw = Vec::new();
+            let read = {
+                let mut lock = stdin.lock();
+                lock.read_until(b'\n', &mut raw)
+            };
+            match read {
+                Ok(0) => {
+                    let _ = line_tx.send(LineInput::Eof);
+                    break;
+                }
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&raw);
+                    let line = line.trim_end_matches(['\r', '\n']).to_string();
+                    if line_tx.send(LineInput::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = line_tx.send(LineInput::Error(err.to_string()));
+                    break;
+                }
+            }
+        }
+    });
+    tokio::task::yield_now().await;
     loop {
-        let mut raw = Vec::new();
-        let read = {
-            let mut lock = stdin.lock();
-            lock.read_until(b'\n', &mut raw)
+        let input = tokio::select! {
+            biased;
+            _ = signal_rx.recv() => return 0,
+            maybe = line_rx.recv() => match maybe {
+                Some(input) => input,
+                None => return 0,
+            },
         };
-        match read {
-            Ok(0) => return 0,
-            Ok(_) => {}
-            Err(err) => {
+        match input {
+            LineInput::Eof => return 0,
+            LineInput::Error(err) => {
                 let mut stderr = io::stderr().lock();
                 let _ = writeln!(stderr, "Error: {err}");
                 let _ = stderr.flush();
                 return 1;
             }
-        }
-        let line = String::from_utf8_lossy(&raw);
-        let line = line.trim_end_matches(['\r', '\n']);
-        match commands::route_input(line) {
-            InputRoute::Empty => continue,
-            InputRoute::Command(command) => {
-                let outcome = execute_command(session, command);
-                if !outcome.output.is_empty() {
-                    let mut out = io::stdout();
-                    let _ = write_plain(&mut out, &outcome.output);
+            LineInput::Line(line) => match commands::route_input(&line) {
+                InputRoute::Empty => continue,
+                InputRoute::Command(command) => {
+                    let outcome = execute_command(session, command);
+                    if !outcome.output.is_empty() {
+                        let mut out = io::stdout();
+                        let _ = write_plain(&mut out, &outcome.output);
+                    }
+                    if outcome.exit {
+                        return 0;
+                    }
                 }
-                if outcome.exit {
-                    return 0;
+                InputRoute::Prompt(prompt) => {
+                    if run_line_turn(session, &prompt, color, &mut signal_rx).await {
+                        return 0;
+                    }
                 }
-            }
-            InputRoute::Prompt(prompt) => {
-                run_line_turn(session, &prompt, color).await;
-            }
+            },
         }
     }
 }
 
-async fn run_line_turn(session: &mut Session, prompt: &str, color: bool) {
+async fn run_line_turn(
+    session: &mut Session,
+    prompt: &str,
+    color: bool,
+    signal_rx: &mut UnboundedReceiver<()>,
+) -> bool {
     let cancel = CancellationToken::new();
     let mut ui = TurnUi::new(color, 80, false);
-    let _outcome = session
-        .run_turn(prompt, &cancel, &mut |event| ui.handle_event(event))
-        .await;
+    let mut interrupted = false;
+    let _outcome = {
+        let mut emit = |event: AgentEvent| ui.handle_event(event);
+        let turn = session.run_turn(prompt, &cancel, &mut emit);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut turn => break result,
+                maybe = signal_rx.recv(), if !interrupted => {
+                    let _ = maybe;
+                    interrupted = true;
+                    cancel.cancel();
+                }
+            }
+        }
+    };
     ui.finish();
     session.usage.prompt = session.usage.prompt.saturating_add(ui.usage.prompt);
     session.usage.completion = session.usage.completion.saturating_add(ui.usage.completion);
     session.usage.cached = session.usage.cached.saturating_add(ui.usage.cached);
     session.usage.calls += ui.usage.calls;
+    interrupted
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1100,13 +1298,9 @@ fn map_key_event(key: KeyEvent) -> Option<EditorKey> {
     }
 }
 
-fn spawn_input_reader() -> (
-    UnboundedReceiver<EditorKey>,
-    Arc<AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
-    let (tx, rx): (UnboundedSender<EditorKey>, UnboundedReceiver<EditorKey>) =
-        mpsc::unbounded_channel();
+fn spawn_input_reader(
+    tx: UnboundedSender<LoopEvent>,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let handle = std::thread::spawn(move || {
@@ -1115,13 +1309,18 @@ fn spawn_input_reader() -> (
                 Ok(true) => match event::read() {
                     Ok(Event::Key(key)) => {
                         if let Some(mapped) = map_key_event(key)
-                            && tx.send(mapped).is_err()
+                            && tx.send(LoopEvent::Key(mapped)).is_err()
                         {
                             break;
                         }
                     }
                     Ok(Event::Paste(text)) => {
-                        if tx.send(EditorKey::Paste(text)).is_err() {
+                        if tx.send(LoopEvent::Key(EditorKey::Paste(text))).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Event::Resize(cols, _rows)) => {
+                        if tx.send(LoopEvent::Resize(cols as usize)).is_err() {
                             break;
                         }
                     }
@@ -1133,7 +1332,7 @@ fn spawn_input_reader() -> (
             }
         }
     });
-    (rx, stop, handle)
+    (stop, handle)
 }
 
 fn draw_prompt(
@@ -1162,7 +1361,10 @@ async fn run_tty(session: &mut Session) -> i32 {
         Ok(guard) => guard,
         Err(err) => return setup_error(&format!("cannot enter terminal raw mode: {err}"), 1),
     };
-    let (mut rx, stop, input_handle) = spawn_input_reader();
+    let (tx, mut rx) = mpsc::unbounded_channel::<LoopEvent>();
+    spawn_signal_watcher(tx.clone(), LoopEvent::Signal);
+    let (stop, input_handle) = spawn_input_reader(tx);
+    tokio::task::yield_now().await;
     let code = tty_loop(session, color, &mut rx, &mut guard).await;
     stop.store(true, Ordering::Relaxed);
     let _ = input_handle.join();
@@ -1173,21 +1375,35 @@ async fn run_tty(session: &mut Session) -> i32 {
 async fn tty_loop(
     session: &mut Session,
     color: bool,
-    rx: &mut UnboundedReceiver<EditorKey>,
+    rx: &mut UnboundedReceiver<LoopEvent>,
     guard: &mut TerminalGuard,
 ) -> i32 {
-    let cols = crossterm::terminal::size()
-        .map(|(width, _)| (width as usize).max(20))
-        .unwrap_or(80);
+    let mut cols = clamp_terminal_cols(
+        crossterm::terminal::size()
+            .map(|(width, _)| width as usize)
+            .unwrap_or(80),
+    );
     let prompt_styled = format!("{} ", theme::accent(">", color));
     let prompt_width = 2usize;
     let mut editor = LineEditor::new();
     let mut out = io::stdout();
     let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
     loop {
-        let Some(key) = rx.recv().await else {
-            let _ = write_crlf(&mut out, "\n");
-            return 0;
+        let loop_event = match rx.recv().await {
+            Some(event) => event,
+            None => {
+                let _ = write_crlf(&mut out, "\n");
+                return 0;
+            }
+        };
+        let key = match loop_event {
+            LoopEvent::Signal => return 0,
+            LoopEvent::Resize(new_cols) => {
+                apply_resize(&mut cols, new_cols);
+                let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
+                continue;
+            }
+            LoopEvent::Key(key) => key,
         };
         let event = editor.handle_key(key);
         match event {
@@ -1223,9 +1439,16 @@ async fn tty_loop(
                         let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
                     }
                     InputRoute::Prompt(prompt) => {
-                        let quit =
-                            run_tty_turn(session, &prompt, color, cols, &mut editor, rx, guard)
-                                .await;
+                        let quit = run_tty_turn(
+                            session,
+                            &prompt,
+                            color,
+                            &mut cols,
+                            &mut editor,
+                            rx,
+                            guard,
+                        )
+                        .await;
                         if quit {
                             let _ = write_crlf(&mut out, "\n");
                             return 0;
@@ -1242,15 +1465,17 @@ async fn run_tty_turn(
     session: &mut Session,
     prompt: &str,
     color: bool,
-    cols: usize,
+    cols: &mut usize,
     editor: &mut LineEditor,
-    rx: &mut UnboundedReceiver<EditorKey>,
+    rx: &mut UnboundedReceiver<LoopEvent>,
     guard: &mut TerminalGuard,
 ) -> bool {
     editor.set_busy(true);
     let cancel = CancellationToken::new();
-    let mut ui = TurnUi::new(color, cols, true);
-    let mut force_exit = false;
+    let live_cols = Arc::new(AtomicUsize::new(*cols));
+    let mut ui = TurnUi::new(color, *cols, true).with_live_cols(live_cols.clone());
+    let live_for_select = live_cols.clone();
+    let mut exit_requested = false;
     let _ = guard.hide_cursor();
     let outcome = {
         let mut emit = |event: AgentEvent| ui.handle_event(event);
@@ -1258,18 +1483,28 @@ async fn run_tty_turn(
         tokio::pin!(turn);
         loop {
             tokio::select! {
+                biased;
                 result = &mut turn => break result,
                 maybe = rx.recv() => {
                     match maybe {
-                        Some(EditorKey::CtrlC) => match editor.handle_key(EditorKey::CtrlC) {
+                        Some(LoopEvent::Key(EditorKey::CtrlC)) => match editor.handle_key(EditorKey::CtrlC) {
                             EditorEvent::Abort => cancel.cancel(),
                             EditorEvent::Exit => {
-                                force_exit = true;
+                                exit_requested = true;
                                 cancel.cancel();
                             }
                             _ => {}
                         },
-                        Some(_) => {}
+                        Some(LoopEvent::Resize(new_cols)) => {
+                            let clamped = clamp_terminal_cols(new_cols);
+                            *cols = clamped;
+                            live_for_select.store(clamped, Ordering::Relaxed);
+                        }
+                        Some(LoopEvent::Signal) => {
+                            exit_requested = true;
+                            cancel.cancel();
+                        }
+                        Some(LoopEvent::Key(_)) => {}
                         None => cancel.cancel(),
                     }
                 }
@@ -1284,7 +1519,7 @@ async fn run_tty_turn(
     editor.set_busy(false);
     let _ = guard.show_cursor();
     let _ = outcome;
-    force_exit
+    exit_requested
 }
 
 #[cfg(test)]
@@ -1329,6 +1564,70 @@ mod tests {
         editor.handle_key(EditorKey::CtrlU);
         assert_eq!(editor.buffer(), "");
         assert_eq!(editor.cursor_position(), 0);
+    }
+
+    #[test]
+    fn editor_combining_mark_moves_and_deletes_as_one_grapheme() {
+        let combining = "e\u{0301}";
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, combining);
+        assert_eq!(editor.buffer(), combining);
+        assert_eq!(editor.buffer().graphemes(true).count(), 1);
+        assert_eq!(editor.cursor_col(), 1);
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "");
+
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, &format!("{combining}x"));
+        editor.handle_key(EditorKey::Home);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), combining.len());
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), format!("{combining}x").len());
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), combining.len());
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Delete);
+        assert_eq!(editor.buffer(), "x");
+        assert_eq!(editor.cursor_position(), 0);
+    }
+
+    #[test]
+    fn editor_zwj_family_and_flag_are_single_graphemes() {
+        let family = "👨‍👩‍👧‍👦";
+        assert_eq!(family.graphemes(true).count(), 1);
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, family);
+        assert_eq!(editor.buffer(), family);
+        assert_eq!(editor.buffer().graphemes(true).count(), 1);
+        assert_eq!(editor.cursor_col(), 2);
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Right);
+        assert_eq!(editor.cursor_position(), family.len());
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "");
+
+        let flag = "🇻🇳";
+        assert_eq!(flag.graphemes(true).count(), 1);
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, flag);
+        assert_eq!(editor.buffer().graphemes(true).count(), 1);
+        assert_eq!(editor.cursor_col(), 2);
+        editor.handle_key(EditorKey::Left);
+        assert_eq!(editor.cursor_position(), 0);
+        editor.handle_key(EditorKey::Delete);
+        assert_eq!(editor.buffer(), "");
+
+        let mut editor = LineEditor::new();
+        type_text(&mut editor, &format!("{family}x"));
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), family);
+        editor.handle_key(EditorKey::Backspace);
+        assert_eq!(editor.buffer(), "");
+        assert_eq!(editor.cursor_col(), 0);
     }
 
     #[test]
@@ -1534,6 +1833,29 @@ mod tests {
         let mut release = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
         release.kind = KeyEventKind::Release;
         assert_eq!(map_key_event(release), None);
+    }
+
+    #[test]
+    fn resize_updates_stored_width_and_markdown_rule_width() {
+        let mut cols = clamp_terminal_cols(120);
+        assert_eq!(cols, 120);
+        apply_resize(&mut cols, 64);
+        assert_eq!(cols, 64);
+        apply_resize(&mut cols, 5);
+        assert_eq!(cols, MIN_TERMINAL_COLS);
+
+        let mut md = MarkdownStream::new(false, cols);
+        apply_resize(&mut cols, 42);
+        md.set_cols(cols);
+        assert_eq!(md.push("---\n"), format!("{}\n", "─".repeat(42)));
+        md.set_cols(2);
+        assert_eq!(md.push("---\n"), "───\n");
+        assert!(is_mutating_tool("shell"));
+        assert!(is_mutating_tool("write"));
+        assert!(is_mutating_tool("edit"));
+        assert!(!is_mutating_tool("read"));
+        assert!(!is_mutating_tool("search"));
+        assert!(!is_mutating_tool("glob"));
     }
 
     #[test]

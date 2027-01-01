@@ -30,6 +30,7 @@ tempfile = "3"
 libc = "0.2"
 crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "windows"] }
 unicode-width = "0.2"
+unicode-segmentation = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
