@@ -249,6 +249,8 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         max_retries: network.max_retries,
         retry_base_delay_ms: network.retry_base_delay_ms,
         retry_max_delay_ms: network.retry_max_delay_ms,
+        reasoning_effort: None,
+        prompt_cache_key: None,
     };
     let provider = match ChatCompletionsProvider::new(provider_config) {
         Ok(provider) => provider,
