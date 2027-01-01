@@ -179,6 +179,7 @@ jobs:
           name: coverage-${{ matrix.os }}
           path: reports/
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   rust-quality:
