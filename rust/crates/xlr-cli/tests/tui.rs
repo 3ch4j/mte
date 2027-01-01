@@ -443,6 +443,29 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
     let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
     let mut master: libc::c_int = -1;
     let mut slave: libc::c_int = -1;
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )))]
     let rc = unsafe {
         libc::openpty(
             &mut master,
@@ -474,8 +497,15 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let slave_fd = slave;
+    let master_fd = master;
     unsafe {
         cmd.pre_exec(move || {
+            libc::close(master_fd);
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            #[allow(clippy::unnecessary_cast)]
+            let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
             if libc::dup2(slave_fd, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -493,7 +523,6 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
     }
     let mut child = cmd.spawn().expect("spawn xlr-rs in PTY");
     drop(cmd);
-    assert_eq!(unsafe { libc::close(slave) }, 0);
     let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
     assert!(flags >= 0);
     assert_eq!(
@@ -511,6 +540,7 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = unsafe { libc::close(slave) };
             let _ = unsafe { libc::close(master) };
             panic!(
                 "xlr-rs never drew the TTY prompt; output={:?}",
@@ -524,7 +554,7 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
         };
         let _ = unsafe { libc::poll(&mut pollfd, 1, 20) };
     }
-    let raw = pty_tcgetattr(master);
+    let raw = pty_tcgetattr(slave);
     assert_eq!(raw.c_lflag & libc::ECHO, 0, "child should be in raw mode");
     assert_eq!(raw.c_lflag & libc::ICANON, 0, "child should be in raw mode");
 
@@ -540,6 +570,7 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = unsafe { libc::close(slave) };
             let _ = unsafe { libc::close(master) };
             panic!(
                 "xlr-rs did not exit after SIGTERM; output={:?}",
@@ -569,7 +600,8 @@ fn pty_sigterm_restores_termios_and_emits_paste_cursor_restore() {
         };
         let _ = unsafe { libc::poll(&mut pollfd, 1, 20) };
     }
-    let restored = pty_tcgetattr(master);
+    let restored = pty_tcgetattr(slave);
+    let _ = unsafe { libc::close(slave) };
     let _ = unsafe { libc::close(master) };
 
     assert!(
