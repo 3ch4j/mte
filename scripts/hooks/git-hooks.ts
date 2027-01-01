@@ -20,12 +20,20 @@ function norm(p: string): string {
 }
 
 function runCmd(cmd: string[], cwd: string): { exitCode: number; stdout: string; stderr: string } {
-  const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
-  return {
-    exitCode: proc.exitCode ?? 1,
-    stdout: new TextDecoder().decode(proc.stdout),
-    stderr: new TextDecoder().decode(proc.stderr),
-  };
+  try {
+    const proc = Bun.spawnSync(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
+    return {
+      exitCode: proc.exitCode ?? 1,
+      stdout: new TextDecoder().decode(proc.stdout),
+      stderr: new TextDecoder().decode(proc.stderr),
+    };
+  } catch (error) {
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 export function isSensitiveStagedFile(relPath: string): string | undefined {
@@ -41,6 +49,66 @@ export function isSensitiveStagedFile(relPath: string): string | undefined {
     if (lower.endsWith(ext)) return `private key/certificate (${ext}) must not be committed`;
   }
   return undefined;
+}
+
+export function isRustFormatStagedFile(relPath: string): boolean {
+  const rel = norm(relPath);
+  return rel.startsWith("rust/") && (rel.endsWith(".rs") || basename(rel) === "Cargo.toml");
+}
+
+export function isRustChangedFile(relPath: string): boolean {
+  return norm(relPath).startsWith("rust/");
+}
+
+// Pure selection helpers: pre-commit only formats when staged Rust files and a
+// rust/ workspace exist; pre-push lints/tests when the push touches rust/**.
+export function rustPreCommitCommands(root: string, stagedFiles: readonly string[]): string[][] {
+  if (!stagedFiles.some(isRustFormatStagedFile)) return [];
+  if (!existsSync(join(root, "rust", "Cargo.toml"))) return [];
+  return [["cargo", "fmt", "--manifest-path", "rust/Cargo.toml", "--check"]];
+}
+
+export function rustPrePushCommands(root: string, changedFiles: readonly string[] | null): string[][] {
+  if (changedFiles !== null && !changedFiles.some(isRustChangedFile)) return [];
+  if (!existsSync(join(root, "rust", "Cargo.toml"))) return [];
+  return [
+    ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--workspace", "--all-targets", "--", "-D", "warnings"],
+    ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace"],
+  ];
+}
+
+export type HookCommandResult = { exitCode: number; stdout: string; stderr: string };
+export type HookCommandRunner = (cmd: string[], cwd: string) => HookCommandResult;
+
+export type RustHookRunResult = {
+  ok: boolean;
+  failedCommand?: string[];
+  stdout: string;
+  stderr: string;
+};
+
+export function runRustHookCommands(
+  root: string,
+  commands: readonly (readonly string[])[],
+  runner: HookCommandRunner = runCmd,
+): RustHookRunResult {
+  for (const command of commands) {
+    const cmd = [...command];
+    let result: HookCommandResult;
+    try {
+      result = runner(cmd, root);
+    } catch (error) {
+      result = {
+        exitCode: 1,
+        stdout: "",
+        stderr: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (result.exitCode !== 0) {
+      return { ok: false, failedCommand: cmd, stdout: result.stdout, stderr: result.stderr };
+    }
+  }
+  return { ok: true, stdout: "", stderr: "" };
 }
 
 export function checkStagedFilesForErrors(
@@ -165,6 +233,17 @@ function runPreCommit(root: string): number {
     }
   }
 
+  // Rust formatting for staged Rust files only: TS-only commits execute zero cargo commands.
+  const rustCheck = runRustHookCommands(root, rustPreCommitCommands(root, stagedFiles));
+  if (!rustCheck.ok) {
+    process.stderr.write(rustCheck.stdout);
+    process.stderr.write(rustCheck.stderr);
+    console.error(
+      `pre-commit: Rust format check failed (${rustCheck.failedCommand?.join(" ") ?? "cargo fmt --check"}). Run \`cargo fmt --manifest-path rust/Cargo.toml\` to fix.`,
+    );
+    return 1;
+  }
+
   return 0;
 }
 
@@ -195,15 +274,28 @@ function runPrePush(root: string): number {
     return 1;
   }
 
-  // Helpful non-blocking warning if test files changed without touching platform-manifest.json.
+  // Diff against upstream/main (falling back to HEAD~1) for Rust change detection and the manifest hint.
   const baseRef =
     runCmd(["git", "rev-parse", "--verify", "origin/main"], root).exitCode === 0 ? "origin/main" : "HEAD~1";
   const diffFiles = runCmd(["git", "diff", "--name-only", `${baseRef}...HEAD`], root);
-  if (diffFiles.exitCode === 0) {
-    const changed = diffFiles.stdout
-      .split(/\r?\n/)
-      .map((s) => norm(s.trim()))
-      .filter(Boolean);
+  const changed =
+    diffFiles.exitCode === 0
+      ? diffFiles.stdout
+          .split(/\r?\n/)
+          .map((s) => norm(s.trim()))
+          .filter(Boolean)
+      : null;
+
+  const rustCheck = runRustHookCommands(root, rustPrePushCommands(root, changed));
+  if (!rustCheck.ok) {
+    process.stderr.write(rustCheck.stdout);
+    process.stderr.write(rustCheck.stderr);
+    console.error(`pre-push: Rust check failed (${rustCheck.failedCommand?.join(" ") ?? "cargo"}).`);
+    return 1;
+  }
+
+  // Helpful non-blocking warning if test files changed without touching platform-manifest.json.
+  if (changed !== null) {
     const touchedTests = changed.some((f) => f.startsWith("test/") && f.endsWith(".test.ts"));
     const touchedManifest = changed.includes("test/platform-manifest.json");
     if (touchedTests && !touchedManifest) {

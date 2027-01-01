@@ -8,7 +8,13 @@ import {
   isAutoFormattableRepoFile,
   resolveBiomeCommand,
 } from "../scripts/hooks/agent-hooks.ts";
-import { checkStagedFilesForErrors, isSensitiveStagedFile } from "../scripts/hooks/git-hooks.ts";
+import {
+  checkStagedFilesForErrors,
+  isSensitiveStagedFile,
+  runRustHookCommands,
+  rustPreCommitCommands,
+  rustPrePushCommands,
+} from "../scripts/hooks/git-hooks.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const AGENT_HOOK_SCRIPT = join(REPO_ROOT, "scripts", "hooks", "agent-hooks.ts");
@@ -76,6 +82,55 @@ describe("L1 contract basics", () => {
 
       expect(isSensitiveStagedFile(".env.example")).toBeUndefined();
       expect(checkStagedFilesForErrors(dir, [".env.example"], "feat/x", false)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Rust hook command selection runs cargo only for rust changes with a rust workspace and never for TS-only commits", () => {
+    const dir = mkdtempSync(join(tmpdir(), "xlr-rust-hook-test-"));
+    try {
+      // Without rust/Cargo.toml, staged Rust files select no cargo command.
+      expect(rustPreCommitCommands(dir, ["rust/src/lib.rs"])).toEqual([]);
+      expect(rustPrePushCommands(dir, ["rust/src/lib.rs"])).toEqual([]);
+
+      mkdirSync(join(dir, "rust", "src"), { recursive: true });
+      writeFileSync(join(dir, "rust", "Cargo.toml"), "[workspace]\n", "utf8");
+
+      // TS-only commits/patches never select Rust commands.
+      expect(rustPreCommitCommands(dir, ["src/index.ts", "test/hooks.test.ts"])).toEqual([]);
+      expect(rustPrePushCommands(dir, ["src/index.ts", "scripts/hooks/git-hooks.ts"])).toEqual([]);
+      expect(rustPreCommitCommands(dir, ["rust/README.md"])).toEqual([]);
+
+      const expectedFmt = [["cargo", "fmt", "--manifest-path", "rust/Cargo.toml", "--check"]];
+      expect(rustPreCommitCommands(dir, ["rust/src/lib.rs"])).toEqual(expectedFmt);
+      expect(rustPreCommitCommands(dir, ["rust/crates/xlr-core/Cargo.toml"])).toEqual(expectedFmt);
+      expect(rustPreCommitCommands(dir, ["rust\\src\\lib.rs"])).toEqual(expectedFmt);
+
+      const expectedPush = [
+        [
+          "cargo",
+          "clippy",
+          "--manifest-path",
+          "rust/Cargo.toml",
+          "--workspace",
+          "--all-targets",
+          "--",
+          "-D",
+          "warnings",
+        ],
+        ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace"],
+      ];
+      expect(rustPrePushCommands(dir, ["rust/crates/xlr-core/src/lib.rs"])).toEqual(expectedPush);
+      expect(rustPrePushCommands(dir, ["rust/Cargo.lock"])).toEqual(expectedPush);
+
+      let calls = 0;
+      const runner = () => {
+        calls++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      };
+      expect(runRustHookCommands(dir, rustPreCommitCommands(dir, ["src/index.ts"]), runner).ok).toBe(true);
+      expect(calls).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -154,6 +209,38 @@ describe("L3 errors and recovery", () => {
     });
     expect(badStdin.exitCode).toBe(0);
     expect(JSON.parse(new TextDecoder().decode(badStdin.stdout))).toEqual({});
+  });
+
+  test("runRustHookCommands stops on the first failing cargo command and propagates output or thrown spawn errors", () => {
+    const dir = mkdtempSync(join(tmpdir(), "xlr-rust-hook-fail-"));
+    try {
+      const commands = [
+        ["cargo", "fmt", "--manifest-path", "rust/Cargo.toml", "--check"],
+        ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--workspace"],
+      ];
+      const calls: string[][] = [];
+      const failed = runRustHookCommands(dir, commands, (cmd) => {
+        calls.push(cmd);
+        return { exitCode: 1, stdout: "fmt diff output", stderr: "fmt failure detail" };
+      });
+      expect(failed.ok).toBe(false);
+      expect(failed.failedCommand).toEqual(commands[0]);
+      expect(failed.stdout).toBe("fmt diff output");
+      expect(failed.stderr).toBe("fmt failure detail");
+      expect(calls).toHaveLength(1);
+
+      const thrown = runRustHookCommands(dir, [commands[0]!], () => {
+        throw new Error("spawn cargo ENOENT");
+      });
+      expect(thrown.ok).toBe(false);
+      expect(thrown.stderr).toContain("spawn cargo ENOENT");
+      expect(thrown.failedCommand).toEqual(commands[0]);
+
+      const success = runRustHookCommands(dir, commands, () => ({ exitCode: 0, stdout: "", stderr: "" }));
+      expect(success.ok).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -6,6 +6,11 @@ out
 dist
 *.tgz
 
+# build artifacts
+target/
+.venv/
+__pycache__/
+
 # code coverage
 coverage
 *.lcov

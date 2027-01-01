@@ -61,6 +61,25 @@ function makeRepoFixture(overrides: {
 }
 
 describe("L1 contract basics", () => {
+  test("skips target, .venv, and __pycache__ build directories when walking repository files", () => {
+    const root = makeRepoFixture({
+      extraFiles: {
+        "rust/target/debug/.env": "OPENAI_API_KEY=sk-secret-never-scanned\n",
+        "rust/target/debug/generated.pem": "PRIVATE KEY\n",
+        ".venv/lib/python3.12/site-packages/pkg/secret.pem": "PRIVATE KEY\n",
+        "scripts/__pycache__/cached.ts": `${"<".repeat(7)} HEAD\n`,
+        "rust/src/main.rs": "fn main() {}\n",
+      },
+    });
+    try {
+      const res = runRepoPolicyChecks({ root, useGit: false });
+      expect(res.ok).toBe(true);
+      expect(res.violations).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("valid minimal repository passes all policy checks", () => {
     const root = makeRepoFixture({});
     try {
