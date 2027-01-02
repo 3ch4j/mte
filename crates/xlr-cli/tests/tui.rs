@@ -3262,3 +3262,151 @@ fn l4_tainted_session_refuses_model_and_provider_switch_until_clear() {
     );
     assert_eq!(fs::read(&providers_path).unwrap(), original_bytes);
 }
+
+#[test]
+fn l2_provider_switch_hides_new_profile_key_from_shell_env() {
+    let second_secret = "test-key-second-222";
+    let command = if cfg!(windows) {
+        "Get-ChildItem Env: | ForEach-Object { $_.Name + '=' + $_.Value }"
+    } else {
+        "env"
+    };
+    let shell_args = serde_json::json!({ "command": command }).to_string();
+    let server = FakeServer::start(move |_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_provider_env", "shell", &shell_args, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("provider env done"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let xlr_home = sandbox.home.join("xlr-provider-secret");
+    let store = serde_json::json!({
+        "version": 1,
+        "active": "first",
+        "providers": [
+            {
+                "name": "first",
+                "baseUrl": "http://127.0.0.1:9/v1",
+                "apiKey": "test-key-first-111",
+                "model": "first-model",
+                "reasoningFormat": "openai"
+            },
+            {
+                "name": "second",
+                "baseUrl": server.base_url(),
+                "apiKey": second_secret,
+                "model": "second-model",
+                "reasoningFormat": "openai"
+            }
+        ]
+    });
+    write_provider_store(&xlr_home, &store);
+    let mut cmd = cli_command(&sandbox);
+    cmd.env("XLR_HOME", &xlr_home);
+    cmd.env("CUSTOM_SECOND_SECRET", second_secret);
+    cmd.arg("--yes");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut handle = child.stdin.take().unwrap();
+        handle
+            .write_all(b"/provider second\nprint provider env\n/exit\n")
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("provider: second (chat-completions) · model second-model"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains(second_secret),
+        "switched provider key leaked to output: {stdout}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "expected prompt and tool continuation");
+    for request in &requests {
+        assert!(
+            !request.body.to_string().contains(second_secret),
+            "switched provider key reached model request: {}",
+            request.body
+        );
+    }
+}
+
+#[test]
+fn l2_provider_switch_preserves_cli_context_window_override() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("should not be called"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let xlr_home = sandbox.home.join("xlr-provider-context");
+    let store = serde_json::json!({
+        "version": 1,
+        "active": "first",
+        "providers": [
+            {
+                "name": "first",
+                "baseUrl": server.base_url(),
+                "apiKey": "test-key-first-111",
+                "model": "first-model",
+                "reasoningFormat": "openai"
+            },
+            {
+                "name": "second",
+                "baseUrl": server.base_url(),
+                "apiKey": "test-key-second-222",
+                "model": "second-model",
+                "reasoningFormat": "openai",
+                "contextWindow": 99000,
+                "models": {"second-model": {"contextWindow": 77000}}
+            }
+        ]
+    });
+    write_provider_store(&xlr_home, &store);
+    let output = run_line_cli_xlr_home(
+        &sandbox,
+        &xlr_home,
+        &["--context-window", "40000"],
+        "/provider second\n/status\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("provider: second (chat-completions) · model second-model"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("context:  40000 tokens (cli-flag)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("99000"), "{stdout}");
+    assert!(!stdout.contains("77000"), "{stdout}");
+    assert_eq!(server.request_count(), 0);
+}
