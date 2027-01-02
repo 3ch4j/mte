@@ -1,7 +1,7 @@
-//! Append-only JSONL session store (v2 preview format).
+//! Append-only JSONL session store (v2 format).
 //!
-//! Reads the TypeScript v1 session tree format (`<xlr_dir>/sessions/<encoded-cwd>/*.jsonl`)
-//! without ever mutating it. New preview sessions are written strictly under
+//! Reads the v1 session tree format (`<xlr_dir>/sessions/<encoded-cwd>/*.jsonl`)
+//! without ever mutating it. New v2 sessions are written strictly under
 //! `<xlr_dir>/sessions-v2/<encoded-cwd>/<stamp>_<id>.jsonl` (0o600, parent dir 0o700).
 //! Explicit [`import_legacy_session`] copies the active lineage into a fresh v2 session and never
 //! copies inherited disclosure/trust metadata.
@@ -188,10 +188,10 @@ impl SessionEntry {
                     }
                     object.insert("git".to_string(), Value::Object(git_object));
                 }
-                if let Some(privacy) = &header.privacy {
-                    if let Ok(value) = serde_json::to_value(privacy) {
-                        object.insert("privacy".to_string(), value);
-                    }
+                if let Some(privacy) = &header.privacy
+                    && let Ok(value) = serde_json::to_value(privacy)
+                {
+                    object.insert("privacy".to_string(), value);
                 }
             }
             SessionEntryKind::Message { message, usage } => {
@@ -199,10 +199,10 @@ impl SessionEntry {
                 if let Ok(value) = serde_json::to_value(message.as_ref()) {
                     object.insert("message".to_string(), value);
                 }
-                if let Some(usage) = usage {
-                    if let Ok(value) = serde_json::to_value(usage) {
-                        object.insert("usage".to_string(), value);
-                    }
+                if let Some(usage) = usage
+                    && let Ok(value) = serde_json::to_value(usage)
+                {
+                    object.insert("usage".to_string(), value);
                 }
             }
             SessionEntryKind::Compaction(data) => {
@@ -461,23 +461,23 @@ fn io_error(context: &str, err: std::io::Error) -> SessionError {
     SessionError::Io(format!("{context}: {err}"))
 }
 
-/// `encodeProjectPath`-compatible directory for the legacy v1 sessions.
+/// Directory for legacy v1 sessions, keyed by the on-disk project path encoding.
 pub fn legacy_session_dir(cwd: &Path, xlr_dir: &Path) -> PathBuf {
     xlr_dir.join("sessions").join(encode_project_path(cwd))
 }
 
-/// Directory for new preview sessions (never the legacy `sessions/` tree).
+/// Directory for new v2 sessions (never the legacy `sessions/` tree).
 pub fn session_v2_dir(cwd: &Path, xlr_dir: &Path) -> PathBuf {
     xlr_dir.join("sessions-v2").join(encode_project_path(cwd))
 }
 
-/// Alias for [`session_v2_dir`]: new preview writes always target `sessions-v2/`.
+/// Alias for [`session_v2_dir`].
 pub fn session_dir(cwd: &Path, xlr_dir: &Path) -> PathBuf {
     session_v2_dir(cwd, xlr_dir)
 }
 
-/// Whether a path lives inside a legacy `sessions/` directory (read-only for preview writes).
-/// A `sessions-v2` component anywhere in the path marks a new preview path, even if an unrelated
+/// Whether a path lives inside a legacy `sessions/` directory (read-only for v2 writes).
+/// A `sessions-v2` component anywhere in the path marks a v2 path, even if an unrelated
 /// ancestor directory happens to be named `sessions`.
 pub fn is_legacy_session_path(path: &Path) -> bool {
     let mut saw_sessions = false;
@@ -954,7 +954,7 @@ pub fn load_session(file_path: &Path) -> Result<SessionStore, SessionError> {
     parse_session_text(&text, file_path, is_legacy_session_path(file_path))
 }
 
-/// Create a new v2 preview session under `<xlr_dir>/sessions-v2/<encoded-cwd>/`.
+/// Create a new v2 session under `<xlr_dir>/sessions-v2/<encoded-cwd>/`.
 pub fn create_session(
     cwd: &Path,
     model: &str,
@@ -1206,57 +1206,57 @@ pub fn build_session_context(entries: &[SessionEntry], leaf_id: Option<&str>) ->
         }
     }
 
-    if let (Some(index), Some("transcript")) = (snapshot_index, snapshot_kind) {
-        if let SessionEntryKind::Legacy(legacy) = &chain[index].kind {
-            let snapshot_messages: Vec<Message> = legacy
-                .raw
-                .get("messages")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|item| serde_json::from_value::<Message>(item.clone()).ok())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let raw_summary = legacy
-                .raw
-                .get("summary")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|summary| !summary.is_empty())
-                .map(str::to_string);
-            let fallback_summary = snapshot_messages
-                .first()
-                .filter(|message| message.role == Role::User)
-                .and_then(|message| message.content.as_deref())
-                .and_then(|content| content.strip_prefix(SUMMARY_HEADER))
-                .map(str::trim)
-                .filter(|summary| !summary.is_empty())
-                .map(str::to_string);
-            let latest_summary = raw_summary.or(fallback_summary);
-            let after: Vec<&SessionEntry> = chain[index + 1..]
-                .iter()
-                .copied()
-                .filter(|entry| matches!(entry.kind, SessionEntryKind::Message { .. }))
-                .collect();
-            let mut all_messages = snapshot_messages;
-            let mut last_usage = None;
-            for entry in &after {
-                if let SessionEntryKind::Message { message, usage } = &entry.kind {
-                    all_messages.push(message.as_ref().clone());
-                    if let Some(usage) = usage {
-                        last_usage = Some(usage.clone());
-                    }
+    if let (Some(index), Some("transcript")) = (snapshot_index, snapshot_kind)
+        && let SessionEntryKind::Legacy(legacy) = &chain[index].kind
+    {
+        let snapshot_messages: Vec<Message> = legacy
+            .raw
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| serde_json::from_value::<Message>(item.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let raw_summary = legacy
+            .raw
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|summary| !summary.is_empty())
+            .map(str::to_string);
+        let fallback_summary = snapshot_messages
+            .first()
+            .filter(|message| message.role == Role::User)
+            .and_then(|message| message.content.as_deref())
+            .and_then(|content| content.strip_prefix(SUMMARY_HEADER))
+            .map(str::trim)
+            .filter(|summary| !summary.is_empty())
+            .map(str::to_string);
+        let latest_summary = raw_summary.or(fallback_summary);
+        let after: Vec<&SessionEntry> = chain[index + 1..]
+            .iter()
+            .copied()
+            .filter(|entry| matches!(entry.kind, SessionEntryKind::Message { .. }))
+            .collect();
+        let mut all_messages = snapshot_messages;
+        let mut last_usage = None;
+        for entry in &after {
+            if let SessionEntryKind::Message { message, usage } = &entry.kind {
+                all_messages.push(message.as_ref().clone());
+                if let Some(usage) = usage {
+                    last_usage = Some(usage.clone());
                 }
             }
-            return SessionContext {
-                messages: sanitize_messages(&all_messages),
-                latest_summary,
-                last_usage,
-                privacy: privacy_of_chain(&chain),
-            };
         }
+        return SessionContext {
+            messages: sanitize_messages(&all_messages),
+            latest_summary,
+            last_usage,
+            privacy: privacy_of_chain(&chain),
+        };
     }
 
     let mut selected: Vec<&SessionEntry> = if let Some(index) = snapshot_index {
@@ -1265,17 +1265,17 @@ pub fn build_session_context(entries: &[SessionEntry], leaf_id: Option<&str>) ->
         chain.clone()
     };
     let mut latest_summary: Option<String> = None;
-    if let Some(index) = snapshot_index {
-        if let SessionEntryKind::Compaction(compaction) = &chain[index].kind {
-            let trimmed = compaction.summary.trim();
-            if !trimmed.is_empty() {
-                latest_summary = Some(trimmed.to_string());
-            }
-            if let Some(first_kept) = &compaction.first_kept_entry_id {
-                if let Some(at) = chain.iter().position(|entry| entry.id == *first_kept) {
-                    selected = chain[at..].to_vec();
-                }
-            }
+    if let Some(index) = snapshot_index
+        && let SessionEntryKind::Compaction(compaction) = &chain[index].kind
+    {
+        let trimmed = compaction.summary.trim();
+        if !trimmed.is_empty() {
+            latest_summary = Some(trimmed.to_string());
+        }
+        if let Some(first_kept) = &compaction.first_kept_entry_id
+            && let Some(at) = chain.iter().position(|entry| entry.id == *first_kept)
+        {
+            selected = chain[at..].to_vec();
         }
     }
     let body: Vec<&SessionEntry> = selected
@@ -1375,7 +1375,7 @@ fn list_sessions_in(
     Ok(out)
 }
 
-/// List v2 preview sessions for one project.
+/// List v2 sessions for one project.
 pub fn list_v2_sessions(cwd: &Path, xlr_dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
     list_sessions_in(&session_v2_dir(cwd, xlr_dir), SessionStorage::V2)
 }
@@ -1388,7 +1388,7 @@ pub fn list_legacy_sessions(
     list_sessions_in(&legacy_session_dir(cwd, xlr_dir), SessionStorage::Legacy)
 }
 
-/// List v2 preview sessions plus read-only legacy sessions, newest first.
+/// List v2 sessions plus read-only legacy sessions, newest first.
 pub fn list_sessions(cwd: &Path, xlr_dir: &Path) -> Result<Vec<SessionSummary>, SessionError> {
     let mut all = list_v2_sessions(cwd, xlr_dir)?;
     all.extend(list_legacy_sessions(cwd, xlr_dir)?);
@@ -1441,7 +1441,7 @@ pub fn resolve_session_summary<'a>(
     }
 }
 
-/// Convenience: encode the canonical cwd exactly like the legacy TS store.
+/// Return the project directory key shared by the v1 and v2 session stores.
 pub fn encoded_project_dir(cwd: &Path) -> String {
     encode_project_path(cwd)
 }

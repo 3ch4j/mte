@@ -434,12 +434,11 @@ fn decode_entities(input: &str) -> String {
                         .as_bytes()
                         .first()
                         .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'=')
+                    && let Some(value) = named_entity(name)
                 {
-                    if let Some(value) = named_entity(name) {
-                        out.push_str(value);
-                        i += 1 + name_len;
-                        continue;
-                    }
+                    out.push_str(value);
+                    i += 1 + name_len;
+                    continue;
                 }
             }
         }
@@ -1327,15 +1326,15 @@ mod tests {
                 .and_then(|value| value.strip_suffix(']'))
                 .unwrap_or(host);
             let err = validate_url(&url).and_then(|()| {
-                if let Ok(v4) = bare.parse::<Ipv4Addr>() {
-                    if !is_public_ipv4(v4) {
-                        return Err(format!("blocked: {v4} is not a public address"));
-                    }
+                if let Ok(v4) = bare.parse::<Ipv4Addr>()
+                    && !is_public_ipv4(v4)
+                {
+                    return Err(format!("blocked: {v4} is not a public address"));
                 }
-                if let Ok(v6) = bare.parse::<Ipv6Addr>() {
-                    if !is_public_ipv6(v6) {
-                        return Err(format!("blocked: {v6} is not a public address"));
-                    }
+                if let Ok(v6) = bare.parse::<Ipv6Addr>()
+                    && !is_public_ipv6(v6)
+                {
+                    return Err(format!("blocked: {v6} is not a public address"));
                 }
                 Ok(())
             });
@@ -1362,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn html_pre_whitespace_inline_collapse_nbsp_title_and_svg_match_ts() {
+    fn html_preserves_pre_whitespace_collapses_inline_text_and_handles_titles_and_svg() {
         // <pre> keeps indentation, internal spaces and blank lines.
         let (text, _) = html_to_text("<pre>  indented\n    code</pre>");
         assert_eq!(text, "  indented\n    code");

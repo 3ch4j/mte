@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_matches_ts_tool_contract() {
+    fn schema_requires_path_and_uses_one_based_offsets() {
         let schema = schema();
         assert_eq!(schema.name, "read");
         assert_eq!(schema.parameters["required"], json!(["path"]));

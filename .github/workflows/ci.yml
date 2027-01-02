@@ -29,6 +29,11 @@ jobs:
           rustc --version
           cargo --version
           rustup component add rustfmt clippy
+      - name: Rust 1.96.0 locked workspace check
+        shell: bash
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --no-self-update
+          cargo +1.96.0 check --locked --workspace --all-targets
       - name: Cargo.lock check
         shell: bash
         run: |
@@ -124,7 +129,7 @@ jobs:
             echo ""
             echo "| Gate | Status |"
             echo "|---|---|"
-            echo "| \`quality\` (Cargo.lock, rustfmt, clippy) | \`${RES_QUALITY}\` |"
+            echo "| \`quality\` (Cargo.lock, rustfmt, clippy, Rust 1.96.0) | \`${RES_QUALITY}\` |"
             echo "| \`security\` (gitleaks) | \`${RES_SECURITY}\` |"
             echo "| \`test\` (Linux / macOS 15 Intel / Windows cargo test + release smoke) | \`${RES_TEST}\` |"
           } >> "$GITHUB_STEP_SUMMARY"

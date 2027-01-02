@@ -50,13 +50,13 @@ fn resolve_real_path(path: &Path) -> Result<PathBuf, String> {
                 return Ok(lexical_normalize(&real));
             }
             Err(_) => {
-                if let Ok(meta) = fs::symlink_metadata(&current) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "{}: unresolvable link (outside working directory?)",
-                            abs.display()
-                        ));
-                    }
+                if let Ok(meta) = fs::symlink_metadata(&current)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(format!(
+                        "{}: unresolvable link (outside working directory?)",
+                        abs.display()
+                    ));
                 }
                 let Some(name) = current.file_name() else {
                     return Ok(abs);
@@ -145,10 +145,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// Whether a REAL path (already resolved through symlinks) is protected: `.env*`,
 /// `providers.json`, `trusted.json` by basename, plus any exact protected config path.
 pub fn is_protected_path(real: &Path, protected_paths: &[PathBuf]) -> bool {
-    if let Some(name) = real.file_name().and_then(|name| name.to_str()) {
-        if is_protected_basename(name) {
-            return true;
-        }
+    if let Some(name) = real.file_name().and_then(|name| name.to_str())
+        && is_protected_basename(name)
+    {
+        return true;
     }
     protected_paths
         .iter()
@@ -296,13 +296,13 @@ fn set_file_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 /// directories/symlinks/special files, protected basenames, and refuses to create parents through
 /// a directory that moved after the path check. Returns the number of bytes written.
 pub fn replace_file(real: &Path, bytes: &[u8]) -> Result<usize, String> {
-    if let Some(name) = real.file_name().and_then(|name| name.to_str()) {
-        if is_protected_basename(name) {
-            return Err(format!(
-                "path is protected (xlr config): {}",
-                real.display()
-            ));
-        }
+    if let Some(name) = real.file_name().and_then(|name| name.to_str())
+        && is_protected_basename(name)
+    {
+        return Err(format!(
+            "path is protected (xlr config): {}",
+            real.display()
+        ));
     }
     let old = match fs::symlink_metadata(real) {
         Ok(metadata) => {
@@ -345,7 +345,7 @@ pub fn replace_file(real: &Path, bytes: &[u8]) -> Result<usize, String> {
         Err(err) => return Err(format!("cannot access {}: {err}", real.display())),
     };
     if old.is_some() {
-        // Like Bun.write/access(W_OK): a read-only existing file is refused rather than replaced.
+        // Refuse to replace an existing read-only file, even if its parent is writable.
         fs::OpenOptions::new()
             .write(true)
             .open(real)
@@ -416,11 +416,11 @@ pub fn replace_file(real: &Path, bytes: &[u8]) -> Result<usize, String> {
     }
     #[cfg(unix)]
     {
-        if mode != 0o600 {
-            if let Err(err) = set_file_mode(&tmp_path, mode) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(format!("cannot set mode on {}: {err}", real.display()));
-            }
+        if mode != 0o600
+            && let Err(err) = set_file_mode(&tmp_path, mode)
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("cannot set mode on {}: {err}", real.display()));
         }
     }
     let _ = mode;

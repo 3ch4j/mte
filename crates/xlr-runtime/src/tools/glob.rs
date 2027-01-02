@@ -23,7 +23,7 @@ pub fn schema() -> ToolSchema {
         parameters: json!({
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "Glob pattern relative to path (e.g. '**/*', 'src/**/*.ts')"},
+                "pattern": {"type": "string", "description": "Glob pattern relative to path (e.g. '**/*', 'src/**/*.rs')"},
                 "path": {"type": "string", "description": "Subdirectory to search (default '.')"},
                 "limit": {"type": "integer", "minimum": 1, "description": "Max file paths to return (default 200)"},
                 "include_ignored": {"type": "boolean", "description": "Include git-ignored files (default false)"}
@@ -203,7 +203,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_matches_ts_tool_contract() {
+    fn schema_requires_pattern() {
         let schema = schema();
         assert_eq!(schema.name, "glob");
         assert_eq!(schema.parameters["required"], json!(["pattern"]));
@@ -213,8 +213,8 @@ mod tests {
     fn lists_files_sorted_and_respects_limit_and_gitignore() {
         let (_dir, cwd) = setup(
             &[
-                ("src/b.ts", "b"),
-                ("src/a.ts", "a"),
+                ("src/b.rs", "b"),
+                ("src/a.rs", "a"),
                 ("root.txt", "r"),
                 ("ignored.txt", "i"),
                 (".gitignore", "ignored.txt\n"),
@@ -224,7 +224,7 @@ mod tests {
             true,
         );
         let out = run_glob(&cwd, &[], &json!({"pattern": "**/*"}), &canceled()).unwrap();
-        assert_eq!(out, "root.txt\nsrc/a.ts\nsrc/b.ts");
+        assert_eq!(out, "root.txt\nsrc/a.rs\nsrc/b.rs");
         assert!(!out.contains("ignored.txt"));
         assert!(!out.contains(".git"));
         assert!(!out.contains(".hidden.txt"));
@@ -251,11 +251,11 @@ mod tests {
         let out = run_glob(
             &cwd,
             &[],
-            &json!({"pattern": "*.ts", "path": "src"}),
+            &json!({"pattern": "*.rs", "path": "src"}),
             &canceled(),
         )
         .unwrap();
-        assert_eq!(out, "src/a.ts\nsrc/b.ts");
+        assert_eq!(out, "src/a.rs\nsrc/b.rs");
     }
 
     #[test]

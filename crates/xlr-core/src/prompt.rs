@@ -1,8 +1,6 @@
-//! Lean Slice 1 system prompt builder.
+//! System prompt builder for the seven built-in tools.
 //!
-//! The fixed instructions come first (a byte-stable cacheable prefix) and the volatile environment
-//! and AGENTS.md contents come last. It follows the v2 7-tool direction: no legacy mechatronics or
-//! hardware rules and no removed meta-tools (memory/task/skill/subagent).
+//! Keep the static cacheable prefix ahead of environment data, instructions, and indexes.
 
 /// Fixed prefix of the system prompt. Kept deliberately concise (~1.6 KB).
 pub const FIXED_SYSTEM_PROMPT: &str = r#"You are `xlr`, an autonomous terminal coding agent. Each turn sends this conversation to you, runs your tool calls, and appends their results. A reply without a tool call ends your turn; the next message continues. Work until the task is done or you are blocked.

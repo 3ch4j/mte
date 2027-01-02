@@ -116,12 +116,12 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         if arg == "-p" || arg == "--print" {
             flags.print = true;
-            if let Some(next) = args.get(index + 1) {
-                if !next.starts_with('-') {
-                    flags.inline_prompt = Some(next.clone());
-                    index += 2;
-                    continue;
-                }
+            if let Some(next) = args.get(index + 1)
+                && !next.starts_with('-')
+            {
+                flags.inline_prompt = Some(next.clone());
+                index += 2;
+                continue;
             }
             index += 1;
             continue;

@@ -1,6 +1,6 @@
 //! Bounded, Unicode-safe output clipping shared by the agent and runtime tools.
 
-/// Maximum characters kept in a tool result (same budget as the TypeScript runtime).
+/// Maximum number of Unicode scalar values kept in a tool result.
 pub const MAX_RESULT: usize = 30_000;
 
 const MARKER_ROOM: usize = 40;
@@ -45,19 +45,19 @@ fn clip_window(
     let tail_limit = byte_at_char(s, total.saturating_sub(tail_chars));
 
     let mut end = head_limit;
-    if let Some(pos) = s[..head_limit].rfind('\n') {
-        if char_len(&s[..pos]) >= head_chars / 2 {
-            end = pos;
-        }
+    if let Some(pos) = s[..head_limit].rfind('\n')
+        && char_len(&s[..pos]) >= head_chars / 2
+    {
+        end = pos;
     }
     let mut start = tail_limit;
-    if start > 0 {
-        if let Some(rel) = s[start..].find('\n') {
-            let candidate = start + rel + 1;
-            let removed = char_len(&s[start..candidate]);
-            if candidate <= s.len() && removed <= tail_chars / 2 {
-                start = candidate;
-            }
+    if start > 0
+        && let Some(rel) = s[start..].find('\n')
+    {
+        let candidate = start + rel + 1;
+        let removed = char_len(&s[start..candidate]);
+        if candidate <= s.len() && removed <= tail_chars / 2 {
+            start = candidate;
         }
     }
     if start < end {

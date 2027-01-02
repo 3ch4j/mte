@@ -624,7 +624,7 @@ async fn connect_timeout_is_not_retried() {
     assert_eq!(
         server.request_count(),
         1,
-        "connectTimeoutMs must fail on attempt 1"
+        "a connection timeout must fail on attempt 1"
     );
     assert!(
         started.elapsed() < Duration::from_millis(700),

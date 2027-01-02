@@ -84,9 +84,9 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
     }
     message.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in message.chunks_exact(64) {
+    for chunk in message.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (index, bytes) in chunk.chunks_exact(4).enumerate() {
+        for (index, bytes) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[index] = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
         for index in 16..64 {
@@ -1283,10 +1283,11 @@ impl PrivacySessionState {
         if is_glob_pattern(&normalized_rule) {
             let mut rels = BTreeSet::new();
             for base in [&self.cwd, &self.root_real, &self.root_cwd] {
-                if let Some(rel) = relative_posix(base, real_path) {
-                    if !rel.is_empty() && !rel.starts_with("..") {
-                        rels.insert(rel);
-                    }
+                if let Some(rel) = relative_posix(base, real_path)
+                    && !rel.is_empty()
+                    && !rel.starts_with("..")
+                {
+                    rels.insert(rel);
                 }
             }
             let patterns = if normalized_rule.contains('/') {
@@ -1308,12 +1309,11 @@ impl PrivacySessionState {
                     }
                 }
             }
-            if !normalized_rule.contains('/') {
-                if let Some(basename) = real_path.file_name().and_then(|name| name.to_str()) {
-                    if glob_match(&normalized_rule, basename).unwrap_or(true) {
-                        return true;
-                    }
-                }
+            if !normalized_rule.contains('/')
+                && let Some(basename) = real_path.file_name().and_then(|name| name.to_str())
+                && glob_match(&normalized_rule, basename).unwrap_or(true)
+            {
+                return true;
             }
             return false;
         }

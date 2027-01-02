@@ -442,10 +442,10 @@ mod tests {
             .await
         });
         let pid = loop {
-            if let Ok(text) = std::fs::read_to_string(&pid_file) {
-                if let Ok(pid) = text.trim().parse::<u32>() {
-                    break pid;
-                }
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };

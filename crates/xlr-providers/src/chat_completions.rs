@@ -98,8 +98,7 @@ impl ProviderConfig {
     }
 }
 
-/// `completionsUrl(baseUrl)`: trim trailing `/`, drop one trailing `/chat/completions`, append
-/// `/chat/completions`; preserve subpaths and the query string, never add `/v1`.
+/// Append `/chat/completions` once, preserving the base path and query. Never add `/v1`.
 pub fn completions_url(base_url: &str) -> Result<Url, String> {
     let mut url = Url::parse(base_url.trim())
         .map_err(|_| "invalid baseUrl: must be an http:// or https:// URL".to_string())?;
@@ -264,8 +263,7 @@ pub struct ChatCompletionsProvider {
 impl ChatCompletionsProvider {
     pub fn new(config: ProviderConfig) -> Result<Self, ProviderError> {
         let redactor = Redactor::new(collect_secrets(&config));
-        // Connect/header wait is bounded by the explicit header timeout in complete_turn so a
-        // connectTimeoutMs expiry is classified and never retried.
+        // The explicit header timeout in complete_turn covers connection setup and the response.
         let client = Client::builder().build().map_err(|err| {
             ProviderError::failed(
                 redactor.sanitize(&format!("failed to initialize HTTP client: {err}")),
@@ -480,14 +478,12 @@ impl ChatProvider for ChatCompletionsProvider {
         Box::pin(async move {
             if self.config.protocol != Protocol::ChatCompletions {
                 return Err(self.fail(format!(
-                    "provider protocol \"{}\" is not supported in this Slice 1 build (only chat-completions)",
+                    "protocol \"{}\" is not supported by the Chat Completions adapter; use UnifiedProvider for protocol dispatch",
                     self.config.protocol.as_str()
                 )));
             }
             if self.config.model.trim().is_empty() {
-                return Err(ProviderError::failed(
-                    "No model selected. Run /model to choose one.",
-                ));
+                return Err(ProviderError::failed(crate::MISSING_MODEL));
             }
             let url = completions_url(&self.config.base_url).map_err(|err| self.fail(err))?;
             let headers = build_request_headers(&self.config).map_err(|err| self.fail(err))?;
@@ -531,7 +527,7 @@ impl ChatProvider for ChatCompletionsProvider {
                 let response = match attempt_result {
                     Ok(response) => response,
                     Err(SendFailure::TimedOut(ms)) => {
-                        // connectTimeoutMs is the user's maximum wait: never retried.
+                        // A connection or response-header timeout is not retryable.
                         let message = if ms == 0 {
                             "provider request timed out".to_string()
                         } else {
@@ -852,10 +848,10 @@ impl StreamState {
             return Err(format!("provider error: {}", error_message(error)));
         }
 
-        if let Some(usage_value) = obj.get("usage").filter(|v| !v.is_null()) {
-            if let Some(usage) = parse_usage(usage_value) {
-                self.usage = Some(usage);
-            }
+        if let Some(usage_value) = obj.get("usage").filter(|v| !v.is_null())
+            && let Some(usage) = parse_usage(usage_value)
+        {
+            self.usage = Some(usage);
         }
 
         if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
@@ -864,18 +860,18 @@ impl StreamState {
                     continue;
                 };
                 if let Some(delta) = choice_obj.get("delta").and_then(Value::as_object) {
-                    if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                        if !content.is_empty() {
-                            self.content.push_str(content);
-                            on_delta(StreamDelta::Text(content.to_string()));
-                        }
+                    if let Some(content) = delta.get("content").and_then(Value::as_str)
+                        && !content.is_empty()
+                    {
+                        self.content.push_str(content);
+                        on_delta(StreamDelta::Text(content.to_string()));
                     }
                     for key in ["reasoning_content", "reasoning"] {
-                        if let Some(reasoning) = delta.get(key).and_then(Value::as_str) {
-                            if !reasoning.is_empty() {
-                                self.reasoning.push_str(reasoning);
-                                on_delta(StreamDelta::Reasoning(reasoning.to_string()));
-                            }
+                        if let Some(reasoning) = delta.get(key).and_then(Value::as_str)
+                            && !reasoning.is_empty()
+                        {
+                            self.reasoning.push_str(reasoning);
+                            on_delta(StreamDelta::Reasoning(reasoning.to_string()));
                         }
                     }
                     if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -884,10 +880,10 @@ impl StreamState {
                         }
                     }
                 }
-                if let Some(reason) = choice_obj.get("finish_reason").and_then(Value::as_str) {
-                    if !reason.is_empty() {
-                        self.finish_reason = Some(FinishReason::from_wire(reason));
-                    }
+                if let Some(reason) = choice_obj.get("finish_reason").and_then(Value::as_str)
+                    && !reason.is_empty()
+                {
+                    self.finish_reason = Some(FinishReason::from_wire(reason));
                 }
             }
         }
@@ -954,10 +950,10 @@ fn error_message(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_string();
     }
-    if let Some(obj) = value.as_object() {
-        if let Some(message) = obj.get("message").and_then(Value::as_str) {
-            return message.to_string();
-        }
+    if let Some(obj) = value.as_object()
+        && let Some(message) = obj.get("message").and_then(Value::as_str)
+    {
+        return message.to_string();
     }
     serde_json::to_string(value).unwrap_or_else(|_| "<error>".to_string())
 }

@@ -34,7 +34,7 @@ pub fn schema() -> ToolSchema {
                 "pattern": {"type": "string", "description": "Regular expression"},
                 "path": {"type": "string", "description": "File or directory to search (relative to the working directory)"},
                 "ignore_case": {"type": "boolean", "description": "Case-insensitive matching (default false)"},
-                "glob": {"type": "string", "description": "Filter files by glob (e.g. '*.ts', 'src/**/*.py')"},
+                "glob": {"type": "string", "description": "Filter files by glob (e.g. '*.rs', 'src/**/*.py')"},
                 "context": {"type": "integer", "minimum": 0, "maximum": MAX_CONTEXT, "description": "Context lines before and after (0-10, default 0)"}
             },
             "required": ["pattern"]
@@ -269,10 +269,10 @@ pub fn run_search(
             .strip_prefix(&cwd_real)
             .map(normalize_rel_path)
             .unwrap_or_else(|_| normalize_rel_path(&target_real));
-        if let Some(glob) = glob_matcher {
-            if !glob.is_match(&rel) {
-                return Ok("No matches".to_string());
-            }
+        if let Some(glob) = glob_matcher
+            && !glob.is_match(&rel)
+        {
+            return Ok("No matches".to_string());
         }
         search_one_file(
             &matcher,
@@ -330,10 +330,10 @@ pub fn run_search(
             if rel_string == ".git" || rel_string.starts_with(".git/") {
                 continue;
             }
-            if let Some(glob) = glob_matcher {
-                if !glob.is_match(&rel_string) {
-                    continue;
-                }
+            if let Some(glob) = glob_matcher
+                && !glob.is_match(&rel_string)
+            {
+                continue;
             }
             let real = match fs::canonicalize(path) {
                 Ok(real) => real,
@@ -398,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_matches_ts_tool_contract() {
+    fn schema_requires_pattern_and_limits_context() {
         let schema = schema();
         assert_eq!(schema.name, "search");
         assert_eq!(schema.parameters["required"], json!(["pattern"]));
@@ -432,24 +432,24 @@ mod tests {
         let (_dir, cwd) = setup(
             &[
                 (
-                    "a.ts",
-                    "const Value = 1;\nconst other = 2;\nconst value = 3;\nconst tail = 4;\n",
+                    "a.rs",
+                    "enum Value {}\nconst OTHER: u8 = 2;\nfn value() {}\nfn tail() {}\n",
                 ),
                 ("b.py", "value = 1\n"),
-                ("dir/c.ts", "VALUE = 9\n"),
+                ("dir/c.rs", "const VALUE: u8 = 9;\n"),
             ],
             false,
         );
         let out = run_search(
             &cwd,
             &[],
-            &json!({"pattern": "value", "ignore_case": true, "glob": "*.ts"}),
+            &json!({"pattern": "value", "ignore_case": true, "glob": "*.rs"}),
             &canceled(),
         )
         .unwrap();
-        assert!(out.contains("a.ts:1:const Value = 1;"));
-        assert!(out.contains("a.ts:3:const value = 3;"));
-        assert!(out.contains("dir/c.ts:1:VALUE = 9"));
+        assert!(out.contains("a.rs:1:enum Value {}"));
+        assert!(out.contains("a.rs:3:fn value() {}"));
+        assert!(out.contains("dir/c.rs:1:const VALUE: u8 = 9;"));
         assert!(!out.contains("b.py"));
 
         let out = run_search(
@@ -459,8 +459,8 @@ mod tests {
             &canceled(),
         )
         .unwrap();
-        assert!(out.contains("dir/c.ts:1:VALUE = 9"));
-        assert!(!out.contains("a.ts"));
+        assert!(out.contains("dir/c.rs:1:const VALUE: u8 = 9;"));
+        assert!(!out.contains("a.rs"));
 
         let out = run_search(
             &cwd,
@@ -469,8 +469,8 @@ mod tests {
             &canceled(),
         )
         .unwrap();
-        assert!(out.contains("a.ts-2-const other = 2;"));
-        assert!(out.contains("a.ts:1:const Value = 1;"));
+        assert!(out.contains("a.rs-2-const OTHER: u8 = 2;"));
+        assert!(out.contains("a.rs:1:enum Value {}"));
     }
 
     #[test]

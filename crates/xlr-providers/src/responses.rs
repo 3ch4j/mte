@@ -33,8 +33,8 @@ const OWNED_BODY: [&str; 7] = [
     "instructions",
 ];
 
-/// `responsesUrl(baseUrl)`: drop one trailing `/responses` or `/chat/completions`, append `/responses`,
-/// preserve subpaths and the query string, never add `/v1`.
+/// Replace a trailing `/chat/completions` or `/responses` with `/responses`, or append it.
+/// Preserve subpaths and the query string; never add `/v1`.
 pub fn responses_url(base_url: &str) -> Result<Url, String> {
     let mut url = parse_base_url(base_url)?;
     let mut path = url.path().trim_end_matches('/').to_string();
@@ -100,14 +100,14 @@ fn translate(messages: &[Message], tools: &[ToolSchema]) -> (String, Vec<Value>,
                     clean.remove("status");
                     input.push(Value::Object(clean));
                 }
-                if let Some(content) = &message.content {
-                    if !content.is_empty() {
-                        input.push(json!({
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{ "type": "output_text", "text": content }],
-                        }));
-                    }
+                if let Some(content) = &message.content
+                    && !content.is_empty()
+                {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": content }],
+                    }));
                 }
                 for call in message.tool_calls() {
                     let arguments = if call.function.arguments.trim().is_empty() {
@@ -263,23 +263,21 @@ impl ResponsesParser {
         item_id: Option<&str>,
         call_id: Option<&str>,
     ) -> Option<usize> {
-        if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
-            if let Some(pos) = self
+        if let Some(item_id) = item_id.filter(|id| !id.is_empty())
+            && let Some(pos) = self
                 .calls
                 .iter()
                 .position(|entry| entry.item_id.as_deref() == Some(item_id) || entry.id == item_id)
-            {
-                return Some(pos);
-            }
+        {
+            return Some(pos);
         }
-        if let Some(call_id) = call_id.filter(|id| !id.is_empty()) {
-            if let Some(pos) = self
+        if let Some(call_id) = call_id.filter(|id| !id.is_empty())
+            && let Some(pos) = self
                 .calls
                 .iter()
                 .position(|entry| entry.id == call_id || entry.item_id.as_deref() == Some(call_id))
-            {
-                return Some(pos);
-            }
+        {
+            return Some(pos);
         }
         let index = index?;
         let pos = self
@@ -287,17 +285,17 @@ impl ResponsesParser {
             .iter()
             .position(|entry| entry.output_index == Some(index))?;
         let candidate = &self.calls[pos];
-        if let Some(call_id) = call_id.filter(|id| !id.is_empty()) {
-            if !candidate.id.is_empty() && candidate.id != call_id {
-                return None;
-            }
+        if let Some(call_id) = call_id.filter(|id| !id.is_empty())
+            && !candidate.id.is_empty()
+            && candidate.id != call_id
+        {
+            return None;
         }
-        if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
-            if let Some(existing) = candidate.item_id.as_deref() {
-                if existing != item_id {
-                    return None;
-                }
-            }
+        if let Some(item_id) = item_id.filter(|id| !id.is_empty())
+            && let Some(existing) = candidate.item_id.as_deref()
+            && existing != item_id
+        {
+            return None;
         }
         Some(pos)
     }
@@ -313,10 +311,10 @@ impl ResponsesParser {
             if let Some(item_id) = item_id.filter(|id| !id.is_empty()) {
                 entry.item_id = Some(item_id.to_string());
             }
-            if entry.id.is_empty() {
-                if let Some(call_id) = call_id.filter(|id| !id.is_empty()) {
-                    entry.id = call_id.to_string();
-                }
+            if entry.id.is_empty()
+                && let Some(call_id) = call_id.filter(|id| !id.is_empty())
+            {
+                entry.id = call_id.to_string();
             }
             if entry.output_index.is_none() && index.is_some() {
                 entry.output_index = index;
@@ -410,50 +408,50 @@ impl StreamParser for ResponsesParser {
         };
         match event_type {
             "response.output_text.delta" => {
-                if let Some(delta) = object.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        self.content.push_str(delta);
-                        on_delta(StreamDelta::Text(delta.to_string()));
-                        if let Some(id) = object.get("item_id").and_then(Value::as_str) {
-                            if !id.is_empty() {
-                                self.text_seen_ids.insert(id.to_string());
-                            }
-                        }
-                        if let Some(index) = index_of(object) {
-                            self.text_seen_indices.insert(index);
-                        }
-                        if object
-                            .get("item_id")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                            && index_of(object).is_none()
-                        {
-                            self.saw_text_delta_anonymous = true;
-                        }
+                if let Some(delta) = object.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.content.push_str(delta);
+                    on_delta(StreamDelta::Text(delta.to_string()));
+                    if let Some(id) = object.get("item_id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        self.text_seen_ids.insert(id.to_string());
+                    }
+                    if let Some(index) = index_of(object) {
+                        self.text_seen_indices.insert(index);
+                    }
+                    if object
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                        && index_of(object).is_none()
+                    {
+                        self.saw_text_delta_anonymous = true;
                     }
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(delta) = object.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        self.reasoning_streamed.push_str(delta);
-                        on_delta(StreamDelta::Reasoning(delta.to_string()));
-                        if let Some(id) = object.get("item_id").and_then(Value::as_str) {
-                            if !id.is_empty() {
-                                self.reasoning_seen_ids.insert(id.to_string());
-                            }
-                        }
-                        if let Some(index) = index_of(object) {
-                            self.reasoning_seen_indices.insert(index);
-                        }
-                        if object
-                            .get("item_id")
-                            .and_then(Value::as_str)
-                            .is_none_or(str::is_empty)
-                            && index_of(object).is_none()
-                        {
-                            self.saw_reasoning_delta_anonymous = true;
-                        }
+                if let Some(delta) = object.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.reasoning_streamed.push_str(delta);
+                    on_delta(StreamDelta::Reasoning(delta.to_string()));
+                    if let Some(id) = object.get("item_id").and_then(Value::as_str)
+                        && !id.is_empty()
+                    {
+                        self.reasoning_seen_ids.insert(id.to_string());
+                    }
+                    if let Some(index) = index_of(object) {
+                        self.reasoning_seen_indices.insert(index);
+                    }
+                    if object
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(str::is_empty)
+                        && index_of(object).is_none()
+                    {
+                        self.saw_reasoning_delta_anonymous = true;
                     }
                 }
             }
@@ -468,22 +466,22 @@ impl StreamParser for ResponsesParser {
                         let call_id = item.get("call_id").and_then(Value::as_str);
                         let pos = self.register_call(index, item_id, call_id);
                         let entry = &mut self.calls[pos];
-                        if let Some(call_id) = call_id.filter(|id| !id.is_empty()) {
-                            if entry.id.is_empty() {
-                                entry.id = call_id.to_string();
-                            }
+                        if let Some(call_id) = call_id.filter(|id| !id.is_empty())
+                            && entry.id.is_empty()
+                        {
+                            entry.id = call_id.to_string();
                         }
-                        if entry.name.is_empty() {
-                            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                                if !name.is_empty() {
-                                    entry.name = name.to_string();
-                                }
-                            }
+                        if entry.name.is_empty()
+                            && let Some(name) = item.get("name").and_then(Value::as_str)
+                            && !name.is_empty()
+                        {
+                            entry.name = name.to_string();
                         }
-                        if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
-                            if !arguments.is_empty() && entry.initial_arguments.is_none() {
-                                entry.initial_arguments = Some(arguments.to_string());
-                            }
+                        if let Some(arguments) = item.get("arguments").and_then(Value::as_str)
+                            && !arguments.is_empty()
+                            && entry.initial_arguments.is_none()
+                        {
+                            entry.initial_arguments = Some(arguments.to_string());
                         }
                     }
                     Some("reasoning") => self.store_reasoning_item(item),
@@ -491,27 +489,26 @@ impl StreamParser for ResponsesParser {
                 }
             }
             "response.function_call_arguments.delta" => {
-                if let Some(delta) = object.get("delta").and_then(Value::as_str) {
-                    if !delta.is_empty() {
-                        let index = index_of(object);
-                        let item_id = object.get("item_id").and_then(Value::as_str);
-                        let pos = match self.find_call(index, item_id, None) {
-                            Some(pos) => pos,
-                            None => self.register_call(index, item_id, None),
-                        };
-                        self.calls[pos].arguments.push_str(delta);
-                    }
+                if let Some(delta) = object.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    let index = index_of(object);
+                    let item_id = object.get("item_id").and_then(Value::as_str);
+                    let pos = match self.find_call(index, item_id, None) {
+                        Some(pos) => pos,
+                        None => self.register_call(index, item_id, None),
+                    };
+                    self.calls[pos].arguments.push_str(delta);
                 }
             }
             "response.function_call_arguments.done" => {
                 let index = index_of(object);
                 let item_id = object.get("item_id").and_then(Value::as_str);
-                if let Some(pos) = self.find_call(index, item_id, None) {
-                    if self.calls[pos].arguments.is_empty() {
-                        if let Some(arguments) = object.get("arguments").and_then(Value::as_str) {
-                            self.calls[pos].arguments = arguments.to_string();
-                        }
-                    }
+                if let Some(pos) = self.find_call(index, item_id, None)
+                    && self.calls[pos].arguments.is_empty()
+                    && let Some(arguments) = object.get("arguments").and_then(Value::as_str)
+                {
+                    self.calls[pos].arguments = arguments.to_string();
                 }
             }
             "response.output_item.done" => {
@@ -525,20 +522,20 @@ impl StreamParser for ResponsesParser {
                         let call_id = item.get("call_id").and_then(Value::as_str);
                         let pos = self.register_call(index, item_id, call_id);
                         let entry = &mut self.calls[pos];
-                        if let Some(call_id) = call_id.filter(|id| !id.is_empty()) {
-                            if entry.id.is_empty() {
-                                entry.id = call_id.to_string();
-                            }
+                        if let Some(call_id) = call_id.filter(|id| !id.is_empty())
+                            && entry.id.is_empty()
+                        {
+                            entry.id = call_id.to_string();
                         }
-                        if entry.name.is_empty() {
-                            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                                entry.name = name.to_string();
-                            }
+                        if entry.name.is_empty()
+                            && let Some(name) = item.get("name").and_then(Value::as_str)
+                        {
+                            entry.name = name.to_string();
                         }
-                        if let Some(arguments) = item.get("arguments").and_then(Value::as_str) {
-                            if !arguments.is_empty() {
-                                entry.arguments = arguments.to_string();
-                            }
+                        if let Some(arguments) = item.get("arguments").and_then(Value::as_str)
+                            && !arguments.is_empty()
+                        {
+                            entry.arguments = arguments.to_string();
                         }
                     }
                     Some("reasoning") => {
@@ -550,12 +547,10 @@ impl StreamParser for ResponsesParser {
                                     continue;
                                 };
                                 if part.get("type").and_then(Value::as_str) == Some("summary_text")
+                                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                                    && !text.is_empty()
                                 {
-                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                        if !text.is_empty() {
-                                            parts.push(text.to_string());
-                                        }
-                                    }
+                                    parts.push(text.to_string());
                                 }
                             }
                         }
@@ -584,12 +579,11 @@ impl StreamParser for ResponsesParser {
                                 let Some(part) = part.as_object() else {
                                     continue;
                                 };
-                                if part.get("type").and_then(Value::as_str) == Some("output_text") {
-                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                        if !text.is_empty() {
-                                            parts.push(text.to_string());
-                                        }
-                                    }
+                                if part.get("type").and_then(Value::as_str) == Some("output_text")
+                                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                                    && !text.is_empty()
+                                {
+                                    parts.push(text.to_string());
                                 }
                             }
                         }
@@ -736,9 +730,7 @@ impl ChatProvider for ResponsesProvider {
     ) -> Pin<Box<dyn Future<Output = Result<ModelReply, ProviderError>> + 'a>> {
         Box::pin(async move {
             if self.config.model.trim().is_empty() {
-                return Err(ProviderError::failed(
-                    "No model selected. Run /model to choose one.",
-                ));
+                return Err(ProviderError::failed(crate::MISSING_MODEL));
             }
             let url =
                 responses_url(&self.config.base_url).map_err(|err| fail(&self.redactor, err))?;

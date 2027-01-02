@@ -611,11 +611,11 @@ fn sigint_cancels_shell_and_kills_grandchild_tree() {
     let pid_file = sandbox.work.join("grandchild.pid");
     let mut grandchild_pid = None;
     for _ in 0..200 {
-        if let Ok(text) = fs::read_to_string(&pid_file) {
-            if let Ok(pid) = text.trim().parse::<u32>() {
-                grandchild_pid = Some(pid);
-                break;
-            }
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            grandchild_pid = Some(pid);
+            break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -805,14 +805,9 @@ fn providers_json_profile_is_read_only_compatible_and_cwd_dotenv_is_ignored() {
     let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
     let errors: Vec<&Value> = events.iter().filter(|e| e["type"] == "error").collect();
     assert_eq!(errors.len(), 1);
-    assert!(
-        errors[0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("config file not found"),
-        "{}",
-        errors[0]
-    );
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.contains("config file not found"), "{message}");
+    assert!(message.contains("--config <file>"), "{message}");
     assert_eq!(
         server2.request_count(),
         0,
@@ -859,7 +854,15 @@ fn version_help_usage_and_protocol_errors() {
     );
     assert_eq!(output.status.code(), Some(1));
     let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
-    assert!(events.iter().any(|e| e["type"] == "error"));
+    let error_event = events
+        .iter()
+        .find(|e| e["type"] == "error")
+        .expect("missing config error event");
+    let error_message = error_event["message"].as_str().unwrap_or_default();
+    assert!(
+        error_message.contains("missing.env"),
+        "expected missing config error to name the path, got: {error_message}"
+    );
     assert_eq!(result_event(&events)["exitCode"], 1);
 }
 
@@ -1513,6 +1516,29 @@ fn print_rejects_empty_model_override() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn print_missing_model_points_to_supported_configuration_for_all_protocols() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![text_delta("unexpected request"), done_line()])
+    });
+    for protocol in ["chat-completions", "responses", "anthropic", "gemini"] {
+        let sandbox = Sandbox::new(
+            &server.base_url(),
+            &["MODEL=", &format!("API_PROTOCOL={protocol}")],
+        );
+        let output = run_cli(
+            &sandbox,
+            &["--config", sandbox.config_str(), "-p", "hi"],
+            None,
+        );
+        assert_eq!(output.status.code(), Some(1), "{protocol}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("Set MODEL"), "{protocol}: {stderr}");
+        assert!(stderr.contains("--model <name>"), "{protocol}: {stderr}");
+    }
+    assert_eq!(server.request_count(), 0);
 }
 
 #[test]

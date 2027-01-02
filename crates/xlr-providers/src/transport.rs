@@ -422,7 +422,7 @@ pub(crate) async fn send_and_read<P: StreamParser>(
         let response = match attempt_result {
             Ok(response) => response,
             Err(SendFailure::TimedOut(ms)) => {
-                // connectTimeoutMs is the user's maximum wait: never retried.
+                // A connection or response-header timeout is not retryable.
                 let message = if ms == 0 {
                     "provider request timed out".to_string()
                 } else {
@@ -582,10 +582,10 @@ pub(crate) fn error_message(value: &Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_string();
     }
-    if let Some(object) = value.as_object() {
-        if let Some(message) = object.get("message").and_then(Value::as_str) {
-            return message.to_string();
-        }
+    if let Some(object) = value.as_object()
+        && let Some(message) = object.get("message").and_then(Value::as_str)
+    {
+        return message.to_string();
     }
     serde_json::to_string(value).unwrap_or_else(|_| "<error>".to_string())
 }
