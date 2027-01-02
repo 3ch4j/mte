@@ -854,7 +854,15 @@ fn version_help_usage_and_protocol_errors() {
     );
     assert_eq!(output.status.code(), Some(1));
     let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
-    assert!(events.iter().any(|e| e["type"] == "error"));
+    let error_event = events
+        .iter()
+        .find(|e| e["type"] == "error")
+        .expect("missing config error event");
+    let error_message = error_event["message"].as_str().unwrap_or_default();
+    assert!(
+        error_message.contains("missing.env"),
+        "expected missing config error to name the path, got: {error_message}"
+    );
     assert_eq!(result_event(&events)["exitCode"], 1);
 }
 
