@@ -17,7 +17,7 @@ This roadmap tracks the shipped Rust binary separately from library code. A feat
 - [x] Append-only JSONL session store, read-only v1 compatibility, and explicit library import to v2.
 - [x] Lazy stdio MCP client with project trust and filtered subprocess environment.
 - [x] Enforce privacy policy on the actual CLI read, persistence, and provider-disclosure paths. Verify denial and invalid-config paths end to end.
-- [ ] Wire session saving and resume into the CLI, enforcing privacy and keeping v1 files read-only.
+- [x] Wire session saving and resume into the CLI, enforcing privacy and keeping v1 files read-only.
 - [ ] Expose explicit MCP activation in the CLI with trust, approval, cancellation, and cleanup tested end to end. No subprocesses should start before activation.
 
 ## Follow-ups to scope separately

@@ -1639,3 +1639,373 @@ fn l1_interactive_privacy_grant_disclosure_reports_unknown_destination() {
     assert!(stdout.contains("disclosure none"), "{stdout}");
     assert_eq!(server.request_count(), 0);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Session CLI integration (interactive REPL)
+
+fn xlr_dir(sandbox: &Sandbox) -> PathBuf {
+    sandbox.home.join(".xlr")
+}
+
+fn jsonl_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn v2_dir(sandbox: &Sandbox) -> PathBuf {
+    xlr_runtime::session_v2_dir(&sandbox.work, &xlr_dir(sandbox))
+}
+
+fn legacy_dir(sandbox: &Sandbox) -> PathBuf {
+    xlr_runtime::legacy_session_dir(&sandbox.work, &xlr_dir(sandbox))
+}
+
+#[test]
+fn l1_interactive_no_session_creates_zero_files() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("hi answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--no-session"],
+        "hello\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("hi answer"));
+    assert_eq!(server.request_count(), 1);
+    assert!(jsonl_files(&v2_dir(&sandbox)).is_empty());
+    assert!(jsonl_files(&legacy_dir(&sandbox)).is_empty());
+}
+
+#[test]
+fn l2_interactive_sessions_resume_clear_and_status() {
+    let server = FakeServer::start(|_req, index| {
+        let text = match index {
+            0 => "first answer",
+            1 => "resumed answer",
+            _ => "after clear answer",
+        };
+        ResponseSpec::sse(vec![text_delta(text), finish_chunk("stop"), done_line()])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let first = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str()],
+        "/status\nfirst prompt\n/status\n/sessions\n/exit\n",
+    );
+    assert!(
+        first.status.success(),
+        "exit={:?} stderr={}",
+        first.status.code(),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        first.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert!(!first_stdout.contains('\x1b'), "{first_stdout:?}");
+    assert!(first_stdout.contains("session:  (none)"), "{first_stdout}");
+    assert!(first_stdout.contains("first answer"), "{first_stdout}");
+    let files = jsonl_files(&v2_dir(&sandbox));
+    assert_eq!(files.len(), 1, "{files:?}");
+    let id = xlr_runtime::inspect_session(&files[0]).unwrap().id;
+    assert!(
+        first_stdout.contains(&format!("session:  {id} (v2)")),
+        "{first_stdout}"
+    );
+    assert!(
+        first_stdout.contains(&format!("{id}  [v2]  2 messages  first prompt")),
+        "{first_stdout}"
+    );
+
+    let input = format!(
+        "/resume {id}\n/status\nresumed prompt\n/clear\n/status\n/sessions\nsecond prompt\n/exit\n"
+    );
+    let second = run_line_cli(&sandbox, &["--config", sandbox.config_str()], &input);
+    assert!(
+        second.status.success(),
+        "exit={:?} stderr={}",
+        second.status.code(),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert!(
+        second.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_stdout = String::from_utf8_lossy(&second.stdout).into_owned();
+    assert!(!second_stdout.contains('\x1b'), "{second_stdout:?}");
+    assert!(
+        second_stdout.contains(&format!("resumed session {id} [v2] (2 messages)")),
+        "{second_stdout}"
+    );
+    assert!(
+        second_stdout.contains(&format!("session:  {id} (v2)")),
+        "{second_stdout}"
+    );
+    assert!(second_stdout.contains("resumed answer"), "{second_stdout}");
+    assert!(second_stdout.contains("session cleared"), "{second_stdout}");
+    assert!(
+        second_stdout.contains("session:  (none)"),
+        "{second_stdout}"
+    );
+    assert!(
+        second_stdout.contains(&format!("{id}  [v2]  4 messages  first prompt")),
+        "{second_stdout}"
+    );
+    assert!(
+        second_stdout.contains("after clear answer"),
+        "{second_stdout}"
+    );
+
+    // /resume appended the resumed turn to the old v2 file, and /clear then started a new v2
+    // file without mutating the old one on the next turn.
+    let files_after = jsonl_files(&v2_dir(&sandbox));
+    assert_eq!(files_after.len(), 2, "{files_after:?}");
+    let old_store = xlr_runtime::load_session(&files[0]).unwrap();
+    let old_messages: Vec<String> = old_store
+        .active_messages()
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect();
+    assert_eq!(
+        old_messages,
+        vec![
+            "first prompt",
+            "first answer",
+            "resumed prompt",
+            "resumed answer"
+        ]
+    );
+    let old_text = fs::read_to_string(&files[0]).unwrap();
+    assert!(!old_text.contains("second prompt"), "{old_text}");
+    assert!(!old_text.contains("after clear answer"), "{old_text}");
+    let new_file = files_after.iter().find(|path| *path != &files[0]).unwrap();
+    let new_id = xlr_runtime::inspect_session(new_file).unwrap().id;
+    assert_ne!(new_id, id);
+    let new_store = xlr_runtime::load_session(new_file).unwrap();
+    let new_messages: Vec<String> = new_store
+        .active_messages()
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect();
+    assert_eq!(new_messages, vec!["second prompt", "after clear answer"]);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let resumed_sent = requests[1].body["messages"].to_string();
+    assert!(resumed_sent.contains("first prompt"), "{resumed_sent}");
+    assert!(resumed_sent.contains("first answer"), "{resumed_sent}");
+    assert!(resumed_sent.contains("resumed prompt"), "{resumed_sent}");
+    let cleared_sent = requests[2].body["messages"].to_string();
+    assert!(!cleared_sent.contains("first prompt"), "{cleared_sent}");
+    assert!(!cleared_sent.contains("resumed answer"), "{cleared_sent}");
+    assert!(cleared_sent.contains("second prompt"), "{cleared_sent}");
+}
+
+#[test]
+fn l4_reading_restricted_without_persistence_grant_writes_zero_session_bytes() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_read",
+                    "read",
+                    r#"{"path":"restricted/secret.csv"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("should not reach"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "RESTRICTED_SESSION_DATA\n",
+    )
+    .unwrap();
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        "/privacy grant processing\nread secret\n/exit\n",
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stdout.contains("PRIVACY_DISCLOSURE_DENIED"), "{stdout}");
+    assert_eq!(server.request_count(), 1);
+    assert!(jsonl_files(&v2_dir(&sandbox)).is_empty());
+    assert!(jsonl_files(&legacy_dir(&sandbox)).is_empty());
+}
+
+#[test]
+fn l4_resuming_tainted_v2_enforces_disclosure_and_destination_binding() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_read",
+                    "read",
+                    r#"{"path":"restricted/secret.csv"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta(&format!("answer-{index}")),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "RESTRICTED_V2_RESUME_DATA\n",
+    )
+    .unwrap();
+
+    let create_input = [
+        "/privacy grant processing",
+        "/privacy grant disclosure",
+        "/privacy grant persistence",
+        "read secret",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let created = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        &create_input,
+    );
+    assert!(
+        created.status.success(),
+        "exit={:?} stderr={}",
+        created.status.code(),
+        String::from_utf8_lossy(&created.stderr)
+    );
+    assert!(created.stderr.is_empty());
+    let created_stdout = String::from_utf8_lossy(&created.stdout).into_owned();
+    assert!(created_stdout.contains("answer-1"), "{created_stdout}");
+    assert_eq!(server.request_count(), 2, "{created_stdout}");
+    let files = jsonl_files(&v2_dir(&sandbox));
+    assert_eq!(files.len(), 1, "{files:?}");
+    let id = xlr_runtime::inspect_session(&files[0]).unwrap().id;
+    let original_bytes = fs::read(&files[0]).unwrap();
+    let store = xlr_runtime::load_session(&files[0]).unwrap();
+    let header_privacy = store.header().privacy.as_ref().unwrap();
+    assert!(header_privacy.restricted);
+    assert!(header_privacy.destination_id.is_some());
+    assert!(header_privacy.destination_hash.is_some());
+
+    // Resume without a disclosure grant: blocked before HTTP, file unchanged.
+    let before = server.request_count();
+    let blocked = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--resume", &id],
+        "next prompt\n/exit\n",
+    );
+    assert!(
+        blocked.status.success(),
+        "exit={:?} stderr={}",
+        blocked.status.code(),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    let blocked_stdout = String::from_utf8_lossy(&blocked.stdout).into_owned();
+    assert!(
+        blocked_stdout.contains("PRIVACY_DISCLOSURE_DENIED"),
+        "{blocked_stdout}"
+    );
+    assert_eq!(server.request_count(), before);
+    assert_eq!(fs::read(&files[0]).unwrap(), original_bytes);
+
+    // Explicit disclosure grant for the bound destination allows the send.
+    let allowed = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--resume", &id],
+        "/privacy grant disclosure\nnext prompt\n/exit\n",
+    );
+    assert!(
+        allowed.status.success(),
+        "exit={:?} stderr={}",
+        allowed.status.code(),
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    let allowed_stdout = String::from_utf8_lossy(&allowed.stdout).into_owned();
+    assert!(allowed_stdout.contains("answer-2"), "{allowed_stdout}");
+    assert_eq!(server.request_count(), before + 1);
+    // Resumed restricted sessions stay persistence-frozen.
+    assert_eq!(fs::read(&files[0]).unwrap(), original_bytes);
+
+    // Changing provider/model destination is rejected with a mismatch even after granting.
+    let before = server.request_count();
+    let mismatch = run_line_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "--resume",
+            &id,
+            "--model",
+            "other-model",
+        ],
+        "/privacy grant disclosure\nnext prompt\n/exit\n",
+    );
+    assert!(
+        mismatch.status.success(),
+        "exit={:?} stderr={}",
+        mismatch.status.code(),
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+    let mismatch_stdout = String::from_utf8_lossy(&mismatch.stdout).into_owned();
+    assert!(
+        mismatch_stdout.contains("PRIVACY_DESTINATION_MISMATCH"),
+        "{mismatch_stdout}"
+    );
+    assert_eq!(server.request_count(), before);
+    assert_eq!(fs::read(&files[0]).unwrap(), original_bytes);
+}

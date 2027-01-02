@@ -830,6 +830,9 @@ fn version_help_usage_and_protocol_errors() {
     assert!(help.contains("--config"));
     assert!(help.contains("--json"));
     assert!(help.contains("--privacy"));
+    assert!(help.contains("--no-session"));
+    assert!(help.contains("--resume"));
+    assert!(help.contains("--continue"));
     assert!(help.contains("-p"));
 
     let output = run_cli(&sandbox, &["--json", "-p"], None);
@@ -2026,4 +2029,549 @@ fn l1_privacy_symlink_to_restricted_file_is_denied() {
     let read = &results["call_read"];
     assert!(read.contains("PRIVACY_PROCESSING_DENIED"), "{read}");
     assert!(!read.contains("SYMLINK_SECRET_BODY"), "{read}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Session CLI integration
+
+fn xlr_dir(sandbox: &Sandbox) -> PathBuf {
+    sandbox.home.join(".xlr")
+}
+
+fn jsonl_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn v2_session_dir(sandbox: &Sandbox) -> PathBuf {
+    xlr_runtime::session_v2_dir(&sandbox.work, &xlr_dir(sandbox))
+}
+
+fn legacy_session_dir_for(sandbox: &Sandbox) -> PathBuf {
+    xlr_runtime::legacy_session_dir(&sandbox.work, &xlr_dir(sandbox))
+}
+
+fn write_session_jsonl(dir: &std::path::Path, file_name: &str, id: &str, cwd: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let lines = [
+        json!({
+            "id": id,
+            "parentId": null,
+            "ts": "2026-01-01T10:00:00.000Z",
+            "type": "session",
+            "version": 1,
+            "cwd": cwd,
+            "model": "test-model"
+        }),
+        json!({
+            "id": format!("{id}u"),
+            "parentId": id,
+            "ts": "2026-01-01T10:00:01.000Z",
+            "type": "message",
+            "message": {"role": "user", "content": "saved question"}
+        }),
+        json!({
+            "id": format!("{id}a"),
+            "parentId": format!("{id}u"),
+            "ts": "2026-01-01T10:00:02.000Z",
+            "type": "message",
+            "message": {"role": "assistant", "content": "saved answer"}
+        }),
+    ];
+    let text: String = lines
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+        .collect();
+    fs::write(dir.join(file_name), text).unwrap();
+}
+
+#[test]
+fn l1_print_persists_v2_and_resume_continue_send_prior_history() {
+    let server = FakeServer::start(|_req, index| {
+        let text = match index {
+            0 => "first answer",
+            1 => "second answer",
+            _ => "third answer",
+        };
+        ResponseSpec::sse(vec![text_delta(text), finish_chunk("stop"), done_line()])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let first = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "first prompt",
+        ],
+        None,
+    );
+    assert!(
+        first.status.success(),
+        "exit={:?} stderr={}",
+        first.status.code(),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_events = parse_ndjson(&String::from_utf8_lossy(&first.stdout));
+    assert_eq!(result_event(&first_events)["text"], "first answer");
+
+    let xlr_home = xlr_dir(&sandbox);
+    let first_files = jsonl_files(&v2_session_dir(&sandbox));
+    assert_eq!(first_files.len(), 1, "{first_files:?}");
+    let sessions = xlr_runtime::list_sessions(&sandbox.work, &xlr_home).unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].storage, xlr_runtime::SessionStorage::V2);
+    assert_eq!(sessions[0].message_count, 2);
+    let id = sessions[0].id.clone();
+    let prefix = &id[..id.len().min(6)];
+
+    let second = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            prefix,
+            "second prompt",
+        ],
+        None,
+    );
+    assert!(
+        second.status.success(),
+        "exit={:?} stderr={}",
+        second.status.code(),
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let resumed_messages = requests[1].body["messages"].to_string();
+    assert!(
+        resumed_messages.contains("first prompt"),
+        "{resumed_messages}"
+    );
+    assert!(
+        resumed_messages.contains("first answer"),
+        "{resumed_messages}"
+    );
+    assert!(
+        resumed_messages.contains("second prompt"),
+        "{resumed_messages}"
+    );
+
+    let third = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--continue",
+            "third prompt",
+        ],
+        None,
+    );
+    assert!(
+        third.status.success(),
+        "exit={:?} stderr={}",
+        third.status.code(),
+        String::from_utf8_lossy(&third.stderr)
+    );
+    assert_eq!(server.request_count(), 3);
+    let continued_messages = server.requests()[2].body["messages"].to_string();
+    assert!(
+        continued_messages.contains("first prompt"),
+        "{continued_messages}"
+    );
+    assert!(
+        continued_messages.contains("second answer"),
+        "{continued_messages}"
+    );
+    assert!(
+        continued_messages.contains("third prompt"),
+        "{continued_messages}"
+    );
+    let sessions = xlr_runtime::list_sessions(&sandbox.work, &xlr_home).unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "resume/continue must append to the same file"
+    );
+    assert_eq!(sessions[0].message_count, 6);
+    let store = xlr_runtime::load_session(&first_files[0]).unwrap();
+    assert_eq!(store.active_messages().len(), 6);
+}
+
+#[test]
+fn l1_print_no_session_creates_zero_files() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("no session answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--no-session",
+            "hello",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.request_count(), 1);
+    assert!(jsonl_files(&v2_session_dir(&sandbox)).is_empty());
+    assert!(jsonl_files(&legacy_session_dir_for(&sandbox)).is_empty());
+}
+
+#[test]
+fn l3_resume_errors_exit_one_zero_requests_and_conflicting_flags_exit_two() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::raw(500, "text/plain", "resume failure must never reach HTTP")
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+
+    let missing = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            "missing",
+            "hello",
+        ],
+        None,
+    );
+    assert_eq!(missing.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&missing.stdout));
+    let errors: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "error")
+        .collect();
+    assert_eq!(errors.len(), 1, "{events:?}");
+    let message = errors[0]["message"].as_str().unwrap();
+    assert!(message.contains("missing"), "{message}");
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    assert_eq!(server.request_count(), 0);
+    assert!(jsonl_files(&v2_session_dir(&sandbox)).is_empty());
+
+    let none = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--continue",
+            "hello",
+        ],
+        None,
+    );
+    assert_eq!(none.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&none.stdout));
+    let errors: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "error")
+        .collect();
+    assert_eq!(errors.len(), 1, "{events:?}");
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("no saved sessions"),
+        "{}",
+        errors[0]
+    );
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    assert_eq!(server.request_count(), 0);
+
+    let cwd = fs::canonicalize(&sandbox.work).unwrap();
+    let v2_dir = v2_session_dir(&sandbox);
+    write_session_jsonl(
+        &v2_dir,
+        "20260101-000001_abcd111111111111.jsonl",
+        "abcd111111111111",
+        &cwd.to_string_lossy(),
+    );
+    write_session_jsonl(
+        &v2_dir,
+        "20260101-000002_abcd222222222222.jsonl",
+        "abcd222222222222",
+        &cwd.to_string_lossy(),
+    );
+    let ambiguous = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            "abcd",
+            "hello",
+        ],
+        None,
+    );
+    assert_eq!(ambiguous.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&ambiguous.stdout));
+    let errors: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "error")
+        .collect();
+    assert_eq!(errors.len(), 1, "{events:?}");
+    assert!(
+        errors[0]["message"].as_str().unwrap().contains("ambiguous"),
+        "{}",
+        errors[0]
+    );
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    assert_eq!(server.request_count(), 0);
+
+    let conflict = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--continue",
+            "--resume",
+            "abcd111111111111",
+            "hello",
+        ],
+        None,
+    );
+    assert_eq!(conflict.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("cannot be combined"), "{stderr}");
+
+    // An errored first turn with only an unanswered user prompt persists nothing.
+    let failing = FakeServer::start(|_req, _| ResponseSpec::raw(500, "text/plain", "boom"));
+    let failed_sandbox = Sandbox::new(&failing.base_url(), &[]);
+    let failed = run_cli(
+        &failed_sandbox,
+        &[
+            "--config",
+            failed_sandbox.config_str(),
+            "-p",
+            "--json",
+            "unanswered prompt",
+        ],
+        None,
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(jsonl_files(&v2_session_dir(&failed_sandbox)).is_empty());
+}
+
+#[test]
+fn l4_resuming_legacy_v1_is_read_only_and_imports_to_fresh_v2_without_metadata() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("fresh answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let cwd = fs::canonicalize(&sandbox.work).unwrap();
+    let xlr_home = xlr_dir(&sandbox);
+    let legacy_dir = xlr_runtime::legacy_session_dir(&cwd, &xlr_home);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let v1_path = legacy_dir.join("20260101-100000_legacy.jsonl");
+    let lines = [
+        json!({
+            "id": "legacyid000001",
+            "parentId": null,
+            "ts": "2026-01-01T10:00:00.000Z",
+            "type": "session",
+            "version": 1,
+            "cwd": cwd.to_string_lossy(),
+            "model": "test-model",
+            "privacy": {
+                "restricted": false,
+                "destinationId": "legacy-secret-dest|chat-completions|https://old|m",
+                "destinationHash": "deadbeefdeadbeef"
+            }
+        }),
+        json!({
+            "id": "legacyid000001u",
+            "parentId": "legacyid000001",
+            "ts": "2026-01-01T10:00:01.000Z",
+            "type": "message",
+            "message": {"role": "user", "content": "legacy question"}
+        }),
+        json!({
+            "id": "legacyid000001a",
+            "parentId": "legacyid000001u",
+            "ts": "2026-01-01T10:00:02.000Z",
+            "type": "message",
+            "message": {"role": "assistant", "content": "legacy answer"}
+        }),
+    ];
+    let original: String = lines
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+        .collect();
+    fs::write(&v1_path, &original).unwrap();
+    let before_bytes = fs::read(&v1_path).unwrap();
+    let before_meta = fs::metadata(&v1_path).unwrap();
+    let before_len = before_meta.len();
+    let before_modified = before_meta.modified().unwrap();
+
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            "legacyid000001",
+            "follow up",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "fresh answer");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = requests[0].body["messages"].to_string();
+    assert!(sent.contains("legacy question"), "{sent}");
+    assert!(sent.contains("legacy answer"), "{sent}");
+    assert!(sent.contains("follow up"), "{sent}");
+
+    // The legacy v1 file is byte-for-byte untouched (content, length, mtime).
+    assert_eq!(fs::read(&v1_path).unwrap(), before_bytes);
+    let after_meta = fs::metadata(&v1_path).unwrap();
+    assert_eq!(after_meta.len(), before_len);
+    assert_eq!(after_meta.modified().unwrap(), before_modified);
+    assert_eq!(jsonl_files(&legacy_dir), vec![v1_path.clone()]);
+
+    // New turn lives only in a fresh v2 file under sessions-v2 without inherited metadata.
+    let v2_dir = xlr_runtime::session_v2_dir(&cwd, &xlr_home);
+    let files = jsonl_files(&v2_dir);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let new_text = fs::read_to_string(&files[0]).unwrap();
+    assert!(!new_text.contains("legacy-secret-dest"), "{new_text}");
+    assert!(!new_text.contains("deadbeefdeadbeef"), "{new_text}");
+    let store = xlr_runtime::load_session(&files[0]).unwrap();
+    assert!(!store.is_legacy_read_only());
+    assert_ne!(store.id(), "legacyid000001");
+    let messages: Vec<String> = store
+        .active_messages()
+        .iter()
+        .map(|message| message.content_text().to_string())
+        .collect();
+    assert_eq!(
+        messages,
+        vec![
+            "legacy question",
+            "legacy answer",
+            "follow up",
+            "fresh answer"
+        ]
+    );
+}
+
+#[test]
+fn l4_resuming_restricted_legacy_blocks_http_and_writes_zero_session_bytes() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::raw(500, "text/plain", "blocked session must never reach HTTP")
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let cwd = fs::canonicalize(&sandbox.work).unwrap();
+    let xlr_home = xlr_dir(&sandbox);
+    let legacy_dir = xlr_runtime::legacy_session_dir(&cwd, &xlr_home);
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let v1_path = legacy_dir.join("20260101-100000_restricted.jsonl");
+    let lines = [
+        json!({
+            "id": "restrictedv1001",
+            "parentId": null,
+            "ts": "2026-01-01T10:00:00.000Z",
+            "type": "session",
+            "version": 1,
+            "cwd": cwd.to_string_lossy(),
+            "model": "test-model",
+            "privacy": {
+                "restricted": true
+            }
+        }),
+        json!({
+            "id": "restrictedv1001u",
+            "parentId": "restrictedv1001",
+            "ts": "2026-01-01T10:00:01.000Z",
+            "type": "message",
+            "message": {"role": "user", "content": "restricted legacy question"}
+        }),
+        json!({
+            "id": "restrictedv1001a",
+            "parentId": "restrictedv1001u",
+            "ts": "2026-01-01T10:00:02.000Z",
+            "type": "message",
+            "message": {"role": "assistant", "content": "restricted legacy answer"}
+        }),
+    ];
+    let original: String = lines
+        .iter()
+        .map(|line| format!("{}\n", serde_json::to_string(line).unwrap()))
+        .collect();
+    fs::write(&v1_path, &original).unwrap();
+
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            "restrictedv1001",
+            "hello",
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "error"
+                && event["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("PRIVACY_DISCLOSURE_DENIED")
+        }),
+        "{events:?}"
+    );
+    assert_eq!(server.request_count(), 0);
+    assert!(jsonl_files(&xlr_runtime::session_v2_dir(&cwd, &xlr_home)).is_empty());
+    assert_eq!(fs::read_to_string(&v1_path).unwrap(), original);
 }

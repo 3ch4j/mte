@@ -212,6 +212,17 @@ impl Agent {
         &self.messages
     }
 
+    /// Replace the conversation history (used to hydrate a resumed session).
+    pub fn set_messages(&mut self, messages: Vec<Message>) {
+        self.messages = messages;
+    }
+
+    /// Builder variant of [`Agent::set_messages`].
+    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
+        self.messages = messages;
+        self
+    }
+
     pub fn system(&self) -> Option<&str> {
         self.system.as_deref()
     }

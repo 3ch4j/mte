@@ -1,6 +1,7 @@
 //! Pure interactive slash-command router, parser and formatters.
 
 use crate::md::sanitize_text;
+use xlr_runtime::{SessionStorage, SessionSummary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanSetting {
@@ -30,6 +31,8 @@ pub enum PrivacyCommand {
 pub enum SlashCommand {
     Help,
     Status,
+    Sessions,
+    Resume(String),
     Clear,
     Plan(PlanSetting),
     Privacy(PrivacyCommand),
@@ -71,6 +74,16 @@ pub fn parse_command(line: &str) -> Option<SlashCommand> {
     let command = match first {
         "/help" if parts.len() == 1 => SlashCommand::Help,
         "/status" if parts.len() == 1 => SlashCommand::Status,
+        "/sessions" => match parts.len() {
+            1 => SlashCommand::Sessions,
+            _ => SlashCommand::Usage {
+                command: "/sessions",
+            },
+        },
+        "/resume" => match parts.len() {
+            2 => SlashCommand::Resume(parts[1].to_string()),
+            _ => SlashCommand::Usage { command: "/resume" },
+        },
         "/clear" if parts.len() == 1 => SlashCommand::Clear,
         "/exit" | "/quit" if parts.len() == 1 => SlashCommand::Exit,
         "/plan" => match parts.len() {
@@ -146,6 +159,8 @@ pub fn format_help() -> String {
         "xlr commands:",
         "  /help            Show this command list",
         "  /status          Show session, model, and mode status",
+        "  /sessions        List saved sessions for this directory",
+        "  /resume <id>     Resume a saved session by id or unique prefix",
         "  /clear           Start a fresh session",
         "  /plan [on|off]   Toggle read-only plan mode",
         "  /privacy [status|on|off]  Show or toggle privacy mode",
@@ -162,9 +177,53 @@ pub fn format_help() -> String {
 pub fn format_usage(command: &str) -> String {
     match command {
         "/plan" => "usage: /plan [on|off]\n".to_string(),
+        "/sessions" => "usage: /sessions\n".to_string(),
+        "/resume" => "usage: /resume <id>\n".to_string(),
         "/privacy" => "usage: /privacy [status|on|off|grant <processing|persistence|disclosure>|revoke [processing|persistence|disclosure|all]]\n".to_string(),
         other => format!("usage: {}\n", clean_line(other)),
     }
+}
+
+pub fn format_sessions(summaries: &[SessionSummary]) -> String {
+    if summaries.is_empty() {
+        return "no saved sessions\n".to_string();
+    }
+    let mut out = String::from("saved sessions:\n");
+    for summary in summaries {
+        let id = clean_line(&summary.id);
+        let storage = match summary.storage {
+            SessionStorage::V2 => "[v2]",
+            SessionStorage::Legacy => "[v1 read-only]",
+        };
+        let count = summary.message_count;
+        let messages = if count == 1 {
+            "1 message".to_string()
+        } else {
+            format!("{count} messages")
+        };
+        let preview = sanitize_text(&summary.preview)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let preview = truncate_chars(&preview, 80);
+        if preview.is_empty() {
+            out.push_str(&format!("  {id}  {storage}  {messages}\n"));
+        } else {
+            out.push_str(&format!("  {id}  {storage}  {messages}  {preview}\n"));
+        }
+    }
+    out
+}
+
+pub fn format_resumed(id: &str, storage: &str, messages: usize) -> String {
+    let id = clean_line(id);
+    let storage = clean_line(storage);
+    let count = if messages == 1 {
+        "1 message".to_string()
+    } else {
+        format!("{messages} messages")
+    };
+    format!("resumed session {id} [{storage}] ({count})\n")
 }
 
 pub fn format_unknown_command(input: &str) -> String {
@@ -248,6 +307,7 @@ pub struct StatusInfo {
     pub model: String,
     pub protocol: String,
     pub cwd: String,
+    pub session: String,
     pub messages: usize,
     pub plan_mode: bool,
     pub prompt_tokens: u64,
@@ -262,6 +322,12 @@ pub fn format_status(info: &StatusInfo) -> String {
     let model = if model.is_empty() { "(none)" } else { &model };
     let protocol = clean_line(&info.protocol);
     let cwd = sanitize_text(&info.cwd).replace('\n', " ");
+    let session = clean_line(&info.session);
+    let session = if session.is_empty() {
+        "(none)"
+    } else {
+        &session
+    };
     let mode = if info.plan_mode {
         "plan (read-only)"
     } else {
@@ -273,8 +339,9 @@ pub fn format_status(info: &StatusInfo) -> String {
         format!("model:    {model}"),
         format!("cwd:      {cwd}"),
         format!("mode:     {mode}"),
+        format!("session:  {session}"),
         format!(
-            "session:  {} messages · tokens {} in / {} out ({} cached, {} call{count})",
+            "history:  {} messages · tokens {} in / {} out ({} cached, {} call{count})",
             info.messages,
             info.prompt_tokens,
             info.completion_tokens,
@@ -311,6 +378,30 @@ mod tests {
             route_input("/clear"),
             InputRoute::Command(SlashCommand::Clear)
         );
+        assert_eq!(
+            route_input("/sessions"),
+            InputRoute::Command(SlashCommand::Sessions)
+        );
+        assert_eq!(
+            route_input("/resume abc123"),
+            InputRoute::Command(SlashCommand::Resume("abc123".to_string()))
+        );
+        assert_eq!(
+            route_input("/resume"),
+            InputRoute::Command(SlashCommand::Usage { command: "/resume" })
+        );
+        assert_eq!(
+            route_input("/resume a b"),
+            InputRoute::Command(SlashCommand::Usage { command: "/resume" })
+        );
+        assert_eq!(
+            route_input("/sessions extra"),
+            InputRoute::Command(SlashCommand::Usage {
+                command: "/sessions"
+            })
+        );
+        assert_eq!(format_usage("/resume"), "usage: /resume <id>\n");
+        assert_eq!(format_usage("/sessions"), "usage: /sessions\n");
         assert_eq!(
             route_input("/exit"),
             InputRoute::Command(SlashCommand::Exit)
@@ -371,6 +462,8 @@ mod tests {
         for expected in [
             "/help",
             "/status",
+            "/sessions",
+            "/resume <id>",
             "/clear",
             "/plan [on|off]",
             "/privacy",
@@ -464,6 +557,7 @@ mod tests {
             model: "demo\x1b[31m-model".to_string(),
             protocol: "chat-completions".to_string(),
             cwd: "/tmp/work\nnext".to_string(),
+            session: "abc123 (v2)".to_string(),
             messages: 4,
             plan_mode: true,
             prompt_tokens: 12,
@@ -488,6 +582,7 @@ mod tests {
         assert!(status.contains("model:    demo-model"), "{status}");
         assert!(!status.contains('\x1b'));
         assert!(status.contains("mode:     plan (read-only)"), "{status}");
+        assert!(status.contains("session:  abc123 (v2)"), "{status}");
         assert!(status.contains("4 messages"), "{status}");
         assert!(status.contains("12 in / 3 out"), "{status}");
         assert!(status.contains("2 calls"), "{status}");
@@ -525,5 +620,48 @@ mod tests {
         assert_eq!(format_plan_mode(true), "plan mode: on (read-only)\n");
         assert_eq!(format_plan_mode(false), "plan mode: off\n");
         assert_eq!(format_cleared(), "session cleared\n");
+    }
+
+    #[test]
+    fn session_list_and_resume_formatters_are_clean_and_bounded() {
+        assert_eq!(format_sessions(&[]), "no saved sessions\n");
+        let summaries = vec![
+            SessionSummary {
+                id: "abc123".to_string(),
+                path: "unused".into(),
+                cwd: "/tmp/work".to_string(),
+                model: "m".to_string(),
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                updated_at: "2026-01-01T00:00:02.000Z".to_string(),
+                message_count: 4,
+                preview: "first \x1b[31mquestion\x07\nnext".to_string(),
+                git: None,
+                storage: SessionStorage::V2,
+            },
+            SessionSummary {
+                id: "legacy\x1b[2J".to_string(),
+                path: "unused".into(),
+                cwd: "/tmp/work".to_string(),
+                model: "m".to_string(),
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                updated_at: "2026-01-01T00:00:01.000Z".to_string(),
+                message_count: 1,
+                preview: String::new(),
+                git: None,
+                storage: SessionStorage::Legacy,
+            },
+        ];
+        let text = format_sessions(&summaries);
+        assert!(text.starts_with("saved sessions:\n"), "{text}");
+        assert!(
+            text.contains("abc123  [v2]  4 messages  first question next"),
+            "{text}"
+        );
+        assert!(text.contains("[v1 read-only]  1 message"), "{text}");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        let resumed = format_resumed("abc123\x1b[31m", "v2", 4);
+        assert_eq!(resumed, "resumed session abc123 [v2] (4 messages)\n");
+        assert!(!resumed.contains('\x1b'));
     }
 }
