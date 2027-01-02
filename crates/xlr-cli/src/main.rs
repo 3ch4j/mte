@@ -540,9 +540,9 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         model.clone(),
         flags.no_session,
     );
-    let resumed_messages = resumed
+    let (resumed_messages, mut persisted_len) = resumed
         .as_ref()
-        .map(|session| session.context.messages.clone())
+        .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
         .unwrap_or_default();
     if let Some(session) = resumed {
         persistence.attach_resumed(session);
@@ -599,16 +599,19 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
     let cancel = CancellationToken::new();
     spawn_signal_task(cancel.clone());
 
-    let before = agent.messages().len();
     let outcome = agent
         .run(&prompt, &provider, &tools, &cancel, &mut |event| {
             output.handle_event(event)
         })
         .await;
     if !outcome.aborted {
-        let new_messages = agent.messages()[before..].to_vec();
-        persistence.commit_turn(&new_messages, privacy.as_ref());
+        let end = agent.messages().len();
+        let start = persisted_len.min(end);
+        let new_messages = agent.messages()[start..end].to_vec();
+        let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
+        persisted_len += committed;
     }
+    let _ = persisted_len;
     let ok = !output.had_error && !outcome.aborted;
     output.finalize(ok)
 }

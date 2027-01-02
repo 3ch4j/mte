@@ -41,6 +41,16 @@ pub fn resolve_resume(
     Ok(Some(ResumedSession { store, context }))
 }
 
+/// Prepare resumed history for `Agent` hydration. A trailing unanswered user turn is dropped so
+/// the next `push_user` appends a fresh user message instead of merging the new prompt into an
+/// already-persisted turn; that would hide the prompt from the next persistence slice.
+/// Returns the hydrated messages and how many of them are already persisted/imported.
+pub fn prepare_resumed_messages(mut messages: Vec<Message>) -> (Vec<Message>, usize) {
+    drop_unanswered_user_turn(&mut messages);
+    let persisted_len = messages.len();
+    (messages, persisted_len)
+}
+
 /// Apply resume-time privacy rules: restricted sessions taint, freeze, and bind destination;
 /// clean sessions clear any prior taint/grants.
 pub fn apply_resumed_privacy(
@@ -126,10 +136,15 @@ impl SessionPersistence {
     }
 
     /// Persist the answered messages of one completed turn. Never creates or writes a file when
-    /// disabled, frozen, or privacy denies session persistence.
-    pub fn commit_turn(&mut self, new_messages: &[Message], privacy: &Mutex<PrivacySessionState>) {
+    /// disabled, frozen, or privacy denies session persistence. Returns how many messages were
+    /// actually committed after dropping any trailing unanswered user turn.
+    pub fn commit_turn(
+        &mut self,
+        new_messages: &[Message],
+        privacy: &Mutex<PrivacySessionState>,
+    ) -> usize {
         if !self.enabled {
-            return;
+            return 0;
         }
         let meta = {
             let mut state = privacy
@@ -141,7 +156,7 @@ impl SessionPersistence {
                 if let Some(store) = &mut self.store {
                     store.freeze_persistence();
                 }
-                return;
+                return 0;
             }
             if state.is_tainted() {
                 state.safe_persistence_metadata()
@@ -152,14 +167,14 @@ impl SessionPersistence {
         let mut messages: Vec<Message> = new_messages.to_vec();
         drop_unanswered_user_turn(&mut messages);
         if messages.is_empty() {
-            return;
+            return 0;
         }
         if self
             .store
             .as_ref()
             .is_some_and(SessionStore::is_persistence_frozen)
         {
-            return;
+            return 0;
         }
         let mut metadata_in_header = false;
         if self.store.is_none() {
@@ -169,7 +184,7 @@ impl SessionPersistence {
                     Ok(store) => self.store = Some(store),
                     Err(_) => {
                         self.pending_legacy = Some((v1_path, id));
-                        return;
+                        return 0;
                     }
                 }
             } else {
@@ -183,16 +198,19 @@ impl SessionPersistence {
                         self.store = Some(store);
                         metadata_in_header = true;
                     }
-                    Err(_) => return,
+                    Err(_) => return 0,
                 }
             }
         }
         let Some(store) = &mut self.store else {
-            return;
+            return 0;
         };
         if !metadata_in_header && let Some(meta) = meta {
             let _ = store.append_privacy(meta);
         }
-        let _ = store.commit_messages(&mut messages);
+        match store.commit_messages(&mut messages) {
+            Ok(entries) => entries.len(),
+            Err(_) => 0,
+        }
     }
 }

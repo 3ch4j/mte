@@ -1824,6 +1824,106 @@ fn l2_interactive_sessions_resume_clear_and_status() {
 }
 
 #[test]
+fn l3_interactive_failed_turn_then_success_persists_user_and_assistant() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::raw(500, "text/plain", "boom"),
+        1 => ResponseSpec::sse(vec![
+            text_delta("recovered answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ]),
+        _ => ResponseSpec::sse(vec![
+            text_delta("resumed answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ]),
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let first = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str()],
+        "first prompt\nsecond prompt\n/exit\n",
+    );
+    assert!(
+        first.status.success(),
+        "exit={:?} stderr={}",
+        first.status.code(),
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(
+        first.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_stdout = String::from_utf8_lossy(&first.stdout).into_owned();
+    assert!(first_stdout.contains("recovered answer"), "{first_stdout}");
+    assert_eq!(server.request_count(), 2, "{first_stdout}");
+
+    let files = jsonl_files(&v2_dir(&sandbox));
+    assert_eq!(files.len(), 1, "{files:?}");
+    let store = xlr_runtime::load_session(&files[0]).unwrap();
+    let id = store.id().to_string();
+    let messages = store.active_messages();
+    let contents: Vec<(&str, &str)> = messages
+        .iter()
+        .map(|message| (role_name(message.role), message.content_text()))
+        .collect();
+    assert_eq!(
+        contents,
+        vec![
+            ("user", "first prompt\n\nsecond prompt"),
+            ("assistant", "recovered answer")
+        ],
+        "failed first prompt must be persisted together with the second prompt and reply"
+    );
+
+    let resumed = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--resume", &id],
+        "third prompt\n/exit\n",
+    );
+    assert!(
+        resumed.status.success(),
+        "exit={:?} stderr={}",
+        resumed.status.code(),
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        resumed.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let resumed_stdout = String::from_utf8_lossy(&resumed.stdout).into_owned();
+    assert!(
+        resumed_stdout.contains("resumed answer"),
+        "{resumed_stdout}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let sent = requests[2].body["messages"].as_array().unwrap();
+    let sent_roles: Vec<&str> = sent
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    assert_eq!(sent_roles, vec!["system", "user", "assistant", "user"]);
+    assert_eq!(
+        sent[1]["content"], "first prompt\n\nsecond prompt",
+        "{sent:?}"
+    );
+    assert_eq!(sent[2]["content"], "recovered answer", "{sent:?}");
+    assert_eq!(sent[3]["content"], "third prompt", "{sent:?}");
+}
+
+fn role_name(role: xlr_core::Role) -> &'static str {
+    match role {
+        xlr_core::Role::System => "system",
+        xlr_core::Role::User => "user",
+        xlr_core::Role::Assistant => "assistant",
+        xlr_core::Role::Tool => "tool",
+    }
+}
+
+#[test]
 fn l4_reading_restricted_without_persistence_grant_writes_zero_session_bytes() {
     let server = FakeServer::start(|_req, index| {
         if index == 0 {

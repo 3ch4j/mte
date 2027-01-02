@@ -94,6 +94,8 @@ struct Session {
     privacy: Arc<Mutex<PrivacySessionState>>,
     destination: Option<DestinationFingerprint>,
     persistence: SessionPersistence,
+    /// Number of leading `agent.messages()` entries already persisted (or imported on resume).
+    persisted_len: usize,
 }
 
 impl Session {
@@ -133,6 +135,7 @@ impl Session {
             privacy,
             destination,
             persistence,
+            persisted_len: 0,
         }
     }
 
@@ -148,6 +151,7 @@ impl Session {
         self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
             .with_approval(self.approver.clone());
         self.usage = UsageTotals::default();
+        self.persisted_len = 0;
     }
 
     async fn run_turn(
@@ -156,15 +160,19 @@ impl Session {
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
-        let before = self.agent.messages().len();
+        let start = self.persisted_len.min(self.agent.messages().len());
         let outcome = self
             .agent
             .run(prompt, &self.provider, &self.tools, cancel, emit)
             .await;
         if !outcome.aborted {
-            let new_messages = self.agent.messages()[before..].to_vec();
-            self.persistence
+            let end = self.agent.messages().len();
+            let start = start.min(end);
+            let new_messages = self.agent.messages()[start..end].to_vec();
+            let committed = self
+                .persistence
                 .commit_turn(&new_messages, self.privacy.as_ref());
+            self.persisted_len += committed;
         }
         outcome
     }
@@ -172,7 +180,8 @@ impl Session {
     fn resume(&mut self, id: &str) -> Result<String, String> {
         let resumed = sessions::resolve_resume(&self.cwd, &self.xlr_dir, Some(id), false)?
             .ok_or_else(|| "a session id is required".to_string())?;
-        let messages = resumed.context.messages.clone();
+        let (messages, persisted_len) =
+            sessions::prepare_resumed_messages(resumed.context.messages.clone());
         let privacy_meta = resumed.context.privacy.clone();
         let session_id = resumed.store.id().to_string();
         let storage = if resumed.store.is_legacy_read_only() {
@@ -188,6 +197,7 @@ impl Session {
             sessions::apply_resumed_privacy(&mut state, privacy_meta.as_ref());
         }
         self.agent.set_messages(messages);
+        self.persisted_len = persisted_len;
         self.usage = UsageTotals::default();
         self.persistence.attach_resumed(resumed);
         Ok(commands::format_resumed(
@@ -440,9 +450,9 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         model.clone(),
         options.no_session,
     );
-    let resumed_messages = resumed
+    let (resumed_messages, resumed_persisted_len) = resumed
         .as_ref()
-        .map(|session| session.context.messages.clone())
+        .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
         .unwrap_or_default();
     if let Some(session) = resumed {
         persistence.attach_resumed(session);
@@ -517,6 +527,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
     if !resumed_messages.is_empty() {
         session.agent.set_messages(resumed_messages);
     }
+    session.persisted_len = resumed_persisted_len;
     if tty {
         run_tty(&mut session, router).await
     } else {

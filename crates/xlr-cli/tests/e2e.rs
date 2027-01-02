@@ -2386,6 +2386,90 @@ fn l3_resume_errors_exit_one_zero_requests_and_conflicting_flags_exit_two() {
 }
 
 #[test]
+fn l3_resumed_unanswered_user_retains_new_prompt_and_assistant_reply() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("fresh answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let cwd = fs::canonicalize(&sandbox.work).unwrap();
+    let xlr_home = xlr_dir(&sandbox);
+    let mut seeded = xlr_runtime::create_session(&cwd, "test-model", &xlr_home).unwrap();
+    let id = seeded.id().to_string();
+    seeded
+        .append_message(xlr_core::Message::user("saved question"), None)
+        .unwrap();
+    seeded
+        .append_message(
+            xlr_core::Message::assistant(Some("saved answer".to_string()), Vec::new()),
+            None,
+        )
+        .unwrap();
+    seeded
+        .append_message(xlr_core::Message::user("unanswered question"), None)
+        .unwrap();
+    let path = seeded.path().to_path_buf();
+
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--resume",
+            &id,
+            "new prompt",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "fresh answer");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = requests[0].body["messages"].as_array().unwrap();
+    let sent_roles: Vec<&str> = sent
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    assert_eq!(sent_roles, vec!["system", "user", "assistant", "user"]);
+    assert_eq!(sent[1]["content"], "saved question", "{sent:?}");
+    assert_eq!(sent[2]["content"], "saved answer", "{sent:?}");
+    assert_eq!(sent[3]["content"], "new prompt", "{sent:?}");
+
+    let store = xlr_runtime::load_session(&path).unwrap();
+    let active = store.active_messages();
+    let new_prompt_count = active
+        .iter()
+        .filter(|message| message.content_text().contains("new prompt"))
+        .count();
+    assert_eq!(new_prompt_count, 1, "{active:?}");
+    let last = active.last().unwrap();
+    assert_eq!(last.role, xlr_core::Role::Assistant);
+    assert_eq!(last.content_text(), "fresh answer");
+    let context = store.context();
+    let context_last = context.messages.last().unwrap();
+    assert_eq!(context_last.role, xlr_core::Role::Assistant);
+    assert_eq!(context_last.content_text(), "fresh answer");
+    let context_user = &context.messages[context.messages.len() - 2];
+    assert_eq!(context_user.role, xlr_core::Role::User);
+    assert!(
+        context_user.content_text().contains("new prompt"),
+        "{}",
+        context_user.content_text()
+    );
+}
+
+#[test]
 fn l4_resuming_legacy_v1_is_read_only_and_imports_to_fresh_v2_without_metadata() {
     let server = FakeServer::start(|_req, _| {
         ResponseSpec::sse(vec![
