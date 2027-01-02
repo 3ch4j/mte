@@ -3,6 +3,7 @@
 mod commands;
 mod md;
 mod privacy;
+mod sessions;
 mod theme;
 mod tui;
 
@@ -46,11 +47,13 @@ options:
   --privacy            Enable privacy mode and enforce privacy.json policy (fail closed)
   --cwd <dir>          Working directory (default: current directory)
   --max-turns <n>      Positive integer turn limit (requires --print)
-  --no-session         Accepted for compatibility; no session files are written
+  --no-session         Do not create or write session files (print and interactive)
+  --resume <id>        Resume a saved session by exact id or unique prefix
+  -c, --continue       Resume the newest saved session for this directory
 
 Without --print, xlr runs an inline interactive REPL on a TTY (or clean line mode when stdin
-is piped): slash commands /help, /status, /clear, /plan [on|off], /privacy, /exit (/quit), and
-prompts.
+is piped): slash commands /help, /status, /sessions, /resume <id>, /clear, /plan [on|off],
+/privacy, /exit (/quit), and prompts.
 ";
 
 #[derive(Clone, Debug, Default)]
@@ -61,6 +64,8 @@ struct Flags {
     cwd: Option<PathBuf>,
     max_turns: Option<usize>,
     no_session: bool,
+    resume: Option<String>,
+    continue_latest: bool,
     model: Option<String>,
     plan: bool,
     yes: bool,
@@ -69,12 +74,6 @@ struct Flags {
     positionals: Vec<String>,
     version: bool,
     help: bool,
-}
-
-impl Flags {
-    fn ignored_no_session(&self) -> bool {
-        self.no_session
-    }
 }
 
 fn parse_flags(args: &[String]) -> Result<Flags, String> {
@@ -152,6 +151,24 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
             index += 1;
             continue;
         }
+        if arg == "--resume" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("Option '--resume' needs a session id".to_string());
+            };
+            flags.resume = Some(parse_resume_id(value)?);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--resume=") {
+            flags.resume = Some(parse_resume_id(value)?);
+            index += 1;
+            continue;
+        }
+        if arg == "--continue" || arg == "-c" {
+            flags.continue_latest = true;
+            index += 1;
+            continue;
+        }
         if arg == "--plan" {
             flags.plan = true;
             index += 1;
@@ -222,12 +239,12 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
     if flags.help || flags.version {
         return Ok(flags);
     }
+    if flags.resume.is_some() && flags.continue_latest {
+        return Err("Options '--resume' and '--continue' cannot be combined".to_string());
+    }
     if !flags.print {
         if flags.json {
             return Err("Option '--json' requires --print".to_string());
-        }
-        if flags.no_session {
-            return Err("Option '--no-session' requires --print".to_string());
         }
         if flags.max_turns.is_some() {
             return Err("Option '--max-turns' requires --print".to_string());
@@ -243,6 +260,14 @@ fn parse_model(value: &str) -> Result<String, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err("Option '--model' needs a model name".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_resume_id(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("Option '--resume' needs a session id".to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -479,7 +504,19 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         Err(err) => return output.finalize_setup_error(&err.to_string(), 1),
     };
     let protected_paths = loaded.protected_paths(&cwd);
-    let privacy_state = PrivacySessionState::new(&cwd, policy, &protected_paths);
+    let mut privacy_state = PrivacySessionState::new(&cwd, policy, &protected_paths);
+    let resumed = match sessions::resolve_resume(
+        &cwd,
+        &loaded.xlr_dir,
+        flags.resume.as_deref(),
+        flags.continue_latest,
+    ) {
+        Ok(resumed) => resumed,
+        Err(message) => return output.finalize_setup_error(&message, 1),
+    };
+    if let Some(session) = &resumed {
+        sessions::apply_resumed_privacy(&mut privacy_state, session.context.privacy.as_ref());
+    }
     let prompt_context =
         match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
             Ok(context) => context,
@@ -497,6 +534,19 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         &model,
         loaded.active_profile.as_deref(),
     );
+    let mut persistence = sessions::SessionPersistence::new(
+        cwd.clone(),
+        loaded.xlr_dir.clone(),
+        model.clone(),
+        flags.no_session,
+    );
+    let (resumed_messages, mut persisted_len) = resumed
+        .as_ref()
+        .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
+        .unwrap_or_default();
+    if let Some(session) = resumed {
+        persistence.attach_resumed(session);
+    }
     let provider_config = ProviderConfig {
         base_url: loaded.config.base_url.clone(),
         api_key: loaded.config.api_key.clone(),
@@ -526,7 +576,8 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
     } else {
         Some(loaded.config.api_key.clone())
     };
-    let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key).with_privacy(privacy);
+    let tools =
+        ToolRuntime::new(cwd.clone(), protected_paths, api_key).with_privacy(privacy.clone());
     let approve: ApproveFn = if flags.yes {
         Arc::new(|_, _| Ok(()))
     } else {
@@ -541,6 +592,9 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
     )
     .with_plan_mode(flags.plan)
     .with_approval(approve);
+    if !resumed_messages.is_empty() {
+        agent.set_messages(resumed_messages);
+    }
 
     let cancel = CancellationToken::new();
     spawn_signal_task(cancel.clone());
@@ -550,7 +604,14 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
             output.handle_event(event)
         })
         .await;
-    let _ = flags.ignored_no_session();
+    if !outcome.aborted {
+        let end = agent.messages().len();
+        let start = persisted_len.min(end);
+        let new_messages = agent.messages()[start..end].to_vec();
+        let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
+        persisted_len += committed;
+    }
+    let _ = persisted_len;
     let ok = !output.had_error && !outcome.aborted;
     output.finalize(ok)
 }
@@ -673,6 +734,9 @@ fn main() -> ExitCode {
                 plan: flags.plan,
                 yes: flags.yes,
                 privacy: flags.privacy,
+                no_session: flags.no_session,
+                resume: flags.resume.clone(),
+                continue_latest: flags.continue_latest,
             };
             runtime.block_on(tui::run_interactive(options))
         }

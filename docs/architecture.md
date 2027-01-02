@@ -9,12 +9,13 @@ XLR 0.2 is a terminal coding agent built as a Cargo workspace and shipped as one
 | [`xlr-core`](../crates/xlr-core) | Provider-neutral messages and events, the `Agent` turn loop, policy checks, prompt assembly, and clipping. No terminal rendering or filesystem access. |
 | [`xlr-providers`](../crates/xlr-providers) | HTTP/SSE adapters, protocol dispatch, credential redaction, and retry policy. |
 | [`xlr-runtime`](../crates/xlr-runtime) | Config and prompt-context loading, path guards, subprocess supervision, built-in tool execution, and the fail-closed privacy policy engine enforced by the tools. |
-| [`xlr-cli`](../crates/xlr-cli) | The `xlr` binary: flags, config-to-runtime wiring, privacy startup and disclosure gate, `-p` plain/NDJSON output, and the interactive terminal UI. |
+| [`xlr-cli`](../crates/xlr-cli) | The `xlr` binary: flags, config-to-runtime wiring, privacy startup and disclosure gate, session persistence and resume, `-p` plain/NDJSON output, and the interactive terminal UI. |
 
 1. [`main.rs`](../crates/xlr-cli/src/main.rs) parses flags. Help/version exit before config loading. Print mode runs one agent invocation (which can make several model requests); the REPL keeps conversation state in memory across prompts. Both modes load and validate the privacy policy before any turn or input loop.
 2. The runtime loads config and builds context from cwd, OS, UTC date, Git presence, global/project `AGENTS.md`, and optional memory/skill indexes. [`prompt.rs`](../crates/xlr-core/src/prompt.rs) puts the fixed instructions first, then environment, instructions, and indexes. Restricted `AGENTS.md`, memory index, and skill files matched by `restrictedPaths` are omitted from the prompt. Memory and skills are Markdown files, not extra model tools: project/global memory lives under `<xlr-dir>/memory/`, and skills in `<xlr-dir>/skills/` and `<cwd>/.xlr/skills/`.
 3. [`agent.rs`](../crates/xlr-core/src/agent.rs) calls `UnifiedProvider`, emits `AgentEvent`s, and settles each tool call with exactly one ordered result, including rejected, invalid, and cancelled calls. A reply cut off by `length` or `content_filter` runs **no** tools. A length-truncated tool call can get a recovery turn; a content-filtered reply stops. The default model-turn limit is 50 (`--max-turns` in print mode).
 4. [`tui.rs`](../crates/xlr-cli/src/tui.rs) renders events inline without an alternate screen. [`md.rs`](../crates/xlr-cli/src/md.rs) emits stable prose before a newline and filters untrusted terminal controls before adding styling. Piped interactive input uses line mode; `-p --json` emits one JSON event per line and a final `result` event.
+5. [`sessions.rs`](../crates/xlr-cli/src/sessions.rs) persists completed turns as v2 JSONL under `<xlr-dir>/sessions-v2/<encoded-cwd>/`. Files are created lazily on the first turn with answered messages, `--resume <id>` and `--continue`/`-c` hydrate prior history (legacy v1 sessions are read-only and imported into a fresh v2 file on the first new turn), and `--no-session` disables all session writes in both print and interactive modes. Session persistence checks `can_persist(Session)` before any create/import/append, freezes persistence with zero writes when denied, records safe privacy metadata when tainted with a persistence grant, and marks restricted resumed sessions tainted/frozen with destination binding.
 
 ## Configuration and provider boundaries
 
@@ -74,16 +75,21 @@ Tools share one in-memory `PrivacySessionState`:
 - `edit` and `write` check `can_persist(WorkspaceWrite)` before writing any bytes; a tainted/frozen session denies writes unless safe persistence was granted.
 - `shell` checks `can_use_shell()` before approval and execution (`PRIVACY_BASH_BLOCKED`, even with `--yes`); `web` checks `can_use_web()` before DNS/HTTP (`PRIVACY_WEB_BLOCKED`).
 - The CLI wraps the provider in a destination-bound disclosure gate that calls `check_before_send` before any turn, so tainted sessions deny outbound requests (`PRIVACY_DISCLOSURE_DENIED`, `PRIVACY_DESTINATION_UNKNOWN`, `PRIVACY_DESTINATION_MISMATCH`) without issuing HTTP.
-- Interactive `/privacy [status|on|off]`, `/privacy grant <processing|persistence|disclosure>`, and `/privacy revoke [...|all]` manage ephemeral IAM-style grants; disclosure binds to the computed destination fingerprint. Grants are never persisted or auto-granted by `--yes`. `/clear` calls `reset_for_clean_session()` (clears taint, grants, aliases, freeze; keeps policy `privacyMode`).
+- Interactive `/privacy [status|on|off]`, `/privacy grant <processing|persistence|disclosure>`, and `/privacy revoke [...|all]` manage ephemeral IAM-style grants; disclosure binds to the computed destination fingerprint. Grants are never persisted or auto-granted by `--yes`. `/clear` calls `reset_for_clean_session()` (clears taint, grants, aliases, freeze; keeps policy `privacyMode`) and detaches the active session store so the next turn starts a fresh v2 session.
+
+## Sessions and resume
+
+Session files are append-only JSONL. New sessions are written strictly under `<xlr-dir>/sessions-v2/<encoded-cwd>/` (private directories/files); legacy v1 sessions under `<xlr-dir>/sessions/<encoded-cwd>/` are read without ever being mutated. `--resume <id>` matches an exact id or unique prefix, `--continue`/`-c` resumes the newest session for the directory, and combining the two exits `2`. Missing or ambiguous resumes exit `1` and issue zero HTTP requests.
+
+Persistence is lazy: no file is created until a turn completes with at least one answered message (after dropping unanswered trailing user prompts). Resuming a legacy v1 session keeps it read-only in memory and, on the first allowed new turn, imports the active lineage into a fresh v2 file without copying inherited destination/disclosure metadata. Interactive `/sessions` lists saved sessions (v2 or `[v1 read-only]`), `/resume <id>` switches sessions, `/clear` detaches the store, and `/status` shows the active session id/state. Resuming a restricted session immediately calls `mark_resumed_restricted` (taint, frozen persistence, destination binding, no restored grants); `can_persist(Session)` gates every create/import/append and a frozen session writes zero bytes without failing the turn.
 
 ## Runtime modules not wired into the CLI
 
 | Module | Implemented library behavior |
 | --- | --- |
-| [`session.rs`](../crates/xlr-runtime/src/session.rs) | Append-only JSONL. Reads v1 data from `<xlr-dir>/sessions/<encoded-cwd>/` without mutating it. Writes new sessions beneath `sessions-v2/`; explicit library import copies the active lineage without carrying over destination grants. |
 | [`mcp.rs`](../crates/xlr-runtime/src/mcp.rs) | Lazy stdio client. It validates global/project config, gates project servers on a matching trust record, and launches servers only on activation. HTTP/SSE servers are not supported. |
 
-The binary does not write session files or resume saved sessions, or start MCP servers. `--no-session` is accepted in print mode for compatibility. The v1 profile, path, session, and trust formats retain their compatibility; no v1 runtime is required, and nothing automatically migrates `~/.mte`.
+The binary does not start MCP servers. The v1 profile, path, session, and trust formats retain their compatibility; no v1 runtime is required, and nothing automatically migrates `~/.mte`.
 
 ## Verification
 

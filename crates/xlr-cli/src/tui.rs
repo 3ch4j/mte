@@ -32,7 +32,8 @@ use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
     DestinationFingerprint, PrivacyGrantKind, PrivacyLoadOptions, PrivacySessionState,
     PrivacyStatusSummary, ResolveConfigOptions, ToolRuntime, build_prompt_context_with_privacy,
-    compute_destination_fingerprint, load_privacy_policy_with_options, resolve_config,
+    compute_destination_fingerprint, list_sessions, load_privacy_policy_with_options,
+    resolve_config,
 };
 
 use crate::commands::{
@@ -41,6 +42,7 @@ use crate::commands::{
 };
 use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
 use crate::privacy::PrivacyProvider;
+use crate::sessions::{self, SessionPersistence};
 use crate::theme;
 
 const MAX_TAIL_LINE_LEN: usize = 8192;
@@ -54,6 +56,9 @@ pub struct InteractiveOptions {
     pub plan: bool,
     pub yes: bool,
     pub privacy: bool,
+    pub no_session: bool,
+    pub resume: Option<String>,
+    pub continue_latest: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +80,7 @@ impl UsageTotals {
 
 struct Session {
     cwd: PathBuf,
+    xlr_dir: PathBuf,
     model: String,
     protocol: String,
     system: String,
@@ -87,12 +93,16 @@ struct Session {
     usage: UsageTotals,
     privacy: Arc<Mutex<PrivacySessionState>>,
     destination: Option<DestinationFingerprint>,
+    persistence: SessionPersistence,
+    /// Number of leading `agent.messages()` entries already persisted (or imported on resume).
+    persisted_len: usize,
 }
 
 impl Session {
     #[allow(clippy::too_many_arguments)]
     fn new(
         cwd: PathBuf,
+        xlr_dir: PathBuf,
         model: String,
         protocol: String,
         system: String,
@@ -104,12 +114,14 @@ impl Session {
         plan_mode: bool,
         privacy: Arc<Mutex<PrivacySessionState>>,
         destination: Option<DestinationFingerprint>,
+        persistence: SessionPersistence,
     ) -> Self {
         let agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
             .with_plan_mode(plan_mode);
         Self {
             cwd,
+            xlr_dir,
             model,
             protocol,
             system,
@@ -122,6 +134,8 @@ impl Session {
             usage: UsageTotals::default(),
             privacy,
             destination,
+            persistence,
+            persisted_len: 0,
         }
     }
 
@@ -133,9 +147,11 @@ impl Session {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .reset_for_clean_session();
+        self.persistence.detach_for_clear();
         self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
             .with_approval(self.approver.clone());
         self.usage = UsageTotals::default();
+        self.persisted_len = 0;
     }
 
     async fn run_turn(
@@ -144,9 +160,51 @@ impl Session {
         cancel: &CancellationToken,
         emit: &mut dyn FnMut(AgentEvent),
     ) -> RunOutcome {
-        self.agent
+        let start = self.persisted_len.min(self.agent.messages().len());
+        let outcome = self
+            .agent
             .run(prompt, &self.provider, &self.tools, cancel, emit)
-            .await
+            .await;
+        if !outcome.aborted {
+            let end = self.agent.messages().len();
+            let start = start.min(end);
+            let new_messages = self.agent.messages()[start..end].to_vec();
+            let committed = self
+                .persistence
+                .commit_turn(&new_messages, self.privacy.as_ref());
+            self.persisted_len += committed;
+        }
+        outcome
+    }
+
+    fn resume(&mut self, id: &str) -> Result<String, String> {
+        let resumed = sessions::resolve_resume(&self.cwd, &self.xlr_dir, Some(id), false)?
+            .ok_or_else(|| "a session id is required".to_string())?;
+        let (messages, persisted_len) =
+            sessions::prepare_resumed_messages(resumed.context.messages.clone());
+        let privacy_meta = resumed.context.privacy.clone();
+        let session_id = resumed.store.id().to_string();
+        let storage = if resumed.store.is_legacy_read_only() {
+            "v1 read-only"
+        } else {
+            "v2"
+        };
+        {
+            let mut state = self
+                .privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sessions::apply_resumed_privacy(&mut state, privacy_meta.as_ref());
+        }
+        self.agent.set_messages(messages);
+        self.persisted_len = persisted_len;
+        self.usage = UsageTotals::default();
+        self.persistence.attach_resumed(resumed);
+        Ok(commands::format_resumed(
+            &session_id,
+            storage,
+            self.agent.messages().len(),
+        ))
     }
 
     fn privacy_status(&self) -> PrivacyStatusInfo {
@@ -159,10 +217,18 @@ impl Session {
     }
 
     fn status_info(&self) -> StatusInfo {
+        let session_label = {
+            let state = self
+                .privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.persistence.status_label(&state)
+        };
         StatusInfo {
             model: self.model.clone(),
             protocol: self.protocol.clone(),
             cwd: self.cwd.to_string_lossy().into_owned(),
+            session: session_label,
             messages: self.agent.messages().len(),
             plan_mode: self.agent.plan_mode(),
             prompt_tokens: self.usage.prompt,
@@ -202,6 +268,14 @@ fn execute_command(session: &mut Session, command: SlashCommand) -> CommandOutco
     match command {
         SlashCommand::Help => out(commands::format_help()),
         SlashCommand::Status => out(commands::format_status(&session.status_info())),
+        SlashCommand::Sessions => match list_sessions(&session.cwd, &session.xlr_dir) {
+            Ok(summaries) => out(commands::format_sessions(&summaries)),
+            Err(err) => out(format!("sessions: {}\n", clean_label(&err.to_string()))),
+        },
+        SlashCommand::Resume(id) => match session.resume(&id) {
+            Ok(message) => out(message),
+            Err(message) => out(format!("resume failed: {}\n", clean_label(&message))),
+        },
         SlashCommand::Clear => {
             session.clear();
             out(commands::format_cleared())
@@ -328,6 +402,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         Ok(loaded) => loaded,
         Err(err) => return setup_error(&err.to_string(), 1),
     };
+    let xlr_dir = loaded.xlr_dir.clone();
     let policy = match load_privacy_policy_with_options(
         &cwd,
         &loaded.xlr_dir,
@@ -339,7 +414,19 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         Err(err) => return setup_error(&err.to_string(), 1),
     };
     let protected_paths = loaded.protected_paths(&cwd);
-    let privacy_state = PrivacySessionState::new(&cwd, policy, &protected_paths);
+    let mut privacy_state = PrivacySessionState::new(&cwd, policy, &protected_paths);
+    let resumed = match sessions::resolve_resume(
+        &cwd,
+        &xlr_dir,
+        options.resume.as_deref(),
+        options.continue_latest,
+    ) {
+        Ok(resumed) => resumed,
+        Err(message) => return setup_error(&message, 1),
+    };
+    if let Some(session) = &resumed {
+        sessions::apply_resumed_privacy(&mut privacy_state, session.context.privacy.as_ref());
+    }
     let prompt_context =
         match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
             Ok(context) => context,
@@ -357,6 +444,19 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         &model,
         loaded.active_profile.as_deref(),
     );
+    let mut persistence = SessionPersistence::new(
+        cwd.clone(),
+        xlr_dir.clone(),
+        model.clone(),
+        options.no_session,
+    );
+    let (resumed_messages, resumed_persisted_len) = resumed
+        .as_ref()
+        .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
+        .unwrap_or_default();
+    if let Some(session) = resumed {
+        persistence.attach_resumed(session);
+    }
     let network = loaded.config.network.clone();
     let provider_config = ProviderConfig {
         base_url: loaded.config.base_url.clone(),
@@ -410,6 +510,7 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
     };
     let mut session = Session::new(
         cwd,
+        xlr_dir,
         model,
         protocol,
         system,
@@ -421,7 +522,12 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         options.plan,
         privacy,
         destination,
+        persistence,
     );
+    if !resumed_messages.is_empty() {
+        session.agent.set_messages(resumed_messages);
+    }
+    session.persisted_len = resumed_persisted_len;
     if tty {
         run_tty(&mut session, router).await
     } else {
