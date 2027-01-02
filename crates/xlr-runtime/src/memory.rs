@@ -166,7 +166,7 @@ pub fn global_memory_dir(xlr_dir: &Path) -> PathBuf {
     xlr_dir.join("memory").join(GLOBAL_DIR_NAME)
 }
 
-fn read_index_file(dir: &Path) -> Result<Option<String>, String> {
+pub fn read_index_file(dir: &Path) -> Result<Option<String>, String> {
     let file = dir.join("index.md");
     let metadata = match fs::symlink_metadata(&file) {
         Ok(metadata) => metadata,

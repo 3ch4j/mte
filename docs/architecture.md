@@ -8,11 +8,11 @@ XLR 0.2 is a terminal coding agent built as a Cargo workspace and shipped as one
 | --- | --- |
 | [`xlr-core`](../crates/xlr-core) | Provider-neutral messages and events, the `Agent` turn loop, policy checks, prompt assembly, and clipping. No terminal rendering or filesystem access. |
 | [`xlr-providers`](../crates/xlr-providers) | HTTP/SSE adapters, protocol dispatch, credential redaction, and retry policy. |
-| [`xlr-runtime`](../crates/xlr-runtime) | Config and prompt-context loading, path guards, subprocess supervision, built-in tool execution, and optional privacy, session, and MCP modules. |
-| [`xlr-cli`](../crates/xlr-cli) | The `xlr` binary: flags, config-to-runtime wiring, `-p` plain/NDJSON output, and the interactive terminal UI. |
+| [`xlr-runtime`](../crates/xlr-runtime) | Config and prompt-context loading, path guards, subprocess supervision, built-in tool execution, and the fail-closed privacy policy engine enforced by the tools. |
+| [`xlr-cli`](../crates/xlr-cli) | The `xlr` binary: flags, config-to-runtime wiring, privacy startup and disclosure gate, `-p` plain/NDJSON output, and the interactive terminal UI. |
 
-1. [`main.rs`](../crates/xlr-cli/src/main.rs) parses flags. Help/version exit before config loading. Print mode runs one agent invocation (which can make several model requests); the REPL keeps conversation state in memory across prompts.
-2. The runtime loads config and builds context from cwd, OS, UTC date, Git presence, global/project `AGENTS.md`, and optional memory/skill indexes. [`prompt.rs`](../crates/xlr-core/src/prompt.rs) puts the fixed instructions first, then environment, instructions, and indexes. Memory and skills are Markdown files, not extra model tools: project/global memory lives under `<xlr-dir>/memory/`, and skills in `<xlr-dir>/skills/` and `<cwd>/.xlr/skills/`.
+1. [`main.rs`](../crates/xlr-cli/src/main.rs) parses flags. Help/version exit before config loading. Print mode runs one agent invocation (which can make several model requests); the REPL keeps conversation state in memory across prompts. Both modes load and validate the privacy policy before any turn or input loop.
+2. The runtime loads config and builds context from cwd, OS, UTC date, Git presence, global/project `AGENTS.md`, and optional memory/skill indexes. [`prompt.rs`](../crates/xlr-core/src/prompt.rs) puts the fixed instructions first, then environment, instructions, and indexes. Restricted `AGENTS.md`, memory index, and skill files matched by `restrictedPaths` are omitted from the prompt. Memory and skills are Markdown files, not extra model tools: project/global memory lives under `<xlr-dir>/memory/`, and skills in `<xlr-dir>/skills/` and `<cwd>/.xlr/skills/`.
 3. [`agent.rs`](../crates/xlr-core/src/agent.rs) calls `UnifiedProvider`, emits `AgentEvent`s, and settles each tool call with exactly one ordered result, including rejected, invalid, and cancelled calls. A reply cut off by `length` or `content_filter` runs **no** tools. A length-truncated tool call can get a recovery turn; a content-filtered reply stops. The default model-turn limit is 50 (`--max-turns` in print mode).
 4. [`tui.rs`](../crates/xlr-cli/src/tui.rs) renders events inline without an alternate screen. [`md.rs`](../crates/xlr-cli/src/md.rs) emits stable prose before a newline and filters untrusted terminal controls before adding styling. Piped interactive input uses line mode; `-p --json` emits one JSON event per line and a final `result` event.
 
@@ -64,15 +64,26 @@ For a local OpenAI-compatible server, save this as `<xlr-dir>/providers.json` an
 
 Plan mode blocks `edit`, `write`, and `shell` before approval, even with `--yes`. Mutating calls require a TTY approval or explicit `--yes`; non-TTY input otherwise denies them. The interactive `a` option remembers approval for that tool until `/clear` or exit. **`/clear` also resets plan mode to off**; use `/plan on` again after clearing. Canonical path checks, filtered subprocess environments, and process cleanup are not OS sandboxing. See [security and trust boundaries](threat-model-safeguards.md) for what these controls do and do not enforce.
 
+## Privacy policy and enforcement
+
+[`privacy.rs`](../crates/xlr-runtime/src/privacy.rs) loads global (`<xlr-dir>/privacy.json`) and project (`<cwd>/.xlr/privacy.json`) v1 policies before any turn. Missing files yield a permissive default; any invalid policy (corrupt JSON, unsupported version, symlink, unreadable file, unknown/invalid field, or malformed `restrictedPaths` glob) fails closed with exit code `1` before any HTTP request, including an `error` + `result` (`exitCode: 1`) pair in `-p --json`. `--privacy` forces privacy mode on.
+
+Tools share one in-memory `PrivacySessionState`:
+
+- `read`, `search`, `glob`, `edit`, and `write` classify canonical paths (including symlinks resolving into restricted paths). Restricted paths require a `processing` grant and then taint the session and freeze persistence. `search` and `glob` skip restricted files without a grant so names and contents never leak.
+- `edit` and `write` check `can_persist(WorkspaceWrite)` before writing any bytes; a tainted/frozen session denies writes unless safe persistence was granted.
+- `shell` checks `can_use_shell()` before approval and execution (`PRIVACY_BASH_BLOCKED`, even with `--yes`); `web` checks `can_use_web()` before DNS/HTTP (`PRIVACY_WEB_BLOCKED`).
+- The CLI wraps the provider in a destination-bound disclosure gate that calls `check_before_send` before any turn, so tainted sessions deny outbound requests (`PRIVACY_DISCLOSURE_DENIED`, `PRIVACY_DESTINATION_UNKNOWN`, `PRIVACY_DESTINATION_MISMATCH`) without issuing HTTP.
+- Interactive `/privacy [status|on|off]`, `/privacy grant <processing|persistence|disclosure>`, and `/privacy revoke [...|all]` manage ephemeral IAM-style grants; disclosure binds to the computed destination fingerprint. Grants are never persisted or auto-granted by `--yes`. `/clear` calls `reset_for_clean_session()` (clears taint, grants, aliases, freeze; keeps policy `privacyMode`).
+
 ## Runtime modules not wired into the CLI
 
 | Module | Implemented library behavior |
 | --- | --- |
-| [`privacy.rs`](../crates/xlr-runtime/src/privacy.rs) | Loads global and project `privacy.json` v1 and rejects invalid policies. Tracks restricted paths, separate persistence/disclosure grants, and provider destinations for callers that enforce them. |
 | [`session.rs`](../crates/xlr-runtime/src/session.rs) | Append-only JSONL. Reads v1 data from `<xlr-dir>/sessions/<encoded-cwd>/` without mutating it. Writes new sessions beneath `sessions-v2/`; explicit library import copies the active lineage without carrying over destination grants. |
 | [`mcp.rs`](../crates/xlr-runtime/src/mcp.rs) | Lazy stdio client. It validates global/project config, gates project servers on a matching trust record, and launches servers only on activation. HTTP/SSE servers are not supported. |
 
-The binary does not load privacy policy, write session files or resume saved sessions, or start MCP servers. `--no-session` is accepted in print mode for compatibility. The v1 profile, path, session, and trust formats retain their compatibility; no v1 runtime is required, and nothing automatically migrates `~/.mte`.
+The binary does not write session files or resume saved sessions, or start MCP servers. `--no-session` is accepted in print mode for compatibility. The v1 profile, path, session, and trust formats retain their compatibility; no v1 runtime is required, and nothing automatically migrates `~/.mte`.
 
 ## Verification
 

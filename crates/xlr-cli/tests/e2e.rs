@@ -829,6 +829,7 @@ fn version_help_usage_and_protocol_errors() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("--config"));
     assert!(help.contains("--json"));
+    assert!(help.contains("--privacy"));
     assert!(help.contains("-p"));
 
     let output = run_cli(&sandbox, &["--json", "-p"], None);
@@ -1581,4 +1582,448 @@ fn print_plain_without_yes_denies_with_stderr_hint() {
         "{stderr}"
     );
     assert!(!sandbox.work.join("written.txt").exists());
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Privacy CLI integration
+
+fn apply_invalid_privacy_policy(sandbox: &Sandbox, case: &str) {
+    let global_dir = sandbox.home.join(".xlr");
+    let project_dir = sandbox.work.join(".xlr");
+    fs::create_dir_all(&global_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+    let global_file = global_dir.join("privacy.json");
+    let project_file = project_dir.join("privacy.json");
+    match case {
+        "global-corrupt-json" => fs::write(&global_file, "{ not valid json").unwrap(),
+        "project-corrupt-json" => fs::write(&project_file, "[1, 2, 3]").unwrap(),
+        "global-wrong-version" => fs::write(&global_file, r#"{"version": 2}"#).unwrap(),
+        "project-wrong-version" => fs::write(&project_file, r#"{"version": "1"}"#).unwrap(),
+        "global-unknown-field" => {
+            fs::write(&global_file, r#"{"version": 1, "unknownField": true}"#).unwrap()
+        }
+        "project-unknown-field" => {
+            fs::write(&project_file, r#"{"version": 1, "summary": {"bogus": 1}}"#).unwrap()
+        }
+        "global-malformed-glob" => fs::write(
+            &global_file,
+            r#"{"version": 1, "restrictedPaths": ["restricted/["]}"#,
+        )
+        .unwrap(),
+        "project-malformed-glob" => fs::write(
+            &project_file,
+            r#"{"version": 1, "restrictedPaths": ["bad/["]}"#,
+        )
+        .unwrap(),
+        #[cfg(unix)]
+        "global-symlink-file" => {
+            let real = sandbox._dir.path().join("real-privacy.json");
+            fs::write(&real, r#"{"version": 1, "privacyMode": false}"#).unwrap();
+            std::os::unix::fs::symlink(&real, &global_file).unwrap();
+        }
+        #[cfg(unix)]
+        "global-symlink-dir" => {
+            let real_dir = sandbox._dir.path().join("real-xlr");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::write(
+                real_dir.join("privacy.json"),
+                r#"{"version": 1, "privacyMode": false}"#,
+            )
+            .unwrap();
+            fs::remove_dir_all(&global_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &global_dir).unwrap();
+        }
+        other => panic!("unknown invalid policy case: {other}"),
+    }
+}
+
+fn invalid_privacy_policy_cases() -> Vec<&'static str> {
+    let mut cases = vec![
+        "global-corrupt-json",
+        "project-corrupt-json",
+        "global-wrong-version",
+        "project-wrong-version",
+        "global-unknown-field",
+        "project-unknown-field",
+        "global-malformed-glob",
+        "project-malformed-glob",
+    ];
+    #[cfg(unix)]
+    {
+        cases.push("global-symlink-file");
+        cases.push("global-symlink-dir");
+    }
+    cases
+}
+
+fn write_project_privacy_policy(sandbox: &Sandbox, json: &str) {
+    let dir = sandbox.work.join(".xlr");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("privacy.json"), json).unwrap();
+}
+
+fn tool_results_by_id(request: &RequestRecord) -> std::collections::BTreeMap<String, String> {
+    let mut results = std::collections::BTreeMap::new();
+    let messages = request.body["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for message in messages {
+        if message["role"] == "tool" {
+            let id = message["tool_call_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let content = message["content"].as_str().unwrap_or_default().to_string();
+            results.insert(id, content);
+        }
+    }
+    results
+}
+
+fn tool_end_by_id(events: &[Value]) -> std::collections::BTreeMap<String, Value> {
+    let mut results = std::collections::BTreeMap::new();
+    for event in events {
+        if event["type"] == "tool_end" {
+            let id = event["call"]["id"].as_str().unwrap_or_default().to_string();
+            results.insert(id, event.clone());
+        }
+    }
+    results
+}
+
+#[test]
+fn l3_invalid_privacy_policies_fail_closed_before_http_plain_and_json() {
+    for case in invalid_privacy_policy_cases() {
+        let server = FakeServer::start(|_req, _| {
+            ResponseSpec::raw(500, "text/plain", "privacy failure must never reach HTTP")
+        });
+        let sandbox = Sandbox::new(&server.base_url(), &[]);
+        apply_invalid_privacy_policy(&sandbox, case);
+
+        let plain = run_cli(
+            &sandbox,
+            &["--config", sandbox.config_str(), "-p", "hello"],
+            None,
+        );
+        assert_eq!(
+            plain.status.code(),
+            Some(1),
+            "case={case} stderr={}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&plain.stderr);
+        assert!(stderr.contains("privacy"), "case={case} stderr={stderr}");
+
+        let json = run_cli(
+            &sandbox,
+            &["--config", sandbox.config_str(), "-p", "--json", "hello"],
+            None,
+        );
+        assert_eq!(
+            json.status.code(),
+            Some(1),
+            "case={case} stderr={}",
+            String::from_utf8_lossy(&json.stderr)
+        );
+        let events = parse_ndjson(&String::from_utf8_lossy(&json.stdout));
+        let error = events
+            .iter()
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("case={case} missing error event: {events:?}"));
+        let message = error["message"].as_str().unwrap_or_default();
+        assert!(message.contains("privacy"), "case={case}: {message}");
+        assert_eq!(result_event(&events)["exitCode"], 1, "case={case}");
+        assert_eq!(
+            server.request_count(),
+            0,
+            "case={case}: HTTP request happened before privacy failure"
+        );
+    }
+}
+
+#[test]
+fn l1_privacy_flag_blocks_shell_and_web_even_with_yes() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_shell",
+                    "shell",
+                    r#"{"command":"touch shell_ran.txt"}"#,
+                    0,
+                ),
+                tool_call_chunk(
+                    "call_web",
+                    "web",
+                    r#"{"url":"http://127.0.0.1:9/never-fetched"}"#,
+                    1,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("blocked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--yes",
+            "--privacy",
+            "run tools",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends = tool_end_by_id(&events);
+    let shell = &ends["call_shell"];
+    assert_eq!(shell["error"], true, "{shell}");
+    assert!(
+        shell["result"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Error: PRIVACY_BASH_BLOCKED"),
+        "{shell}"
+    );
+    let web = &ends["call_web"];
+    assert_eq!(web["error"], true, "{web}");
+    assert!(
+        web["result"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("PRIVACY_WEB_BLOCKED"),
+        "{web}"
+    );
+    assert!(!sandbox.work.join("shell_ran.txt").exists());
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn l1_privacy_shell_is_blocked_before_approval_without_yes() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_shell",
+                    "shell",
+                    r#"{"command":"touch shell_ran.txt"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("blocked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--privacy",
+            "run shell",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends = tool_end_by_id(&events);
+    let shell = &ends["call_shell"];
+    let result = shell["result"].as_str().unwrap_or_default();
+    assert!(result.starts_with("Error: PRIVACY_BASH_BLOCKED"), "{shell}");
+    assert!(!result.contains("denied (non-interactive mode"), "{shell}");
+    assert!(!sandbox.work.join("shell_ran.txt").exists());
+    assert_eq!(server.request_count(), 2);
+}
+
+#[test]
+fn l1_privacy_restricted_paths_denied_across_file_tools_without_grant() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_read",
+                    "read",
+                    r#"{"path":"restricted/secret.csv"}"#,
+                    0,
+                ),
+                tool_call_chunk("call_search", "search", r#"{"pattern":"TOPSECRET"}"#, 1),
+                tool_call_chunk(
+                    "call_search_path",
+                    "search",
+                    r#"{"pattern":"TOPSECRET","path":"restricted"}"#,
+                    2,
+                ),
+                tool_call_chunk("call_glob", "glob", r#"{"pattern":"**/*"}"#, 3),
+                tool_call_chunk(
+                    "call_edit",
+                    "edit",
+                    r#"{"path":"restricted/secret.csv","old_text":"TOPSECRET_OPERATOR_DATA","new_text":"LEAKED"}"#,
+                    4,
+                ),
+                tool_call_chunk(
+                    "call_write",
+                    "write",
+                    r#"{"path":"restricted/new.txt","content":"LEAKED_CONTENT"}"#,
+                    5,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("checked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "TOPSECRET_OPERATOR_DATA\n",
+    )
+    .unwrap();
+    fs::write(sandbox.work.join("normal.txt"), "public\n").unwrap();
+
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--yes",
+            "inspect everything",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2, "expected first turn and final turn");
+    let results = tool_results_by_id(&requests[1]);
+    let read = &results["call_read"];
+    assert!(read.contains("PRIVACY_PROCESSING_DENIED"), "{read}");
+    assert!(!read.contains("TOPSECRET_OPERATOR_DATA"), "{read}");
+    assert_eq!(results["call_search"], "No matches");
+    assert!(
+        results["call_search_path"].contains("PRIVACY_PROCESSING_DENIED"),
+        "{}",
+        results["call_search_path"]
+    );
+    assert_eq!(results["call_glob"], "normal.txt");
+    assert!(!results["call_glob"].contains("secret.csv"));
+    assert!(
+        results["call_edit"].contains("PRIVACY_PROCESSING_DENIED"),
+        "{}",
+        results["call_edit"]
+    );
+    assert!(
+        results["call_write"].contains("PRIVACY_PROCESSING_DENIED"),
+        "{}",
+        results["call_write"]
+    );
+    assert_eq!(
+        fs::read_to_string(sandbox.work.join("restricted/secret.csv")).unwrap(),
+        "TOPSECRET_OPERATOR_DATA\n"
+    );
+    assert!(!sandbox.work.join("restricted/new.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn l1_privacy_symlink_to_restricted_file_is_denied() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_read", "read", r#"{"path":"link.csv"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("checked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "SYMLINK_SECRET_BODY\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        sandbox.work.join("restricted/secret.csv"),
+        sandbox.work.join("link.csv"),
+    )
+    .unwrap();
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "read link",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let results = tool_results_by_id(&requests[1]);
+    let read = &results["call_read"];
+    assert!(read.contains("PRIVACY_PROCESSING_DENIED"), "{read}");
+    assert!(!read.contains("SYMLINK_SECRET_BODY"), "{read}");
 }

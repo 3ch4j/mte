@@ -1335,3 +1335,307 @@ fn pty_sigterm_during_approval_restores_terminal_and_denies_write() {
     );
     assert_eq!(server.request_count(), 1);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Privacy CLI integration (interactive REPL)
+
+fn apply_invalid_privacy_policy(sandbox: &Sandbox, case: &str) {
+    let global_dir = sandbox.home.join(".xlr");
+    let project_dir = sandbox.work.join(".xlr");
+    fs::create_dir_all(&global_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+    let global_file = global_dir.join("privacy.json");
+    let project_file = project_dir.join("privacy.json");
+    match case {
+        "global-corrupt-json" => fs::write(&global_file, "{ not valid json").unwrap(),
+        "project-corrupt-json" => fs::write(&project_file, "[1, 2, 3]").unwrap(),
+        "global-wrong-version" => fs::write(&global_file, r#"{"version": 2}"#).unwrap(),
+        "project-wrong-version" => fs::write(&project_file, r#"{"version": "1"}"#).unwrap(),
+        "global-unknown-field" => {
+            fs::write(&global_file, r#"{"version": 1, "unknownField": true}"#).unwrap()
+        }
+        "project-unknown-field" => {
+            fs::write(&project_file, r#"{"version": 1, "summary": {"bogus": 1}}"#).unwrap()
+        }
+        "global-malformed-glob" => fs::write(
+            &global_file,
+            r#"{"version": 1, "restrictedPaths": ["restricted/["]}"#,
+        )
+        .unwrap(),
+        "project-malformed-glob" => fs::write(
+            &project_file,
+            r#"{"version": 1, "restrictedPaths": ["bad/["]}"#,
+        )
+        .unwrap(),
+        #[cfg(unix)]
+        "global-symlink-file" => {
+            let real = sandbox._dir.path().join("real-privacy.json");
+            fs::write(&real, r#"{"version": 1, "privacyMode": false}"#).unwrap();
+            std::os::unix::fs::symlink(&real, &global_file).unwrap();
+        }
+        #[cfg(unix)]
+        "global-symlink-dir" => {
+            let real_dir = sandbox._dir.path().join("real-xlr");
+            fs::create_dir_all(&real_dir).unwrap();
+            fs::write(
+                real_dir.join("privacy.json"),
+                r#"{"version": 1, "privacyMode": false}"#,
+            )
+            .unwrap();
+            fs::remove_dir_all(&global_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &global_dir).unwrap();
+        }
+        other => panic!("unknown invalid policy case: {other}"),
+    }
+}
+
+fn invalid_privacy_policy_cases() -> Vec<&'static str> {
+    let mut cases = vec![
+        "global-corrupt-json",
+        "project-corrupt-json",
+        "global-wrong-version",
+        "project-wrong-version",
+        "global-unknown-field",
+        "project-unknown-field",
+        "global-malformed-glob",
+        "project-malformed-glob",
+    ];
+    #[cfg(unix)]
+    {
+        cases.push("global-symlink-file");
+        cases.push("global-symlink-dir");
+    }
+    cases
+}
+
+fn write_project_privacy_policy(sandbox: &Sandbox, json: &str) {
+    let dir = sandbox.work.join(".xlr");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("privacy.json"), json).unwrap();
+}
+
+#[test]
+fn l3_interactive_invalid_privacy_policies_fail_closed_before_http() {
+    for case in invalid_privacy_policy_cases() {
+        let server = FakeServer::start(|_req, _| {
+            ResponseSpec::raw(500, "text/plain", "privacy failure must never reach HTTP")
+        });
+        let sandbox = Sandbox::new(&server.base_url(), &[]);
+        apply_invalid_privacy_policy(&sandbox, case);
+        let output = run_line_cli(
+            &sandbox,
+            &["--config", sandbox.config_str()],
+            "hello\n/exit\n",
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "case={case} stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("privacy"), "case={case} stderr={stderr}");
+        assert_eq!(
+            server.request_count(),
+            0,
+            "case={case}: HTTP request happened before privacy failure"
+        );
+    }
+}
+
+#[test]
+fn l4_interactive_privacy_grants_taint_persistence_disclosure_and_clear() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_read",
+                    "read",
+                    r#"{"path":"restricted/secret.csv"}"#,
+                    0,
+                ),
+                tool_call_chunk(
+                    "call_write",
+                    "write",
+                    r#"{"path":"note.txt","content":"LEAKED_WRITE"}"#,
+                    1,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else if index == 1 {
+            ResponseSpec::sse(vec![
+                text_delta("disclosed ok"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("clean ok"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.csv"),
+        "TOPSECRET_INTERACTIVE_DATA\n",
+    )
+    .unwrap();
+    fs::write(sandbox.work.join("public.txt"), "public\n").unwrap();
+
+    let input = [
+        "/privacy",
+        "/privacy grant processing",
+        "read the restricted file",
+        "/status",
+        "/privacy grant disclosure",
+        "continue after disclosure",
+        "/privacy off",
+        "/privacy",
+        "/clear",
+        "/privacy",
+        "/status",
+        "/privacy revoke all",
+        "clean session",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!stdout.contains('\x1b'), "ANSI leaked: {stdout:?}");
+
+    assert!(
+        stdout.contains("privacy:  mode off · tainted no · persistence frozen no"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("privacy grant: processing"), "{stdout}");
+    assert!(stdout.contains("PRIVACY_PERSISTENCE_DENIED"), "{stdout}");
+    assert!(stdout.contains("PRIVACY_DISCLOSURE_DENIED"), "{stdout}");
+    assert!(
+        stdout.contains("privacy:  mode off · tainted yes · persistence frozen yes"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("processing granted"), "{stdout}");
+    assert!(
+        stdout.contains("privacy grant: disclosure bound to"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("disclosed ok"), "{stdout}");
+    assert!(stdout.contains("PRIVACY_TOOL_BLOCKED"), "{stdout}");
+    assert!(
+        stdout.contains("cannot be disabled while the session is tainted"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("session cleared"), "{stdout}");
+    assert!(stdout.contains("privacy revoke: all"), "{stdout}");
+    assert!(stdout.contains("clean ok"), "{stdout}");
+    assert!(
+        stdout
+            .matches("grants:   processing none · persistence none · disclosure none")
+            .count()
+            >= 2,
+        "expected initial and post-/clear clean grants: {stdout}"
+    );
+    assert!(
+        stdout.matches("tainted no").count() >= 2,
+        "expected tainted no before and after /clear: {stdout}"
+    );
+    assert!(
+        !stdout.contains("LEAKED_WRITE"),
+        "denied write content leaked: {stdout}"
+    );
+    assert!(!sandbox.work.join("note.txt").exists());
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "provider turn after taint without disclosure must issue zero HTTP requests"
+    );
+    let first = requests[0].body["messages"].as_array().unwrap();
+    assert!(
+        first.iter().any(|message| message["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("read the restricted file")),
+        "{first:?}"
+    );
+    let second = requests[1].body["messages"].as_array().unwrap();
+    assert!(
+        second.iter().any(|message| message["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("continue after disclosure")),
+        "{second:?}"
+    );
+    let second_json = serde_json::Value::Array(second.clone()).to_string();
+    assert!(
+        second_json.contains("TOPSECRET_INTERACTIVE_DATA"),
+        "restricted content should be disclosed only after the bound disclosure grant: {second_json}"
+    );
+    let third = requests[2].body["messages"].as_array().unwrap();
+    assert!(
+        third.iter().any(|message| message["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("clean session")),
+        "{third:?}"
+    );
+    let third_json = serde_json::Value::Array(third.clone()).to_string();
+    assert!(
+        !third_json.contains("TOPSECRET_INTERACTIVE_DATA"),
+        "clean session after /clear must not carry restricted content: {third_json}"
+    );
+}
+
+#[test]
+fn l1_interactive_privacy_grant_disclosure_reports_unknown_destination() {
+    let server =
+        FakeServer::start(|_req, _| ResponseSpec::raw(500, "text/plain", "no request expected"));
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    // A config without MODEL yields no computable destination fingerprint.
+    fs::write(
+        &sandbox.config,
+        format!(
+            "OPENAI_BASE_URL={}\nOPENAI_API_KEY=local-test-key\nMAX_RETRIES=0\n",
+            server.base_url()
+        ),
+    )
+    .unwrap();
+    let input = "/privacy grant disclosure\n/privacy\n/exit\n";
+    let output = run_line_cli(&sandbox, &["--config", sandbox.config_str()], input);
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stdout.contains("PRIVACY_DESTINATION_UNKNOWN"), "{stdout}");
+    assert!(stdout.contains("disclosure none"), "{stdout}");
+    assert_eq!(server.request_count(), 0);
+}

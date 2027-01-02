@@ -37,8 +37,9 @@ pub use mcp::{
     trust_project, trusted_store_path, validate_mcp_tool_names,
 };
 pub use memory::{
-    combine_memory_index, encode_normalized_path, encode_project_path, global_memory_dir,
-    memory_dir, read_combined_memory_index, read_combined_memory_index_with_budget,
+    MAX_INDEX_CHARS, combine_memory_index, encode_normalized_path, encode_project_path,
+    global_memory_dir, memory_dir, read_combined_memory_index,
+    read_combined_memory_index_with_budget, read_index_file,
 };
 pub use privacy::{
     DEFAULT_DENIED_FIELDS, DataClassification, DestinationFingerprint, DestinationIdentity,
@@ -117,25 +118,68 @@ fn read_agents_md(path: &Path) -> Result<Option<String>, String> {
 /// Build the system prompt context: static environment, global/project AGENTS.md, the read-only
 /// memory index and the file-based skills index (all read once at startup).
 pub fn build_prompt_context(cwd: &Path, xlr_dir: &Path) -> Result<SystemPromptContext, String> {
+    build_prompt_context_with_privacy(cwd, xlr_dir, None)
+}
+
+/// Like [`build_prompt_context`], omitting any `AGENTS.md`, memory index, or skill entry whose
+/// path is classified `Restricted` by the privacy state so restricted content never leaks into
+/// the system prompt.
+pub fn build_prompt_context_with_privacy(
+    cwd: &Path,
+    xlr_dir: &Path,
+    privacy: Option<&crate::privacy::PrivacySessionState>,
+) -> Result<SystemPromptContext, String> {
     let cwd_display = cwd.to_string_lossy().to_string();
     let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let date = today_utc();
     let is_git = is_git_repo(cwd);
     let mut ctx = SystemPromptContext::new(cwd_display, os, date, is_git);
+    let is_restricted = |path: &Path| {
+        privacy.is_some_and(|state| {
+            state.classify_path(path, Some(cwd)) == crate::privacy::DataClassification::Restricted
+        })
+    };
 
     let global_path = xlr_dir.join("AGENTS.md");
     let project_path = cwd.join("AGENTS.md");
     let same_file = canonical_path(&global_path) == canonical_path(&project_path);
-    ctx.global_agents =
-        read_agents_md(&global_path).map_err(|err| format!("{err} ({})", global_path.display()))?;
+    ctx.global_agents = if is_restricted(&global_path) {
+        None
+    } else {
+        read_agents_md(&global_path).map_err(|err| format!("{err} ({})", global_path.display()))?
+    };
     if same_file {
         ctx.project_agents = None;
     } else {
-        ctx.project_agents = read_agents_md(&project_path)?;
+        ctx.project_agents = if is_restricted(&project_path) {
+            None
+        } else {
+            read_agents_md(&project_path)?
+        };
     }
-    ctx.memory_index = memory::read_combined_memory_index(cwd, xlr_dir)?;
+    let project_memory_dir = memory::memory_dir(cwd, xlr_dir);
+    let global_memory_dir = memory::global_memory_dir(xlr_dir);
+    let project_index = if is_restricted(&project_memory_dir.join("index.md")) {
+        None
+    } else {
+        memory::read_index_file(&project_memory_dir)?
+    };
+    let global_index = if is_restricted(&global_memory_dir.join("index.md")) {
+        None
+    } else {
+        memory::read_index_file(&global_memory_dir)?
+    };
+    ctx.memory_index = memory::combine_memory_index(
+        project_index.as_deref(),
+        global_index.as_deref(),
+        memory::MAX_INDEX_CHARS,
+    );
     let discovered = skills::discover_skills(cwd, xlr_dir);
-    ctx.skills_index = skills::format_skills_index(&discovered);
+    let filtered: Vec<_> = discovered
+        .into_iter()
+        .filter(|skill| !is_restricted(&skill.location))
+        .collect();
+    ctx.skills_index = skills::format_skills_index(&filtered);
     Ok(ctx)
 }
 
@@ -215,5 +259,55 @@ mod tests {
         assert!(
             prompt.find("# Environment").unwrap() < prompt.find("# Project Memory Index").unwrap()
         );
+    }
+
+    #[test]
+    fn prompt_context_filters_restricted_agents_memory_and_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let xlr_dir = dir.path().join("xlr");
+        let cwd = dir.path().join("work");
+        fs::create_dir_all(&xlr_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::write(xlr_dir.join("AGENTS.md"), "global rules\n").unwrap();
+        fs::write(cwd.join("AGENTS.md"), "project secret rules\n").unwrap();
+
+        let project_memory_dir = memory::memory_dir(&cwd, &xlr_dir);
+        fs::create_dir_all(&project_memory_dir).unwrap();
+        let project_index_path = project_memory_dir.join("index.md");
+        fs::write(&project_index_path, "- secret-mem (1 line): infer\n").unwrap();
+
+        let global_skill_dir = xlr_dir.join("skills").join("public");
+        fs::create_dir_all(&global_skill_dir).unwrap();
+        fs::write(
+            global_skill_dir.join("SKILL.md"),
+            "---\nname: public\ndescription: Public skill\n---\nBody\n",
+        )
+        .unwrap();
+        let project_skill_dir = cwd.join(".xlr").join("skills").join("secret");
+        fs::create_dir_all(&project_skill_dir).unwrap();
+        fs::write(
+            project_skill_dir.join("SKILL.md"),
+            "---\nname: secret\ndescription: Restricted skill\n---\nBody\n",
+        )
+        .unwrap();
+
+        let policy = crate::privacy::PrivacyPolicy {
+            restricted_paths: vec![
+                "AGENTS.md".to_string(),
+                ".xlr/skills/secret".to_string(),
+                ".xlr/skills/secret/**".to_string(),
+                project_index_path.to_string_lossy().to_string(),
+            ],
+            ..crate::privacy::PrivacyPolicy::default()
+        };
+        let state = crate::privacy::PrivacySessionState::new(&cwd, policy, &[]);
+        let ctx = build_prompt_context_with_privacy(&cwd, &xlr_dir, Some(&state)).unwrap();
+        assert_eq!(ctx.global_agents.as_deref(), Some("global rules"));
+        assert!(ctx.project_agents.is_none(), "{:?}", ctx.project_agents);
+        assert!(ctx.memory_index.is_none(), "{:?}", ctx.memory_index);
+        let skills = ctx.skills_index.as_deref().unwrap_or("");
+        assert!(skills.contains("<name>public</name>"), "{skills}");
+        assert!(!skills.contains("secret"), "{skills}");
+        assert!(!skills.contains("Restricted skill"), "{skills}");
     }
 }

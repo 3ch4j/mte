@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use globset::GlobBuilder;
 use ignore::WalkBuilder;
@@ -12,7 +13,12 @@ use xlr_core::ToolSchema;
 use crate::guard::{
     canonical_path, is_inside, is_protected_basename, is_protected_path, real_target_in,
 };
-use crate::tools::{opt_bool_arg, opt_positive_int_arg, opt_str_arg, str_arg};
+use crate::privacy::{DataClassification, PrivacyErrorCode, PrivacySessionState};
+use crate::tools::{
+    opt_bool_arg, opt_positive_int_arg, opt_str_arg, privacy_classify,
+    privacy_explicit_path_restricted, privacy_freeze_before_restricted, privacy_processing_granted,
+    str_arg,
+};
 
 const DEFAULT_LIMIT: usize = 200;
 
@@ -43,6 +49,16 @@ pub fn run_glob(
     args: &Value,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
+    run_glob_with_privacy(cwd, protected_paths, args, cancel, None)
+}
+
+pub fn run_glob_with_privacy(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+    cancel: &CancellationToken,
+    privacy: Option<&Arc<Mutex<PrivacySessionState>>>,
+) -> Result<String, String> {
     let pattern = str_arg(args, "pattern")?;
     if pattern.trim().is_empty() {
         return Err("pattern is empty".to_string());
@@ -58,11 +74,22 @@ pub fn run_glob(
     }
     let limit = opt_positive_int_arg(args, "limit", DEFAULT_LIMIT)?;
     let include_ignored = opt_bool_arg(args, "include_ignored")?.unwrap_or(false);
-    let raw_where = opt_str_arg(args, "path")?.unwrap_or_else(|| ".".to_string());
+    let explicit_path = opt_str_arg(args, "path")?;
+    let raw_where = explicit_path.clone().unwrap_or_else(|| ".".to_string());
 
     let target_real = real_target_in(cwd, &raw_where, protected_paths)?;
     if is_protected_path(&target_real, protected_paths) {
         return Err(format!("path is protected (xlr config): {raw_where}"));
+    }
+    let mut restricted_access = false;
+    if explicit_path.is_some() && privacy_explicit_path_restricted(privacy, &target_real, cwd) {
+        if !privacy_processing_granted(privacy) {
+            return Err(format!(
+                "{}: local processing grant is required to list a restricted path; run /privacy grant processing",
+                PrivacyErrorCode::PrivacyProcessingDenied
+            ));
+        }
+        restricted_access = true;
     }
     let metadata = fs::metadata(&target_real).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -147,6 +174,12 @@ pub fn run_glob(
         if is_protected_path(&real, protected_paths) {
             continue;
         }
+        if privacy_classify(privacy, &real, cwd) == DataClassification::Restricted {
+            if !privacy_processing_granted(privacy) {
+                continue;
+            }
+            restricted_access = true;
+        }
         let Ok(output_rel) = path.strip_prefix(&cwd_real) else {
             continue;
         };
@@ -157,6 +190,9 @@ pub fn run_glob(
         if seen.insert(output_rel.clone()) {
             results.push(output_rel);
         }
+    }
+    if restricted_access {
+        privacy_freeze_before_restricted(privacy);
     }
     results.sort();
     if results.is_empty() {
