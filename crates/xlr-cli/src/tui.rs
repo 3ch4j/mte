@@ -29,10 +29,18 @@ use xlr_core::{
     Agent, AgentConfig, AgentEvent, ApproveFn, RunOutcome, ToolCall, Usage, build_system_prompt,
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
-use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resolve_config};
+use xlr_runtime::{
+    DestinationFingerprint, PrivacyGrantKind, PrivacyLoadOptions, PrivacySessionState,
+    PrivacyStatusSummary, ResolveConfigOptions, ToolRuntime, build_prompt_context_with_privacy,
+    compute_destination_fingerprint, load_privacy_policy_with_options, resolve_config,
+};
 
-use crate::commands::{self, InputRoute, PlanSetting, SlashCommand, StatusInfo};
+use crate::commands::{
+    self, InputRoute, PlanSetting, PrivacyCommand, PrivacyGrantTarget, PrivacyStatusInfo,
+    SlashCommand, StatusInfo,
+};
 use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
+use crate::privacy::PrivacyProvider;
 use crate::theme;
 
 const MAX_TAIL_LINE_LEN: usize = 8192;
@@ -45,6 +53,7 @@ pub struct InteractiveOptions {
     pub model: Option<String>,
     pub plan: bool,
     pub yes: bool,
+    pub privacy: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,12 +79,14 @@ struct Session {
     protocol: String,
     system: String,
     agent_config: AgentConfig,
-    provider: UnifiedProvider,
+    provider: PrivacyProvider<UnifiedProvider>,
     tools: ToolRuntime,
     agent: Agent,
     approver: ApproveFn,
     always_approved: Arc<Mutex<HashSet<String>>>,
     usage: UsageTotals,
+    privacy: Arc<Mutex<PrivacySessionState>>,
+    destination: Option<DestinationFingerprint>,
 }
 
 impl Session {
@@ -86,11 +97,13 @@ impl Session {
         protocol: String,
         system: String,
         agent_config: AgentConfig,
-        provider: UnifiedProvider,
+        provider: PrivacyProvider<UnifiedProvider>,
         tools: ToolRuntime,
         approver: ApproveFn,
         always_approved: Arc<Mutex<HashSet<String>>>,
         plan_mode: bool,
+        privacy: Arc<Mutex<PrivacySessionState>>,
+        destination: Option<DestinationFingerprint>,
     ) -> Self {
         let agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
@@ -107,6 +120,8 @@ impl Session {
             approver,
             always_approved,
             usage: UsageTotals::default(),
+            privacy,
+            destination,
         }
     }
 
@@ -114,6 +129,10 @@ impl Session {
         if let Ok(mut always) = self.always_approved.lock() {
             always.clear();
         }
+        self.privacy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset_for_clean_session();
         self.agent = Agent::new(Some(self.system.clone()), self.agent_config.clone())
             .with_approval(self.approver.clone());
         self.usage = UsageTotals::default();
@@ -130,6 +149,15 @@ impl Session {
             .await
     }
 
+    fn privacy_status(&self) -> PrivacyStatusInfo {
+        let summary = self
+            .privacy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status_summary();
+        privacy_status_info(&summary)
+    }
+
     fn status_info(&self) -> StatusInfo {
         StatusInfo {
             model: self.model.clone(),
@@ -141,7 +169,20 @@ impl Session {
             completion_tokens: self.usage.completion,
             cached_tokens: self.usage.cached,
             usage_calls: self.usage.calls,
+            privacy: Some(self.privacy_status()),
         }
+    }
+}
+
+fn privacy_status_info(summary: &PrivacyStatusSummary) -> PrivacyStatusInfo {
+    PrivacyStatusInfo {
+        privacy_mode: summary.privacy_mode,
+        tainted: summary.tainted,
+        persistence_frozen: summary.persistence_frozen,
+        processing_grant: summary.grants.processing,
+        persistence_grant: summary.grants.persistence,
+        disclosure_destination: summary.grants.disclosure_destination_id.clone(),
+        restricted_path_rule_count: summary.restricted_path_rule_count,
     }
 }
 
@@ -174,12 +215,105 @@ fn execute_command(session: &mut Session, command: SlashCommand) -> CommandOutco
             session.agent.set_plan_mode(enabled);
             out(commands::format_plan_mode(enabled))
         }
+        SlashCommand::Privacy(command) => out(execute_privacy_command(session, command)),
         SlashCommand::Exit => CommandOutcome {
             output: String::new(),
             exit: true,
         },
         SlashCommand::Unknown { input } => out(commands::format_unknown_command(&input)),
         SlashCommand::Usage { command } => out(commands::format_usage(command)),
+    }
+}
+
+fn clean_label(text: &str) -> String {
+    sanitize_text(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn execute_privacy_command(session: &mut Session, command: PrivacyCommand) -> String {
+    match command {
+        PrivacyCommand::Status => commands::format_privacy_status(&session.privacy_status()),
+        PrivacyCommand::On => {
+            let result = session
+                .privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_privacy_mode(true);
+            match result {
+                Ok(()) => "privacy mode: on\n".to_string(),
+                Err(denial) => format!("privacy: {denial}\n"),
+            }
+        }
+        PrivacyCommand::Off => {
+            let result = session
+                .privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .set_privacy_mode(false);
+            match result {
+                Ok(()) => "privacy mode: off\n".to_string(),
+                Err(denial) => format!("privacy: {denial}\n"),
+            }
+        }
+        PrivacyCommand::Grant(target) => {
+            let destination = session.destination.clone();
+            let mut state = session
+                .privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match target {
+                PrivacyGrantTarget::Processing => {
+                    state.grant_processing();
+                    "privacy grant: processing\n".to_string()
+                }
+                PrivacyGrantTarget::Persistence => {
+                    state.grant_persistence();
+                    "privacy grant: persistence\n".to_string()
+                }
+                PrivacyGrantTarget::Disclosure => match destination {
+                    Some(destination) => {
+                        state.grant_disclosure(&destination);
+                        format!(
+                            "privacy grant: disclosure bound to {} ({})\n",
+                            clean_label(&destination.id),
+                            clean_label(&destination.hash)
+                        )
+                    }
+                    None => format!(
+                        "privacy: {}: outbound destination is unknown; cannot bind disclosure grant\n",
+                        xlr_runtime::PrivacyErrorCode::PrivacyDestinationUnknown
+                    ),
+                },
+            }
+        }
+        PrivacyCommand::Revoke(kind) => {
+            let mut state = session
+                .privacy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let label = match kind {
+                None => {
+                    state.revoke(None);
+                    "all"
+                }
+                Some(PrivacyGrantTarget::Processing) => {
+                    state.revoke(Some(PrivacyGrantKind::Processing));
+                    "processing"
+                }
+                Some(PrivacyGrantTarget::Persistence) => {
+                    state.revoke(Some(PrivacyGrantKind::Persistence));
+                    "persistence"
+                }
+                Some(PrivacyGrantTarget::Disclosure) => {
+                    state.revoke(Some(PrivacyGrantKind::Disclosure));
+                    "disclosure"
+                }
+            };
+            format!("privacy revoke: {label}\n")
+        }
+        PrivacyCommand::Usage => commands::format_usage("/privacy"),
     }
 }
 
@@ -194,16 +328,35 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         Ok(loaded) => loaded,
         Err(err) => return setup_error(&err.to_string(), 1),
     };
-    let prompt_context = match build_prompt_context(&cwd, &loaded.xlr_dir) {
-        Ok(context) => context,
-        Err(err) => return setup_error(&err, 1),
+    let policy = match load_privacy_policy_with_options(
+        &cwd,
+        &loaded.xlr_dir,
+        PrivacyLoadOptions {
+            force_privacy_mode: options.privacy,
+        },
+    ) {
+        Ok(policy) => policy,
+        Err(err) => return setup_error(&err.to_string(), 1),
     };
+    let protected_paths = loaded.protected_paths(&cwd);
+    let privacy_state = PrivacySessionState::new(&cwd, policy, &protected_paths);
+    let prompt_context =
+        match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
+            Ok(context) => context,
+            Err(err) => return setup_error(&err, 1),
+        };
     let system = build_system_prompt(&prompt_context);
     let model = options
         .model
         .clone()
         .unwrap_or_else(|| loaded.config.model.clone());
     let protocol = loaded.config.protocol.as_str().to_string();
+    let destination = compute_destination_fingerprint(
+        &loaded.config.base_url,
+        loaded.config.protocol.as_str(),
+        &model,
+        loaded.active_profile.as_deref(),
+    );
     let network = loaded.config.network.clone();
     let provider_config = ProviderConfig {
         base_url: loaded.config.base_url.clone(),
@@ -227,13 +380,15 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         Ok(provider) => provider,
         Err(err) => return setup_error(&err.to_string(), 1),
     };
-    let protected_paths = loaded.protected_paths(&cwd);
+    let privacy = Arc::new(Mutex::new(privacy_state));
+    let provider = PrivacyProvider::new(provider, privacy.clone(), destination.clone());
     let api_key = if loaded.config.api_key.is_empty() {
         None
     } else {
         Some(loaded.config.api_key.clone())
     };
-    let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key);
+    let tools =
+        ToolRuntime::new(cwd.clone(), protected_paths, api_key).with_privacy(privacy.clone());
     let agent_config = AgentConfig {
         max_turns: options.max_turns,
         recover_on_length: true,
@@ -264,6 +419,8 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         approver,
         always_approved,
         options.plan,
+        privacy,
+        destination,
     );
     if tty {
         run_tty(&mut session, router).await

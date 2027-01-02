@@ -2,17 +2,22 @@
 
 mod commands;
 mod md;
+mod privacy;
 mod theme;
 mod tui;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use xlr_core::{Agent, AgentConfig, AgentEvent, ApproveFn, build_system_prompt};
 use xlr_providers::{ProviderConfig, UnifiedProvider};
-use xlr_runtime::{ResolveConfigOptions, ToolRuntime, build_prompt_context, resolve_config};
+use xlr_runtime::{
+    PrivacyLoadOptions, PrivacySessionState, ResolveConfigOptions, ToolRuntime,
+    build_prompt_context_with_privacy, compute_destination_fingerprint,
+    load_privacy_policy_with_options, resolve_config,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
@@ -38,12 +43,14 @@ options:
   --plan               Read-only plan mode (overrides --yes)
   -y, --yes            Auto-approve dangerous tools
   --json               Emit NDJSON events on stdout (requires --print)
+  --privacy            Enable privacy mode and enforce privacy.json policy (fail closed)
   --cwd <dir>          Working directory (default: current directory)
   --max-turns <n>      Positive integer turn limit (requires --print)
   --no-session         Accepted for compatibility; no session files are written
 
 Without --print, xlr runs an inline interactive REPL on a TTY (or clean line mode when stdin
-is piped): slash commands /help, /status, /clear, /plan [on|off], /exit (/quit), and prompts.
+is piped): slash commands /help, /status, /clear, /plan [on|off], /privacy, /exit (/quit), and
+prompts.
 ";
 
 #[derive(Clone, Debug, Default)]
@@ -57,6 +64,7 @@ struct Flags {
     model: Option<String>,
     plan: bool,
     yes: bool,
+    privacy: bool,
     inline_prompt: Option<String>,
     positionals: Vec<String>,
     version: bool,
@@ -151,6 +159,11 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
         }
         if arg == "--yes" || arg == "-y" {
             flags.yes = true;
+            index += 1;
+            continue;
+        }
+        if arg == "--privacy" {
+            flags.privacy = true;
             index += 1;
             continue;
         }
@@ -455,17 +468,35 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         };
     let show_reasoning = loaded.config.show_reasoning;
     let mut output = Output::new(flags.json, show_reasoning);
-
-    let prompt_context = match build_prompt_context(&cwd, &loaded.xlr_dir) {
-        Ok(context) => context,
-        Err(err) => return output.finalize_setup_error(&err, 1),
+    let policy = match load_privacy_policy_with_options(
+        &cwd,
+        &loaded.xlr_dir,
+        PrivacyLoadOptions {
+            force_privacy_mode: flags.privacy,
+        },
+    ) {
+        Ok(policy) => policy,
+        Err(err) => return output.finalize_setup_error(&err.to_string(), 1),
     };
+    let protected_paths = loaded.protected_paths(&cwd);
+    let privacy_state = PrivacySessionState::new(&cwd, policy, &protected_paths);
+    let prompt_context =
+        match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
+            Ok(context) => context,
+            Err(err) => return output.finalize_setup_error(&err, 1),
+        };
     let system = build_system_prompt(&prompt_context);
     let network = loaded.config.network.clone();
     let model = flags
         .model
         .clone()
         .unwrap_or_else(|| loaded.config.model.clone());
+    let destination = compute_destination_fingerprint(
+        &loaded.config.base_url,
+        loaded.config.protocol.as_str(),
+        &model,
+        loaded.active_profile.as_deref(),
+    );
     let provider_config = ProviderConfig {
         base_url: loaded.config.base_url.clone(),
         api_key: loaded.config.api_key.clone(),
@@ -488,13 +519,14 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         Ok(provider) => provider,
         Err(err) => return output.finalize_setup_error(&err.to_string(), 1),
     };
-    let protected_paths = loaded.protected_paths(&cwd);
+    let privacy = Arc::new(Mutex::new(privacy_state));
+    let provider = privacy::PrivacyProvider::new(provider, privacy.clone(), destination);
     let api_key = if loaded.config.api_key.is_empty() {
         None
     } else {
         Some(loaded.config.api_key.clone())
     };
-    let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key);
+    let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key).with_privacy(privacy);
     let approve: ApproveFn = if flags.yes {
         Arc::new(|_, _| Ok(()))
     } else {
@@ -640,6 +672,7 @@ fn main() -> ExitCode {
                 model: flags.model.clone(),
                 plan: flags.plan,
                 yes: flags.yes,
+                privacy: flags.privacy,
             };
             runtime.block_on(tui::run_interactive(options))
         }

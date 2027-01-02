@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use globset::{GlobBuilder, GlobMatcher};
 use grep_regex::RegexMatcherBuilder;
@@ -18,7 +19,12 @@ use xlr_core::ToolSchema;
 use crate::guard::{
     canonical_path, is_inside, is_protected_basename, is_protected_path, real_target_in,
 };
-use crate::tools::{opt_bool_arg, opt_nonneg_int_arg, opt_str_arg, str_arg};
+use crate::privacy::{DataClassification, PrivacyErrorCode, PrivacySessionState};
+use crate::tools::{
+    opt_bool_arg, opt_nonneg_int_arg, opt_str_arg, privacy_classify,
+    privacy_explicit_path_restricted, privacy_freeze_before_restricted, privacy_processing_granted,
+    str_arg,
+};
 
 const MAX_OUT_BYTES: usize = 1_000_000;
 const MAX_HITS: usize = 10_000;
@@ -184,6 +190,17 @@ pub fn run_search(
     args: &Value,
     cancel: &CancellationToken,
 ) -> Result<String, String> {
+    run_search_with_privacy(cwd, protected_paths, args, cancel, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_search_with_privacy(
+    cwd: &Path,
+    protected_paths: &[PathBuf],
+    args: &Value,
+    cancel: &CancellationToken,
+    privacy: Option<&Arc<Mutex<PrivacySessionState>>>,
+) -> Result<String, String> {
     let pattern = str_arg(args, "pattern")?;
     let ignore_case = opt_bool_arg(args, "ignore_case")?.unwrap_or(false);
     let context = opt_nonneg_int_arg(args, "context", 0, MAX_CONTEXT)?;
@@ -245,6 +262,17 @@ pub fn run_search(
             "path is protected (xlr config): {}",
             path_arg.as_deref().unwrap_or(".")
         ));
+    }
+
+    let mut restricted_access = false;
+    if path_arg.is_some() && privacy_explicit_path_restricted(privacy, &target_real, cwd) {
+        if !privacy_processing_granted(privacy) {
+            return Err(format!(
+                "{}: local processing grant is required to search a restricted path; run /privacy grant processing",
+                PrivacyErrorCode::PrivacyProcessingDenied
+            ));
+        }
+        restricted_access = true;
     }
 
     let mut matcher_builder = RegexMatcherBuilder::new();
@@ -345,6 +373,12 @@ pub fn run_search(
             if is_protected_path(&real, protected_paths) {
                 continue;
             }
+            if privacy_classify(privacy, &real, cwd) == DataClassification::Restricted {
+                if !privacy_processing_granted(privacy) {
+                    continue;
+                }
+                restricted_access = true;
+            }
             search_one_file(
                 &matcher,
                 &mut searcher,
@@ -353,6 +387,10 @@ pub fn run_search(
                 &mut accumulator,
             );
         }
+    }
+
+    if restricted_access {
+        privacy_freeze_before_restricted(privacy);
     }
 
     let mut result = if accumulator.output.is_empty() {

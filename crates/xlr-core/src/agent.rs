@@ -119,6 +119,13 @@ pub trait ToolExecutor {
     fn is_read_only_parallel(&self, name: &str) -> bool {
         matches!(name, "read" | "search" | "glob")
     }
+
+    /// Optional policy check run before plan-mode, approval, and execution. Returning `Err(message)`
+    /// settles the call as an error result (`Error: <message>`) without asking for approval or
+    /// running the tool.
+    fn preflight(&self, _call: &ToolCall, _args: &Value) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Core loop configuration.
@@ -441,6 +448,11 @@ impl Agent {
                         call,
                         format!("unknown tool: {}", call.function.name),
                     );
+                    call_index += 1;
+                    continue;
+                }
+                if let Err(message) = tools.preflight(call, &args) {
+                    settle_error(emit, &mut self.messages, call, message);
                     call_index += 1;
                     continue;
                 }
@@ -1752,6 +1764,90 @@ mod tests {
                     .filter(|event| matches!(event, AgentEvent::ToolEnd { error: true, .. }))
                     .count(),
                 2
+            );
+        });
+    }
+
+    #[test]
+    fn preflight_denial_settles_before_approval_and_execution() {
+        block_on(async {
+            struct PreflightShellTools {
+                executed: AtomicUsize,
+            }
+            impl ToolExecutor for PreflightShellTools {
+                fn schemas(&self) -> Vec<ToolSchema> {
+                    seven_schemas()
+                }
+                fn has_tool(&self, name: &str) -> bool {
+                    seven_schemas().iter().any(|schema| schema.name == name)
+                }
+                fn preflight(&self, call: &ToolCall, _args: &Value) -> Result<(), String> {
+                    if call.function.name == "shell" {
+                        Err("PRIVACY_BASH_BLOCKED: shell execution is blocked".to_string())
+                    } else {
+                        Ok(())
+                    }
+                }
+                fn execute<'a>(
+                    &'a self,
+                    _call: &'a ToolCall,
+                    _args: &'a Value,
+                    _cancel: &'a CancellationToken,
+                ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
+                    Box::pin(async move {
+                        self.executed.fetch_add(1, Ordering::SeqCst);
+                        ToolOutcome::ok("ran")
+                    })
+                }
+            }
+            let provider = FakeProvider::new(vec![
+                Ok(reply(
+                    None,
+                    vec![ToolCall::new(
+                        "c_shell",
+                        "shell",
+                        r#"{"command":"echo hi"}"#,
+                    )],
+                    FinishReason::ToolCalls,
+                    None,
+                )),
+                Ok(reply(Some("done"), vec![], FinishReason::Stop, None)),
+            ]);
+            let tools = PreflightShellTools {
+                executed: AtomicUsize::new(0),
+            };
+            let approval_called = Arc::new(AtomicUsize::new(0));
+            let approval_clone = Arc::clone(&approval_called);
+            let mut agent = Agent::new(None, AgentConfig::default()).with_approval(Arc::new(
+                move |_call, _args| {
+                    approval_clone.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            let outcome = agent
+                .run("go", &provider, &tools, &cancel, &mut |e| events.push(e))
+                .await;
+            assert!(!outcome.had_error);
+            assert_eq!(approval_called.load(Ordering::SeqCst), 0);
+            assert_eq!(tools.executed.load(Ordering::SeqCst), 0);
+            assert!(validate_pairing(agent.messages()).is_ok());
+            let tool_result = agent
+                .messages()
+                .iter()
+                .find(|message| message.role == Role::Tool)
+                .unwrap()
+                .content_text()
+                .to_string();
+            assert_eq!(
+                tool_result,
+                "Error: PRIVACY_BASH_BLOCKED: shell execution is blocked"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, AgentEvent::ToolStart { .. }))
             );
         });
     }

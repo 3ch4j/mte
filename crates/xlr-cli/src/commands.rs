@@ -9,12 +9,30 @@ pub enum PlanSetting {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrivacyGrantTarget {
+    Processing,
+    Persistence,
+    Disclosure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrivacyCommand {
+    Status,
+    On,
+    Off,
+    Grant(PrivacyGrantTarget),
+    Revoke(Option<PrivacyGrantTarget>),
+    Usage,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
     Status,
     Clear,
     Plan(PlanSetting),
+    Privacy(PrivacyCommand),
     Exit,
     Unknown { input: String },
     Usage { command: &'static str },
@@ -64,6 +82,46 @@ pub fn parse_command(line: &str) -> Option<SlashCommand> {
             },
             _ => SlashCommand::Usage { command: "/plan" },
         },
+        "/privacy" => {
+            let privacy = match parts.len() {
+                1 => PrivacyCommand::Status,
+                2 => match parts[1].to_ascii_lowercase().as_str() {
+                    "status" => PrivacyCommand::Status,
+                    "on" => PrivacyCommand::On,
+                    "off" => PrivacyCommand::Off,
+                    "revoke" => PrivacyCommand::Revoke(None),
+                    _ => PrivacyCommand::Usage,
+                },
+                3 => {
+                    let action = parts[1].to_ascii_lowercase();
+                    let target = parts[2].to_ascii_lowercase();
+                    match (action.as_str(), target.as_str()) {
+                        ("grant", "processing") => {
+                            PrivacyCommand::Grant(PrivacyGrantTarget::Processing)
+                        }
+                        ("grant", "persistence") => {
+                            PrivacyCommand::Grant(PrivacyGrantTarget::Persistence)
+                        }
+                        ("grant", "disclosure") => {
+                            PrivacyCommand::Grant(PrivacyGrantTarget::Disclosure)
+                        }
+                        ("revoke", "processing") => {
+                            PrivacyCommand::Revoke(Some(PrivacyGrantTarget::Processing))
+                        }
+                        ("revoke", "persistence") => {
+                            PrivacyCommand::Revoke(Some(PrivacyGrantTarget::Persistence))
+                        }
+                        ("revoke", "disclosure") => {
+                            PrivacyCommand::Revoke(Some(PrivacyGrantTarget::Disclosure))
+                        }
+                        ("revoke", "all") => PrivacyCommand::Revoke(None),
+                        _ => PrivacyCommand::Usage,
+                    }
+                }
+                _ => PrivacyCommand::Usage,
+            };
+            SlashCommand::Privacy(privacy)
+        }
         _ => SlashCommand::Unknown {
             input: clean_line(trimmed),
         },
@@ -90,6 +148,9 @@ pub fn format_help() -> String {
         "  /status          Show session, model, and mode status",
         "  /clear           Start a fresh session",
         "  /plan [on|off]   Toggle read-only plan mode",
+        "  /privacy [status|on|off]  Show or toggle privacy mode",
+        "  /privacy grant <processing|persistence|disclosure>  Grant an ephemeral privacy grant",
+        "  /privacy revoke [processing|persistence|disclosure|all]  Revoke grants (default all)",
         "  /exit, /quit     Quit xlr",
         "",
         "keys: Ctrl+C clears the line or aborts a turn (double exits); Ctrl+D exits on an empty line",
@@ -101,6 +162,7 @@ pub fn format_help() -> String {
 pub fn format_usage(command: &str) -> String {
     match command {
         "/plan" => "usage: /plan [on|off]\n".to_string(),
+        "/privacy" => "usage: /privacy [status|on|off|grant <processing|persistence|disclosure>|revoke [processing|persistence|disclosure|all]]\n".to_string(),
         other => format!("usage: {}\n", clean_line(other)),
     }
 }
@@ -125,6 +187,63 @@ pub fn format_cleared() -> String {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrivacyStatusInfo {
+    pub privacy_mode: bool,
+    pub tainted: bool,
+    pub persistence_frozen: bool,
+    pub processing_grant: bool,
+    pub persistence_grant: bool,
+    pub disclosure_destination: Option<String>,
+    pub restricted_path_rule_count: usize,
+}
+
+fn privacy_grant_label(granted: bool) -> &'static str {
+    if granted { "granted" } else { "none" }
+}
+
+fn privacy_disclosure_label(destination: &Option<String>) -> String {
+    match destination {
+        Some(destination) => {
+            let clean = clean_line(destination);
+            if clean.is_empty() {
+                "granted".to_string()
+            } else {
+                clean
+            }
+        }
+        None => "none".to_string(),
+    }
+}
+
+pub fn format_privacy_status(info: &PrivacyStatusInfo) -> String {
+    let mode = if info.privacy_mode { "on" } else { "off" };
+    let tainted = if info.tainted { "yes" } else { "no" };
+    let frozen = if info.persistence_frozen { "yes" } else { "no" };
+    format!(
+        "privacy:  mode {mode} · tainted {tainted} · persistence frozen {frozen}\n\
+         grants:   processing {} · persistence {} · disclosure {}\n\
+         rules:    {} restricted path rule(s)\n",
+        privacy_grant_label(info.processing_grant),
+        privacy_grant_label(info.persistence_grant),
+        privacy_disclosure_label(&info.disclosure_destination),
+        info.restricted_path_rule_count
+    )
+}
+
+pub fn format_privacy_summary(info: &PrivacyStatusInfo) -> String {
+    let mode = if info.privacy_mode { "on" } else { "off" };
+    let tainted = if info.tainted { "yes" } else { "no" };
+    let frozen = if info.persistence_frozen { "yes" } else { "no" };
+    format!(
+        "mode {mode} · tainted {tainted} · persistence frozen {frozen} · grants processing {} / persistence {} / disclosure {} · restricted paths {}",
+        privacy_grant_label(info.processing_grant),
+        privacy_grant_label(info.persistence_grant),
+        privacy_disclosure_label(&info.disclosure_destination),
+        info.restricted_path_rule_count
+    )
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusInfo {
     pub model: String,
     pub protocol: String,
@@ -135,6 +254,7 @@ pub struct StatusInfo {
     pub completion_tokens: u64,
     pub cached_tokens: u64,
     pub usage_calls: usize,
+    pub privacy: Option<PrivacyStatusInfo>,
 }
 
 pub fn format_status(info: &StatusInfo) -> String {
@@ -148,7 +268,7 @@ pub fn format_status(info: &StatusInfo) -> String {
         "normal"
     };
     let count = if info.usage_calls == 1 { "" } else { "s" };
-    let lines = [
+    let mut lines = vec![
         format!("provider: env ({protocol})"),
         format!("model:    {model}"),
         format!("cwd:      {cwd}"),
@@ -162,6 +282,9 @@ pub fn format_status(info: &StatusInfo) -> String {
             info.usage_calls
         ),
     ];
+    if let Some(privacy) = &info.privacy {
+        lines.push(format!("privacy:  {}", format_privacy_summary(privacy)));
+    }
     lines.join("\n") + "\n"
 }
 
@@ -250,12 +373,89 @@ mod tests {
             "/status",
             "/clear",
             "/plan [on|off]",
+            "/privacy",
             "/exit",
             "/quit",
         ] {
             assert!(help.contains(expected), "missing {expected} in {help}");
         }
         assert!(!help.contains('\x1b'));
+    }
+
+    #[test]
+    fn privacy_command_parses_status_mode_grants_and_revokes() {
+        assert_eq!(
+            route_input("/privacy"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Status))
+        );
+        assert_eq!(
+            route_input("/privacy status"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Status))
+        );
+        assert_eq!(
+            route_input("/privacy ON"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::On))
+        );
+        assert_eq!(
+            route_input("/privacy off"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Off))
+        );
+        for (line, target) in [
+            ("/privacy grant processing", PrivacyGrantTarget::Processing),
+            (
+                "/privacy grant persistence",
+                PrivacyGrantTarget::Persistence,
+            ),
+            ("/privacy grant disclosure", PrivacyGrantTarget::Disclosure),
+        ] {
+            assert_eq!(
+                route_input(line),
+                InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Grant(target)))
+            );
+        }
+        assert_eq!(
+            route_input("/privacy revoke"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Revoke(None)))
+        );
+        assert_eq!(
+            route_input("/privacy revoke all"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Revoke(None)))
+        );
+        assert_eq!(
+            route_input("/privacy revoke processing"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Revoke(Some(
+                PrivacyGrantTarget::Processing
+            ))))
+        );
+        assert_eq!(
+            route_input("/privacy revoke persistence"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Revoke(Some(
+                PrivacyGrantTarget::Persistence
+            ))))
+        );
+        assert_eq!(
+            route_input("/privacy revoke disclosure"),
+            InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Revoke(Some(
+                PrivacyGrantTarget::Disclosure
+            ))))
+        );
+        for bad in [
+            "/privacy maybe",
+            "/privacy grant",
+            "/privacy grant all",
+            "/privacy revoke bogus",
+            "/privacy on extra",
+        ] {
+            assert_eq!(
+                route_input(bad),
+                InputRoute::Command(SlashCommand::Privacy(PrivacyCommand::Usage)),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            format_usage("/privacy"),
+            "usage: /privacy [status|on|off|grant <processing|persistence|disclosure>|revoke [processing|persistence|disclosure|all]]\n"
+        );
     }
 
     #[test]
@@ -270,6 +470,15 @@ mod tests {
             completion_tokens: 3,
             cached_tokens: 1,
             usage_calls: 2,
+            privacy: Some(PrivacyStatusInfo {
+                privacy_mode: true,
+                tainted: true,
+                persistence_frozen: true,
+                processing_grant: true,
+                persistence_grant: false,
+                disclosure_destination: Some("env|proto|https://x\x1b[31m|m".to_string()),
+                restricted_path_rule_count: 2,
+            }),
         };
         let status = format_status(&info);
         assert!(
@@ -282,6 +491,37 @@ mod tests {
         assert!(status.contains("4 messages"), "{status}");
         assert!(status.contains("12 in / 3 out"), "{status}");
         assert!(status.contains("2 calls"), "{status}");
+        assert!(status.contains("privacy:  mode on"), "{status}");
+        assert!(status.contains("tainted yes"), "{status}");
+        assert!(status.contains("processing granted"), "{status}");
+        assert!(status.contains("restricted paths 2"), "{status}");
+        let privacy_status = format_privacy_status(info.privacy.as_ref().unwrap());
+        assert!(
+            privacy_status.contains("privacy:  mode on"),
+            "{privacy_status}"
+        );
+        assert!(privacy_status.contains("tainted yes"), "{privacy_status}");
+        assert!(
+            privacy_status.contains("persistence frozen yes"),
+            "{privacy_status}"
+        );
+        assert!(
+            privacy_status.contains("processing granted"),
+            "{privacy_status}"
+        );
+        assert!(
+            privacy_status.contains("persistence none"),
+            "{privacy_status}"
+        );
+        assert!(
+            privacy_status.contains("env|proto|https://x"),
+            "{privacy_status}"
+        );
+        assert!(
+            privacy_status.contains("2 restricted path rule(s)"),
+            "{privacy_status}"
+        );
+        assert!(!privacy_status.contains('\x1b'));
         assert_eq!(format_plan_mode(true), "plan mode: on (read-only)\n");
         assert_eq!(format_plan_mode(false), "plan mode: off\n");
         assert_eq!(format_cleared(), "session cleared\n");

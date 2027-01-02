@@ -10,12 +10,15 @@ pub mod web;
 pub mod write;
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use xlr_core::{ToolCall, ToolExecutor, ToolOutcome, ToolSchema};
+
+use crate::privacy::{DataClassification, PersistKind, PrivacyErrorCode, PrivacySessionState};
 
 pub struct ToolRuntime {
     pub cwd: PathBuf,
@@ -26,6 +29,8 @@ pub struct ToolRuntime {
     pub allowed_read_dirs: Vec<PathBuf>,
     /// Test-only flag: allow `web` to fetch loopback/private addresses for local tests.
     pub web_allow_loopback: bool,
+    /// Optional fail-closed privacy state shared with the CLI provider disclosure gate.
+    pub privacy: Option<Arc<Mutex<PrivacySessionState>>>,
 }
 
 impl ToolRuntime {
@@ -40,6 +45,7 @@ impl ToolRuntime {
             shell_max_output_bytes: shell::MAX_OUTPUT_BYTES,
             allowed_read_dirs,
             web_allow_loopback: false,
+            privacy: None,
         }
     }
 
@@ -56,6 +62,95 @@ impl ToolRuntime {
     pub fn with_allow_loopback(mut self, allow: bool) -> Self {
         self.web_allow_loopback = allow;
         self
+    }
+
+    pub fn with_privacy(mut self, privacy: Arc<Mutex<PrivacySessionState>>) -> Self {
+        self.privacy = Some(privacy);
+        self
+    }
+
+    fn privacy_lock(&self) -> Option<MutexGuard<'_, PrivacySessionState>> {
+        self.privacy.as_ref().map(|state| {
+            state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        })
+    }
+
+    fn check_shell_privacy(&self) -> Result<(), String> {
+        if let Some(state) = self.privacy_lock() {
+            state.can_use_shell().map_err(|denial| denial.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn check_web_privacy(&self) -> Result<(), String> {
+        if let Some(state) = self.privacy_lock() {
+            state.can_use_web().map_err(|denial| denial.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Returns `Ok(true)` when the read target is restricted and a processing grant is active.
+    fn check_read_privacy(&self, args: &Value) -> Result<bool, String> {
+        if self.privacy.is_none() {
+            return Ok(false);
+        }
+        let Ok(path) = str_arg(args, "path") else {
+            return Ok(false);
+        };
+        let Ok(real) = crate::guard::real_target_in_with_opts(
+            &self.cwd,
+            &path,
+            &self.protected_paths,
+            &self.allowed_read_dirs,
+        ) else {
+            return Ok(false);
+        };
+        let Some(state) = self.privacy_lock() else {
+            return Ok(false);
+        };
+        if state.classify_path(&real, Some(&self.cwd)) != DataClassification::Restricted {
+            return Ok(false);
+        }
+        if !state.grants().processing {
+            return Err(format!(
+                "{}: local processing grant is required to read a restricted path; run /privacy grant processing",
+                PrivacyErrorCode::PrivacyProcessingDenied
+            ));
+        }
+        Ok(true)
+    }
+
+    fn check_file_mutation_privacy(&self, args: &Value) -> Result<(), String> {
+        if self.privacy.is_none() {
+            return Ok(());
+        }
+        let Ok(path) = str_arg(args, "path") else {
+            return Ok(());
+        };
+        let Ok(real) = crate::guard::real_target_in(&self.cwd, &path, &self.protected_paths) else {
+            return Ok(());
+        };
+        let Some(mut state) = self.privacy_lock() else {
+            return Ok(());
+        };
+        if state.classify_path(&real, Some(&self.cwd)) == DataClassification::Restricted {
+            if !state.grants().processing {
+                return Err(format!(
+                    "{}: local processing grant is required to modify a restricted path; run /privacy grant processing",
+                    PrivacyErrorCode::PrivacyProcessingDenied
+                ));
+            }
+            state.freeze_persistence_before_restricted();
+        }
+        if !state.can_persist(PersistKind::WorkspaceWrite) {
+            return Err(format!(
+                "{}: workspace writes are blocked while restricted data is tainted or persistence is frozen; run /privacy grant persistence",
+                PrivacyErrorCode::PrivacyPersistenceDenied
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -87,6 +182,13 @@ impl ToolExecutor for ToolRuntime {
         matches!(name, "read" | "search" | "glob")
     }
 
+    fn preflight(&self, call: &ToolCall, _args: &Value) -> Result<(), String> {
+        match call.function.name.as_str() {
+            "shell" => self.check_shell_privacy(),
+            _ => Ok(()),
+        }
+    }
+
     fn execute_with_output<'a>(
         &'a self,
         call: &'a ToolCall,
@@ -96,6 +198,9 @@ impl ToolExecutor for ToolRuntime {
     ) -> Pin<Box<dyn Future<Output = ToolOutcome> + 'a>> {
         if call.function.name == "shell" {
             return Box::pin(async move {
+                if let Err(message) = self.check_shell_privacy() {
+                    return ToolOutcome::error(format!("Error: {message}"));
+                }
                 shell::run_shell_streaming(
                     &self.cwd,
                     self.api_key.as_deref(),
@@ -119,27 +224,52 @@ impl ToolExecutor for ToolRuntime {
         Box::pin(async move {
             let name = call.function.name.as_str();
             match name {
-                "read" => outcome_sync(read::run_read_with_allowed(
-                    &self.cwd,
-                    &self.protected_paths,
-                    &self.allowed_read_dirs,
-                    args,
-                )),
-                "edit" => outcome_sync(edit::run_edit(&self.cwd, &self.protected_paths, args)),
-                "write" => outcome_sync(write::run_write(&self.cwd, &self.protected_paths, args)),
-                "search" => outcome_sync(search::run_search(
+                "read" => match self.check_read_privacy(args) {
+                    Err(message) => ToolOutcome::error(format!("Error: {message}")),
+                    Ok(restricted) => {
+                        let outcome = outcome_sync(read::run_read_with_allowed(
+                            &self.cwd,
+                            &self.protected_paths,
+                            &self.allowed_read_dirs,
+                            args,
+                        ));
+                        if restricted
+                            && !outcome.is_error
+                            && let Some(mut state) = self.privacy_lock()
+                        {
+                            state.freeze_persistence_before_restricted();
+                        }
+                        outcome
+                    }
+                },
+                "edit" => match self.check_file_mutation_privacy(args) {
+                    Err(message) => ToolOutcome::error(format!("Error: {message}")),
+                    Ok(()) => outcome_sync(edit::run_edit(&self.cwd, &self.protected_paths, args)),
+                },
+                "write" => match self.check_file_mutation_privacy(args) {
+                    Err(message) => ToolOutcome::error(format!("Error: {message}")),
+                    Ok(()) => {
+                        outcome_sync(write::run_write(&self.cwd, &self.protected_paths, args))
+                    }
+                },
+                "search" => outcome_sync(search::run_search_with_privacy(
                     &self.cwd,
                     &self.protected_paths,
                     args,
                     cancel,
+                    self.privacy.as_ref(),
                 )),
-                "glob" => outcome_sync(glob::run_glob(
+                "glob" => outcome_sync(glob::run_glob_with_privacy(
                     &self.cwd,
                     &self.protected_paths,
                     args,
                     cancel,
+                    self.privacy.as_ref(),
                 )),
                 "shell" => {
+                    if let Err(message) = self.check_shell_privacy() {
+                        return ToolOutcome::error(format!("Error: {message}"));
+                    }
                     shell::run_shell(
                         &self.cwd,
                         self.api_key.as_deref(),
@@ -150,6 +280,9 @@ impl ToolExecutor for ToolRuntime {
                     .await
                 }
                 "web" => {
+                    if let Err(message) = self.check_web_privacy() {
+                        return ToolOutcome::error(format!("Error: {message}"));
+                    }
                     let options = web::WebOptions {
                         allow_loopback: self.web_allow_loopback,
                         ..web::WebOptions::default()
@@ -166,6 +299,60 @@ fn outcome_sync(result: Result<String, String>) -> ToolOutcome {
     match result {
         Ok(text) => ToolOutcome::ok(text),
         Err(message) => ToolOutcome::error(format!("Error: {message}")),
+    }
+}
+
+pub(crate) fn privacy_classify(
+    privacy: Option<&Arc<Mutex<PrivacySessionState>>>,
+    path: &Path,
+    cwd: &Path,
+) -> DataClassification {
+    match privacy {
+        Some(state) => state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .classify_path(path, Some(cwd)),
+        None => DataClassification::Standard,
+    }
+}
+
+pub(crate) fn privacy_explicit_path_restricted(
+    privacy: Option<&Arc<Mutex<PrivacySessionState>>>,
+    path: &Path,
+    cwd: &Path,
+) -> bool {
+    if privacy.is_none() {
+        return false;
+    }
+    if privacy_classify(privacy, path, cwd) == DataClassification::Restricted {
+        return true;
+    }
+    // Directory-scoped glob rules such as `restricted/**` do not necessarily match the
+    // directory path itself; probe one synthetic child so an explicit restricted directory is
+    // denied as a whole instead of silently returning no matches.
+    path.is_dir()
+        && privacy_classify(privacy, &path.join(".xlr-privacy-probe"), cwd)
+            == DataClassification::Restricted
+}
+
+pub(crate) fn privacy_processing_granted(
+    privacy: Option<&Arc<Mutex<PrivacySessionState>>>,
+) -> bool {
+    privacy.is_some_and(|state| {
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .grants()
+            .processing
+    })
+}
+
+pub(crate) fn privacy_freeze_before_restricted(privacy: Option<&Arc<Mutex<PrivacySessionState>>>) {
+    if let Some(state) = privacy {
+        state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .freeze_persistence_before_restricted();
     }
 }
 
@@ -291,6 +478,7 @@ mod tests {
             shell_max_output_bytes: shell::MAX_OUTPUT_BYTES,
             allowed_read_dirs: vec![dir.path().join("xlr/memory"), dir.path().join("xlr/skills")],
             web_allow_loopback: false,
+            privacy: None,
         };
         let cancel = CancellationToken::new();
         let call = ToolCall::new(
@@ -333,6 +521,7 @@ mod tests {
             shell_max_output_bytes: shell::MAX_OUTPUT_BYTES,
             allowed_read_dirs: Vec::new(),
             web_allow_loopback: false,
+            privacy: None,
         };
         let schemas = runtime.schemas();
         let names: Vec<&str> = schemas.iter().map(|schema| schema.name.as_str()).collect();
@@ -350,6 +539,288 @@ mod tests {
         assert!(
             (3_200..=4_200).contains(&total),
             "7-tool schema wire bytes out of budget: {total}"
+        );
+    }
+
+    fn privacy_runtime(
+        cwd: &std::path::Path,
+        policy: crate::privacy::PrivacyPolicy,
+    ) -> (ToolRuntime, Arc<Mutex<PrivacySessionState>>) {
+        let state = Arc::new(Mutex::new(PrivacySessionState::new(cwd, policy, &[])));
+        let runtime = ToolRuntime::new(cwd.to_path_buf(), Vec::new(), None)
+            .with_allowed_read_dirs(Vec::new())
+            .with_privacy(state.clone());
+        (runtime, state)
+    }
+
+    fn restricted_policy() -> crate::privacy::PrivacyPolicy {
+        crate::privacy::PrivacyPolicy {
+            restricted_paths: vec!["restricted".to_string(), "restricted/**".to_string()],
+            ..crate::privacy::PrivacyPolicy::default()
+        }
+    }
+
+    async fn execute_tool(runtime: &ToolRuntime, name: &str, args: Value) -> xlr_core::ToolOutcome {
+        let call = ToolCall::new("call", name, args.to_string());
+        runtime
+            .execute(&call, &args, &CancellationToken::new())
+            .await
+    }
+
+    #[tokio::test]
+    async fn privacy_read_requires_processing_grant_and_freezes_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "RESTRICTED_SECRET_BODY").unwrap();
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+
+        let outcome =
+            execute_tool(&runtime, "read", json!({"path": "restricted/secret.txt"})).await;
+        assert!(outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!outcome.result.contains("RESTRICTED_SECRET_BODY"));
+        {
+            let state = state.lock().unwrap();
+            assert!(!state.is_tainted());
+            assert!(!state.is_persistence_frozen());
+        }
+
+        state.lock().unwrap().grant_processing();
+        let outcome =
+            execute_tool(&runtime, "read", json!({"path": "restricted/secret.txt"})).await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert_eq!(outcome.result, "RESTRICTED_SECRET_BODY");
+        let state = state.lock().unwrap();
+        assert!(state.is_tainted());
+        assert!(state.is_persistence_frozen());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn privacy_denies_symlink_inside_workspace_to_restricted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "SYMLINK_SECRET_BODY").unwrap();
+        std::os::unix::fs::symlink(cwd.join("restricted/secret.txt"), cwd.join("link.txt"))
+            .unwrap();
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+        let outcome = execute_tool(&runtime, "read", json!({"path": "link.txt"})).await;
+        assert!(outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!outcome.result.contains("SYMLINK_SECRET_BODY"));
+        assert!(!state.lock().unwrap().is_tainted());
+    }
+
+    #[tokio::test]
+    async fn privacy_search_and_glob_skip_restricted_paths_without_processing_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "NEEDLE SECRET_BODY\n").unwrap();
+        std::fs::write(cwd.join("normal.txt"), "NEEDLE public\n").unwrap();
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+
+        let outcome = execute_tool(&runtime, "search", json!({"pattern": "NEEDLE"})).await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(outcome.result.contains("normal.txt:1:NEEDLE public"));
+        assert!(!outcome.result.contains("secret.txt"), "{}", outcome.result);
+        assert!(
+            !outcome.result.contains("SECRET_BODY"),
+            "{}",
+            outcome.result
+        );
+
+        let outcome = execute_tool(&runtime, "glob", json!({"pattern": "**/*"})).await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert_eq!(outcome.result, "normal.txt");
+
+        let outcome = execute_tool(
+            &runtime,
+            "search",
+            json!({"pattern": "NEEDLE", "path": "restricted"}),
+        )
+        .await;
+        assert!(outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+
+        let outcome = execute_tool(
+            &runtime,
+            "glob",
+            json!({"pattern": "**/*", "path": "restricted"}),
+        )
+        .await;
+        assert!(outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!state.lock().unwrap().is_tainted());
+
+        // With a processing grant restricted results are allowed and freeze persistence.
+        state.lock().unwrap().grant_processing();
+        let outcome = execute_tool(&runtime, "search", json!({"pattern": "NEEDLE"})).await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome
+                .result
+                .contains("restricted/secret.txt:1:NEEDLE SECRET_BODY")
+        );
+        assert!(state.lock().unwrap().is_tainted());
+        assert!(state.lock().unwrap().is_persistence_frozen());
+
+        let outcome = execute_tool(&runtime, "glob", json!({"pattern": "**/*"})).await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert!(
+            outcome.result.contains("restricted/secret.txt"),
+            "{}",
+            outcome.result
+        );
+    }
+
+    #[tokio::test]
+    async fn privacy_edit_and_write_deny_restricted_and_frozen_workspace_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(cwd.join("restricted")).unwrap();
+        std::fs::write(cwd.join("restricted/secret.txt"), "before").unwrap();
+        let (runtime, state) = privacy_runtime(&cwd, restricted_policy());
+
+        let outcome = execute_tool(
+            &runtime,
+            "edit",
+            json!({"path": "restricted/secret.txt", "old_text": "before", "new_text": "after"}),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("restricted/secret.txt")).unwrap(),
+            "before"
+        );
+
+        let outcome = execute_tool(
+            &runtime,
+            "write",
+            json!({"path": "restricted/new.txt", "content": "LEAKED"}),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("PRIVACY_PROCESSING_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!cwd.join("restricted/new.txt").exists());
+
+        // Processing grant alone freezes persistence for the restricted edit -> denied.
+        state.lock().unwrap().grant_processing();
+        let outcome = execute_tool(
+            &runtime,
+            "edit",
+            json!({"path": "restricted/secret.txt", "old_text": "before", "new_text": "after"}),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("PRIVACY_PERSISTENCE_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("restricted/secret.txt")).unwrap(),
+            "before"
+        );
+
+        // Any standard workspace write is denied while persistence is frozen.
+        let outcome = execute_tool(
+            &runtime,
+            "write",
+            json!({"path": "plain.txt", "content": "nope"}),
+        )
+        .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("PRIVACY_PERSISTENCE_DENIED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!cwd.join("plain.txt").exists());
+
+        // A fresh session with processing+persistence grants can edit the restricted file.
+        let (runtime2, state2) = privacy_runtime(&cwd, restricted_policy());
+        state2.lock().unwrap().grant_processing();
+        state2.lock().unwrap().grant_persistence();
+        let outcome = execute_tool(
+            &runtime2,
+            "edit",
+            json!({"path": "restricted/secret.txt", "old_text": "before", "new_text": "after"}),
+        )
+        .await;
+        assert!(!outcome.is_error, "{}", outcome.result);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("restricted/secret.txt")).unwrap(),
+            "after"
+        );
+        assert!(state2.lock().unwrap().is_tainted());
+        assert!(!state2.lock().unwrap().is_persistence_frozen());
+    }
+
+    #[tokio::test]
+    async fn privacy_blocks_shell_before_execution_and_web_before_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let policy = crate::privacy::PrivacyPolicy {
+            privacy_mode: true,
+            ..crate::privacy::PrivacyPolicy::default()
+        };
+        let (runtime, _state) = privacy_runtime(&cwd, policy);
+        let shell_args = json!({"command": "touch shell_ran.txt"});
+        let shell_call = ToolCall::new("call_shell", "shell", shell_args.to_string());
+        let preflight = runtime.preflight(&shell_call, &shell_args);
+        assert!(
+            preflight
+                .as_ref()
+                .is_err_and(|message| message.contains("PRIVACY_BASH_BLOCKED")),
+            "{preflight:?}"
+        );
+        let outcome = runtime
+            .execute(&shell_call, &shell_args, &CancellationToken::new())
+            .await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("PRIVACY_BASH_BLOCKED"),
+            "{}",
+            outcome.result
+        );
+        assert!(!cwd.join("shell_ran.txt").exists());
+
+        let web_args = json!({"url": "http://127.0.0.1:9/nope"});
+        let outcome = execute_tool(&runtime, "web", web_args).await;
+        assert!(outcome.is_error);
+        assert!(
+            outcome.result.contains("PRIVACY_WEB_BLOCKED"),
+            "{}",
+            outcome.result
         );
     }
 }
