@@ -90,6 +90,11 @@ impl SessionPersistence {
 
     /// Attach a resumed session. Legacy v1 sessions stay pending so the first allowed commit
     /// imports them into a fresh v2 store; the v1 file is never written.
+    /// Update the model recorded in newly created session headers after `/model` or `/provider`.
+    pub fn set_model(&mut self, model: String) {
+        self.model = model;
+    }
+
     pub fn attach_resumed(&mut self, resumed: ResumedSession) {
         if !self.enabled {
             return;

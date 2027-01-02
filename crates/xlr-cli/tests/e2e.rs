@@ -3236,3 +3236,508 @@ fn l4_sigint_aborts_hung_mcp_call_and_kills_subprocess_tree() {
     );
     assert_eq!(server.request_count(), 2);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Model/profile navigation, metadata precedence, and CLI validation
+
+fn profile_store(active: &str, providers: Value) -> Value {
+    json!({"version": 1, "active": active, "providers": providers})
+}
+
+#[test]
+fn l1_profile_flag_routes_to_selected_profile_without_modifying_providers_json() {
+    let server_alpha = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("alpha ok"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let server_beta = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("beta ok"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let xlr_home = sandbox.home.join("xlr-profiles");
+    fs::create_dir_all(&xlr_home).unwrap();
+    let store = profile_store(
+        "alpha",
+        json!([
+            {
+                "name": "alpha",
+                "baseUrl": server_alpha.base_url(),
+                "apiKey": "alpha-profile-key",
+                "model": "alpha-model",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai",
+                "contextWindow": 100000,
+                "maxOutputTokens": 4096,
+                "models": {"alpha-model": {"contextWindow": 55000}}
+            },
+            {
+                "name": "beta",
+                "baseUrl": server_beta.base_url(),
+                "apiKey": "beta-profile-key",
+                "model": "beta-model",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai"
+            }
+        ]),
+    );
+    let providers_path = xlr_home.join("providers.json");
+    let original_bytes = serde_json::to_string_pretty(&store).unwrap().into_bytes();
+    fs::write(&providers_path, &original_bytes).unwrap();
+
+    let mut cmd = cli_command(&sandbox);
+    cmd.env("XLR_HOME", &xlr_home);
+    cmd.args(["-p", "--json", "--profile", "beta", "route me"]);
+    cmd.stdin(Stdio::null());
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "beta ok");
+    assert_eq!(server_alpha.request_count(), 0);
+    let requests = server_beta.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["model"], "beta-model");
+    assert_eq!(
+        requests[0].headers.get("authorization").map(String::as_str),
+        Some("Bearer beta-profile-key")
+    );
+    // providers.json is strictly read-only.
+    assert_eq!(fs::read(&providers_path).unwrap(), original_bytes);
+
+    // --profile=<name> form and default active profile routing.
+    let output = {
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &xlr_home);
+        cmd.args(["-p", "--json", "--profile=alpha", "route alpha"]);
+        cmd.stdin(Stdio::null());
+        cmd.output().unwrap()
+    };
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "alpha ok");
+    assert_eq!(server_beta.request_count(), 1);
+    let alpha_requests = server_alpha.requests();
+    assert_eq!(alpha_requests.len(), 1);
+    assert_eq!(alpha_requests[0].body["model"], "alpha-model");
+    assert_eq!(
+        alpha_requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer alpha-profile-key")
+    );
+    assert_eq!(fs::read(&providers_path).unwrap(), original_bytes);
+
+    // Interactive /status and /model report the active profile and metadata.
+    let output = {
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &xlr_home);
+        cmd.args(["--profile", "alpha"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        {
+            let mut handle = child.stdin.take().unwrap();
+            handle.write_all(b"/status\n/model\n/exit\n").unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("provider: profile \"alpha\" (chat-completions)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("model:    alpha-model"), "{stdout}");
+    assert!(
+        stdout.contains("context:  55000 tokens (profile-model, max output 4096)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("declared models:\n  * alpha-model  context 55000"),
+        "{stdout}"
+    );
+    assert_eq!(
+        server_alpha.request_count(),
+        1,
+        "slash commands make zero HTTP calls"
+    );
+}
+
+#[test]
+fn l1_context_window_precedence_in_config_and_profile_modes() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![text_delta("ok"), finish_chunk("stop"), done_line()])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+
+    // --config mode: --context-window beats config CONTEXT_WINDOW.
+    let with_env = format!(
+        "OPENAI_BASE_URL={}\nOPENAI_API_KEY=test-key\nMODEL=claude-sonnet-4\nCONTEXT_WINDOW=64000\n",
+        server.base_url()
+    );
+    let cfg_env = sandbox.home.join("cfg-env.env");
+    fs::write(&cfg_env, &with_env).unwrap();
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            cfg_env.to_str().unwrap(),
+            "--context-window",
+            "32000",
+        ],
+        Some("/status\n/exit\n"),
+    );
+    assert!(output.status.success(), "exit={:?}", output.status.code());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("provider: env (chat-completions)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("context:  32000 tokens (cli-flag)"),
+        "{stdout}"
+    );
+    let output = run_cli(
+        &sandbox,
+        &["--config", cfg_env.to_str().unwrap()],
+        Some("/status\n/exit\n"),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stdout.contains("context:  64000 tokens (env)"), "{stdout}");
+
+    // No CONTEXT_WINDOW: builtin catalog for a known model, default 128000 otherwise.
+    let cfg_catalog = sandbox.home.join("cfg-catalog.env");
+    fs::write(
+        &cfg_catalog,
+        format!(
+            "OPENAI_BASE_URL={}\nOPENAI_API_KEY=test-key\nMODEL=claude-sonnet-4\n",
+            server.base_url()
+        ),
+    )
+    .unwrap();
+    let output = run_cli(
+        &sandbox,
+        &["--config", cfg_catalog.to_str().unwrap()],
+        Some("/model\n/exit\n"),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("context:  200000 tokens (builtin-catalog)"),
+        "{stdout}"
+    );
+    let cfg_default = sandbox.home.join("cfg-default.env");
+    fs::write(
+        &cfg_default,
+        format!(
+            "OPENAI_BASE_URL={}\nOPENAI_API_KEY=test-key\nMODEL=unknown-local-model\n",
+            server.base_url()
+        ),
+    )
+    .unwrap();
+    let output = run_cli(
+        &sandbox,
+        &["--config", cfg_default.to_str().unwrap()],
+        Some("/model\n/exit\n"),
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("context:  128000 tokens (default)"),
+        "{stdout}"
+    );
+
+    // Profile mode: profile-model > profile > catalog (env CONTEXT_WINDOW is covered in unit tests).
+    let xlr_home = sandbox.home.join("xlr-ctx");
+    fs::create_dir_all(&xlr_home).unwrap();
+    let store = profile_store(
+        "alpha",
+        json!([{
+            "name": "alpha",
+            "baseUrl": server.base_url(),
+            "apiKey": "test-key",
+            "model": "alpha-model",
+            "reasoningFormat": "openai",
+            "contextWindow": 100000,
+            "maxOutputTokens": 4096,
+            "models": {
+                "alpha-model": {"contextWindow": 55000},
+                "plain-model": {}
+            }
+        }]),
+    );
+    fs::write(
+        xlr_home.join("providers.json"),
+        serde_json::to_string_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    let mut cmd = cli_command(&sandbox);
+    cmd.env("XLR_HOME", &xlr_home);
+    cmd.args(["--context-window=40000"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut handle = child.stdin.take().unwrap();
+        handle
+            .write_all(b"/status\n/model use claude-sonnet-4\n/status\n/model use plain-model\n/model\n/exit\n")
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "exit={:?}", output.status.code());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    // CLI flag is preserved across /model switches despite profile metadata.
+    assert!(
+        stdout.contains("context:  40000 tokens (cli-flag, max output 4096)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("context:  40000 tokens (cli-flag)"),
+        "{stdout}"
+    );
+    assert_eq!(server.request_count(), 0);
+
+    // Without the CLI flag: profile-model wins for alpha-model, profile-wide for others.
+    let mut cmd = cli_command(&sandbox);
+    cmd.env("XLR_HOME", &xlr_home);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut handle = child.stdin.take().unwrap();
+        handle
+            .write_all(b"/model use other-model\n/status\n/exit\n")
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "exit={:?}", output.status.code());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("context:  100000 tokens (profile, max output 4096)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn l3_profile_and_context_window_flag_validation() {
+    let server = FakeServer::start(|_req, _| ResponseSpec::raw(500, "text/plain", "no"));
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let xlr_home = sandbox.home.join("xlr-validate");
+    fs::create_dir_all(&xlr_home).unwrap();
+    let store = profile_store(
+        "local",
+        json!([{
+            "name": "local",
+            "baseUrl": server.base_url(),
+            "apiKey": "validation-key",
+            "model": "local-model",
+            "reasoningFormat": "openai"
+        }]),
+    );
+    fs::write(
+        xlr_home.join("providers.json"),
+        serde_json::to_string_pretty(&store).unwrap(),
+    )
+    .unwrap();
+
+    let combined = {
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &xlr_home);
+        cmd.args([
+            "--config",
+            sandbox.config_str(),
+            "--profile",
+            "local",
+            "-p",
+            "hi",
+        ]);
+        cmd.stdin(Stdio::null());
+        cmd.output().unwrap()
+    };
+    assert_eq!(combined.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&combined.stderr).contains("--config"),
+        "{}",
+        String::from_utf8_lossy(&combined.stderr)
+    );
+
+    for args in [
+        vec![
+            "--config",
+            sandbox.config_str(),
+            "--context-window",
+            "0",
+            "-p",
+            "hi",
+        ],
+        vec![
+            "--config",
+            sandbox.config_str(),
+            "--context-window",
+            "abc",
+            "-p",
+            "hi",
+        ],
+        vec![
+            "--config",
+            sandbox.config_str(),
+            "--context-window",
+            "-1",
+            "-p",
+            "hi",
+        ],
+        vec!["--context-window", "1.5", "-p", "hi"],
+        vec!["--profile", "", "-p", "hi"],
+        vec!["--profile=   ", "-p", "hi"],
+    ] {
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &xlr_home);
+        cmd.args(&args);
+        cmd.stdin(Stdio::null());
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "args={args:?}");
+    }
+    assert_eq!(server.request_count(), 0);
+
+    // Unknown profile: exits 1 with zero HTTP requests, plain and JSON modes.
+    let mut cmd = cli_command(&sandbox);
+    cmd.env("XLR_HOME", &xlr_home);
+    cmd.args(["--profile", "bogus", "-p", "hi"]);
+    cmd.stdin(Stdio::null());
+    let plain = cmd.output().unwrap();
+    assert_eq!(plain.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&plain.stderr).into_owned();
+    assert!(stderr.contains("unknown profile \"bogus\""), "{stderr}");
+    assert!(stderr.contains("available profiles: local"), "{stderr}");
+    assert!(!stderr.contains("validation-key"), "{stderr}");
+
+    let json_out = {
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &xlr_home);
+        cmd.args(["--profile", "bogus", "-p", "--json", "hi"]);
+        cmd.stdin(Stdio::null());
+        cmd.output().unwrap()
+    };
+    assert_eq!(json_out.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&json_out.stdout));
+    let errors: Vec<&Value> = events.iter().filter(|e| e["type"] == "error").collect();
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown profile \"bogus\"")
+    );
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    assert_eq!(result_event(&events)["ok"], false);
+    assert_eq!(server.request_count(), 0);
+
+    // Missing providers.json with --profile fails closed with zero requests.
+    let empty_home = sandbox.home.join("empty-xlr");
+    fs::create_dir_all(&empty_home).unwrap();
+    let missing = {
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &empty_home);
+        cmd.args(["--profile", "local", "-p", "--json", "hi"]);
+        cmd.stdin(Stdio::null());
+        cmd.output().unwrap()
+    };
+    assert_eq!(missing.status.code(), Some(1));
+    let events = parse_ndjson(&String::from_utf8_lossy(&missing.stdout));
+    let errors: Vec<&Value> = events.iter().filter(|e| e["type"] == "error").collect();
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("providers.json"),
+        "{errors:?}"
+    );
+    assert_eq!(result_event(&events)["exitCode"], 1);
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn l3_invalid_profile_metadata_schema_fails_closed_before_http() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("should not happen"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let xlr_home = sandbox.home.join("xlr-schema");
+    fs::create_dir_all(&xlr_home).unwrap();
+    for bad in [
+        json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SCHEMA_SECRET","model":"m","reasoningFormat":"openai","contextWindow":0}]}),
+        json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SCHEMA_SECRET","model":"m","reasoningFormat":"openai","contextWindow":-1}]}),
+        json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SCHEMA_SECRET","model":"m","reasoningFormat":"openai","maxOutputTokens":"8"}]}),
+        json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SCHEMA_SECRET","model":"m","reasoningFormat":"openai","models":"m"}]}),
+        json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SCHEMA_SECRET","model":"m","reasoningFormat":"openai","models":["bad\nname"]}]}),
+        json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SCHEMA_SECRET","model":"m","reasoningFormat":"openai","models":{"m":{"contextWindow":0}}}]}),
+    ] {
+        fs::write(
+            xlr_home.join("providers.json"),
+            serde_json::to_string_pretty(&bad).unwrap(),
+        )
+        .unwrap();
+        let mut cmd = cli_command(&sandbox);
+        cmd.env("XLR_HOME", &xlr_home);
+        cmd.args(["-p", "--json", "hi"]);
+        cmd.stdin(Stdio::null());
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{bad}");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!stdout.contains("SCHEMA_SECRET"), "{stdout}");
+        assert!(!stderr.contains("SCHEMA_SECRET"), "{stderr}");
+        let events = parse_ndjson(&stdout);
+        let errors: Vec<&Value> = events.iter().filter(|e| e["type"] == "error").collect();
+        assert_eq!(errors.len(), 1, "{stdout}");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("invalid schema"),
+            "{errors:?}"
+        );
+        assert_eq!(result_event(&events)["exitCode"], 1);
+    }
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn help_documents_profile_context_window_and_navigation_commands() {
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let output = run_cli(&sandbox, &["--help"], None);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(help.contains("--profile <name>"), "{help}");
+    assert!(help.contains("--context-window <n>"), "{help}");
+    assert!(help.contains("/provider"), "{help}");
+    assert!(help.contains("/model"), "{help}");
+}

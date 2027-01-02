@@ -22,7 +22,7 @@ This roadmap tracks the shipped Rust binary separately from library code. A feat
 
 ## Follow-ups to scope separately
 
-- [ ] Provide model/profile navigation and model metadata, with explicit override precedence.
+- [x] Provide model/profile navigation and model metadata, with explicit override precedence.
 - [ ] Bound long conversations and define compaction/recovery behavior, with offline regression fixtures.
 
 See the [Rust architecture](architecture.md) for current boundaries and the [archive](archive/README.md) for earlier plans. Items from earlier releases are not commitments to reintroduce them.

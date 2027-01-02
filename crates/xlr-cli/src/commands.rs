@@ -38,6 +38,20 @@ pub enum McpCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProviderCommand {
+    List,
+    Use(String),
+    Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelCommand {
+    List,
+    Use(String),
+    Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
     Status,
@@ -45,6 +59,8 @@ pub enum SlashCommand {
     Resume(String),
     Clear,
     Plan(PlanSetting),
+    Provider(ProviderCommand),
+    Model(ModelCommand),
     Privacy(PrivacyCommand),
     Mcp(McpCommand),
     Exit,
@@ -106,6 +122,36 @@ pub fn parse_command(line: &str) -> Option<SlashCommand> {
             },
             _ => SlashCommand::Usage { command: "/plan" },
         },
+        "/provider" | "/providers" => {
+            let provider = match parts.len() {
+                1 => ProviderCommand::List,
+                2 => match parts[1].to_ascii_lowercase().as_str() {
+                    "list" => ProviderCommand::List,
+                    "use" => ProviderCommand::Usage,
+                    _ => ProviderCommand::Use(parts[1].to_string()),
+                },
+                3 if parts[1].eq_ignore_ascii_case("use") => {
+                    ProviderCommand::Use(parts[2].to_string())
+                }
+                _ => ProviderCommand::Usage,
+            };
+            SlashCommand::Provider(provider)
+        }
+        "/model" => {
+            let model = match parts.len() {
+                1 => ModelCommand::List,
+                2 => match parts[1].to_ascii_lowercase().as_str() {
+                    "list" => ModelCommand::List,
+                    "use" => ModelCommand::Usage,
+                    _ => ModelCommand::Use(parts[1].to_string()),
+                },
+                3 if parts[1].eq_ignore_ascii_case("use") => {
+                    ModelCommand::Use(parts[2].to_string())
+                }
+                _ => ModelCommand::Usage,
+            };
+            SlashCommand::Model(model)
+        }
         "/privacy" => {
             let privacy = match parts.len() {
                 1 => PrivacyCommand::Status,
@@ -192,6 +238,8 @@ pub fn format_help() -> String {
         "  /resume <id>     Resume a saved session by id or unique prefix",
         "  /clear           Start a fresh session",
         "  /plan [on|off]   Toggle read-only plan mode",
+        "  /provider [list|<name>]  List provider profiles or switch profile for this session (read-only)",
+        "  /model [list|<name>]     Show model metadata or switch model for this session",
         "  /privacy [status|on|off]  Show or toggle privacy mode",
         "  /privacy grant <processing|persistence|disclosure>  Grant an ephemeral privacy grant",
         "  /privacy revoke [processing|persistence|disclosure|all]  Revoke grants (default all)",
@@ -210,6 +258,8 @@ pub fn format_usage(command: &str) -> String {
     match command {
         "/plan" => "usage: /plan [on|off]\n".to_string(),
         "/sessions" => "usage: /sessions\n".to_string(),
+        "/provider" | "/providers" => "usage: /provider [list|use <name>|<name>]\n".to_string(),
+        "/model" => "usage: /model [list|use <name>|<name>]\n".to_string(),
         "/resume" => "usage: /resume <id>\n".to_string(),
         "/privacy" => "usage: /privacy [status|on|off|grant <processing|persistence|disclosure>|revoke [processing|persistence|disclosure|all]]\n".to_string(),
         "/mcp" => "usage: /mcp [status|trust|untrust|activate <server>|stop <server|all>]\n".to_string(),
@@ -441,10 +491,103 @@ pub fn format_mcp_status(info: &McpStatusInfo) -> String {
     out
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderProfileInfo {
+    pub name: String,
+    pub protocol: String,
+    pub endpoint: String,
+    pub model: Option<String>,
+    pub active: bool,
+}
+
+pub fn format_provider_list(profiles: &[ProviderProfileInfo]) -> String {
+    if profiles.is_empty() {
+        return "no provider profiles configured\n".to_string();
+    }
+    let mut out = String::from("provider profiles:\n");
+    for profile in profiles {
+        let marker = if profile.active { "*" } else { " " };
+        let name = clean_line(&profile.name);
+        let protocol = clean_line(&profile.protocol);
+        let endpoint = clean_line(&profile.endpoint);
+        let model = profile
+            .model
+            .as_deref()
+            .map(clean_line)
+            .filter(|model| !model.is_empty());
+        match model {
+            Some(model) => out.push_str(&format!(
+                "  {marker} {name}  {protocol}  {endpoint}  model {model}\n"
+            )),
+            None => out.push_str(&format!(
+                "  {marker} {name}  {protocol}  {endpoint}  (no default model)\n"
+            )),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileModelInfo {
+    pub name: String,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelStatusInfo {
+    pub model: String,
+    pub context_window: u64,
+    pub max_output_tokens: Option<u64>,
+    pub source: String,
+    pub active_profile: Option<String>,
+    pub profile_models: Vec<ProfileModelInfo>,
+}
+
+pub fn format_model_status(info: &ModelStatusInfo) -> String {
+    let model = clean_line(&info.model);
+    let model = if model.is_empty() { "(none)" } else { &model };
+    let source = clean_line(&info.source);
+    let mut out = format!(
+        "model:    {model}\ncontext:  {} tokens ({source})\n",
+        info.context_window
+    );
+    if let Some(max) = info.max_output_tokens {
+        out.push_str(&format!("max output: {max}\n"));
+    }
+    if let Some(profile) = &info.active_profile {
+        let profile = clean_line(profile);
+        if info.profile_models.is_empty() {
+            out.push_str(&format!("profile:  {profile} (no declared models)\n"));
+        } else {
+            out.push_str(&format!("profile:  {profile}\ndeclared models:\n"));
+            for entry in &info.profile_models {
+                let name = clean_line(&entry.name);
+                let marker = if name == model { "*" } else { " " };
+                let mut line = format!("  {marker} {name}");
+                if let Some(context) = entry.context_window {
+                    line.push_str(&format!("  context {context}"));
+                }
+                if let Some(max) = entry.max_output_tokens {
+                    line.push_str(&format!("  max output {max}"));
+                }
+                out.push_str(&line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusInfo {
     pub model: String,
     pub protocol: String,
+    /// Active profile name, or `None` when running from installation env config.
+    pub provider_profile: Option<String>,
+    pub context_window: u64,
+    pub max_output_tokens: Option<u64>,
+    pub metadata_source: String,
     pub cwd: String,
     pub session: String,
     pub messages: usize,
@@ -473,10 +616,26 @@ pub fn format_status(info: &StatusInfo) -> String {
     } else {
         "normal"
     };
+    let provider_line = match &info.provider_profile {
+        Some(profile) => format!("provider: profile \"{}\" ({protocol})", clean_line(profile)),
+        None => format!("provider: env ({protocol})"),
+    };
+    let metadata_source = clean_line(&info.metadata_source);
+    let context_line = match info.max_output_tokens {
+        Some(max) => format!(
+            "context:  {} tokens ({metadata_source}, max output {max})",
+            info.context_window
+        ),
+        None => format!(
+            "context:  {} tokens ({metadata_source})",
+            info.context_window
+        ),
+    };
     let count = if info.usage_calls == 1 { "" } else { "s" };
     let mut lines = vec![
-        format!("provider: env ({protocol})"),
+        provider_line,
         format!("model:    {model}"),
+        context_line,
         format!("cwd:      {cwd}"),
         format!("mode:     {mode}"),
         format!("session:  {session}"),
@@ -618,6 +777,8 @@ mod tests {
             "/resume <id>",
             "/clear",
             "/plan [on|off]",
+            "/provider [list|<name>]",
+            "/model [list|<name>]",
             "/privacy",
             "/exit",
             "/quit",
@@ -708,6 +869,10 @@ mod tests {
         let info = StatusInfo {
             model: "demo\x1b[31m-model".to_string(),
             protocol: "chat-completions".to_string(),
+            provider_profile: None,
+            context_window: 128_000,
+            max_output_tokens: None,
+            metadata_source: "default".to_string(),
             cwd: "/tmp/work\nnext".to_string(),
             session: "abc123 (v2)".to_string(),
             messages: 4,
@@ -937,6 +1102,10 @@ mod tests {
         let mut info = StatusInfo {
             model: "m".to_string(),
             protocol: "chat-completions".to_string(),
+            provider_profile: None,
+            context_window: 128_000,
+            max_output_tokens: None,
+            metadata_source: "default".to_string(),
             cwd: "/tmp/work".to_string(),
             session: "(none)".to_string(),
             messages: 0,
@@ -974,5 +1143,197 @@ mod tests {
             status.contains("mcp:      1 configured · 0 active · 2 untrusted"),
             "{status}"
         );
+    }
+    #[test]
+    fn provider_and_model_commands_parse_list_use_and_usage() {
+        assert_eq!(
+            route_input("/provider"),
+            InputRoute::Command(SlashCommand::Provider(ProviderCommand::List))
+        );
+        assert_eq!(
+            route_input("/providers"),
+            InputRoute::Command(SlashCommand::Provider(ProviderCommand::List))
+        );
+        assert_eq!(
+            route_input("/provider list"),
+            InputRoute::Command(SlashCommand::Provider(ProviderCommand::List))
+        );
+        assert_eq!(
+            route_input("/providers LIST"),
+            InputRoute::Command(SlashCommand::Provider(ProviderCommand::List))
+        );
+        assert_eq!(
+            route_input("/provider local"),
+            InputRoute::Command(SlashCommand::Provider(ProviderCommand::Use(
+                "local".to_string()
+            )))
+        );
+        assert_eq!(
+            route_input("/provider use local"),
+            InputRoute::Command(SlashCommand::Provider(ProviderCommand::Use(
+                "local".to_string()
+            )))
+        );
+        for bad in [
+            "/provider use",
+            "/provider use a b",
+            "/provider a b",
+            "/providers extra more",
+        ] {
+            assert_eq!(
+                route_input(bad),
+                InputRoute::Command(SlashCommand::Provider(ProviderCommand::Usage)),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            route_input("/model"),
+            InputRoute::Command(SlashCommand::Model(ModelCommand::List))
+        );
+        assert_eq!(
+            route_input("/model list"),
+            InputRoute::Command(SlashCommand::Model(ModelCommand::List))
+        );
+        assert_eq!(
+            route_input("/model claude-sonnet-4"),
+            InputRoute::Command(SlashCommand::Model(ModelCommand::Use(
+                "claude-sonnet-4".to_string()
+            )))
+        );
+        assert_eq!(
+            route_input("/model use anthropic/claude-sonnet-4"),
+            InputRoute::Command(SlashCommand::Model(ModelCommand::Use(
+                "anthropic/claude-sonnet-4".to_string()
+            )))
+        );
+        for bad in ["/model use", "/model use a b", "/model a b"] {
+            assert_eq!(
+                route_input(bad),
+                InputRoute::Command(SlashCommand::Model(ModelCommand::Usage)),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            format_usage("/provider"),
+            "usage: /provider [list|use <name>|<name>]\n"
+        );
+        assert_eq!(
+            format_usage("/model"),
+            "usage: /model [list|use <name>|<name>]\n"
+        );
+        let help = format_help();
+        assert!(help.contains("/provider [list|<name>]"), "{help}");
+        assert!(help.contains("/model [list|<name>]"), "{help}");
+    }
+
+    #[test]
+    fn provider_list_and_model_status_formatters_mark_active_and_sanitize() {
+        assert_eq!(
+            format_provider_list(&[]),
+            "no provider profiles configured\n"
+        );
+        let profiles = vec![
+            ProviderProfileInfo {
+                name: "local".to_string(),
+                protocol: "chat-completions".to_string(),
+                endpoint: "http://127.0.0.1:1234/v1".to_string(),
+                model: Some("m1".to_string()),
+                active: true,
+            },
+            ProviderProfileInfo {
+                name: "other\x1b[31m".to_string(),
+                protocol: "anthropic".to_string(),
+                endpoint: "https://api.example.com/v1".to_string(),
+                model: None,
+                active: false,
+            },
+        ];
+        let text = format_provider_list(&profiles);
+        assert!(text.starts_with("provider profiles:\n"), "{text}");
+        assert!(
+            text.contains("  * local  chat-completions  http://127.0.0.1:1234/v1  model m1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    other  anthropic  https://api.example.com/v1  (no default model)"),
+            "{text}"
+        );
+        assert!(!text.contains('\x1b'));
+
+        let info = ModelStatusInfo {
+            model: "claude-sonnet-4".to_string(),
+            context_window: 200_000,
+            max_output_tokens: Some(8192),
+            source: "profile-model".to_string(),
+            active_profile: Some("local".to_string()),
+            profile_models: vec![
+                ProfileModelInfo {
+                    name: "claude-sonnet-4".to_string(),
+                    context_window: Some(100_000),
+                    max_output_tokens: None,
+                },
+                ProfileModelInfo {
+                    name: "plain".to_string(),
+                    context_window: None,
+                    max_output_tokens: Some(1024),
+                },
+            ],
+        };
+        let text = format_model_status(&info);
+        assert!(text.contains("model:    claude-sonnet-4"), "{text}");
+        assert!(
+            text.contains("context:  200000 tokens (profile-model)"),
+            "{text}"
+        );
+        assert!(text.contains("max output: 8192"), "{text}");
+        assert!(text.contains("profile:  local"), "{text}");
+        assert!(
+            text.contains("  * claude-sonnet-4  context 100000"),
+            "{text}"
+        );
+        assert!(text.contains("    plain  max output 1024"), "{text}");
+        let info = ModelStatusInfo {
+            model: "m".to_string(),
+            context_window: 128_000,
+            max_output_tokens: None,
+            source: "default".to_string(),
+            active_profile: None,
+            profile_models: Vec::new(),
+        };
+        let text = format_model_status(&info);
+        assert!(!text.contains("max output"), "{text}");
+        assert!(!text.contains("profile:"), "{text}");
+    }
+
+    #[test]
+    fn status_formatter_shows_profile_source_and_context_metadata() {
+        let info = StatusInfo {
+            model: "claude-sonnet-4".to_string(),
+            protocol: "anthropic".to_string(),
+            provider_profile: Some("work\x1b[31m".to_string()),
+            context_window: 200_000,
+            max_output_tokens: Some(4096),
+            metadata_source: "builtin-catalog".to_string(),
+            cwd: "/tmp/work".to_string(),
+            session: "(none)".to_string(),
+            messages: 0,
+            plan_mode: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            usage_calls: 0,
+            privacy: None,
+            mcp: None,
+        };
+        let status = format_status(&info);
+        assert!(
+            status.contains("provider: profile \"work\" (anthropic)"),
+            "{status}"
+        );
+        assert!(
+            status.contains("context:  200000 tokens (builtin-catalog, max output 4096)"),
+            "{status}"
+        );
+        assert!(!status.contains('\x1b'));
     }
 }

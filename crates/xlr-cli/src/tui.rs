@@ -6,7 +6,7 @@
 //! bracketed paste and cursor visibility. Non-TTY stdin (piped) uses a clean line mode that
 //! routes slash commands and prompts through the same agent loop and incremental renderer.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,20 +26,23 @@ use tokio_util::sync::CancellationToken;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use xlr_core::{
-    Agent, AgentConfig, AgentEvent, ApproveFn, RunOutcome, ToolCall, Usage, build_system_prompt,
+    Agent, AgentConfig, AgentEvent, ApproveFn, Protocol, RunOutcome, ToolCall, Usage,
+    build_system_prompt,
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
-    DestinationFingerprint, McpManager, McpScope, PrivacyGrantKind, PrivacyLoadOptions,
-    PrivacySessionState, PrivacyStatusSummary, ResolveConfigOptions, ToolRuntime,
-    build_prompt_context_with_privacy, compute_destination_fingerprint, format_mcp_activation,
-    list_sessions, load_privacy_policy_with_options, resolve_config, revoke_project_trust,
-    trust_project,
+    Config, DestinationFingerprint, McpManager, McpScope, NetworkSettings, PrivacyGrantKind,
+    PrivacyLoadOptions, PrivacySessionState, PrivacyStatusSummary, Profile, ResolveConfigOptions,
+    ResolvedModelMetadata, ToolRuntime, build_prompt_context_with_privacy,
+    compute_destination_fingerprint, format_mcp_activation, list_sessions,
+    load_privacy_policy_with_options, normalize_endpoint, resolve_config,
+    resolve_model_metadata_for, revoke_project_trust, trust_project,
 };
 
 use crate::commands::{
-    self, InputRoute, McpCommand, McpServerStatus, McpStatusInfo, PlanSetting, PrivacyCommand,
-    PrivacyGrantTarget, PrivacyStatusInfo, SlashCommand, StatusInfo,
+    self, InputRoute, McpCommand, McpServerStatus, McpStatusInfo, ModelCommand, PlanSetting,
+    PrivacyCommand, PrivacyGrantTarget, PrivacyStatusInfo, ProviderCommand, SlashCommand,
+    StatusInfo,
 };
 use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
 use crate::privacy::PrivacyProvider;
@@ -51,6 +54,8 @@ const MIN_TERMINAL_COLS: usize = 20;
 
 pub struct InteractiveOptions {
     pub config: Option<PathBuf>,
+    pub profile: Option<String>,
+    pub context_window: Option<u64>,
     pub cwd: Option<PathBuf>,
     pub max_turns: usize,
     pub model: Option<String>,
@@ -79,11 +84,98 @@ impl UsageTotals {
     }
 }
 
+#[derive(Clone)]
+struct ProviderSettings {
+    base_url: String,
+    api_key: String,
+    protocol: Protocol,
+    auth_header: Option<String>,
+    auth_scheme: Option<String>,
+    headers: BTreeMap<String, String>,
+    extra_body: serde_json::Map<String, serde_json::Value>,
+    network: NetworkSettings,
+}
+
+impl ProviderSettings {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            base_url: config.base_url.clone(),
+            api_key: config.api_key.clone(),
+            protocol: config.protocol,
+            auth_header: config.auth_header.clone(),
+            auth_scheme: config.auth_scheme.clone(),
+            headers: config.headers.clone(),
+            extra_body: config.extra_body.clone(),
+            network: config.network.clone(),
+        }
+    }
+
+    fn from_profile(profile: &Profile, network: &NetworkSettings) -> Self {
+        Self {
+            base_url: profile.base_url.clone(),
+            api_key: profile.api_key.clone(),
+            protocol: profile.protocol,
+            auth_header: profile.auth_header.clone(),
+            auth_scheme: profile.auth_scheme.clone(),
+            headers: profile.headers.clone(),
+            extra_body: profile.extra_body.clone(),
+            network: network.clone(),
+        }
+    }
+
+    fn provider_config(&self, model: &str) -> ProviderConfig {
+        ProviderConfig {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: model.to_string(),
+            protocol: self.protocol,
+            auth_header: self.auth_header.clone(),
+            auth_scheme: self.auth_scheme.clone(),
+            headers: self.headers.clone(),
+            extra_body: self.extra_body.clone(),
+            idle_timeout_ms: self.network.idle_timeout_ms,
+            connect_timeout_ms: self.network.connect_timeout_ms,
+            post_finish_drain_ms: self.network.post_finish_drain_ms,
+            max_retries: self.network.max_retries,
+            retry_base_delay_ms: self.network.retry_base_delay_ms,
+            retry_max_delay_ms: self.network.retry_max_delay_ms,
+            reasoning_effort: None,
+            prompt_cache_key: None,
+        }
+    }
+}
+
+fn build_privacy_provider(
+    settings: &ProviderSettings,
+    model: &str,
+    privacy: &Arc<Mutex<PrivacySessionState>>,
+    destination: Option<DestinationFingerprint>,
+) -> Result<PrivacyProvider<UnifiedProvider>, String> {
+    let provider =
+        UnifiedProvider::new(settings.provider_config(model)).map_err(|err| err.to_string())?;
+    Ok(PrivacyProvider::new(provider, privacy.clone(), destination))
+}
+
+fn api_key_option(api_key: &str) -> Option<String> {
+    if api_key.is_empty() {
+        None
+    } else {
+        Some(api_key.to_string())
+    }
+}
+
 struct Session {
     cwd: PathBuf,
     xlr_dir: PathBuf,
     model: String,
     protocol: String,
+    provider_settings: ProviderSettings,
+    provider_profile: Option<String>,
+    profiles: Vec<Profile>,
+    explicit_config: bool,
+    env_context_window: Option<u64>,
+    cli_context_window: Option<u64>,
+    model_metadata: ResolvedModelMetadata,
     system: String,
     agent_config: AgentConfig,
     provider: PrivacyProvider<UnifiedProvider>,
@@ -106,7 +198,13 @@ impl Session {
         cwd: PathBuf,
         xlr_dir: PathBuf,
         model: String,
-        protocol: String,
+        provider_settings: ProviderSettings,
+        provider_profile: Option<String>,
+        profiles: Vec<Profile>,
+        explicit_config: bool,
+        env_context_window: Option<u64>,
+        cli_context_window: Option<u64>,
+        model_metadata: ResolvedModelMetadata,
         system: String,
         agent_config: AgentConfig,
         provider: PrivacyProvider<UnifiedProvider>,
@@ -119,6 +217,7 @@ impl Session {
         persistence: SessionPersistence,
         mcp: Arc<tokio::sync::Mutex<McpManager>>,
     ) -> Self {
+        let protocol = provider_settings.protocol.as_str().to_string();
         let agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
             .with_plan_mode(plan_mode);
@@ -127,6 +226,13 @@ impl Session {
             xlr_dir,
             model,
             protocol,
+            provider_settings,
+            provider_profile,
+            profiles,
+            explicit_config,
+            env_context_window,
+            cli_context_window,
+            model_metadata,
             system,
             agent_config,
             provider,
@@ -141,6 +247,11 @@ impl Session {
             mcp,
             persisted_len: 0,
         }
+    }
+
+    fn current_profile(&self) -> Option<&Profile> {
+        let name = self.provider_profile.as_deref()?;
+        self.profiles.iter().find(|profile| profile.name == name)
     }
 
     fn clear(&mut self) {
@@ -278,6 +389,10 @@ impl Session {
         StatusInfo {
             model: self.model.clone(),
             protocol: self.protocol.clone(),
+            provider_profile: self.provider_profile.clone(),
+            context_window: self.model_metadata.context_window,
+            max_output_tokens: self.model_metadata.max_output_tokens,
+            metadata_source: self.model_metadata.source.as_str().to_string(),
             cwd: self.cwd.to_string_lossy().into_owned(),
             session: session_label,
             messages: self.agent.messages().len(),
@@ -347,6 +462,8 @@ async fn execute_command(
         }
         SlashCommand::Privacy(command) => out(execute_privacy_command(session, command)),
         SlashCommand::Mcp(command) => out(execute_mcp_command(session, command, cancel).await),
+        SlashCommand::Provider(command) => out(execute_provider_command(session, command)),
+        SlashCommand::Model(command) => out(execute_model_command(session, command)),
         SlashCommand::Exit => CommandOutcome {
             output: String::new(),
             exit: true,
@@ -468,6 +585,230 @@ async fn execute_mcp_command(
     }
 }
 
+fn execute_provider_command(session: &mut Session, command: ProviderCommand) -> String {
+    match command {
+        ProviderCommand::Usage => commands::format_usage("/provider"),
+        ProviderCommand::List => {
+            if session.explicit_config {
+                return "providers: --config bypasses providers.json profiles\n".to_string();
+            }
+            let profiles: Vec<commands::ProviderProfileInfo> = session
+                .profiles
+                .iter()
+                .map(|profile| {
+                    let endpoint = normalize_endpoint(&profile.base_url)
+                        .map(|normalized| normalized.endpoint)
+                        .unwrap_or_else(|| "(invalid endpoint)".to_string());
+                    commands::ProviderProfileInfo {
+                        name: profile.name.clone(),
+                        protocol: profile.protocol.as_str().to_string(),
+                        endpoint,
+                        model: profile.model.clone(),
+                        active: session.provider_profile.as_deref() == Some(profile.name.as_str()),
+                    }
+                })
+                .collect();
+            commands::format_provider_list(&profiles)
+        }
+        ProviderCommand::Use(name) => switch_provider(session, &name),
+    }
+}
+
+fn valid_switch_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.contains(['\r', '\n'])
+        || name.chars().any(char::is_control)
+        || name.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn switch_provider(session: &mut Session, raw_name: &str) -> String {
+    let Some(name) = valid_switch_name(raw_name) else {
+        return "provider switch failed: invalid profile name\n".to_string();
+    };
+    if session.explicit_config {
+        return "provider switch failed: --config bypasses providers.json profiles\n".to_string();
+    }
+    let Some(profile) = session
+        .profiles
+        .iter()
+        .find(|profile| profile.name == name)
+        .cloned()
+    else {
+        let available: Vec<&str> = session
+            .profiles
+            .iter()
+            .map(|profile| profile.name.as_str())
+            .collect();
+        let detail = if available.is_empty() {
+            "no profiles configured".to_string()
+        } else {
+            format!("available: {}", available.join(", "))
+        };
+        return format!(
+            "provider switch failed: unknown profile \"{}\" ({detail})\n",
+            clean_label(name)
+        );
+    };
+    let mut warning = None;
+    let model = match profile
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        Some(model) => model.to_string(),
+        None => {
+            warning = Some(format!(
+                "warning: profile \"{}\" has no default model; keeping model \"{}\"\n",
+                clean_label(&profile.name),
+                clean_label(&session.model)
+            ));
+            session.model.clone()
+        }
+    };
+    let next_dest = compute_destination_fingerprint(
+        &profile.base_url,
+        profile.protocol.as_str(),
+        &model,
+        Some(&profile.name),
+    );
+    {
+        let state = session
+            .privacy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(denial) = state.check_destination_switch(next_dest.as_ref()) {
+            return format!(
+                "provider switch denied: {}: {}\n",
+                denial.code, denial.message
+            );
+        }
+    }
+    let next_settings =
+        ProviderSettings::from_profile(&profile, &session.provider_settings.network);
+    let next_provider =
+        match build_privacy_provider(&next_settings, &model, &session.privacy, next_dest.clone()) {
+            Ok(provider) => provider,
+            Err(err) => return format!("provider switch failed: {}\n", clean_label(&err)),
+        };
+    let metadata = resolve_model_metadata_for(
+        &model,
+        session.cli_context_window,
+        Some(&profile),
+        session.env_context_window,
+    );
+    session.model = model.clone();
+    session.protocol = profile.protocol.as_str().to_string();
+    session.provider_profile = Some(profile.name.clone());
+    session.provider_settings = next_settings;
+    session.model_metadata = metadata.clone();
+    session.destination = next_dest;
+    session.provider = next_provider;
+    session.tools.api_key = api_key_option(&session.provider_settings.api_key);
+    session.persistence.set_model(model.clone());
+    let mut out = format!(
+        "provider: {} ({}) · model {}\ncontext:  {} tokens ({})\n",
+        clean_label(&profile.name),
+        clean_label(profile.protocol.as_str()),
+        clean_label(&model),
+        metadata.context_window,
+        metadata.source.as_str()
+    );
+    if let Some(warning) = warning {
+        out.push_str(&warning);
+    }
+    out
+}
+
+fn model_status_info(session: &Session) -> commands::ModelStatusInfo {
+    let profile_models = session
+        .current_profile()
+        .map(|profile| {
+            profile
+                .models
+                .iter()
+                .map(|(name, entry)| commands::ProfileModelInfo {
+                    name: name.clone(),
+                    context_window: entry.context_window,
+                    max_output_tokens: entry.max_output_tokens,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    commands::ModelStatusInfo {
+        model: session.model.clone(),
+        context_window: session.model_metadata.context_window,
+        max_output_tokens: session.model_metadata.max_output_tokens,
+        source: session.model_metadata.source.as_str().to_string(),
+        active_profile: session.provider_profile.clone(),
+        profile_models,
+    }
+}
+
+fn execute_model_command(session: &mut Session, command: ModelCommand) -> String {
+    match command {
+        ModelCommand::Usage => commands::format_usage("/model"),
+        ModelCommand::List => commands::format_model_status(&model_status_info(session)),
+        ModelCommand::Use(name) => switch_model(session, &name),
+    }
+}
+
+fn switch_model(session: &mut Session, raw_name: &str) -> String {
+    let Some(name) = valid_switch_name(raw_name) else {
+        return "model switch failed: invalid model name\n".to_string();
+    };
+    let next_dest = compute_destination_fingerprint(
+        &session.provider_settings.base_url,
+        session.provider_settings.protocol.as_str(),
+        name,
+        session.provider_profile.as_deref(),
+    );
+    {
+        let state = session
+            .privacy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Err(denial) = state.check_destination_switch(next_dest.as_ref()) {
+            return format!("model switch denied: {}: {}\n", denial.code, denial.message);
+        }
+    }
+    let next_provider = match build_privacy_provider(
+        &session.provider_settings,
+        name,
+        &session.privacy,
+        next_dest.clone(),
+    ) {
+        Ok(provider) => provider,
+        Err(err) => return format!("model switch failed: {}\n", clean_label(&err)),
+    };
+    let metadata = resolve_model_metadata_for(
+        name,
+        session.cli_context_window,
+        session.current_profile(),
+        session.env_context_window,
+    );
+    session.model = name.to_string();
+    session.destination = next_dest;
+    session.provider = next_provider;
+    session.model_metadata = metadata.clone();
+    session.persistence.set_model(name.to_string());
+    let mut out = format!(
+        "model:    {}\ncontext:  {} tokens ({})\n",
+        clean_label(name),
+        metadata.context_window,
+        metadata.source.as_str()
+    );
+    if let Some(max) = metadata.max_output_tokens {
+        out.push_str(&format!("max output: {max}\n"));
+    }
+    out
+}
+
 fn clean_label(text: &str) -> String {
     sanitize_text(text)
         .split_whitespace()
@@ -566,8 +907,12 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         Ok(cwd) => cwd,
         Err(message) => return setup_error(&message, 2),
     };
-    let loaded = match resolve_config(&ResolveConfigOptions::new(&cwd).with_config(options.config))
-    {
+    let loaded = match resolve_config(
+        &ResolveConfigOptions::new(&cwd)
+            .with_config(options.config.clone())
+            .with_profile(options.profile.clone())
+            .with_context_window(options.context_window),
+    ) {
         Ok(loaded) => loaded,
         Err(err) => return setup_error(&err.to_string(), 1),
     };
@@ -600,7 +945,18 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         .model
         .clone()
         .unwrap_or_else(|| loaded.config.model.clone());
-    let protocol = loaded.config.protocol.as_str().to_string();
+    let provider_settings = ProviderSettings::from_config(&loaded.config);
+    let provider_profile = loaded.active_profile.clone();
+    let profiles = loaded.profiles.clone();
+    let explicit_config = options.config.is_some();
+    let env_context_window = loaded.env_context_window;
+    let cli_context_window = options.context_window;
+    let model_metadata = resolve_model_metadata_for(
+        &model,
+        cli_context_window,
+        loaded.profile_ref(),
+        env_context_window,
+    );
     let destination = compute_destination_fingerprint(
         &loaded.config.base_url,
         loaded.config.protocol.as_str(),
@@ -632,36 +988,14 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         if let Some(session) = resumed {
             persistence.attach_resumed(session);
         }
-        let network = loaded.config.network.clone();
-        let provider_config = ProviderConfig {
-            base_url: loaded.config.base_url.clone(),
-            api_key: loaded.config.api_key.clone(),
-            model: model.clone(),
-            protocol: loaded.config.protocol,
-            auth_header: loaded.config.auth_header.clone(),
-            auth_scheme: loaded.config.auth_scheme.clone(),
-            headers: loaded.config.headers.clone(),
-            extra_body: loaded.config.extra_body.clone(),
-            idle_timeout_ms: network.idle_timeout_ms,
-            connect_timeout_ms: network.connect_timeout_ms,
-            post_finish_drain_ms: network.post_finish_drain_ms,
-            max_retries: network.max_retries,
-            retry_base_delay_ms: network.retry_base_delay_ms,
-            retry_max_delay_ms: network.retry_max_delay_ms,
-            reasoning_effort: None,
-            prompt_cache_key: None,
-        };
-        let provider = match UnifiedProvider::new(provider_config) {
-            Ok(provider) => provider,
-            Err(err) => return setup_error(&err.to_string(), 1),
-        };
         let privacy = Arc::new(Mutex::new(privacy_state));
-        let provider = PrivacyProvider::new(provider, privacy.clone(), destination.clone());
-        let api_key = if loaded.config.api_key.is_empty() {
-            None
-        } else {
-            Some(loaded.config.api_key.clone())
-        };
+        let provider =
+            match build_privacy_provider(&provider_settings, &model, &privacy, destination.clone())
+            {
+                Ok(provider) => provider,
+                Err(err) => return setup_error(&err, 1),
+            };
+        let api_key = api_key_option(&provider_settings.api_key);
         let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key)
             .with_privacy(privacy.clone())
             .with_mcp(mcp_for_session.clone());
@@ -688,7 +1022,13 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
             cwd,
             xlr_dir,
             model,
-            protocol,
+            provider_settings,
+            provider_profile,
+            profiles,
+            explicit_config,
+            env_context_window,
+            cli_context_window,
+            model_metadata,
             system,
             agent_config,
             provider,
