@@ -15,8 +15,9 @@ use tokio_util::sync::CancellationToken;
 use xlr_core::{Agent, AgentConfig, AgentEvent, ApproveFn, build_system_prompt};
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
+    DestinationFingerprint, LoadedMcpConfig, McpManager, McpManagerOptions, McpServerConfig,
     PrivacyLoadOptions, PrivacySessionState, ResolveConfigOptions, ToolRuntime,
-    build_prompt_context_with_privacy, compute_destination_fingerprint,
+    build_prompt_context_with_privacy, compute_destination_fingerprint, format_mcp_index,
     load_privacy_policy_with_options, resolve_config,
 };
 
@@ -53,7 +54,7 @@ options:
 
 Without --print, xlr runs an inline interactive REPL on a TTY (or clean line mode when stdin
 is piped): slash commands /help, /status, /sessions, /resume <id>, /clear, /plan [on|off],
-/privacy, /exit (/quit), and prompts.
+/privacy, /mcp, /exit (/quit), and prompts.
 ";
 
 #[derive(Clone, Debug, Default)]
@@ -475,6 +476,41 @@ impl Output {
     }
 }
 
+pub(crate) fn load_mcp_manager(cwd: &Path, xlr_dir: &Path) -> McpManager {
+    match McpManager::load(cwd, xlr_dir) {
+        Ok(manager) => manager,
+        Err(_) => McpManager::from_loaded(
+            cwd,
+            xlr_dir,
+            LoadedMcpConfig::default(),
+            McpManagerOptions::default(),
+        ),
+    }
+}
+
+/// Build the compact `# Available MCP Servers` section for the system prompt, omitting disabled
+/// servers and any server the privacy policy does not permit exposing. Returns `None` (0 prompt
+/// bytes added) when no server is eligible.
+pub(crate) fn mcp_prompt_index(
+    manager: &McpManager,
+    privacy: &PrivacySessionState,
+    destination: Option<&DestinationFingerprint>,
+) -> Option<String> {
+    let eligible: Vec<McpServerConfig> = manager
+        .servers()
+        .iter()
+        .filter(|server| {
+            !server.disabled && privacy.can_expose_mcp_server(&server.name, destination)
+        })
+        .cloned()
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+    let index = format_mcp_index(&eligible);
+    if index.is_empty() { None } else { Some(index) }
+}
+
 async fn run_print(flags: Flags, prompt: String) -> i32 {
     let cwd = match resolve_cwd(flags.cwd.as_deref()) {
         Ok(cwd) => cwd,
@@ -517,12 +553,6 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
     if let Some(session) = &resumed {
         sessions::apply_resumed_privacy(&mut privacy_state, session.context.privacy.as_ref());
     }
-    let prompt_context =
-        match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
-            Ok(context) => context,
-            Err(err) => return output.finalize_setup_error(&err, 1),
-        };
-    let system = build_system_prompt(&prompt_context);
     let network = loaded.config.network.clone();
     let model = flags
         .model
@@ -534,86 +564,103 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
         &model,
         loaded.active_profile.as_deref(),
     );
-    let mut persistence = sessions::SessionPersistence::new(
-        cwd.clone(),
-        loaded.xlr_dir.clone(),
-        model.clone(),
-        flags.no_session,
-    );
-    let (resumed_messages, mut persisted_len) = resumed
-        .as_ref()
-        .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
-        .unwrap_or_default();
-    if let Some(session) = resumed {
-        persistence.attach_resumed(session);
-    }
-    let provider_config = ProviderConfig {
-        base_url: loaded.config.base_url.clone(),
-        api_key: loaded.config.api_key.clone(),
-        model,
-        protocol: loaded.config.protocol,
-        reasoning_effort: None,
-        prompt_cache_key: None,
-        auth_header: loaded.config.auth_header.clone(),
-        auth_scheme: loaded.config.auth_scheme.clone(),
-        headers: loaded.config.headers.clone(),
-        extra_body: loaded.config.extra_body.clone(),
-        idle_timeout_ms: network.idle_timeout_ms,
-        connect_timeout_ms: network.connect_timeout_ms,
-        post_finish_drain_ms: network.post_finish_drain_ms,
-        max_retries: network.max_retries,
-        retry_base_delay_ms: network.retry_base_delay_ms,
-        retry_max_delay_ms: network.retry_max_delay_ms,
-    };
-    let provider = match UnifiedProvider::new(provider_config) {
-        Ok(provider) => provider,
-        Err(err) => return output.finalize_setup_error(&err.to_string(), 1),
-    };
-    let privacy = Arc::new(Mutex::new(privacy_state));
-    let provider = privacy::PrivacyProvider::new(provider, privacy.clone(), destination);
-    let api_key = if loaded.config.api_key.is_empty() {
-        None
-    } else {
-        Some(loaded.config.api_key.clone())
-    };
-    let tools =
-        ToolRuntime::new(cwd.clone(), protected_paths, api_key).with_privacy(privacy.clone());
-    let approve: ApproveFn = if flags.yes {
-        Arc::new(|_, _| Ok(()))
-    } else {
-        Arc::new(|_, _| Err(DENY_HINT.to_string()))
-    };
-    let mut agent = Agent::new(
-        Some(system),
-        AgentConfig {
-            max_turns: flags.max_turns.unwrap_or(50),
-            recover_on_length: true,
-        },
-    )
-    .with_plan_mode(flags.plan)
-    .with_approval(approve);
-    if !resumed_messages.is_empty() {
-        agent.set_messages(resumed_messages);
-    }
+    let mcp_manager = load_mcp_manager(&cwd, &loaded.xlr_dir);
+    let mcp_index = mcp_prompt_index(&mcp_manager, &privacy_state, destination.as_ref());
+    let mcp = Arc::new(tokio::sync::Mutex::new(mcp_manager));
+    let mcp_for_tools = mcp.clone();
+    let code = async move {
+        let mut prompt_context =
+            match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
+                Ok(context) => context,
+                Err(err) => return output.finalize_setup_error(&err, 1),
+            };
+        prompt_context.mcp_index = mcp_index;
+        let system = build_system_prompt(&prompt_context);
+        let mut persistence = sessions::SessionPersistence::new(
+            cwd.clone(),
+            loaded.xlr_dir.clone(),
+            model.clone(),
+            flags.no_session,
+        );
+        let (resumed_messages, mut persisted_len) = resumed
+            .as_ref()
+            .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
+            .unwrap_or_default();
+        if let Some(session) = resumed {
+            persistence.attach_resumed(session);
+        }
+        let provider_config = ProviderConfig {
+            base_url: loaded.config.base_url.clone(),
+            api_key: loaded.config.api_key.clone(),
+            model,
+            protocol: loaded.config.protocol,
+            reasoning_effort: None,
+            prompt_cache_key: None,
+            auth_header: loaded.config.auth_header.clone(),
+            auth_scheme: loaded.config.auth_scheme.clone(),
+            headers: loaded.config.headers.clone(),
+            extra_body: loaded.config.extra_body.clone(),
+            idle_timeout_ms: network.idle_timeout_ms,
+            connect_timeout_ms: network.connect_timeout_ms,
+            post_finish_drain_ms: network.post_finish_drain_ms,
+            max_retries: network.max_retries,
+            retry_base_delay_ms: network.retry_base_delay_ms,
+            retry_max_delay_ms: network.retry_max_delay_ms,
+        };
+        let provider = match UnifiedProvider::new(provider_config) {
+            Ok(provider) => provider,
+            Err(err) => return output.finalize_setup_error(&err.to_string(), 1),
+        };
+        let privacy = Arc::new(Mutex::new(privacy_state));
+        let provider = privacy::PrivacyProvider::new(provider, privacy.clone(), destination);
+        let api_key = if loaded.config.api_key.is_empty() {
+            None
+        } else {
+            Some(loaded.config.api_key.clone())
+        };
+        let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key)
+            .with_privacy(privacy.clone())
+            .with_mcp(mcp_for_tools);
+        let approve: ApproveFn = if flags.yes {
+            Arc::new(|_, _| Ok(()))
+        } else {
+            Arc::new(|_, _| Err(DENY_HINT.to_string()))
+        };
+        let mut agent = Agent::new(
+            Some(system),
+            AgentConfig {
+                max_turns: flags.max_turns.unwrap_or(50),
+                recover_on_length: true,
+            },
+        )
+        .with_plan_mode(flags.plan)
+        .with_approval(approve);
+        if !resumed_messages.is_empty() {
+            agent.set_messages(resumed_messages);
+        }
 
-    let cancel = CancellationToken::new();
-    spawn_signal_task(cancel.clone());
+        let cancel = CancellationToken::new();
+        spawn_signal_task(cancel.clone());
 
-    let outcome = agent
-        .run(&prompt, &provider, &tools, &cancel, &mut |event| {
-            output.handle_event(event)
-        })
-        .await;
-    if !outcome.aborted {
-        let end = agent.messages().len();
-        let start = persisted_len.min(end);
-        let new_messages = agent.messages()[start..end].to_vec();
-        let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
-        persisted_len += committed;
+        let outcome = agent
+            .run(&prompt, &provider, &tools, &cancel, &mut |event| {
+                output.handle_event(event)
+            })
+            .await;
+        if !outcome.aborted {
+            let end = agent.messages().len();
+            let start = persisted_len.min(end);
+            let new_messages = agent.messages()[start..end].to_vec();
+            let committed = persistence.commit_turn(&new_messages, privacy.as_ref());
+            persisted_len += committed;
+        }
+        let _ = persisted_len;
+        let ok = !output.had_error && !outcome.aborted;
+        output.finalize(ok)
     }
-    let _ = persisted_len;
-    let ok = !output.had_error && !outcome.aborted;
-    output.finalize(ok)
+    .await;
+    mcp.lock().await.shutdown_all();
+    code
 }
 
 fn resolve_cwd(cwd: Option<&Path>) -> Result<PathBuf, String> {

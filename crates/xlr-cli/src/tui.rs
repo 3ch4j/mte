@@ -30,15 +30,16 @@ use xlr_core::{
 };
 use xlr_providers::{ProviderConfig, UnifiedProvider};
 use xlr_runtime::{
-    DestinationFingerprint, PrivacyGrantKind, PrivacyLoadOptions, PrivacySessionState,
-    PrivacyStatusSummary, ResolveConfigOptions, ToolRuntime, build_prompt_context_with_privacy,
-    compute_destination_fingerprint, list_sessions, load_privacy_policy_with_options,
-    resolve_config,
+    DestinationFingerprint, McpManager, McpScope, PrivacyGrantKind, PrivacyLoadOptions,
+    PrivacySessionState, PrivacyStatusSummary, ResolveConfigOptions, ToolRuntime,
+    build_prompt_context_with_privacy, compute_destination_fingerprint, format_mcp_activation,
+    list_sessions, load_privacy_policy_with_options, resolve_config, revoke_project_trust,
+    trust_project,
 };
 
 use crate::commands::{
-    self, InputRoute, PlanSetting, PrivacyCommand, PrivacyGrantTarget, PrivacyStatusInfo,
-    SlashCommand, StatusInfo,
+    self, InputRoute, McpCommand, McpServerStatus, McpStatusInfo, PlanSetting, PrivacyCommand,
+    PrivacyGrantTarget, PrivacyStatusInfo, SlashCommand, StatusInfo,
 };
 use crate::md::{ControlFilter, MarkdownStream, sanitize_text};
 use crate::privacy::PrivacyProvider;
@@ -94,6 +95,7 @@ struct Session {
     privacy: Arc<Mutex<PrivacySessionState>>,
     destination: Option<DestinationFingerprint>,
     persistence: SessionPersistence,
+    mcp: Arc<tokio::sync::Mutex<McpManager>>,
     /// Number of leading `agent.messages()` entries already persisted (or imported on resume).
     persisted_len: usize,
 }
@@ -115,6 +117,7 @@ impl Session {
         privacy: Arc<Mutex<PrivacySessionState>>,
         destination: Option<DestinationFingerprint>,
         persistence: SessionPersistence,
+        mcp: Arc<tokio::sync::Mutex<McpManager>>,
     ) -> Self {
         let agent = Agent::new(Some(system.clone()), agent_config.clone())
             .with_approval(approver.clone())
@@ -135,6 +138,7 @@ impl Session {
             privacy,
             destination,
             persistence,
+            mcp,
             persisted_len: 0,
         }
     }
@@ -216,7 +220,53 @@ impl Session {
         privacy_status_info(&summary)
     }
 
-    fn status_info(&self) -> StatusInfo {
+    async fn mcp_status(&self) -> McpStatusInfo {
+        let manager = self.mcp.lock().await;
+        let mut servers = Vec::new();
+        for server in manager.servers() {
+            let active = manager.is_active(&server.name);
+            let pid = if active {
+                manager.active_pid(&server.name)
+            } else {
+                None
+            };
+            let tool_count = if active {
+                manager
+                    .tools(&server.name)
+                    .map(|tools| tools.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            servers.push(McpServerStatus {
+                name: server.name.clone(),
+                scope: match server.scope {
+                    McpScope::Global => "global",
+                    McpScope::Project => "project",
+                },
+                disabled: server.disabled,
+                untrusted: false,
+                pid,
+                tool_count,
+            });
+        }
+        for name in manager.untrusted_project_servers() {
+            servers.push(McpServerStatus {
+                name: name.clone(),
+                scope: "project",
+                disabled: false,
+                untrusted: true,
+                pid: None,
+                tool_count: 0,
+            });
+        }
+        McpStatusInfo {
+            servers,
+            warnings: manager.warnings().to_vec(),
+        }
+    }
+
+    async fn status_info(&self) -> StatusInfo {
         let session_label = {
             let state = self
                 .privacy
@@ -224,6 +274,7 @@ impl Session {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.persistence.status_label(&state)
         };
+        let mcp = self.mcp_status().await.summary();
         StatusInfo {
             model: self.model.clone(),
             protocol: self.protocol.clone(),
@@ -236,6 +287,7 @@ impl Session {
             cached_tokens: self.usage.cached,
             usage_calls: self.usage.calls,
             privacy: Some(self.privacy_status()),
+            mcp: Some(mcp),
         }
     }
 }
@@ -264,10 +316,14 @@ fn out(text: String) -> CommandOutcome {
     }
 }
 
-fn execute_command(session: &mut Session, command: SlashCommand) -> CommandOutcome {
+async fn execute_command(
+    session: &mut Session,
+    command: SlashCommand,
+    cancel: &CancellationToken,
+) -> CommandOutcome {
     match command {
         SlashCommand::Help => out(commands::format_help()),
-        SlashCommand::Status => out(commands::format_status(&session.status_info())),
+        SlashCommand::Status => out(commands::format_status(&session.status_info().await)),
         SlashCommand::Sessions => match list_sessions(&session.cwd, &session.xlr_dir) {
             Ok(summaries) => out(commands::format_sessions(&summaries)),
             Err(err) => out(format!("sessions: {}\n", clean_label(&err.to_string()))),
@@ -290,12 +346,125 @@ fn execute_command(session: &mut Session, command: SlashCommand) -> CommandOutco
             out(commands::format_plan_mode(enabled))
         }
         SlashCommand::Privacy(command) => out(execute_privacy_command(session, command)),
+        SlashCommand::Mcp(command) => out(execute_mcp_command(session, command, cancel).await),
         SlashCommand::Exit => CommandOutcome {
             output: String::new(),
             exit: true,
         },
         SlashCommand::Unknown { input } => out(commands::format_unknown_command(&input)),
         SlashCommand::Usage { command } => out(commands::format_usage(command)),
+    }
+}
+
+async fn execute_mcp_command(
+    session: &mut Session,
+    command: McpCommand,
+    cancel: &CancellationToken,
+) -> String {
+    match command {
+        McpCommand::Usage => commands::format_usage("/mcp"),
+        McpCommand::Status => {
+            let status = session.mcp_status().await;
+            commands::format_mcp_status(&status)
+        }
+        McpCommand::Trust => match trust_project(&session.cwd, &session.xlr_dir) {
+            Ok(entry) => {
+                let mut manager = session.mcp.lock().await;
+                if let Err(err) = manager.reload() {
+                    return format!("mcp trust failed: {}\n", clean_label(&err.to_string()));
+                }
+                format!("project trusted: {}\n", clean_label(&entry.hash))
+            }
+            Err(err) => format!("mcp trust failed: {}\n", clean_label(&err.to_string())),
+        },
+        McpCommand::Untrust => match revoke_project_trust(&session.cwd, &session.xlr_dir) {
+            Ok(removed) => {
+                let mut manager = session.mcp.lock().await;
+                let project_servers: Vec<String> = manager
+                    .servers()
+                    .iter()
+                    .filter(|server| server.scope == McpScope::Project)
+                    .map(|server| server.name.clone())
+                    .collect();
+                for name in project_servers {
+                    manager.stop(&name);
+                }
+                if let Err(err) = manager.reload() {
+                    return format!("mcp untrust failed: {}\n", clean_label(&err.to_string()));
+                }
+                if removed {
+                    "project untrusted\n".to_string()
+                } else {
+                    "project was not trusted\n".to_string()
+                }
+            }
+            Err(err) => format!("mcp untrust failed: {}\n", clean_label(&err.to_string())),
+        },
+        McpCommand::Activate(server) => {
+            let server = server.trim().to_string();
+            if server.is_empty() {
+                return commands::format_usage("/mcp");
+            }
+            let restricted = {
+                let state = session
+                    .privacy
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match state.check_mcp_server_access(&server) {
+                    Ok(restricted) => restricted,
+                    Err(denial) => return format!("mcp activate failed: {denial}\n"),
+                }
+            };
+            let result = {
+                let mut manager = session.mcp.lock().await;
+                manager.activate(&server, cancel).await
+            };
+            match result {
+                Ok(tools) => {
+                    if restricted {
+                        let mut state = session
+                            .privacy
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.freeze_persistence_before_restricted();
+                    }
+                    format_mcp_activation(&server, &tools)
+                }
+                Err(err) => format!("mcp activate failed: {}\n", clean_label(&err.to_string())),
+            }
+        }
+        McpCommand::Stop(target) => {
+            let target = target.trim().to_string();
+            if target.is_empty() {
+                return commands::format_usage("/mcp");
+            }
+            let mut manager = session.mcp.lock().await;
+            if target.eq_ignore_ascii_case("all") {
+                let active_names: Vec<String> = manager
+                    .servers()
+                    .iter()
+                    .filter(|server| manager.active_pid(&server.name).is_some())
+                    .map(|server| server.name.clone())
+                    .collect();
+                let mut stopped = 0usize;
+                for name in active_names {
+                    if manager.stop(&name) {
+                        stopped += 1;
+                    }
+                }
+                if stopped == 0 {
+                    "no active MCP servers\n".to_string()
+                } else if stopped == 1 {
+                    "stopped 1 MCP server\n".to_string()
+                } else {
+                    format!("stopped {stopped} MCP servers\n")
+                }
+            } else if manager.stop(&target) {
+                format!("stopped MCP server {}\n", clean_label(&target))
+            } else {
+                format!("MCP server {} is not active\n", clean_label(&target))
+            }
+        }
     }
 }
 
@@ -427,12 +596,6 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
     if let Some(session) = &resumed {
         sessions::apply_resumed_privacy(&mut privacy_state, session.context.privacy.as_ref());
     }
-    let prompt_context =
-        match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
-            Ok(context) => context,
-            Err(err) => return setup_error(&err, 1),
-        };
-    let system = build_system_prompt(&prompt_context);
     let model = options
         .model
         .clone()
@@ -444,95 +607,113 @@ pub async fn run_interactive(options: InteractiveOptions) -> i32 {
         &model,
         loaded.active_profile.as_deref(),
     );
-    let mut persistence = SessionPersistence::new(
-        cwd.clone(),
-        xlr_dir.clone(),
-        model.clone(),
-        options.no_session,
-    );
-    let (resumed_messages, resumed_persisted_len) = resumed
-        .as_ref()
-        .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
-        .unwrap_or_default();
-    if let Some(session) = resumed {
-        persistence.attach_resumed(session);
+    let mcp_manager = crate::load_mcp_manager(&cwd, &xlr_dir);
+    let mcp_index = crate::mcp_prompt_index(&mcp_manager, &privacy_state, destination.as_ref());
+    let mcp = Arc::new(tokio::sync::Mutex::new(mcp_manager));
+    let mcp_for_session = mcp.clone();
+    let code = async move {
+        let mut prompt_context =
+            match build_prompt_context_with_privacy(&cwd, &loaded.xlr_dir, Some(&privacy_state)) {
+                Ok(context) => context,
+                Err(err) => return setup_error(&err, 1),
+            };
+        prompt_context.mcp_index = mcp_index;
+        let system = build_system_prompt(&prompt_context);
+        let mut persistence = SessionPersistence::new(
+            cwd.clone(),
+            xlr_dir.clone(),
+            model.clone(),
+            options.no_session,
+        );
+        let (resumed_messages, resumed_persisted_len) = resumed
+            .as_ref()
+            .map(|session| sessions::prepare_resumed_messages(session.context.messages.clone()))
+            .unwrap_or_default();
+        if let Some(session) = resumed {
+            persistence.attach_resumed(session);
+        }
+        let network = loaded.config.network.clone();
+        let provider_config = ProviderConfig {
+            base_url: loaded.config.base_url.clone(),
+            api_key: loaded.config.api_key.clone(),
+            model: model.clone(),
+            protocol: loaded.config.protocol,
+            auth_header: loaded.config.auth_header.clone(),
+            auth_scheme: loaded.config.auth_scheme.clone(),
+            headers: loaded.config.headers.clone(),
+            extra_body: loaded.config.extra_body.clone(),
+            idle_timeout_ms: network.idle_timeout_ms,
+            connect_timeout_ms: network.connect_timeout_ms,
+            post_finish_drain_ms: network.post_finish_drain_ms,
+            max_retries: network.max_retries,
+            retry_base_delay_ms: network.retry_base_delay_ms,
+            retry_max_delay_ms: network.retry_max_delay_ms,
+            reasoning_effort: None,
+            prompt_cache_key: None,
+        };
+        let provider = match UnifiedProvider::new(provider_config) {
+            Ok(provider) => provider,
+            Err(err) => return setup_error(&err.to_string(), 1),
+        };
+        let privacy = Arc::new(Mutex::new(privacy_state));
+        let provider = PrivacyProvider::new(provider, privacy.clone(), destination.clone());
+        let api_key = if loaded.config.api_key.is_empty() {
+            None
+        } else {
+            Some(loaded.config.api_key.clone())
+        };
+        let tools = ToolRuntime::new(cwd.clone(), protected_paths, api_key)
+            .with_privacy(privacy.clone())
+            .with_mcp(mcp_for_session.clone());
+        let agent_config = AgentConfig {
+            max_turns: options.max_turns,
+            recover_on_length: true,
+        };
+        let stdin_tty = io::stdin().is_terminal();
+        let stdout_tty = io::stdout().is_terminal();
+        let tty = stdin_tty && stdout_tty;
+        let router = Arc::new(ApprovalRouter::default());
+        let always_approved = Arc::new(Mutex::new(HashSet::new()));
+        let approver: ApproveFn = if options.yes {
+            Arc::new(|_, _| Ok(()))
+        } else if tty {
+            let always = always_approved.clone();
+            let router = router.clone();
+            let color = !theme::no_color(true);
+            Arc::new(move |call, _args| prompt_tty_approval(call, &always, &router, color))
+        } else {
+            Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
+        };
+        let mut session = Session::new(
+            cwd,
+            xlr_dir,
+            model,
+            protocol,
+            system,
+            agent_config,
+            provider,
+            tools,
+            approver,
+            always_approved,
+            options.plan,
+            privacy,
+            destination,
+            persistence,
+            mcp_for_session,
+        );
+        if !resumed_messages.is_empty() {
+            session.agent.set_messages(resumed_messages);
+        }
+        session.persisted_len = resumed_persisted_len;
+        if tty {
+            run_tty(&mut session, router).await
+        } else {
+            run_line_mode(&mut session).await
+        }
     }
-    let network = loaded.config.network.clone();
-    let provider_config = ProviderConfig {
-        base_url: loaded.config.base_url.clone(),
-        api_key: loaded.config.api_key.clone(),
-        model: model.clone(),
-        protocol: loaded.config.protocol,
-        auth_header: loaded.config.auth_header.clone(),
-        auth_scheme: loaded.config.auth_scheme.clone(),
-        headers: loaded.config.headers.clone(),
-        extra_body: loaded.config.extra_body.clone(),
-        idle_timeout_ms: network.idle_timeout_ms,
-        connect_timeout_ms: network.connect_timeout_ms,
-        post_finish_drain_ms: network.post_finish_drain_ms,
-        max_retries: network.max_retries,
-        retry_base_delay_ms: network.retry_base_delay_ms,
-        retry_max_delay_ms: network.retry_max_delay_ms,
-        reasoning_effort: None,
-        prompt_cache_key: None,
-    };
-    let provider = match UnifiedProvider::new(provider_config) {
-        Ok(provider) => provider,
-        Err(err) => return setup_error(&err.to_string(), 1),
-    };
-    let privacy = Arc::new(Mutex::new(privacy_state));
-    let provider = PrivacyProvider::new(provider, privacy.clone(), destination.clone());
-    let api_key = if loaded.config.api_key.is_empty() {
-        None
-    } else {
-        Some(loaded.config.api_key.clone())
-    };
-    let tools =
-        ToolRuntime::new(cwd.clone(), protected_paths, api_key).with_privacy(privacy.clone());
-    let agent_config = AgentConfig {
-        max_turns: options.max_turns,
-        recover_on_length: true,
-    };
-    let stdin_tty = io::stdin().is_terminal();
-    let stdout_tty = io::stdout().is_terminal();
-    let tty = stdin_tty && stdout_tty;
-    let router = Arc::new(ApprovalRouter::default());
-    let always_approved = Arc::new(Mutex::new(HashSet::new()));
-    let approver: ApproveFn = if options.yes {
-        Arc::new(|_, _| Ok(()))
-    } else if tty {
-        let always = always_approved.clone();
-        let router = router.clone();
-        let color = !theme::no_color(true);
-        Arc::new(move |call, _args| prompt_tty_approval(call, &always, &router, color))
-    } else {
-        Arc::new(|_, _| Err(crate::DENY_HINT.to_string()))
-    };
-    let mut session = Session::new(
-        cwd,
-        xlr_dir,
-        model,
-        protocol,
-        system,
-        agent_config,
-        provider,
-        tools,
-        approver,
-        always_approved,
-        options.plan,
-        privacy,
-        destination,
-        persistence,
-    );
-    if !resumed_messages.is_empty() {
-        session.agent.set_messages(resumed_messages);
-    }
-    session.persisted_len = resumed_persisted_len;
-    if tty {
-        run_tty(&mut session, router).await
-    } else {
-        run_line_mode(&mut session).await
-    }
+    .await;
+    mcp.lock().await.shutdown_all();
+    code
 }
 
 fn setup_error(message: &str, code: i32) -> i32 {
@@ -1575,6 +1756,7 @@ fn tool_arg_text(call: &ToolCall) -> String {
         "read" | "write" | "edit" => "path",
         "search" | "glob" => "pattern",
         "web" => "url",
+        "mcp" => "server",
         _ => "",
     };
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
@@ -1595,6 +1777,8 @@ fn format_tool_activity(call: &ToolCall) -> String {
         "search" => "Searching",
         "glob" => "Finding",
         "web" => "Fetching",
+        "mcp" => "Activating MCP",
+        other if other.starts_with("mcp__") => "Calling MCP",
         other => other,
     };
     let arg = sanitize_text(&tool_arg_text(call))
@@ -1750,12 +1934,28 @@ async fn run_line_mode(session: &mut Session) -> i32 {
             LineInput::Line(line) => match commands::route_input(&line) {
                 InputRoute::Empty => continue,
                 InputRoute::Command(command) => {
-                    let outcome = execute_command(session, command);
+                    let cancel = CancellationToken::new();
+                    let mut interrupted = false;
+                    let outcome = {
+                        let future = execute_command(session, command, &cancel);
+                        tokio::pin!(future);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                result = &mut future => break result,
+                                maybe = signal_rx.recv(), if !interrupted => {
+                                    let _ = maybe;
+                                    interrupted = true;
+                                    cancel.cancel();
+                                }
+                            }
+                        }
+                    };
                     if !outcome.output.is_empty() {
                         let mut out = io::stdout();
                         let _ = write_plain(&mut out, &outcome.output);
                     }
-                    if outcome.exit {
+                    if interrupted || outcome.exit {
                         return 0;
                     }
                 }
@@ -2025,6 +2225,47 @@ async fn run_tty(session: &mut Session, router: Arc<ApprovalRouter>) -> i32 {
     code
 }
 
+async fn run_tty_command(
+    session: &mut Session,
+    command: SlashCommand,
+    rx: &mut UnboundedReceiver<LoopEvent>,
+    control: &TtyControl,
+) -> (CommandOutcome, bool) {
+    let cancel = CancellationToken::new();
+    control.set_current_cancel(Some(cancel.clone()));
+    if control.signal_received() {
+        cancel.cancel();
+    }
+    let mut exit_requested = false;
+    let outcome = {
+        let future = execute_command(session, command, &cancel);
+        tokio::pin!(future);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut future => break result,
+                maybe = rx.recv() => match maybe {
+                    Some(LoopEvent::Key(EditorKey::CtrlC)) => cancel.cancel(),
+                    Some(LoopEvent::Signal | LoopEvent::Eof) => {
+                        exit_requested = true;
+                        cancel.cancel();
+                    }
+                    Some(_) => {}
+                    None => {
+                        exit_requested = true;
+                        cancel.cancel();
+                    }
+                }
+            }
+        }
+    };
+    control.set_current_cancel(None);
+    if control.signal_received() {
+        exit_requested = true;
+    }
+    (outcome, exit_requested)
+}
+
 async fn tty_loop(
     session: &mut Session,
     color: bool,
@@ -2083,11 +2324,12 @@ async fn tty_loop(
                         let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);
                     }
                     InputRoute::Command(command) => {
-                        let outcome = execute_command(session, command);
+                        let (outcome, exit_requested) =
+                            run_tty_command(session, command, rx, control).await;
                         if !outcome.output.is_empty() {
                             let _ = write_crlf(&mut out, &outcome.output);
                         }
-                        if outcome.exit {
+                        if exit_requested || outcome.exit {
                             return 0;
                         }
                         let _ = draw_prompt(&mut out, &editor, &prompt_styled, prompt_width);

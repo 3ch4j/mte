@@ -3,10 +3,13 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -244,4 +247,236 @@ pub fn tool_call_chunk(id: &str, name: &str, arguments: &str, index: usize) -> V
             }
         }]
     }))
+}
+
+const MOCK_MCP_SERVER_SOURCE: &str = r#"
+use std::io::{self, BufRead, Write};
+
+fn json_string_after(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\":\"", key);
+    let start = line.find(&needle)? + needle.len();
+    let bytes = line.as_bytes();
+    let mut out = String::new();
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some(out),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    break;
+                }
+                match bytes[i] {
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    other => out.push(other as char),
+                }
+            }
+            other => out.push(other as char),
+        }
+        i += 1;
+    }
+    None
+}
+
+fn json_u64_after(line: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{}\":", key);
+    let start = line.find(&needle)? + needle.len();
+    let rest = line[start..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn send(out: &mut impl Write, id: u64, result: &str) {
+    let _ = writeln!(
+        out,
+        "{{\"jsonrpc\":\"2.0\",\"id\":{},\"result\":{}}}",
+        id, result
+    );
+    let _ = out.flush();
+}
+
+fn main() {
+    if let Ok(path) = std::env::var("XLR_MOCK_PID_FILE") {
+        let _ = std::fs::write(&path, format!("{}\n", std::process::id()));
+    }
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let method = json_string_after(&line, "method").unwrap_or_default();
+        let id = json_u64_after(&line, "id");
+        match method.as_str() {
+            "initialize" => {
+                if let Some(id) = id {
+                    send(
+                        &mut out,
+                        id,
+                        "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"xlr-cli-mock\",\"version\":\"1.0.0\"}}",
+                    );
+                }
+            }
+            "notifications/initialized" => {}
+            "tools/list" => {
+                if let Some(id) = id {
+                    send(
+                        &mut out,
+                        id,
+                        "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo marker\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}},{\"name\":\"pid\",\"description\":\"Return pid\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"hang\",\"description\":\"Never respond\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"fail\",\"description\":\"Return an error\",\"inputSchema\":{\"type\":\"object\"}}]}",
+                    );
+                }
+            }
+            "tools/call" => {
+                let Some(id) = id else { continue };
+                let name = json_string_after(&line, "name").unwrap_or_default();
+                match name.as_str() {
+                    "echo" => {
+                        let value = json_string_after(&line, "value").unwrap_or_default();
+                        let text = format!("echo:{value}");
+                        let result = format!(
+                            "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":false}}",
+                            json_escape(&text)
+                        );
+                        send(&mut out, id, &result);
+                    }
+                    "pid" => {
+                        let result = format!(
+                            "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"isError\":false}}",
+                            std::process::id()
+                        );
+                        send(&mut out, id, &result);
+                    }
+                    "hang" => {
+                        if let Ok(path) = std::env::var("XLR_MOCK_HANG_FILE") {
+                            let _ = std::fs::write(&path, "started\n");
+                        }
+                    }
+                    "fail" => {
+                        let result = "{\"content\":[{\"type\":\"text\",\"text\":\"mock tool failure\"}],\"isError\":true}";
+                        send(&mut out, id, result);
+                    }
+                    _ => {
+                        let result = format!(
+                            "{{\"content\":[{{\"type\":\"text\",\"text\":\"unknown:{}\"}}],\"isError\":true}}",
+                            json_escape(&name)
+                        );
+                        send(&mut out, id, &result);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+"#;
+
+pub fn mock_mcp_executable() -> PathBuf {
+    static HELPER: OnceLock<(PathBuf, tempfile::TempDir)> = OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            let dir = tempfile::tempdir().expect("tempdir for mock MCP server");
+            let source_path = dir.path().join("mock_mcp_server.rs");
+            fs::write(&source_path, MOCK_MCP_SERVER_SOURCE).unwrap();
+            let exe_name = if cfg!(windows) {
+                "mock_mcp_server.exe"
+            } else {
+                "mock_mcp_server"
+            };
+            let exe_path = dir.path().join(exe_name);
+            let rustc = std::env::var_os("RUSTC")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("rustc"));
+            let output = Command::new(&rustc)
+                .arg("--edition=2021")
+                .arg("-o")
+                .arg(&exe_path)
+                .arg(&source_path)
+                .output();
+            match output {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => panic!(
+                    "failed to compile mock MCP server: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(err) => panic!("failed to run rustc ({rustc:?}): {err}"),
+            }
+            (exe_path, dir)
+        })
+        .0
+        .clone()
+}
+
+pub fn mock_mcp_server_config(
+    exe: &Path,
+    cwd: &Path,
+    marker: &Path,
+    description: &str,
+    extra_env: &[(&str, &Path)],
+) -> Value {
+    let mut env = serde_json::Map::new();
+    env.insert(
+        "XLR_MOCK_PID_FILE".to_string(),
+        json!(marker.to_string_lossy()),
+    );
+    for (key, value) in extra_env {
+        env.insert((*key).to_string(), json!(value.to_string_lossy()));
+    }
+    json!({
+        "command": exe.to_string_lossy(),
+        "args": [],
+        "env": env,
+        "cwd": cwd.to_string_lossy(),
+        "description": description
+    })
+}
+
+pub fn write_json_file(path: &Path, value: &Value) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+pub fn pid_alive(pid: u32) -> bool {
+    xlr_runtime::process_is_alive(pid)
+}
+
+pub fn wait_pid_dead(pid: u32) -> bool {
+    for _ in 0..160 {
+        if !pid_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
+}
+
+pub fn read_pid_file(path: &Path) -> Option<u32> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
 }

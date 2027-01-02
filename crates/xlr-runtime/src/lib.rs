@@ -31,10 +31,11 @@ pub use guard::{
 pub use mcp::{
     BUILTIN_TOOL_NAMES, DEFAULT_MCP_REQUEST_TIMEOUT_MS, LoadedMcpConfig, MAX_MCP_INDEX_BYTES,
     MAX_MCP_LINE_BYTES, McpCallResult, McpError, McpManager, McpManagerOptions, McpScope,
-    McpServerConfig, McpTool, TrustEntry, TrustStore, build_mcp_stdio_env, format_mcp_index,
-    is_builtin_tool_name, is_project_trusted, load_mcp_config, load_trusted_store, mcp_tool_name,
-    process_is_alive, project_trust_hash, project_trust_key, sanitize_mcp_part, save_trusted_store,
-    trust_project, trusted_store_path, validate_mcp_tool_names,
+    McpServerConfig, McpTool, TrustEntry, TrustStore, build_mcp_stdio_env, format_mcp_activation,
+    format_mcp_index, is_builtin_tool_name, is_project_trusted, load_mcp_config,
+    load_trusted_store, mcp_tool_name, process_is_alive, project_trust_hash, project_trust_key,
+    revoke_project_trust, sanitize_mcp_part, save_trusted_store, trust_project, trusted_store_path,
+    untrust_project, validate_mcp_tool_names,
 };
 pub use memory::{
     MAX_INDEX_CHARS, combine_memory_index, encode_normalized_path, encode_project_path,

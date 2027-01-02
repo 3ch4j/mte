@@ -538,6 +538,22 @@ pub fn trust_project(cwd: &Path, xlr_dir: &Path) -> Result<TrustEntry, McpError>
     Ok(entry)
 }
 
+/// Remove the project's trust record. Returns `true` when an entry was removed.
+pub fn revoke_project_trust(cwd: &Path, xlr_dir: &Path) -> Result<bool, McpError> {
+    let key = project_trust_key(cwd);
+    let mut store = load_trusted_store(xlr_dir);
+    let removed = store.projects.remove(&key).is_some();
+    if removed {
+        save_trusted_store(xlr_dir, &store)?;
+    }
+    Ok(removed)
+}
+
+/// Alias for [`revoke_project_trust`].
+pub fn untrust_project(cwd: &Path, xlr_dir: &Path) -> Result<bool, McpError> {
+    revoke_project_trust(cwd, xlr_dir)
+}
+
 // ---------- stdio environment ----------
 
 fn is_blocked_env_key(key: &str) -> bool {
@@ -1006,6 +1022,24 @@ pub fn mcp_tool_name(server_name: &str, tool_name: &str) -> String {
         sanitize_mcp_part(server_name),
         sanitize_mcp_part(tool_name)
     )
+}
+
+/// Human-readable activation result returned by the `mcp` tool and the `/mcp activate` command.
+pub fn format_mcp_activation(server: &str, tools: &[McpTool]) -> String {
+    let mut out = format!("activated MCP server \"{server}\"\n");
+    if tools.is_empty() {
+        out.push_str("(no tools discovered)\n");
+        return out;
+    }
+    for tool in tools {
+        let description = clean_single_line(&tool.description);
+        if description.is_empty() {
+            out.push_str(&format!("- {}\n", tool.name));
+        } else {
+            out.push_str(&format!("- {}: {}\n", tool.name, description));
+        }
+    }
+    out
 }
 
 pub fn is_builtin_tool_name(name: &str) -> bool {
@@ -1967,6 +2001,50 @@ impl McpManager {
             }
             None => false,
         }
+    }
+
+    /// Re-read global/project config and trust without spawning anything. Active servers whose
+    /// effective config is still present, enabled, trusted, and unchanged remain running; all
+    /// others (including newly untrusted project servers) are stopped immediately.
+    pub fn reload(&mut self) -> Result<(), McpError> {
+        let loaded = load_mcp_config(&self.cwd, &self.xlr_dir);
+        let project_trust_hash_at_load = if loaded
+            .servers
+            .iter()
+            .any(|server| server.scope == McpScope::Project)
+        {
+            project_trust_hash(&self.cwd).ok()
+        } else {
+            None
+        };
+        let to_stop: Vec<String> = self
+            .active
+            .keys()
+            .filter(|name| {
+                let Some(new_config) = loaded
+                    .servers
+                    .iter()
+                    .find(|server| server.name == **name && !server.disabled)
+                else {
+                    return true;
+                };
+                !self
+                    .servers
+                    .iter()
+                    .any(|old_config| old_config.name == **name && old_config == new_config)
+            })
+            .cloned()
+            .collect();
+        for name in to_stop {
+            if let Some(active) = self.active.remove(&name) {
+                active.client.shutdown();
+            }
+        }
+        self.servers = loaded.servers;
+        self.warnings = loaded.warnings;
+        self.untrusted_project_servers = loaded.untrusted_project_servers;
+        self.project_trust_hash_at_load = project_trust_hash_at_load;
+        Ok(())
     }
 
     /// Kill every active stdio server immediately.
