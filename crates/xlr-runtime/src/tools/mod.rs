@@ -705,11 +705,15 @@ mod tests {
         assert!(runtime.is_mutating("edit"));
         assert!(runtime.is_mutating("write"));
         assert!(runtime.is_mutating("shell"));
+        assert!(runtime.is_mutating("mcp"));
+        assert!(runtime.is_mutating("mcp__mock__echo"));
         assert!(!runtime.is_mutating("web"));
         assert!(runtime.is_read_only_parallel("read"));
         assert!(runtime.is_read_only_parallel("search"));
         assert!(runtime.is_read_only_parallel("glob"));
         assert!(!runtime.is_read_only_parallel("web"));
+        assert!(!runtime.is_read_only_parallel("mcp"));
+        assert!(!runtime.is_read_only_parallel("mcp__mock__echo"));
     }
 
     #[test]

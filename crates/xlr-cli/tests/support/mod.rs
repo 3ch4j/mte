@@ -352,6 +352,15 @@ fn main() {
             "tools/call" => {
                 let Some(id) = id else { continue };
                 let name = json_string_after(&line, "name").unwrap_or_default();
+                if let Ok(path) = std::env::var("XLR_MOCK_CALL_LOG") {
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = writeln!(file, "{}", name);
+                    }
+                }
                 match name.as_str() {
                     "echo" => {
                         let value = json_string_after(&line, "value").unwrap_or_default();

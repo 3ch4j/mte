@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use support::{
     FakeServer, ResponseSpec, done_line, finish_chunk, mock_mcp_executable, mock_mcp_server_config,
-    read_pid_file, text_delta, tool_call_chunk, wait_pid_dead, write_json_file,
+    pid_alive, read_pid_file, text_delta, tool_call_chunk, wait_pid_dead, write_json_file,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_xlr");
@@ -2344,4 +2344,515 @@ fn l3_interactive_mcp_restricted_requires_processing_grant_and_freezes_persisten
         wait_pid_dead(pid),
         "restricted MCP subprocess {pid} survived exit"
     );
+}
+
+fn wait_for_output_contains(
+    buffer: &Arc<Mutex<String>>,
+    child: &mut std::process::Child,
+    needle: &str,
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if buffer.lock().unwrap().contains(needle) {
+            return true;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "xlr exited early ({status:?}) while waiting for {needle:?}: {}",
+                buffer.lock().unwrap()
+            );
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn l2_interactive_mcp_tool_plan_on_blocks_with_yes_without_tools_call() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_echo",
+                    "mcp__mock__echo",
+                    r#"{"value":"plan-blocked"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("plan blocked answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let call_log = sandbox.work.join("mcp-calls.log");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[("XLR_MOCK_CALL_LOG", &call_log)],
+    );
+    let input = [
+        "/mcp activate mock",
+        "/plan on",
+        "call echo under plan mode",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes", "--no-session"],
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!stdout.contains('\x1b'), "ANSI leaked: {stdout:?}");
+    assert!(stdout.contains("activated MCP server \"mock\""), "{stdout}");
+    assert!(stdout.contains("mcp__mock__echo"), "{stdout}");
+    assert!(stdout.contains("plan mode: on (read-only)"), "{stdout}");
+    assert!(
+        stdout.contains("denied: read-only /plan mode blocks mutating tool \"mcp__mock__echo\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("plan blocked answer"), "{stdout}");
+    let calls = fs::read_to_string(&call_log).unwrap_or_default();
+    assert!(
+        calls.trim().is_empty(),
+        "tools/call must not run under /plan mode: {calls}"
+    );
+    assert_eq!(server.request_count(), 2);
+    let requests = server.requests();
+    let sent = serde_json::Value::Array(requests[1].body["messages"].as_array().unwrap().clone())
+        .to_string();
+    assert!(
+        sent.contains("denied: read-only /plan mode blocks mutating tool"),
+        "{sent}"
+    );
+    assert!(!sent.contains("echo:plan-blocked"), "{sent}");
+    let pid = read_pid_file(&marker).expect("MCP pid marker missing");
+    assert!(
+        wait_pid_dead(pid),
+        "MCP subprocess {pid} survived interactive exit"
+    );
+}
+
+#[test]
+fn l2_interactive_mcp_tool_without_yes_denied_without_tools_call() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_echo",
+                    "mcp__mock__echo",
+                    r#"{"value":"approval-blocked"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("denied answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let call_log = sandbox.work.join("mcp-calls.log");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[("XLR_MOCK_CALL_LOG", &call_log)],
+    );
+    let input = [
+        "/mcp activate mock",
+        "/plan off",
+        "call echo without yes",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--no-session"],
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!stdout.contains('\x1b'), "ANSI leaked: {stdout:?}");
+    assert!(stdout.contains("activated MCP server \"mock\""), "{stdout}");
+    assert!(stdout.contains("mcp__mock__echo"), "{stdout}");
+    assert!(stdout.contains("plan mode: off"), "{stdout}");
+    assert!(
+        stdout
+            .contains("denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"),
+        "{stdout}"
+    );
+    let calls = fs::read_to_string(&call_log).unwrap_or_default();
+    assert!(
+        calls.trim().is_empty(),
+        "tools/call must not run without approval: {calls}"
+    );
+    assert_eq!(server.request_count(), 2);
+    let requests = server.requests();
+    let sent = serde_json::Value::Array(requests[1].body["messages"].as_array().unwrap().clone())
+        .to_string();
+    assert!(
+        sent.contains("denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"),
+        "{sent}"
+    );
+    assert!(!sent.contains("echo:approval-blocked"), "{sent}");
+    let pid = read_pid_file(&marker).expect("MCP pid marker missing");
+    assert!(
+        wait_pid_dead(pid),
+        "MCP subprocess {pid} survived interactive exit"
+    );
+}
+
+#[test]
+fn l3_interactive_restricted_mcp_tool_activation_taints_and_freezes_with_zero_session_bytes() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_mcp", "mcp", r#"{"server":"mock"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("should not reach"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[],
+    );
+    write_json_file(
+        &xlr_dir(&sandbox).join("privacy.json"),
+        &serde_json::json!({"version": 1, "restrictedMcpServers": ["mock"]}),
+    );
+    let input = [
+        "/privacy grant processing",
+        "activate restricted mock via tool",
+        "/privacy status",
+        "/privacy",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!stdout.contains('\x1b'), "ANSI leaked: {stdout:?}");
+    assert!(stdout.contains("privacy grant: processing"), "{stdout}");
+    assert!(stdout.contains("Activating MCP mock"), "{stdout}");
+    assert!(
+        stdout.contains("Error: PRIVACY_DISCLOSURE_DENIED"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("privacy:  mode off · tainted yes · persistence frozen yes"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("grants:   processing granted · persistence none · disclosure none"),
+        "{stdout}"
+    );
+    assert_eq!(server.request_count(), 1);
+    assert!(jsonl_files(&v2_dir(&sandbox)).is_empty());
+    assert!(jsonl_files(&legacy_dir(&sandbox)).is_empty());
+    let pid = read_pid_file(&marker).expect("MCP pid marker missing");
+    assert!(
+        wait_pid_dead(pid),
+        "restricted MCP subprocess {pid} survived exit"
+    );
+}
+
+#[test]
+fn l3_interactive_restricted_mcp_tool_call_taints_untainted_session_with_zero_session_bytes() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_echo",
+                    "mcp__mock__echo",
+                    r#"{"value":"direct-restricted"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("should not reach"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let call_log = sandbox.work.join("mcp-calls.log");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[("XLR_MOCK_CALL_LOG", &call_log)],
+    );
+    write_json_file(
+        &xlr_dir(&sandbox).join("privacy.json"),
+        &serde_json::json!({"version": 1, "restrictedMcpServers": ["mock"]}),
+    );
+    let input = [
+        "/privacy grant processing",
+        "/mcp activate mock",
+        "/clear",
+        "/privacy grant processing",
+        "/privacy status",
+        "call restricted echo directly",
+        "/privacy status",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli(
+        &sandbox,
+        &["--config", sandbox.config_str(), "--yes"],
+        &input,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(!stdout.contains('\x1b'), "ANSI leaked: {stdout:?}");
+    assert!(
+        stdout.contains("privacy:  mode off · tainted no · persistence frozen no"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("session cleared"), "{stdout}");
+    assert!(stdout.contains("PRIVACY_DISCLOSURE_DENIED"), "{stdout}");
+    assert!(
+        stdout.contains("privacy:  mode off · tainted yes · persistence frozen yes"),
+        "{stdout}"
+    );
+    let calls = fs::read_to_string(&call_log).unwrap_or_default();
+    assert!(
+        calls.lines().any(|line| line.trim() == "echo"),
+        "expected direct tools/call despite activation privacy state: {calls}"
+    );
+    assert_eq!(server.request_count(), 1);
+    assert!(jsonl_files(&v2_dir(&sandbox)).is_empty());
+    assert!(jsonl_files(&legacy_dir(&sandbox)).is_empty());
+    let pid = read_pid_file(&marker).expect("MCP pid marker missing");
+    assert!(
+        wait_pid_dead(pid),
+        "restricted MCP subprocess {pid} survived exit"
+    );
+}
+
+#[test]
+fn l2_interactive_mcp_untrust_kills_project_server_before_exit() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::raw(
+            500,
+            "text/plain",
+            "no HTTP request expected for slash commands",
+        )
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("project.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &sandbox.work.join(".xlr").join("mcp.json"),
+        "proj",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Project Mock",
+        &[],
+    );
+    let mut cmd = cli_command(&sandbox);
+    cmd.args(["--config", sandbox.config_str(), "--no-session"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout_pipe = child.stdout.take().unwrap();
+    let stderr_pipe = child.stderr.take().unwrap();
+    let buffer = Arc::new(Mutex::new(String::new()));
+    let buf_clone = Arc::clone(&buffer);
+    let reader = thread::spawn(move || {
+        let mut stdout = stdout_pipe;
+        let mut chunk = [0u8; 2048];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let text = String::from_utf8_lossy(&chunk[..n]).into_owned();
+                    buf_clone.lock().unwrap().push_str(&text);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut stderr = stderr_pipe;
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+
+    stdin.write_all(b"/mcp trust\n").unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        wait_for_output_contains(
+            &buffer,
+            &mut child,
+            "project trusted: ",
+            Duration::from_secs(10)
+        ),
+        "project trust output missing: {}",
+        buffer.lock().unwrap()
+    );
+    stdin.write_all(b"/mcp activate proj\n").unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        wait_for_output_contains(
+            &buffer,
+            &mut child,
+            "activated MCP server \"proj\"",
+            Duration::from_secs(10)
+        ),
+        "activation output missing: {}",
+        buffer.lock().unwrap()
+    );
+    let pid = read_pid_file(&marker).expect("project MCP pid marker missing");
+    assert!(
+        pid_alive(pid),
+        "project MCP subprocess {pid} should be alive after activation"
+    );
+
+    stdin.write_all(b"/mcp untrust\n").unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        wait_for_output_contains(
+            &buffer,
+            &mut child,
+            "project untrusted",
+            Duration::from_secs(10)
+        ),
+        "untrust output missing: {}",
+        buffer.lock().unwrap()
+    );
+    assert!(
+        wait_pid_dead(pid),
+        "project MCP subprocess {pid} must die immediately on /mcp untrust before /exit"
+    );
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "xlr exited before /exit was sent"
+    );
+
+    stdin.write_all(b"/mcp status\n").unwrap();
+    stdin.flush().unwrap();
+    assert!(
+        wait_for_output_contains(
+            &buffer,
+            &mut child,
+            "proj  [project]  untrusted",
+            Duration::from_secs(10)
+        ),
+        "post-untrust status missing: {}",
+        buffer.lock().unwrap()
+    );
+    stdin.write_all(b"/exit\n").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    let stderr = stderr_reader.join().unwrap();
+    assert!(status.success(), "exit={:?} stderr={stderr}", status.code());
+    assert!(stderr.is_empty(), "stderr={stderr}");
+    let stdout = buffer.lock().unwrap().clone();
+    assert!(stdout.contains("proj  [project]  untrusted"), "{stdout}");
+    assert_eq!(server.request_count(), 0);
 }

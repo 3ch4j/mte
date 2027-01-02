@@ -7,11 +7,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use xlr_runtime::mcp::{McpError, McpManager, is_project_trusted, trust_project};
+use xlr_core::ToolExecutor;
+use xlr_runtime::mcp::{
+    McpError, McpManager, is_project_trusted, revoke_project_trust, trust_project,
+};
+use xlr_runtime::privacy::{PrivacyPolicy, PrivacySessionState};
+use xlr_runtime::tools::ToolRuntime;
 
 const MOCK_SERVER_SOURCE: &str = r#"
 use std::io::{self, BufRead, Write};
@@ -662,4 +668,158 @@ async fn server_exit_with_sleeping_descendant_reports_code_and_kills_tree() {
     assert_ne!(descendant_pid, leader_pid);
     wait_until_dead(leader_pid).await;
     wait_until_dead(descendant_pid).await;
+}
+
+#[tokio::test]
+async fn reload_stops_project_server_immediately_on_revoke_trust_or_config_change() {
+    let (dir, cwd, xlr_dir) = setup();
+    let marker = dir.path().join("reload.pid");
+    let exe = mock_server_executable();
+    let config = json!({
+        "mcpServers": {
+            "proj": {
+                "command": exe.to_string_lossy(),
+                "args": [],
+                "env": {"XLR_MOCK_PID_FILE": marker.to_string_lossy()},
+                "cwd": cwd.to_string_lossy(),
+                "description": "Project Mock"
+            }
+        }
+    });
+    write_json(&cwd.join(".xlr").join("mcp.json"), &config);
+    trust_project(&cwd, &xlr_dir).unwrap();
+    let mut manager = McpManager::load(&cwd, &xlr_dir).unwrap();
+    let cancel = CancellationToken::new();
+    manager.activate("proj", &cancel).await.unwrap();
+    let pid = manager.active_pid("proj").unwrap();
+    assert!(pid_alive(pid));
+
+    // Unchanged config keeps the running process alive across reload.
+    manager.reload().unwrap();
+    assert!(manager.is_active("proj"));
+    assert_eq!(manager.active_pid("proj"), Some(pid));
+    assert!(pid_alive(pid));
+
+    // Changing project config makes trust stale: reload must kill immediately.
+    let mut changed = config.clone();
+    changed["mcpServers"]["proj"]["description"] = json!("Changed Project Mock");
+    write_json(&cwd.join(".xlr").join("mcp.json"), &changed);
+    assert!(!is_project_trusted(&cwd, &xlr_dir));
+    manager.reload().unwrap();
+    assert!(!manager.is_active("proj"));
+    assert!(manager.active_pid("proj").is_none());
+    assert!(
+        !pid_alive(pid),
+        "reload must kill active process {pid} immediately"
+    );
+    assert!(manager.untrusted_project_servers().contains("proj"));
+
+    // Re-trust and activate again, then revoke trust and reload.
+    trust_project(&cwd, &xlr_dir).unwrap();
+    manager.reload().unwrap();
+    manager.activate("proj", &cancel).await.unwrap();
+    let second_pid = manager.active_pid("proj").unwrap();
+    assert_ne!(second_pid, pid);
+    assert!(pid_alive(second_pid));
+    assert!(revoke_project_trust(&cwd, &xlr_dir).unwrap());
+    assert!(!is_project_trusted(&cwd, &xlr_dir));
+    manager.reload().unwrap();
+    assert!(!manager.is_active("proj"));
+    assert!(manager.active_pid("proj").is_none());
+    assert!(
+        !pid_alive(second_pid),
+        "reload must kill active process {second_pid} immediately"
+    );
+    assert!(manager.untrusted_project_servers().contains("proj"));
+}
+
+fn restricted_mcp_privacy_state(cwd: &Path) -> Arc<StdMutex<PrivacySessionState>> {
+    let policy = PrivacyPolicy {
+        restricted_mcp_servers: vec!["mock".to_string()],
+        ..PrivacyPolicy::default()
+    };
+    let state = Arc::new(StdMutex::new(PrivacySessionState::new(cwd, policy, &[])));
+    state.lock().unwrap().grant_processing();
+    state
+}
+
+#[tokio::test]
+async fn restricted_mcp_activation_freezes_privacy_and_taints_session() {
+    let (dir, cwd, xlr_dir) = setup();
+    let marker = dir.path().join("restricted_activation.pid");
+    let exe = mock_server_executable();
+    write_mock_config(&xlr_dir, &exe, &cwd, &marker, &[]);
+    let privacy = restricted_mcp_privacy_state(&cwd);
+    {
+        let state = privacy.lock().unwrap();
+        assert!(!state.is_tainted());
+        assert!(!state.is_persistence_frozen());
+    }
+    let manager = Arc::new(tokio::sync::Mutex::new(
+        McpManager::load(&cwd, &xlr_dir).unwrap(),
+    ));
+    let runtime = ToolRuntime::new(cwd.clone(), Vec::new(), None)
+        .with_allowed_read_dirs(Vec::new())
+        .with_privacy(privacy.clone())
+        .with_mcp(manager.clone());
+    let args = json!({"server": "mock"});
+    let call = xlr_core::ToolCall::new("call_mcp", "mcp", args.to_string());
+    let outcome = runtime
+        .execute(&call, &args, &CancellationToken::new())
+        .await;
+    assert!(!outcome.is_error, "{}", outcome.result);
+    assert!(
+        outcome.result.contains("mcp__mock__echo"),
+        "{}",
+        outcome.result
+    );
+    {
+        let state = privacy.lock().unwrap();
+        assert!(state.is_tainted(), "restricted mcp activation must taint");
+        assert!(
+            state.is_persistence_frozen(),
+            "restricted mcp activation must freeze persistence"
+        );
+    }
+    manager.lock().await.shutdown_all();
+}
+
+#[tokio::test]
+async fn restricted_mcp_tool_call_freezes_privacy_even_when_server_already_active() {
+    let (dir, cwd, xlr_dir) = setup();
+    let marker = dir.path().join("restricted_tool.pid");
+    let exe = mock_server_executable();
+    write_mock_config(&xlr_dir, &exe, &cwd, &marker, &[]);
+    let privacy = restricted_mcp_privacy_state(&cwd);
+    {
+        let state = privacy.lock().unwrap();
+        assert!(!state.is_tainted());
+        assert!(!state.is_persistence_frozen());
+    }
+    let cancel = CancellationToken::new();
+    let mut loaded = McpManager::load(&cwd, &xlr_dir).unwrap();
+    loaded.activate("mock", &cancel).await.unwrap();
+    assert!(loaded.is_active("mock"));
+    let manager = Arc::new(tokio::sync::Mutex::new(loaded));
+    let runtime = ToolRuntime::new(cwd.clone(), Vec::new(), None)
+        .with_allowed_read_dirs(Vec::new())
+        .with_privacy(privacy.clone())
+        .with_mcp(manager.clone());
+    let args = json!({"value": "restricted-direct"});
+    let call = xlr_core::ToolCall::new("call_echo", "mcp__mock__echo", args.to_string());
+    let outcome = runtime.execute(&call, &args, &cancel).await;
+    assert!(!outcome.is_error, "{}", outcome.result);
+    assert_eq!(outcome.result, "echo:restricted-direct");
+    {
+        let state = privacy.lock().unwrap();
+        assert!(
+            state.is_tainted(),
+            "restricted mcp tool call must taint the session"
+        );
+        assert!(
+            state.is_persistence_frozen(),
+            "restricted mcp tool call must freeze persistence"
+        );
+    }
+    manager.lock().await.shutdown_all();
 }
