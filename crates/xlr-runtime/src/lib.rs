@@ -7,6 +7,7 @@ pub mod config;
 pub mod guard;
 pub mod mcp;
 pub mod memory;
+pub mod models;
 pub mod privacy;
 pub mod process;
 pub mod session;
@@ -22,7 +23,8 @@ use xlr_core::SystemPromptContext;
 pub use config::{
     Config, ConfigError, ConfigMode, ConfigResult, LoadedConfig, NetworkSettings, Profile,
     ProviderStore, ResolveConfigOptions, installation_env_file, load_providers_file,
-    parse_env_file, providers_path, resolve_config, resolve_config_in, xlr_config_dir,
+    parse_env_file, providers_path, resolve_config, resolve_config_in, resolve_model_metadata_for,
+    xlr_config_dir,
 };
 pub use guard::{
     canonical_path, child_env, is_inside, is_protected_basename, is_protected_path, real_target_in,
@@ -41,6 +43,10 @@ pub use memory::{
     MAX_INDEX_CHARS, combine_memory_index, encode_normalized_path, encode_project_path,
     global_memory_dir, memory_dir, read_combined_memory_index,
     read_combined_memory_index_with_budget, read_index_file,
+};
+pub use models::{
+    DEFAULT_CONTEXT_WINDOW, MetadataSource, ModelMetadataInputs, ModelOverride,
+    ResolvedModelMetadata, lookup_builtin_model_metadata, resolve_model_metadata,
 };
 pub use privacy::{
     DEFAULT_DENIED_FIELDS, DataClassification, DestinationFingerprint, DestinationIdentity,

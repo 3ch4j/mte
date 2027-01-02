@@ -2856,3 +2856,409 @@ fn l2_interactive_mcp_untrust_kills_project_server_before_exit() {
     assert!(stdout.contains("proj  [project]  untrusted"), "{stdout}");
     assert_eq!(server.request_count(), 0);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Model/profile navigation and destination-switch gate
+
+fn run_line_cli_xlr_home(sandbox: &Sandbox, xlr_home: &Path, args: &[&str], stdin: &str) -> Output {
+    let mut cmd = cli_command(sandbox);
+    cmd.env("XLR_HOME", xlr_home);
+    cmd.args(args);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    {
+        let mut handle = child.stdin.take().unwrap();
+        handle.write_all(stdin.as_bytes()).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+fn write_provider_store(xlr_home: &Path, store: &serde_json::Value) -> PathBuf {
+    fs::create_dir_all(xlr_home).unwrap();
+    let path = xlr_home.join("providers.json");
+    fs::write(&path, serde_json::to_string_pretty(store).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn l2_interactive_provider_and_model_navigation_routes_switches() {
+    let server_a = FakeServer::start(|req, _| {
+        let model = req.body["model"].as_str().unwrap_or("?").to_string();
+        ResponseSpec::sse(vec![
+            text_delta(&format!("from-a:{model}")),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let server_b = FakeServer::start(|req, _| {
+        let model = req.body["model"].as_str().unwrap_or("?").to_string();
+        ResponseSpec::sse(vec![
+            text_delta(&format!("from-b:{model}")),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    let xlr_home = sandbox.home.join("xlr-nav");
+    let store = serde_json::json!({
+        "version": 1,
+        "active": "alpha",
+        "providers": [
+            {
+                "name": "alpha",
+                "baseUrl": server_a.base_url(),
+                "apiKey": "alpha-secret-key",
+                "model": "alpha-model",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai",
+                "contextWindow": 100000,
+                "maxOutputTokens": 4096,
+                "models": {"alpha-model": {"contextWindow": 55000}}
+            },
+            {
+                "name": "beta",
+                "baseUrl": server_b.base_url(),
+                "apiKey": "beta-secret-key",
+                "model": "beta-model",
+                "protocol": "chat-completions",
+                "reasoningFormat": "openai"
+            },
+            {
+                "name": "weird",
+                "baseUrl": "https://user:cred-password@api.example.invalid/v1?api_key=QUERYSECRET",
+                "apiKey": "weird-secret-key",
+                "model": "weird-model",
+                "reasoningFormat": "openai"
+            }
+        ]
+    });
+    let providers_path = write_provider_store(&xlr_home, &store);
+    let original_bytes = fs::read(&providers_path).unwrap();
+    let input = [
+        "/provider list",
+        "/provider",
+        "/help",
+        "/status",
+        "/model",
+        "alpha prompt",
+        "/model use switched-model",
+        "switched prompt",
+        "/provider beta",
+        "/provider list",
+        "/status",
+        "/model list",
+        "gamma prompt",
+        "/provider nope",
+        "/provider use",
+        "/model use a b",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli_xlr_home(&sandbox, &xlr_home, &[], &input);
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    // Provider list marks the active profile and sanitizes endpoints; no secrets leak.
+    assert!(stdout.contains("provider profiles:"), "{stdout}");
+    assert!(
+        stdout.contains("  * alpha  chat-completions  http://127.0.0.1:"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("model alpha-model"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "    weird  chat-completions  https://api.example.invalid/v1  model weird-model"
+        ),
+        "{stdout}"
+    );
+    assert!(stdout.contains("/provider [list|<name>]"), "{stdout}");
+    assert!(stdout.contains("/model [list|<name>]"), "{stdout}");
+    assert!(
+        stdout.contains("provider: profile \"alpha\" (chat-completions)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("context:  55000 tokens (profile-model, max output 4096)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("declared models:\n  * alpha-model  context 55000"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("from-a:alpha-model"), "{stdout}");
+
+    // /model <name> rebuilt the provider without switching destination.
+    assert!(stdout.contains("model:    switched-model"), "{stdout}");
+    assert!(
+        stdout.contains("context:  100000 tokens (profile)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("from-a:switched-model"), "{stdout}");
+
+    // /provider beta switched endpoint, key, model, and metadata.
+    assert!(
+        stdout.contains("provider: beta (chat-completions) · model beta-model"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("  * beta  chat-completions"), "{stdout}");
+    assert!(
+        stdout.contains("provider: profile \"beta\" (chat-completions)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("context:  128000 tokens (default)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("profile:  beta (no declared models)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("from-b:beta-model"), "{stdout}");
+    let b_requests = server_b.requests();
+    assert_eq!(b_requests.len(), 1);
+    assert_eq!(
+        b_requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer beta-secret-key")
+    );
+    let a_requests = server_a.requests();
+    assert_eq!(a_requests.len(), 2);
+    assert_eq!(a_requests[0].body["model"], "alpha-model");
+    assert_eq!(
+        a_requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer alpha-secret-key")
+    );
+    assert_eq!(a_requests[1].body["model"], "switched-model");
+
+    // Unknown profile and bad usage leave the session unchanged.
+    assert!(
+        stdout.contains("provider switch failed: unknown profile \"nope\""),
+        "{stdout}"
+    );
+    assert!(stdout.contains("available: alpha, beta, weird"), "{stdout}");
+    assert!(
+        stdout.contains("usage: /provider [list|use <name>|<name>]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("usage: /model [list|use <name>|<name>]"),
+        "{stdout}"
+    );
+
+    // Never leak API keys, credentials, or query strings.
+    for secret in [
+        "alpha-secret-key",
+        "beta-secret-key",
+        "weird-secret-key",
+        "cred-password",
+        "QUERYSECRET",
+    ] {
+        assert!(!stdout.contains(secret), "leaked {secret}: {stdout}");
+    }
+    // providers.json remained read-only for the entire session.
+    assert_eq!(fs::read(&providers_path).unwrap(), original_bytes);
+}
+
+#[test]
+fn l2_config_mode_bypasses_profiles_and_model_list_handles_no_profile() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("config ok"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let xlr_home = sandbox.home.join("xlr-config-mode");
+    let store = serde_json::json!({
+        "version": 1,
+        "active": "alpha",
+        "providers": [{
+            "name": "alpha",
+            "baseUrl": server.base_url(),
+            "apiKey": "config-mode-profile-key",
+            "model": "alpha-model",
+            "reasoningFormat": "openai"
+        }]
+    });
+    let _ = write_provider_store(&xlr_home, &store);
+    let output = run_line_cli_xlr_home(
+        &sandbox,
+        &xlr_home,
+        &["--config", sandbox.config_str()],
+        "/provider\n/provider alpha\n/model\n/status\n/exit\n",
+    );
+    assert!(output.status.success(), "exit={:?}", output.status.code());
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("providers: --config bypasses providers.json profiles"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("provider switch failed: --config bypasses providers.json profiles"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("context:  128000 tokens (default)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("provider: env (chat-completions)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("config-mode-profile-key"), "{stdout}");
+    assert_eq!(server.request_count(), 0);
+}
+
+#[test]
+fn l4_tainted_session_refuses_model_and_provider_switch_until_clear() {
+    let server_a = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk(
+                    "call_read",
+                    "read",
+                    r#"{"path":"restricted/secret.txt"}"#,
+                    0,
+                ),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("from-a-answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let server_b = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("from-b-answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new("http://127.0.0.1:9/v1", &[]);
+    write_project_privacy_policy(
+        &sandbox,
+        r#"{"version":1,"restrictedPaths":["restricted","restricted/**"]}"#,
+    );
+    fs::create_dir_all(sandbox.work.join("restricted")).unwrap();
+    fs::write(
+        sandbox.work.join("restricted/secret.txt"),
+        "RESTRICTED_NAV_DATA\n",
+    )
+    .unwrap();
+    let xlr_home = sandbox.home.join("xlr-privacy-nav");
+    let store = serde_json::json!({
+        "version": 1,
+        "active": "alpha",
+        "providers": [
+            {
+                "name": "alpha",
+                "baseUrl": server_a.base_url(),
+                "apiKey": "privacy-alpha-key",
+                "model": "alpha-model",
+                "reasoningFormat": "openai"
+            },
+            {
+                "name": "beta",
+                "baseUrl": server_b.base_url(),
+                "apiKey": "privacy-beta-key",
+                "model": "beta-model",
+                "reasoningFormat": "openai"
+            }
+        ]
+    });
+    let providers_path = write_provider_store(&xlr_home, &store);
+    let original_bytes = fs::read(&providers_path).unwrap();
+    let input = [
+        "/privacy grant processing",
+        "read secret",
+        "/status",
+        "/model other-model",
+        "/provider beta",
+        "/status",
+        "/clear",
+        "/model other-model",
+        "/status",
+        "/provider beta",
+        "/status",
+        "after clear prompt",
+        "/exit",
+    ]
+    .join("\n")
+        + "\n";
+    let output = run_line_cli_xlr_home(&sandbox, &xlr_home, &["--yes"], &input);
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    // Tainted switch attempts are refused with the exact privacy replay code.
+    assert!(
+        stdout.contains("model switch denied: PRIVACY_REPLAY_BLOCKED:"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("provider switch denied: PRIVACY_REPLAY_BLOCKED:"),
+        "{stdout}"
+    );
+    // Status after both refusals still shows the original profile and model.
+    assert_eq!(
+        stdout
+            .matches("provider: profile \"alpha\" (chat-completions)")
+            .count(),
+        3,
+        "{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("model:    alpha-model").count(),
+        2,
+        "{stdout}"
+    );
+    // After /clear the switch succeeds and the prompt reaches the new profile endpoint.
+    assert!(
+        stdout.contains("provider: beta (chat-completions) · model beta-model"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("provider: profile \"beta\" (chat-completions)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("from-b-answer"), "{stdout}");
+    let a_requests = server_a.requests();
+    assert_eq!(
+        a_requests.len(),
+        1,
+        "only the restricted read turn hit alpha"
+    );
+    assert_eq!(a_requests[0].body["model"], "alpha-model");
+    let b_requests = server_b.requests();
+    assert_eq!(b_requests.len(), 1);
+    assert_eq!(b_requests[0].body["model"], "beta-model");
+    assert_eq!(
+        b_requests[0]
+            .headers
+            .get("authorization")
+            .map(String::as_str),
+        Some("Bearer privacy-beta-key")
+    );
+    assert_eq!(fs::read(&providers_path).unwrap(), original_bytes);
+}

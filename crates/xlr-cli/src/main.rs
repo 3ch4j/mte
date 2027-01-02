@@ -40,6 +40,8 @@ options:
   --version, -v        Print the version and exit
   --help, -h           Show this help text and exit
   --config <file>      Explicit env config file (bypasses ~/.xlr/providers.json)
+  --profile <name>     Use a named profile from ~/.xlr/providers.json (read-only)
+  --context-window <n> Override the model context window in tokens (>= 1)
   -p, --print [prompt] Run one non-interactive turn and exit (stdin prompt when omitted)
   --model <name>       Override the model for this invocation
   --plan               Read-only plan mode (overrides --yes)
@@ -54,12 +56,14 @@ options:
 
 Without --print, xlr runs an inline interactive REPL on a TTY (or clean line mode when stdin
 is piped): slash commands /help, /status, /sessions, /resume <id>, /clear, /plan [on|off],
-/privacy, /mcp, /exit (/quit), and prompts.
+/provider [list|<name>], /model [list|<name>], /privacy, /mcp, /exit (/quit), and prompts.
 ";
 
 #[derive(Clone, Debug, Default)]
 struct Flags {
     config: Option<PathBuf>,
+    profile: Option<String>,
+    context_window: Option<u64>,
     print: bool,
     json: bool,
     cwd: Option<PathBuf>,
@@ -119,6 +123,32 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
                 return Err("Option '--config' needs a file path".to_string());
             }
             flags.config = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if arg == "--profile" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("Option '--profile' needs a profile name".to_string());
+            };
+            flags.profile = Some(parse_profile_name(value)?);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--profile=") {
+            flags.profile = Some(parse_profile_name(value)?);
+            index += 1;
+            continue;
+        }
+        if arg == "--context-window" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("Option '--context-window' needs a positive integer".to_string());
+            };
+            flags.context_window = Some(parse_context_window(value)?);
+            index += 2;
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--context-window=") {
+            flags.context_window = Some(parse_context_window(value)?);
             index += 1;
             continue;
         }
@@ -243,6 +273,9 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
     if flags.resume.is_some() && flags.continue_latest {
         return Err("Options '--resume' and '--continue' cannot be combined".to_string());
     }
+    if flags.config.is_some() && flags.profile.is_some() {
+        return Err("Options '--config' and '--profile' cannot be combined".to_string());
+    }
     if !flags.print {
         if flags.json {
             return Err("Option '--json' requires --print".to_string());
@@ -263,6 +296,31 @@ fn parse_model(value: &str) -> Result<String, String> {
         return Err("Option '--model' needs a model name".to_string());
     }
     Ok(trimmed.to_string())
+}
+
+fn parse_profile_name(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("Option '--profile' needs a profile name".to_string());
+    }
+    if trimmed.contains(['\r', '\n']) || trimmed.chars().any(char::is_control) {
+        return Err("Option '--profile' needs a single-line profile name".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_context_window(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Option '--context-window' must be a positive integer".to_string());
+    }
+    let parsed: u64 = trimmed
+        .parse()
+        .map_err(|_| "Option '--context-window' must be a positive integer".to_string())?;
+    if parsed == 0 {
+        return Err("Option '--context-window' must be a positive integer".to_string());
+    }
+    Ok(parsed)
 }
 
 fn parse_resume_id(value: &str) -> Result<String, String> {
@@ -519,14 +577,18 @@ async fn run_print(flags: Flags, prompt: String) -> i32 {
             return out.finalize_setup_error(&message, 2);
         }
     };
-    let loaded =
-        match resolve_config(&ResolveConfigOptions::new(&cwd).with_config(flags.config.clone())) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                let mut out = Output::new(flags.json, false);
-                return out.finalize_setup_error(&err.to_string(), 1);
-            }
-        };
+    let loaded = match resolve_config(
+        &ResolveConfigOptions::new(&cwd)
+            .with_config(flags.config.clone())
+            .with_profile(flags.profile.clone())
+            .with_context_window(flags.context_window),
+    ) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            let mut out = Output::new(flags.json, false);
+            return out.finalize_setup_error(&err.to_string(), 1);
+        }
+    };
     let show_reasoning = loaded.config.show_reasoning;
     let mut output = Output::new(flags.json, show_reasoning);
     let policy = match load_privacy_policy_with_options(
@@ -775,6 +837,8 @@ fn main() -> ExitCode {
         None => {
             let options = tui::InteractiveOptions {
                 config: flags.config.clone(),
+                profile: flags.profile.clone(),
+                context_window: flags.context_window,
                 cwd: flags.cwd.clone(),
                 max_turns: flags.max_turns.unwrap_or(50),
                 model: flags.model.clone(),

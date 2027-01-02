@@ -15,6 +15,10 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 use xlr_core::Protocol;
 
+use crate::models::{
+    ModelMetadataInputs, ModelOverride, ResolvedModelMetadata, resolve_model_metadata,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
 
@@ -94,9 +98,42 @@ pub struct LoadedConfig {
     pub providers_file: PathBuf,
     pub active_profile: Option<String>,
     pub xlr_dir: PathBuf,
+    /// All profiles loaded from `providers.json` (empty in `--config` env mode or when the file is
+    /// missing). Never mutated; `/provider` switching only affects the live session.
+    pub profiles: Vec<Profile>,
+    /// `CONTEXT_WINDOW` parsed from the env config file (or `--config` file), if any.
+    pub env_context_window: Option<u64>,
+    /// Resolved metadata for `config.model` (recompute with [`LoadedConfig::metadata_for`] when the
+    /// model changes or when `--model` overrides it).
+    pub model_metadata: ResolvedModelMetadata,
 }
 
 impl LoadedConfig {
+    /// Look up the active profile in the loaded profile list, if any.
+    pub fn profile_ref(&self) -> Option<&Profile> {
+        let name = self.active_profile.as_deref()?;
+        self.profiles.iter().find(|profile| profile.name == name)
+    }
+
+    /// Look up a profile by exact name.
+    pub fn profile_by_name(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|profile| profile.name == name)
+    }
+
+    /// Recompute model metadata for `model` preserving the configured overrides.
+    pub fn metadata_for(
+        &self,
+        model: &str,
+        cli_context_window: Option<u64>,
+    ) -> ResolvedModelMetadata {
+        resolve_model_metadata_for(
+            model,
+            cli_context_window,
+            self.profile_ref(),
+            self.env_context_window,
+        )
+    }
+
     /// Real paths of protected configuration files (the guard additionally rejects `.env*`,
     /// `providers.json` and `trusted.json` by basename anywhere in the workspace).
     pub fn protected_paths(&self, cwd: &Path) -> Vec<PathBuf> {
@@ -119,6 +156,8 @@ impl LoadedConfig {
 pub struct ResolveConfigOptions {
     pub config_path: Option<PathBuf>,
     pub cwd: PathBuf,
+    pub profile: Option<String>,
+    pub context_window: Option<u64>,
 }
 
 impl ResolveConfigOptions {
@@ -126,11 +165,23 @@ impl ResolveConfigOptions {
         Self {
             config_path: None,
             cwd: cwd.into(),
+            profile: None,
+            context_window: None,
         }
     }
 
     pub fn with_config(mut self, config_path: Option<PathBuf>) -> Self {
         self.config_path = config_path;
+        self
+    }
+
+    pub fn with_profile(mut self, profile: Option<String>) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    pub fn with_context_window(mut self, context_window: Option<u64>) -> Self {
+        self.context_window = context_window;
         self
     }
 }
@@ -612,6 +663,16 @@ pub struct Profile {
     pub headers: BTreeMap<String, String>,
     pub extra_body: Map<String, Value>,
     pub model: Option<String>,
+    pub context_window: Option<u64>,
+    pub max_output_tokens: Option<u64>,
+    pub models: BTreeMap<String, ModelOverride>,
+}
+
+impl Profile {
+    /// Per-model overrides declared in this profile (exact model ID match).
+    pub fn model_override(&self, model: &str) -> Option<&ModelOverride> {
+        self.models.get(model.trim())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -632,6 +693,85 @@ fn valid_provider_name(name: &str) -> bool {
         return false;
     }
     bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn parse_positive_json_uint(value: &Value, label: &str) -> Result<u64, String> {
+    match value.as_u64() {
+        Some(number) if number >= 1 => Ok(number),
+        _ => Err(format!("invalid {label} (must be a positive integer >= 1)")),
+    }
+}
+
+fn parse_optional_positive_field(
+    value: Option<&Value>,
+    label: &str,
+) -> Result<Option<u64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => parse_positive_json_uint(value, label).map(Some),
+    }
+}
+
+fn validate_model_id(name: &str, label: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['\r', '\n']) || name.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid {label} (model IDs must be non-empty single-line names)"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_profile_models(value: Option<&Value>) -> Result<BTreeMap<String, ModelOverride>, String> {
+    let mut models = BTreeMap::new();
+    match value {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(
+                        "invalid models (expected an array of model ID strings or an object mapping model IDs to overrides)"
+                            .to_string(),
+                    );
+                };
+                validate_model_id(name, "models")?;
+                if models
+                    .insert(name.to_string(), ModelOverride::default())
+                    .is_some()
+                {
+                    return Err("invalid models (duplicate model ID)".to_string());
+                }
+            }
+        }
+        Some(Value::Object(entries)) => {
+            for (name, value) in entries {
+                validate_model_id(name, "models")?;
+                let Some(entry) = value.as_object() else {
+                    return Err(
+                        "invalid models (model overrides must be objects with contextWindow and/or maxOutputTokens)"
+                            .to_string(),
+                    );
+                };
+                let model_override = ModelOverride {
+                    context_window: parse_optional_positive_field(
+                        entry.get("contextWindow"),
+                        "models.contextWindow",
+                    )?,
+                    max_output_tokens: parse_optional_positive_field(
+                        entry.get("maxOutputTokens"),
+                        "models.maxOutputTokens",
+                    )?,
+                };
+                models.insert(name.clone(), model_override);
+            }
+        }
+        Some(_) => {
+            return Err(
+                "invalid models (expected an array of model ID strings or an object mapping model IDs to overrides)"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(models)
 }
 
 fn parse_profile(value: &Value) -> Result<Profile, String> {
@@ -758,6 +898,10 @@ fn parse_profile(value: &Value) -> Result<Profile, String> {
         Some(Value::Bool(_)) => {}
         Some(_) => return Err("autoDiscover must be a boolean".to_string()),
     }
+    let context_window = parse_optional_positive_field(obj.get("contextWindow"), "contextWindow")?;
+    let max_output_tokens =
+        parse_optional_positive_field(obj.get("maxOutputTokens"), "maxOutputTokens")?;
+    let models = parse_profile_models(obj.get("models"))?;
     Ok(Profile {
         name,
         base_url,
@@ -768,6 +912,9 @@ fn parse_profile(value: &Value) -> Result<Profile, String> {
         headers,
         extra_body,
         model,
+        context_window,
+        max_output_tokens,
+        models,
     })
 }
 
@@ -869,6 +1016,24 @@ fn load_profile_config(env: &BTreeMap<String, String>, profile: &Profile) -> Con
     })
 }
 
+/// Resolve metadata for `model` using an optional active profile and env `CONTEXT_WINDOW`.
+pub fn resolve_model_metadata_for(
+    model: &str,
+    cli_context_window: Option<u64>,
+    profile: Option<&Profile>,
+    env_context_window: Option<u64>,
+) -> ResolvedModelMetadata {
+    let inputs = ModelMetadataInputs {
+        model,
+        cli_context_window,
+        profile_context_window: profile.and_then(|profile| profile.context_window),
+        profile_max_output_tokens: profile.and_then(|profile| profile.max_output_tokens),
+        model_override: profile.and_then(|profile| profile.model_override(model)),
+        env_context_window,
+    };
+    resolve_model_metadata(&inputs)
+}
+
 /// Resolve config against an explicit environment map and executable directory (testable).
 pub fn resolve_config_in(
     opts: &ResolveConfigOptions,
@@ -878,6 +1043,12 @@ pub fn resolve_config_in(
     let xlr_dir = xlr_config_dir(env_vars);
     let providers_file = xlr_dir.join("providers.json");
     let install_env = installation_env_file(&opts.cwd, exe_dir);
+
+    if opts.config_path.is_some() && opts.profile.is_some() {
+        return Err(ConfigError(
+            "--config and --profile cannot be combined".to_string(),
+        ));
+    }
 
     if let Some(path) = &opts.config_path {
         if !path.is_file() {
@@ -897,6 +1068,13 @@ pub fn resolve_config_in(
         let env = parse_env_file(&text);
         let config = load_env_config(&env)
             .map_err(|err| ConfigError(format!("{} ({})", err.0, path.display())))?;
+        let env_context_window = config.context_window;
+        let model_metadata = resolve_model_metadata_for(
+            &config.model,
+            opts.context_window,
+            None,
+            env_context_window,
+        );
         return Ok(LoadedConfig {
             config,
             mode: ConfigMode::EnvFile,
@@ -904,23 +1082,65 @@ pub fn resolve_config_in(
             providers_file,
             active_profile: None,
             xlr_dir,
+            profiles: Vec::new(),
+            env_context_window,
+            model_metadata,
         });
     }
 
     let store = load_providers_file(&providers_file)?;
-    if let Some(store) = &store
-        && let Some(active) = &store.active
-    {
-        let profile = store
+    let profiles = store
+        .as_ref()
+        .map(|store| store.profiles.clone())
+        .unwrap_or_default();
+
+    let selected_name: Option<String> = if let Some(requested) = &opts.profile {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return Err(ConfigError("--profile needs a profile name".to_string()));
+        }
+        let Some(store) = &store else {
+            return Err(ConfigError(format!(
+                "profile \"{requested}\" not found ({} does not exist)",
+                providers_file.display()
+            )));
+        };
+        if !store
             .profiles
             .iter()
-            .find(|profile| &profile.name == active)
+            .any(|profile| profile.name == requested)
+        {
+            let available: Vec<&str> = store
+                .profiles
+                .iter()
+                .map(|profile| profile.name.as_str())
+                .collect();
+            let detail = if available.is_empty() {
+                "no profiles configured".to_string()
+            } else {
+                format!("available profiles: {}", available.join(", "))
+            };
+            return Err(ConfigError(format!(
+                "{}: unknown profile \"{requested}\" ({detail})",
+                providers_file.display()
+            )));
+        }
+        Some(requested.to_string())
+    } else {
+        store.as_ref().and_then(|store| store.active.clone())
+    };
+
+    if let Some(active) = selected_name {
+        let profile = profiles
+            .iter()
+            .find(|profile| profile.name == active)
             .ok_or_else(|| {
                 ConfigError(format!(
                     "{}: invalid schema: active names an unknown provider",
                     providers_file.display()
                 ))
-            })?;
+            })?
+            .clone();
         let env = match &install_env {
             Some(path) => {
                 let text = fs::read_to_string(path).map_err(|_| {
@@ -930,15 +1150,25 @@ pub fn resolve_config_in(
             }
             None => BTreeMap::new(),
         };
-        let config = load_profile_config(&env, profile)
+        let config = load_profile_config(&env, &profile)
             .map_err(|err| ConfigError(format!("provider profile: {}", err.0)))?;
+        let env_context_window = config.context_window;
+        let model_metadata = resolve_model_metadata_for(
+            &config.model,
+            opts.context_window,
+            Some(&profile),
+            env_context_window,
+        );
         return Ok(LoadedConfig {
             config,
             mode: ConfigMode::Profile,
             env_file: install_env,
             providers_file,
-            active_profile: Some(active.clone()),
+            active_profile: Some(active),
             xlr_dir,
+            profiles,
+            env_context_window,
+            model_metadata,
         });
     }
 
@@ -948,6 +1178,13 @@ pub fn resolve_config_in(
         let env = parse_env_file(&text);
         let config = load_env_config(&env)
             .map_err(|err| ConfigError(format!("{} ({})", err.0, path.display())))?;
+        let env_context_window = config.context_window;
+        let model_metadata = resolve_model_metadata_for(
+            &config.model,
+            opts.context_window,
+            None,
+            env_context_window,
+        );
         return Ok(LoadedConfig {
             config,
             mode: ConfigMode::EnvFile,
@@ -955,6 +1192,9 @@ pub fn resolve_config_in(
             providers_file,
             active_profile: None,
             xlr_dir,
+            profiles,
+            env_context_window,
+            model_metadata,
         });
     }
 
@@ -1300,4 +1540,291 @@ mod tests {
         std::os::unix::fs::symlink(&inside_env, install.join(".env")).unwrap();
         assert!(installation_env_file(&cwd, Some(&install)).is_none());
     }
+    fn write_providers(xlr_home: &Path, value: &Value) {
+        fs::create_dir_all(xlr_home).unwrap();
+        fs::write(
+            xlr_home.join("providers.json"),
+            serde_json::to_string_pretty(value).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn profile_metadata_fields_parse_and_invalid_values_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let xlr_home = dir.path().join("xh");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let env = env_map(&[("XLR_HOME", xlr_home.to_str().unwrap())]);
+        write_providers(
+            &xlr_home,
+            &serde_json::json!({
+                "version": 1,
+                "active": "a",
+                "providers": [{
+                    "name": "a",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "k",
+                    "model": "m1",
+                    "reasoningFormat": "openai",
+                    "contextWindow": 100000,
+                    "maxOutputTokens": 4096,
+                    "models": {
+                        "m1": {"contextWindow": 50000, "maxOutputTokens": 2048},
+                        "m2": {}
+                    }
+                }, {
+                    "name": "arr",
+                    "baseUrl": "http://127.0.0.1:2/v1",
+                    "apiKey": "k",
+                    "model": "m1",
+                    "reasoningFormat": "openai",
+                    "models": ["m1", "m2"]
+                }]
+            }),
+        );
+        let loaded = resolve_config_in(&ResolveConfigOptions::new(&work), &env, None).unwrap();
+        assert_eq!(loaded.profiles.len(), 2);
+        let profile = loaded.profile_ref().unwrap();
+        assert_eq!(profile.context_window, Some(100_000));
+        assert_eq!(profile.max_output_tokens, Some(4096));
+        assert_eq!(profile.models.len(), 2);
+        assert_eq!(profile.models["m1"].context_window, Some(50_000));
+        assert_eq!(profile.models["m1"].max_output_tokens, Some(2048));
+        assert!(profile.models["m2"].context_window.is_none());
+        assert_eq!(loaded.model_metadata.context_window, 50_000);
+        assert_eq!(
+            loaded.model_metadata.source,
+            crate::MetadataSource::ProfileModel
+        );
+        assert_eq!(loaded.model_metadata.max_output_tokens, Some(2048));
+        // Non-declared model on the same profile falls back to the profile-wide value.
+        let metadata = loaded.metadata_for("other-model", None);
+        assert_eq!(metadata.context_window, 100_000);
+        assert_eq!(metadata.source, crate::MetadataSource::Profile);
+        assert_eq!(metadata.max_output_tokens, Some(4096));
+        // Array form is accepted and carries no overrides.
+        let arr = loaded.profile_by_name("arr").unwrap();
+        assert_eq!(arr.models.len(), 2);
+        assert!(arr.models["m1"].context_window.is_none());
+
+        for bad in [
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","contextWindow":0}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","contextWindow":-5}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","contextWindow":"100"}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","maxOutputTokens":1.5}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","models":"m1"}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","models":["bad\nname"]}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","models":[""]}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","models":{"m1":{"contextWindow":0}}}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","models":{"m1":"bad"}}]}),
+            serde_json::json!({"version":1,"active":"a","providers":[{"name":"a","baseUrl":"http://127.0.0.1:1/v1","apiKey":"SECRET","reasoningFormat":"openai","models":{"m1":{"maxOutputTokens":-1}}}]}),
+        ] {
+            write_providers(&xlr_home, &bad);
+            let err = resolve_config_in(&ResolveConfigOptions::new(&work), &env, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("invalid schema"), "{err}");
+            assert!(!err.contains("SECRET"), "{err}");
+        }
+    }
+
+    #[test]
+    fn explicit_profile_selection_fails_closed_and_lists_available_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let xlr_home = dir.path().join("xh");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let env = env_map(&[("XLR_HOME", xlr_home.to_str().unwrap())]);
+        // Missing providers.json: explicit --profile fails closed even if an install .env exists.
+        let install = dir.path().join("install");
+        fs::create_dir_all(&install).unwrap();
+        fs::write(
+            install.join(".env"),
+            "OPENAI_BASE_URL=http://127.0.0.1:5/v1\nMODEL=env-model\n",
+        )
+        .unwrap();
+        let opts = ResolveConfigOptions::new(&work).with_profile(Some("local".to_string()));
+        let err = resolve_config_in(&opts, &env, Some(&install))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not found"), "{err}");
+        assert!(err.contains("providers.json"), "{err}");
+
+        write_providers(
+            &xlr_home,
+            &serde_json::json!({
+                "version": 1,
+                "active": "first",
+                "providers": [
+                    {"name":"first","baseUrl":"http://127.0.0.1:1/v1","apiKey":"k","model":"m1","reasoningFormat":"openai"},
+                    {"name":"second","baseUrl":"http://127.0.0.1:2/v1","apiKey":"k","model":"m2","reasoningFormat":"openai"}
+                ]
+            }),
+        );
+        let err = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_profile(Some("bogus".to_string())),
+            &env,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown profile \"bogus\""), "{err}");
+        assert!(err.contains("available profiles: first, second"), "{err}");
+
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_profile(Some("second".to_string())),
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.active_profile.as_deref(), Some("second"));
+        assert_eq!(loaded.config.base_url, "http://127.0.0.1:2/v1");
+        assert_eq!(loaded.config.model, "m2");
+        assert_eq!(loaded.profiles.len(), 2);
+
+        // Combining --config and --profile is rejected.
+        let cfg = dir.path().join("cfg.env");
+        fs::write(&cfg, "OPENAI_BASE_URL=http://127.0.0.1:1/v1\nMODEL=m\n").unwrap();
+        let err = resolve_config_in(
+            &ResolveConfigOptions::new(&work)
+                .with_config(Some(cfg))
+                .with_profile(Some("first".to_string())),
+            &env,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--config and --profile"), "{err}");
+    }
+
+    #[test]
+    fn context_override_precedence_across_config_and_profile_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let xlr_home = dir.path().join("xh");
+        let work = dir.path().join("work");
+        let install = dir.path().join("install");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join(".env"), "CONTEXT_WINDOW=33000\n").unwrap();
+        let env = env_map(&[("XLR_HOME", xlr_home.to_str().unwrap())]);
+        write_providers(
+            &xlr_home,
+            &serde_json::json!({
+                "version": 1,
+                "active": "local",
+                "providers": [{
+                    "name": "local",
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "k",
+                    "model": "claude-sonnet-4",
+                    "reasoningFormat": "openai",
+                    "contextWindow": 55000,
+                    "maxOutputTokens": 4096,
+                    "models": {"claude-sonnet-4": {"contextWindow": 44000}}
+                }, {
+                    "name": "plain",
+                    "baseUrl": "http://127.0.0.1:2/v1",
+                    "apiKey": "k",
+                    "model": "claude-sonnet-4",
+                    "reasoningFormat": "openai"
+                }]
+            }),
+        );
+        // Profile model override beats profile-wide, env, and catalog.
+        let loaded =
+            resolve_config_in(&ResolveConfigOptions::new(&work), &env, Some(&install)).unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 44_000);
+        assert_eq!(
+            loaded.model_metadata.source,
+            crate::MetadataSource::ProfileModel
+        );
+        // CLI flag beats everything, including the profile model override.
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_context_window(Some(12_345)),
+            &env,
+            Some(&install),
+        )
+        .unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 12_345);
+        assert_eq!(loaded.model_metadata.source, crate::MetadataSource::CliFlag);
+
+        // Profile without metadata: env CONTEXT_WINDOW beats the builtin catalog.
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_profile(Some("plain".to_string())),
+            &env,
+            Some(&install),
+        )
+        .unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 33_000);
+        assert_eq!(
+            loaded.model_metadata.source,
+            crate::MetadataSource::EnvOverride
+        );
+
+        // No env CONTEXT_WINDOW: catalog for a known model, default for an unknown one.
+        fs::write(install.join(".env"), "SHOW_REASONING=off\n").unwrap();
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_profile(Some("plain".to_string())),
+            &env,
+            Some(&install),
+        )
+        .unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 200_000);
+        assert_eq!(
+            loaded.model_metadata.source,
+            crate::MetadataSource::BuiltinCatalog
+        );
+        let metadata = loaded.metadata_for("unknown-local-model", None);
+        assert_eq!(metadata.context_window, DEFAULT_CONTEXT_WINDOW_FOR_TESTS);
+        assert_eq!(metadata.source, crate::MetadataSource::Default);
+
+        // --config env mode: --context-window > config CONTEXT_WINDOW > catalog > default.
+        let cfg = dir.path().join("cfg.env");
+        fs::write(
+            &cfg,
+            "OPENAI_BASE_URL=http://127.0.0.1:1/v1\nMODEL=claude-sonnet-4\nCONTEXT_WINDOW=64000\n",
+        )
+        .unwrap();
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_config(Some(cfg.clone())),
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 64_000);
+        assert_eq!(
+            loaded.model_metadata.source,
+            crate::MetadataSource::EnvOverride
+        );
+        assert!(loaded.profiles.is_empty());
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work)
+                .with_config(Some(cfg.clone()))
+                .with_context_window(Some(128)),
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 128);
+        assert_eq!(loaded.model_metadata.source, crate::MetadataSource::CliFlag);
+        fs::write(
+            &cfg,
+            "OPENAI_BASE_URL=http://127.0.0.1:1/v1\nMODEL=claude-sonnet-4\n",
+        )
+        .unwrap();
+        let loaded = resolve_config_in(
+            &ResolveConfigOptions::new(&work).with_config(Some(cfg)),
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.model_metadata.context_window, 200_000);
+        assert_eq!(
+            loaded.model_metadata.source,
+            crate::MetadataSource::BuiltinCatalog
+        );
+    }
+
+    const DEFAULT_CONTEXT_WINDOW_FOR_TESTS: u64 = 128_000;
 }
