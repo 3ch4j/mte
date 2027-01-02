@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use xlr_core::{ToolCall, ToolExecutor, ToolOutcome, ToolSchema};
 
+use crate::mcp::{McpManager, McpTool, format_mcp_activation};
 use crate::privacy::{DataClassification, PersistKind, PrivacyErrorCode, PrivacySessionState};
 
 pub struct ToolRuntime {
@@ -31,6 +32,9 @@ pub struct ToolRuntime {
     pub web_allow_loopback: bool,
     /// Optional fail-closed privacy state shared with the CLI provider disclosure gate.
     pub privacy: Option<Arc<Mutex<PrivacySessionState>>>,
+    /// Optional lazy stdio MCP manager. Config is loaded at startup; no process starts until
+    /// explicit activation.
+    pub mcp: Option<Arc<tokio::sync::Mutex<McpManager>>>,
 }
 
 impl ToolRuntime {
@@ -46,6 +50,7 @@ impl ToolRuntime {
             allowed_read_dirs,
             web_allow_loopback: false,
             privacy: None,
+            mcp: None,
         }
     }
 
@@ -69,12 +74,140 @@ impl ToolRuntime {
         self
     }
 
+    pub fn with_mcp(mut self, mcp: Arc<tokio::sync::Mutex<McpManager>>) -> Self {
+        self.mcp = Some(mcp);
+        self
+    }
+
     fn privacy_lock(&self) -> Option<MutexGuard<'_, PrivacySessionState>> {
         self.privacy.as_ref().map(|state| {
             state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         })
+    }
+
+    fn mcp_try_lock(&self) -> Option<tokio::sync::MutexGuard<'_, McpManager>> {
+        self.mcp.as_ref()?.try_lock().ok()
+    }
+
+    fn mcp_has_servers(&self) -> bool {
+        self.mcp_try_lock().is_some_and(|manager| {
+            !manager.servers().is_empty() || !manager.untrusted_project_servers().is_empty()
+        })
+    }
+
+    fn mcp_server_for_tool(&self, tool_name: &str) -> Option<String> {
+        let manager = self.mcp_try_lock()?;
+        for server in manager.servers() {
+            if manager.active_pid(&server.name).is_none() {
+                continue;
+            }
+            if let Some(tools) = manager.tools(&server.name)
+                && tools.iter().any(|tool| tool.name == tool_name)
+            {
+                return Some(server.name.clone());
+            }
+        }
+        None
+    }
+
+    fn check_mcp_privacy(&self, server: &str) -> Result<bool, String> {
+        let Some(state) = self.privacy_lock() else {
+            return Ok(false);
+        };
+        state
+            .check_mcp_server_access(server)
+            .map_err(|denial| denial.to_string())
+    }
+
+    fn freeze_mcp_privacy(&self, restricted: bool) {
+        if restricted && let Some(mut state) = self.privacy_lock() {
+            state.freeze_persistence_before_restricted();
+        }
+    }
+
+    async fn execute_mcp(&self, args: &Value, cancel: &CancellationToken) -> ToolOutcome {
+        let server = match str_arg(args, "server") {
+            Ok(server) => server.trim().to_string(),
+            Err(message) => return ToolOutcome::error(format!("Error: {message}")),
+        };
+        if server.is_empty() {
+            return ToolOutcome::error("Error: argument \"server\" must be a non-empty string");
+        }
+        let restricted = match self.check_mcp_privacy(&server) {
+            Ok(restricted) => restricted,
+            Err(message) => return ToolOutcome::error(format!("Error: {message}")),
+        };
+        let Some(mcp) = &self.mcp else {
+            return ToolOutcome::error("Error: no MCP servers configured");
+        };
+        let tools = {
+            let mut manager = mcp.lock().await;
+            match manager.activate(&server, cancel).await {
+                Ok(tools) => tools,
+                Err(err) => return ToolOutcome::error(format!("Error: {err}")),
+            }
+        };
+        self.freeze_mcp_privacy(restricted);
+        ToolOutcome::ok(format_mcp_activation(&server, &tools))
+    }
+
+    async fn execute_mcp_tool(
+        &self,
+        tool_name: &str,
+        args: &Value,
+        cancel: &CancellationToken,
+    ) -> ToolOutcome {
+        let Some(mcp) = &self.mcp else {
+            return ToolOutcome::error(format!("Error: unknown tool: {tool_name}"));
+        };
+        let resolved = {
+            let manager = mcp.lock().await;
+            let mut found = None;
+            for server in manager.servers() {
+                if manager.active_pid(&server.name).is_none() {
+                    continue;
+                }
+                if let Some(tools) = manager.tools(&server.name)
+                    && let Some(tool) = tools.iter().find(|tool| tool.name == tool_name)
+                {
+                    found = Some((tool.server.clone(), tool.remote_name.clone()));
+                    break;
+                }
+            }
+            found
+        };
+        let Some((server, remote_name)) = resolved else {
+            return ToolOutcome::error(format!("Error: unknown tool: {tool_name}"));
+        };
+        let restricted = match self.check_mcp_privacy(&server) {
+            Ok(restricted) => restricted,
+            Err(message) => return ToolOutcome::error(format!("Error: {message}")),
+        };
+        let result = {
+            let mut manager = mcp.lock().await;
+            manager
+                .call_tool(&server, &remote_name, args.clone(), cancel)
+                .await
+        };
+        match result {
+            Ok(call) => {
+                self.freeze_mcp_privacy(restricted);
+                let text = call.text();
+                if call.is_error {
+                    let message = if text.trim().is_empty() {
+                        "MCP tool returned an error".to_string()
+                    } else {
+                        text
+                    };
+                    ToolOutcome::error(format!("Error: {message}"))
+                } else {
+                    ToolOutcome::ok(text)
+                }
+            }
+            Err(err) => ToolOutcome::error(format!("Error: {err}")),
+        }
     }
 
     fn check_shell_privacy(&self) -> Result<(), String> {
@@ -156,7 +289,7 @@ impl ToolRuntime {
 
 impl ToolExecutor for ToolRuntime {
     fn schemas(&self) -> Vec<ToolSchema> {
-        vec![
+        let mut schemas = vec![
             read::schema(),
             edit::schema(),
             write::schema(),
@@ -164,27 +297,56 @@ impl ToolExecutor for ToolRuntime {
             search::schema(),
             glob::schema(),
             web::schema(),
-        ]
+        ];
+        if let Some(manager) = self.mcp_try_lock() {
+            if !manager.servers().is_empty() || !manager.untrusted_project_servers().is_empty() {
+                schemas.push(mcp_schema());
+            }
+            for server in manager.servers() {
+                if manager.active_pid(&server.name).is_none() {
+                    continue;
+                }
+                if let Some(tools) = manager.tools(&server.name) {
+                    for tool in tools {
+                        schemas.push(mcp_tool_schema(tool));
+                    }
+                }
+            }
+        }
+        schemas
     }
 
     fn has_tool(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "read" | "edit" | "write" | "shell" | "search" | "glob" | "web"
-        )
+        match name {
+            "read" | "edit" | "write" | "shell" | "search" | "glob" | "web" => true,
+            "mcp" => self.mcp_has_servers(),
+            other if other.starts_with("mcp__") => self.mcp_server_for_tool(other).is_some(),
+            _ => false,
+        }
     }
 
     fn is_mutating(&self, name: &str) -> bool {
-        matches!(name, "edit" | "write" | "shell")
+        matches!(name, "edit" | "write" | "shell" | "mcp") || name.starts_with("mcp__")
     }
 
     fn is_read_only_parallel(&self, name: &str) -> bool {
         matches!(name, "read" | "search" | "glob")
     }
 
-    fn preflight(&self, call: &ToolCall, _args: &Value) -> Result<(), String> {
-        match call.function.name.as_str() {
+    fn preflight(&self, call: &ToolCall, args: &Value) -> Result<(), String> {
+        let name = call.function.name.as_str();
+        match name {
             "shell" => self.check_shell_privacy(),
+            "mcp" => match args.get("server").and_then(Value::as_str) {
+                Some(server) if !server.trim().is_empty() => {
+                    self.check_mcp_privacy(server.trim()).map(|_| ())
+                }
+                _ => Ok(()),
+            },
+            other if other.starts_with("mcp__") => match self.mcp_server_for_tool(other) {
+                Some(server) => self.check_mcp_privacy(&server).map(|_| ()),
+                None => Ok(()),
+            },
             _ => Ok(()),
         }
     }
@@ -289,6 +451,10 @@ impl ToolExecutor for ToolRuntime {
                     };
                     web::run_web(args, cancel, &options).await
                 }
+                "mcp" => self.execute_mcp(args, cancel).await,
+                other if other.starts_with("mcp__") => {
+                    self.execute_mcp_tool(other, args, cancel).await
+                }
                 other => ToolOutcome::error(format!("Error: unknown tool: {other}")),
             }
         })
@@ -299,6 +465,39 @@ fn outcome_sync(result: Result<String, String>) -> ToolOutcome {
     match result {
         Ok(text) => ToolOutcome::ok(text),
         Err(message) => ToolOutcome::error(format!("Error: {message}")),
+    }
+}
+
+fn mcp_schema() -> ToolSchema {
+    ToolSchema {
+        name: "mcp".to_string(),
+        description: "Activate a configured stdio MCP server on demand and list its tools. Discovered tools are exposed as `mcp__<server>__<tool>`.".to_string(),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "Configured MCP server name"}
+            },
+            "required": ["server"]
+        }),
+    }
+}
+
+fn mcp_tool_schema(tool: &McpTool) -> ToolSchema {
+    let description = if tool.description.trim().is_empty() {
+        format!(
+            "MCP tool \"{}\" from server \"{}\"",
+            tool.remote_name, tool.server
+        )
+    } else {
+        tool.description.clone()
+    };
+    ToolSchema {
+        name: tool.name.clone(),
+        description,
+        parameters: tool
+            .input_schema
+            .clone()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
     }
 }
 
@@ -479,6 +678,7 @@ mod tests {
             allowed_read_dirs: vec![dir.path().join("xlr/memory"), dir.path().join("xlr/skills")],
             web_allow_loopback: false,
             privacy: None,
+            mcp: None,
         };
         let cancel = CancellationToken::new();
         let call = ToolCall::new(
@@ -505,11 +705,15 @@ mod tests {
         assert!(runtime.is_mutating("edit"));
         assert!(runtime.is_mutating("write"));
         assert!(runtime.is_mutating("shell"));
+        assert!(runtime.is_mutating("mcp"));
+        assert!(runtime.is_mutating("mcp__mock__echo"));
         assert!(!runtime.is_mutating("web"));
         assert!(runtime.is_read_only_parallel("read"));
         assert!(runtime.is_read_only_parallel("search"));
         assert!(runtime.is_read_only_parallel("glob"));
         assert!(!runtime.is_read_only_parallel("web"));
+        assert!(!runtime.is_read_only_parallel("mcp"));
+        assert!(!runtime.is_read_only_parallel("mcp__mock__echo"));
     }
 
     #[test]
@@ -522,6 +726,7 @@ mod tests {
             allowed_read_dirs: Vec::new(),
             web_allow_loopback: false,
             privacy: None,
+            mcp: None,
         };
         let schemas = runtime.schemas();
         let names: Vec<&str> = schemas.iter().map(|schema| schema.name.as_str()).collect();

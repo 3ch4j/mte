@@ -1,6 +1,6 @@
 # XLR architecture
 
-XLR 0.2 is a terminal coding agent built as a Cargo workspace and shipped as one native `xlr` executable. See the [README](../README.md) for setup and the [roadmap](roadmap.md) for work not yet wired into the CLI.
+XLR 0.2 is a terminal coding agent built as a Cargo workspace and shipped as one native `xlr` executable. See the [README](../README.md) for setup and the [roadmap](roadmap.md) for current status and planned follow-ups.
 
 ## Workspace and turn flow
 
@@ -8,14 +8,15 @@ XLR 0.2 is a terminal coding agent built as a Cargo workspace and shipped as one
 | --- | --- |
 | [`xlr-core`](../crates/xlr-core) | Provider-neutral messages and events, the `Agent` turn loop, policy checks, prompt assembly, and clipping. No terminal rendering or filesystem access. |
 | [`xlr-providers`](../crates/xlr-providers) | HTTP/SSE adapters, protocol dispatch, credential redaction, and retry policy. |
-| [`xlr-runtime`](../crates/xlr-runtime) | Config and prompt-context loading, path guards, subprocess supervision, built-in tool execution, and the fail-closed privacy policy engine enforced by the tools. |
-| [`xlr-cli`](../crates/xlr-cli) | The `xlr` binary: flags, config-to-runtime wiring, privacy startup and disclosure gate, session persistence and resume, `-p` plain/NDJSON output, and the interactive terminal UI. |
+| [`xlr-runtime`](../crates/xlr-runtime) | Config and prompt-context loading, path guards, subprocess supervision, built-in tool execution, the fail-closed privacy policy engine enforced by the tools, persistent sessions, and the lazy stdio MCP client with project trust. |
+| [`xlr-cli`](../crates/xlr-cli) | The `xlr` binary: flags, config-to-runtime wiring, privacy startup and disclosure gate, session persistence and resume, lazy MCP activation and trust commands, `-p` plain/NDJSON output, and the interactive terminal UI. |
 
 1. [`main.rs`](../crates/xlr-cli/src/main.rs) parses flags. Help/version exit before config loading. Print mode runs one agent invocation (which can make several model requests); the REPL keeps conversation state in memory across prompts. Both modes load and validate the privacy policy before any turn or input loop.
 2. The runtime loads config and builds context from cwd, OS, UTC date, Git presence, global/project `AGENTS.md`, and optional memory/skill indexes. [`prompt.rs`](../crates/xlr-core/src/prompt.rs) puts the fixed instructions first, then environment, instructions, and indexes. Restricted `AGENTS.md`, memory index, and skill files matched by `restrictedPaths` are omitted from the prompt. Memory and skills are Markdown files, not extra model tools: project/global memory lives under `<xlr-dir>/memory/`, and skills in `<xlr-dir>/skills/` and `<cwd>/.xlr/skills/`.
 3. [`agent.rs`](../crates/xlr-core/src/agent.rs) calls `UnifiedProvider`, emits `AgentEvent`s, and settles each tool call with exactly one ordered result, including rejected, invalid, and cancelled calls. A reply cut off by `length` or `content_filter` runs **no** tools. A length-truncated tool call can get a recovery turn; a content-filtered reply stops. The default model-turn limit is 50 (`--max-turns` in print mode).
 4. [`tui.rs`](../crates/xlr-cli/src/tui.rs) renders events inline without an alternate screen. [`md.rs`](../crates/xlr-cli/src/md.rs) emits stable prose before a newline and filters untrusted terminal controls before adding styling. Piped interactive input uses line mode; `-p --json` emits one JSON event per line and a final `result` event.
 5. [`sessions.rs`](../crates/xlr-cli/src/sessions.rs) persists completed turns as v2 JSONL under `<xlr-dir>/sessions-v2/<encoded-cwd>/`. Files are created lazily on the first turn with answered messages, `--resume <id>` and `--continue`/`-c` hydrate prior history (legacy v1 sessions are read-only and imported into a fresh v2 file on the first new turn), and `--no-session` disables all session writes in both print and interactive modes. Session persistence checks `can_persist(Session)` before any create/import/append, freezes persistence with zero writes when denied, records safe privacy metadata when tainted with a persistence grant, and marks restricted resumed sessions tainted/frozen with destination binding.
+6. Both print and interactive modes load MCP server definitions lazily at startup (`McpManager::load`, zero subprocesses). Trusted, enabled, privacy-permitted servers are summarized in the system prompt; servers start only when the `mcp` tool or `/mcp activate <server>` explicitly activates them, and both modes call `shutdown_all()` before returning so no MCP subprocess survives exit.
 
 ## Configuration and provider boundaries
 
@@ -54,7 +55,7 @@ For a local OpenAI-compatible server, save this as `<xlr-dir>/providers.json` an
 
 ## Tools and safety boundaries
 
-[`ToolRuntime`](../crates/xlr-runtime/src/tools/mod.rs) exposes seven tools:
+[`ToolRuntime`](../crates/xlr-runtime/src/tools/mod.rs) exposes seven built-in tools plus on-demand MCP tools:
 
 | Tools | Behavior |
 | --- | --- |
@@ -62,8 +63,10 @@ For a local OpenAI-compatible server, save this as `<xlr-dir>/providers.json` an
 | `edit`, `write` | Guarded writes inside the working directory; multi-edit applies all replacements or none. |
 | `shell` | Approved commands run with bash (sh fallback) on POSIX or PowerShell on Windows. Timeout/cancellation uses process groups on POSIX and Job Objects on Windows. |
 | `web` | Fetch public HTTP(S) URLs as text, with bounded bodies, DNS pinning and per-hop redirect checks. No search provider. This read-only tool still makes outbound network requests. |
+| `mcp` | Mutating activation tool exposed only when configured or untrusted MCP servers exist. Lazily starts one trusted stdio server and returns its discovered `mcp__<server>__<tool>` tools. |
+| `mcp__<server>__<tool>` | Mutating discovered tools exposed after a server is activated; calls run through `tools/call` with approval, `/plan`, privacy, and cancellation checks. |
 
-Plan mode blocks `edit`, `write`, and `shell` before approval, even with `--yes`. Mutating calls require a TTY approval or explicit `--yes`; non-TTY input otherwise denies them. The interactive `a` option remembers approval for that tool until `/clear` or exit. **`/clear` also resets plan mode to off**; use `/plan on` again after clearing. Canonical path checks, filtered subprocess environments, and process cleanup are not OS sandboxing. See [security and trust boundaries](threat-model-safeguards.md) for what these controls do and do not enforce.
+Plan mode blocks `edit`, `write`, `shell`, `mcp`, and `mcp__*` before approval, even with `--yes`. Mutating calls require a TTY approval or explicit `--yes`; non-TTY input otherwise denies them with zero side effects (including zero MCP process spawns). The interactive `a` option remembers approval for that tool until `/clear` or exit. **`/clear` also resets plan mode to off**; use `/plan on` again after clearing. Canonical path checks, filtered subprocess environments, and process cleanup are not OS sandboxing. See [security and trust boundaries](threat-model-safeguards.md) for what these controls do and do not enforce.
 
 ## Privacy policy and enforcement
 
@@ -83,13 +86,15 @@ Session files are append-only JSONL. New sessions are written strictly under `<x
 
 Persistence is lazy: no file is created until a turn completes with at least one answered message (after dropping unanswered trailing user prompts). Resuming a legacy v1 session keeps it read-only in memory and, on the first allowed new turn, imports the active lineage into a fresh v2 file without copying inherited destination/disclosure metadata. Interactive `/sessions` lists saved sessions (v2 or `[v1 read-only]`), `/resume <id>` switches sessions, `/clear` detaches the store, and `/status` shows the active session id/state. Resuming a restricted session immediately calls `mark_resumed_restricted` (taint, frozen persistence, destination binding, no restored grants); `can_persist(Session)` gates every create/import/append and a frozen session writes zero bytes without failing the turn.
 
-## Runtime modules not wired into the CLI
+## MCP servers (stdio)
 
-| Module | Implemented library behavior |
-| --- | --- |
-| [`mcp.rs`](../crates/xlr-runtime/src/mcp.rs) | Lazy stdio client. It validates global/project config, gates project servers on a matching trust record, and launches servers only on activation. HTTP/SSE servers are not supported. |
+[`mcp.rs`](../crates/xlr-runtime/src/mcp.rs) is a lazy, stdio-only MCP client. It reads global `<xlr-dir>/mcp.json` and project `<cwd>/.xlr/mcp.json` definitions; project servers stay disabled and fail closed unless `<xlr-dir>/trusted.json` matches the project's SHA-256 trust hash. HTTP/SSE entries are rejected with diagnostics. Loading config spawns zero processes.
 
-The binary does not start MCP servers. The v1 profile, path, session, and trust formats retain their compatibility; no v1 runtime is required, and nothing automatically migrates `~/.mte`.
+Trusted, enabled servers permitted by the privacy policy (`can_expose_mcp_server(name, dest)`) are added to the system prompt as a bounded `# Available MCP Servers` index; when none are eligible the prompt gains 0 bytes. The `mcp` tool activates one server on demand and returns its discovered tools, and those `mcp__<server>__<tool>` tools are exposed in subsequent schemas. Activation and calls enforce trust, privacy classification (`PRIVACY_CLASSIFICATION_UNKNOWN` / `PRIVACY_PROCESSING_DENIED`, freezing persistence for restricted servers), approval, `/plan` blocking, and cancellation. Interactive `/mcp [status|trust|untrust|activate <server>|stop <server|all>]` lists servers and warnings, manages project trust, and stops active servers; `/status` includes an MCP summary and `/help` documents `/mcp`. Both print and interactive modes explicitly call `shutdown_all()` on every exit path so no MCP subprocess remains after `xlr` exits.
+
+## Compatibility
+
+The v1 profile, path, session, and trust formats retain their compatibility; no v1 runtime is required, and nothing automatically migrates `~/.mte`.
 
 ## Verification
 

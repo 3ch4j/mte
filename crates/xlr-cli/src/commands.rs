@@ -28,6 +28,16 @@ pub enum PrivacyCommand {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpCommand {
+    Status,
+    Trust,
+    Untrust,
+    Activate(String),
+    Stop(String),
+    Usage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     Help,
     Status,
@@ -36,6 +46,7 @@ pub enum SlashCommand {
     Clear,
     Plan(PlanSetting),
     Privacy(PrivacyCommand),
+    Mcp(McpCommand),
     Exit,
     Unknown { input: String },
     Usage { command: &'static str },
@@ -135,6 +146,24 @@ pub fn parse_command(line: &str) -> Option<SlashCommand> {
             };
             SlashCommand::Privacy(privacy)
         }
+        "/mcp" => {
+            let mcp = match parts.len() {
+                1 => McpCommand::Status,
+                2 => match parts[1].to_ascii_lowercase().as_str() {
+                    "status" => McpCommand::Status,
+                    "trust" => McpCommand::Trust,
+                    "untrust" => McpCommand::Untrust,
+                    _ => McpCommand::Usage,
+                },
+                3 => match parts[1].to_ascii_lowercase().as_str() {
+                    "activate" => McpCommand::Activate(parts[2].to_string()),
+                    "stop" => McpCommand::Stop(parts[2].to_string()),
+                    _ => McpCommand::Usage,
+                },
+                _ => McpCommand::Usage,
+            };
+            SlashCommand::Mcp(mcp)
+        }
         _ => SlashCommand::Unknown {
             input: clean_line(trimmed),
         },
@@ -166,6 +195,9 @@ pub fn format_help() -> String {
         "  /privacy [status|on|off]  Show or toggle privacy mode",
         "  /privacy grant <processing|persistence|disclosure>  Grant an ephemeral privacy grant",
         "  /privacy revoke [processing|persistence|disclosure|all]  Revoke grants (default all)",
+        "  /mcp [status|trust|untrust]  Show configured MCP servers or manage project trust",
+        "  /mcp activate <server>  Activate a configured MCP server on demand",
+        "  /mcp stop <server|all>  Stop active MCP server(s)",
         "  /exit, /quit     Quit xlr",
         "",
         "keys: Ctrl+C clears the line or aborts a turn (double exits); Ctrl+D exits on an empty line",
@@ -180,6 +212,7 @@ pub fn format_usage(command: &str) -> String {
         "/sessions" => "usage: /sessions\n".to_string(),
         "/resume" => "usage: /resume <id>\n".to_string(),
         "/privacy" => "usage: /privacy [status|on|off|grant <processing|persistence|disclosure>|revoke [processing|persistence|disclosure|all]]\n".to_string(),
+        "/mcp" => "usage: /mcp [status|trust|untrust|activate <server>|stop <server|all>]\n".to_string(),
         other => format!("usage: {}\n", clean_line(other)),
     }
 }
@@ -302,6 +335,112 @@ pub fn format_privacy_summary(info: &PrivacyStatusInfo) -> String {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerStatus {
+    pub name: String,
+    pub scope: &'static str,
+    pub disabled: bool,
+    pub untrusted: bool,
+    pub pid: Option<u32>,
+    pub tool_count: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpStatusInfo {
+    pub servers: Vec<McpServerStatus>,
+    pub warnings: Vec<String>,
+}
+
+impl McpStatusInfo {
+    /// Counts of configured (trusted), active, and untrusted servers.
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let untrusted = self
+            .servers
+            .iter()
+            .filter(|server| server.untrusted)
+            .count();
+        let configured = self
+            .servers
+            .iter()
+            .filter(|server| !server.untrusted)
+            .count();
+        let active = self
+            .servers
+            .iter()
+            .filter(|server| !server.untrusted && !server.disabled && server.pid.is_some())
+            .count();
+        (configured, active, untrusted)
+    }
+
+    pub fn summary(&self) -> McpSummaryInfo {
+        let (configured, active, untrusted) = self.counts();
+        McpSummaryInfo {
+            configured,
+            active,
+            untrusted,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpSummaryInfo {
+    pub configured: usize,
+    pub active: usize,
+    pub untrusted: usize,
+}
+
+fn clean_message(raw: &str, limit: usize) -> String {
+    let cleaned = sanitize_text(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_chars(&cleaned, limit)
+}
+
+fn push_mcp_warnings(out: &mut String, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    out.push_str("warnings:\n");
+    for warning in warnings {
+        out.push_str(&format!("  - {}\n", clean_message(warning, 200)));
+    }
+}
+
+pub fn format_mcp_status(info: &McpStatusInfo) -> String {
+    if info.servers.is_empty() {
+        let mut out = "no MCP servers configured\n".to_string();
+        push_mcp_warnings(&mut out, &info.warnings);
+        return out;
+    }
+    let mut out = String::from("MCP servers:\n");
+    for server in &info.servers {
+        let name = clean_line(&server.name);
+        let scope = clean_line(server.scope);
+        let (state, tools) = if server.untrusted {
+            ("untrusted".to_string(), String::new())
+        } else if server.disabled {
+            ("disabled".to_string(), String::new())
+        } else if let Some(pid) = server.pid {
+            let tools = if server.tool_count == 1 {
+                "1 tool".to_string()
+            } else {
+                format!("{} tools", server.tool_count)
+            };
+            (format!("active (pid {pid})"), tools)
+        } else {
+            ("idle".to_string(), String::new())
+        };
+        if tools.is_empty() {
+            out.push_str(&format!("  {name}  [{scope}]  {state}\n"));
+        } else {
+            out.push_str(&format!("  {name}  [{scope}]  {state}  {tools}\n"));
+        }
+    }
+    push_mcp_warnings(&mut out, &info.warnings);
+    out
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatusInfo {
     pub model: String,
@@ -315,6 +454,7 @@ pub struct StatusInfo {
     pub cached_tokens: u64,
     pub usage_calls: usize,
     pub privacy: Option<PrivacyStatusInfo>,
+    pub mcp: Option<McpSummaryInfo>,
 }
 
 pub fn format_status(info: &StatusInfo) -> String {
@@ -351,6 +491,18 @@ pub fn format_status(info: &StatusInfo) -> String {
     ];
     if let Some(privacy) = &info.privacy {
         lines.push(format!("privacy:  {}", format_privacy_summary(privacy)));
+    }
+    if let Some(mcp) = &info.mcp
+        && (mcp.configured > 0 || mcp.active > 0 || mcp.untrusted > 0)
+    {
+        let mut parts = vec![
+            format!("{} configured", mcp.configured),
+            format!("{} active", mcp.active),
+        ];
+        if mcp.untrusted > 0 {
+            parts.push(format!("{} untrusted", mcp.untrusted));
+        }
+        lines.push(format!("mcp:      {}", parts.join(" · ")));
     }
     lines.join("\n") + "\n"
 }
@@ -573,6 +725,7 @@ mod tests {
                 disclosure_destination: Some("env|proto|https://x\x1b[31m|m".to_string()),
                 restricted_path_rule_count: 2,
             }),
+            mcp: None,
         };
         let status = format_status(&info);
         assert!(
@@ -663,5 +816,163 @@ mod tests {
         let resumed = format_resumed("abc123\x1b[31m", "v2", 4);
         assert_eq!(resumed, "resumed session abc123 [v2] (4 messages)\n");
         assert!(!resumed.contains('\x1b'));
+    }
+
+    #[test]
+    fn mcp_command_parses_status_trust_activate_stop_and_usage() {
+        assert_eq!(
+            route_input("/mcp"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Status))
+        );
+        assert_eq!(
+            route_input("/mcp status"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Status))
+        );
+        assert_eq!(
+            route_input("/mcp trust"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Trust))
+        );
+        assert_eq!(
+            route_input("/mcp UNTRUST"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Untrust))
+        );
+        assert_eq!(
+            route_input("/mcp activate mock"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Activate("mock".to_string())))
+        );
+        assert_eq!(
+            route_input("/mcp stop mock"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Stop("mock".to_string())))
+        );
+        assert_eq!(
+            route_input("/mcp stop all"),
+            InputRoute::Command(SlashCommand::Mcp(McpCommand::Stop("all".to_string())))
+        );
+        for bad in [
+            "/mcp maybe",
+            "/mcp trust extra",
+            "/mcp activate",
+            "/mcp stop",
+            "/mcp activate a b",
+        ] {
+            assert_eq!(
+                route_input(bad),
+                InputRoute::Command(SlashCommand::Mcp(McpCommand::Usage)),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            format_usage("/mcp"),
+            "usage: /mcp [status|trust|untrust|activate <server>|stop <server|all>]\n"
+        );
+        let help = format_help();
+        assert!(help.contains("/mcp"), "{help}");
+        assert!(help.contains("/mcp activate <server>"), "{help}");
+    }
+
+    #[test]
+    fn mcp_status_formatter_lists_states_warnings_and_sanitizes() {
+        assert_eq!(
+            format_mcp_status(&McpStatusInfo::default()),
+            "no MCP servers configured\n"
+        );
+        let info = McpStatusInfo {
+            servers: vec![
+                McpServerStatus {
+                    name: "zzz\x1b[31m".to_string(),
+                    scope: "global",
+                    disabled: false,
+                    untrusted: false,
+                    pid: None,
+                    tool_count: 0,
+                },
+                McpServerStatus {
+                    name: "mock".to_string(),
+                    scope: "global",
+                    disabled: false,
+                    untrusted: false,
+                    pid: Some(4321),
+                    tool_count: 3,
+                },
+                McpServerStatus {
+                    name: "off".to_string(),
+                    scope: "project",
+                    disabled: true,
+                    untrusted: false,
+                    pid: None,
+                    tool_count: 0,
+                },
+                McpServerStatus {
+                    name: "proj".to_string(),
+                    scope: "project",
+                    disabled: false,
+                    untrusted: true,
+                    pid: None,
+                    tool_count: 0,
+                },
+            ],
+            warnings: vec!["bad \x1b[2J warning\nnext".to_string()],
+        };
+        let text = format_mcp_status(&info);
+        assert!(text.starts_with("MCP servers:\n"), "{text}");
+        assert!(text.contains("zzz  [global]  idle"), "{text}");
+        assert!(
+            text.contains("mock  [global]  active (pid 4321)  3 tools"),
+            "{text}"
+        );
+        assert!(text.contains("off  [project]  disabled"), "{text}");
+        assert!(text.contains("proj  [project]  untrusted"), "{text}");
+        assert!(text.contains("warnings:\n  - bad warning next"), "{text}");
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        assert_eq!(info.counts(), (3, 1, 1));
+        let summary = info.summary();
+        assert_eq!(summary.configured, 3);
+        assert_eq!(summary.active, 1);
+        assert_eq!(summary.untrusted, 1);
+    }
+
+    #[test]
+    fn status_formatter_includes_mcp_summary_only_when_present() {
+        let mut info = StatusInfo {
+            model: "m".to_string(),
+            protocol: "chat-completions".to_string(),
+            cwd: "/tmp/work".to_string(),
+            session: "(none)".to_string(),
+            messages: 0,
+            plan_mode: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            usage_calls: 0,
+            privacy: None,
+            mcp: Some(McpSummaryInfo {
+                configured: 1,
+                active: 1,
+                untrusted: 0,
+            }),
+        };
+        let status = format_status(&info);
+        assert!(
+            status.contains("mcp:      1 configured · 1 active"),
+            "{status}"
+        );
+        assert!(!status.contains("untrusted"), "{status}");
+        info.mcp = Some(McpSummaryInfo {
+            configured: 0,
+            active: 0,
+            untrusted: 0,
+        });
+        assert!(!format_status(&info).contains("mcp:"), "{status}");
+        info.mcp = Some(McpSummaryInfo {
+            configured: 1,
+            active: 0,
+            untrusted: 2,
+        });
+        let status = format_status(&info);
+        assert!(
+            status.contains("mcp:      1 configured · 0 active · 2 untrusted"),
+            "{status}"
+        );
     }
 }

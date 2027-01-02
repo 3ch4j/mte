@@ -1409,6 +1409,29 @@ impl PrivacySessionState {
         }
     }
 
+    /// Check access to a local stdio MCP server. `Unknown` denies, `Restricted` requires the
+    /// processing grant and returns `Ok(true)` so callers freeze persistence before returning
+    /// results, and `Standard` returns `Ok(false)`.
+    pub fn check_mcp_server_access(&self, server_name: &str) -> Result<bool, PrivacyDenial> {
+        match self.classify_mcp_server(server_name) {
+            DataClassification::Standard => Ok(false),
+            DataClassification::Unknown => Err(denial(
+                PrivacyErrorCode::PrivacyClassificationUnknown,
+                format!("MCP server \"{server_name}\" is not classified"),
+            )),
+            DataClassification::Restricted => {
+                if self.processing_grant {
+                    Ok(true)
+                } else {
+                    Err(denial(
+                        PrivacyErrorCode::PrivacyProcessingDenied,
+                        "local processing grant is required for restricted MCP server",
+                    ))
+                }
+            }
+        }
+    }
+
     pub fn can_call_http_mcp(&self, server_name: &str, raw_url: &str) -> Result<(), PrivacyDenial> {
         if !self.is_guarded() {
             return Ok(());

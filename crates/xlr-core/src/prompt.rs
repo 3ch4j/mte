@@ -36,6 +36,8 @@ pub struct SystemPromptContext {
     pub memory_index: Option<String>,
     /// Complete `# Available Skills` section, already formatted by the runtime.
     pub skills_index: Option<String>,
+    /// Complete `# Available MCP Servers` section, already filtered and formatted by the CLI.
+    pub mcp_index: Option<String>,
 }
 
 impl SystemPromptContext {
@@ -54,6 +56,7 @@ impl SystemPromptContext {
             project_agents: None,
             memory_index: None,
             skills_index: None,
+            mcp_index: None,
         }
     }
 }
@@ -102,6 +105,14 @@ pub fn build_system_prompt(ctx: &SystemPromptContext) -> String {
         .filter(|s| !s.is_empty())
     {
         parts.push(skills_index.to_string());
+    }
+    if let Some(mcp_index) = ctx
+        .mcp_index
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(mcp_index.to_string());
     }
     parts.join("\n\n") + "\n"
 }

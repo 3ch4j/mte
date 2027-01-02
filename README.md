@@ -46,14 +46,14 @@ xlr --config "$HOME/.config/xlr/provider.env" -p --model "my-provider-model" "su
 xlr --config "$HOME/.config/xlr/provider.env" -p --json --plan "propose a refactor plan"
 ```
 
-Interactive slash commands: `/help`, `/status`, `/clear`, `/plan [on|off]`, `/exit` (`/quit`). Use `--help` for all flags. **`/clear` resets plan mode and remembered approvals.** Run `/plan on` again if you want to stay read-only.
+Interactive slash commands: `/help`, `/status`, `/sessions`, `/resume <id>`, `/clear`, `/plan [on|off]`, `/privacy`, `/mcp`, `/exit` (`/quit`). Use `--help` for all flags. **`/clear` resets plan mode and remembered approvals.** Run `/plan on` again if you want to stay read-only.
 
 Configuration precedence:
 1. `--config <file>` bypasses the provider profile store.
 2. The active profile in [`~/.xlr/providers.json`](docs/architecture.md#provider-profile-example) (schema v1, read-only). An installation `.env`, if present, supplies settings such as retries and reasoning display, not the profile's endpoint or request extras.
 3. Installation `.env` next to the executable or in its parent directory. Automatic discovery never loads the target project's `.env`.
 
-**Current CLI limits:** conversation state is in memory. Privacy policies, persistent sessions and stdio MCP exist as Rust library modules but are not active in the binary. There is no setup wizard, model picker, or context compaction.
+**Current CLI limits:** conversation state is in memory. Privacy policies, persistent sessions, and explicit stdio MCP activation are active in the binary; there is no setup wizard, model picker, or context compaction.
 
 ## Workspace layout
 

@@ -4,15 +4,16 @@ mod support;
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::{
-    FakeServer, RequestRecord, ResponseSpec, data_line, done_line, finish_chunk, reasoning_delta,
-    text_delta, tool_call_chunk, usage_chunk,
+    FakeServer, RequestRecord, ResponseSpec, data_line, done_line, finish_chunk,
+    mock_mcp_executable, mock_mcp_server_config, read_pid_file, reasoning_delta, text_delta,
+    tool_call_chunk, usage_chunk, wait_pid_dead, write_json_file,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_xlr");
@@ -2658,4 +2659,580 @@ fn l4_resuming_restricted_legacy_blocks_http_and_writes_zero_session_bytes() {
     assert_eq!(server.request_count(), 0);
     assert!(jsonl_files(&xlr_runtime::session_v2_dir(&cwd, &xlr_home)).is_empty());
     assert_eq!(fs::read_to_string(&v1_path).unwrap(), original);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MCP CLI integration (print mode)
+
+fn write_mcp_config_json(
+    path: &Path,
+    name: &str,
+    exe: &Path,
+    cwd: &Path,
+    marker: &Path,
+    description: &str,
+    extra_env: &[(&str, &Path)],
+) {
+    let server = mock_mcp_server_config(exe, cwd, marker, description, extra_env);
+    let mut servers = serde_json::Map::new();
+    servers.insert(name.to_string(), server);
+    write_json_file(path, &json!({"mcpServers": servers}));
+}
+
+#[test]
+fn l1_mcp_startup_loads_config_but_spawns_zero_subprocesses() {
+    let server = FakeServer::start(|_req, _| {
+        ResponseSpec::sse(vec![
+            text_delta("plain answer"),
+            finish_chunk("stop"),
+            done_line(),
+        ])
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[],
+    );
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--no-session",
+            "say hi",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "startup/config loading must never spawn an MCP subprocess"
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    assert_eq!(result_event(&events)["text"], "plain answer");
+    let requests = server.requests();
+    let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("# Available MCP Servers"), "{system}");
+    assert!(system.contains("mock: Mock stdio server"), "{system}");
+    let tool_names: Vec<&str> = requests[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(tool_names.contains(&"mcp"), "{tool_names:?}");
+    assert!(!tool_names.contains(&"mcp__mock__echo"), "{tool_names:?}");
+}
+
+#[test]
+fn l1_mcp_activation_tool_call_and_cleanup_after_exit() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call_chunk("call_mcp", "mcp", r#"{"server":"mock"}"#, 0),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        1 => ResponseSpec::sse(vec![
+            tool_call_chunk(
+                "call_echo",
+                "mcp__mock__echo",
+                r#"{"value":"hello-mcp"}"#,
+                0,
+            ),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => ResponseSpec::sse(vec![
+            text_delta("mcp done"),
+            finish_chunk("stop"),
+            done_line(),
+        ]),
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[],
+    );
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--yes",
+            "--no-session",
+            "use the mock server",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let starts: Vec<&str> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_start")
+        .filter_map(|event| event["call"]["function"]["name"].as_str())
+        .collect();
+    assert_eq!(starts, vec!["mcp", "mcp__mock__echo"], "{events:?}");
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 2, "{events:?}");
+    assert_eq!(ends[0]["error"], false, "{}", ends[0]);
+    let activated = ends[0]["result"].as_str().unwrap();
+    assert!(activated.contains("mcp__mock__echo"), "{activated}");
+    assert!(activated.contains("Echo marker"), "{activated}");
+    assert_eq!(ends[1]["error"], false, "{}", ends[1]);
+    assert_eq!(ends[1]["result"], "echo:hello-mcp");
+    assert_eq!(result_event(&events)["text"], "mcp done");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let first_tools: Vec<&str> = requests[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(first_tools.contains(&"mcp"), "{first_tools:?}");
+    assert!(!first_tools.contains(&"mcp__mock__echo"), "{first_tools:?}");
+    let second_tools: Vec<&str> = requests[1].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(
+        second_tools.contains(&"mcp__mock__echo"),
+        "{second_tools:?}"
+    );
+    let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("mock: Mock stdio server"), "{system}");
+
+    let pid = read_pid_file(&marker).expect("MCP pid marker missing after activation");
+    assert!(wait_pid_dead(pid), "MCP subprocess {pid} survived xlr exit");
+}
+
+#[test]
+fn l3_mcp_untrusted_project_server_is_refused_fail_closed() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_mcp", "mcp", r#"{"server":"proj"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("refused"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("project.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &sandbox.work.join(".xlr").join("mcp.json"),
+        "proj",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Project Mock",
+        &[],
+    );
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--yes",
+            "--no-session",
+            "activate project server",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "untrusted project MCP server must never spawn"
+    );
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(ends[0]["error"], true, "{}", ends[0]);
+    let result = ends[0]["result"].as_str().unwrap();
+    assert!(
+        result.contains("proj") && result.contains("not trusted"),
+        "{result}"
+    );
+    let requests = server.requests();
+    let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("# Available MCP Servers"), "{system}");
+    let tools: Vec<&str> = requests[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(tools.contains(&"mcp"), "{tools:?}");
+}
+
+#[test]
+fn l3_mcp_activation_without_yes_denies_without_spawning() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_mcp", "mcp", r#"{"server":"mock"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("denied answer"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[],
+    );
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--no-session",
+            "activate without yes",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists(), "denied activation must not spawn");
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(ends[0]["error"], true, "{}", ends[0]);
+    let result = ends[0]["result"].as_str().unwrap();
+    assert!(
+        result
+            .contains("denied (non-interactive mode; pass --yes to auto-approve dangerous tools)"),
+        "{result}"
+    );
+}
+
+#[test]
+fn l3_mcp_activation_blocked_by_plan_mode_even_with_yes() {
+    let server = FakeServer::start(|_req, index| {
+        if index == 0 {
+            ResponseSpec::sse(vec![
+                tool_call_chunk("call_mcp", "mcp", r#"{"server":"mock"}"#, 0),
+                finish_chunk("tool_calls"),
+                done_line(),
+            ])
+        } else {
+            ResponseSpec::sse(vec![
+                text_delta("plan blocked"),
+                finish_chunk("stop"),
+                done_line(),
+            ])
+        }
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[],
+    );
+    let output = run_cli(
+        &sandbox,
+        &[
+            "--config",
+            sandbox.config_str(),
+            "-p",
+            "--json",
+            "--plan",
+            "--yes",
+            "--no-session",
+            "plan activate",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "exit={:?} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!marker.exists(), "plan-blocked activation must not spawn");
+    let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 1, "{events:?}");
+    assert_eq!(ends[0]["error"], true, "{}", ends[0]);
+    let result = ends[0]["result"].as_str().unwrap();
+    assert!(
+        result.contains("read-only /plan mode blocks mutating tool \"mcp\""),
+        "{result}"
+    );
+}
+
+#[test]
+fn l3_mcp_privacy_denies_unclassified_and_restricted_without_grant() {
+    for (policy, expected_code) in [
+        (
+            r#"{"version":1,"requireMcpClassification":true}"#,
+            "PRIVACY_CLASSIFICATION_UNKNOWN",
+        ),
+        (
+            r#"{"version":1,"restrictedMcpServers":["mock"]}"#,
+            "PRIVACY_PROCESSING_DENIED",
+        ),
+    ] {
+        let server = FakeServer::start(|_req, index| {
+            if index == 0 {
+                ResponseSpec::sse(vec![
+                    tool_call_chunk("call_mcp", "mcp", r#"{"server":"mock"}"#, 0),
+                    finish_chunk("tool_calls"),
+                    done_line(),
+                ])
+            } else {
+                ResponseSpec::sse(vec![
+                    text_delta("privacy denied"),
+                    finish_chunk("stop"),
+                    done_line(),
+                ])
+            }
+        });
+        let sandbox = Sandbox::new(&server.base_url(), &[]);
+        let marker = sandbox.work.join("mcp.pid");
+        let exe = mock_mcp_executable();
+        write_mcp_config_json(
+            &xlr_dir(&sandbox).join("mcp.json"),
+            "mock",
+            &exe,
+            &sandbox.work,
+            &marker,
+            "Mock stdio server",
+            &[],
+        );
+        write_json_file(
+            &xlr_dir(&sandbox).join("privacy.json"),
+            &serde_json::from_str(policy).unwrap(),
+        );
+        let output = run_cli(
+            &sandbox,
+            &[
+                "--config",
+                sandbox.config_str(),
+                "-p",
+                "--json",
+                "--yes",
+                "--no-session",
+                "privacy activate",
+            ],
+            None,
+        );
+        assert!(
+            output.status.success(),
+            "policy={policy} exit={:?} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !marker.exists(),
+            "policy={policy}: privacy-denied activation must not spawn"
+        );
+        let events = parse_ndjson(&String::from_utf8_lossy(&output.stdout));
+        let ends: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "tool_end")
+            .collect();
+        assert_eq!(ends.len(), 1, "policy={policy}: {events:?}");
+        assert_eq!(ends[0]["error"], true, "policy={policy}: {}", ends[0]);
+        let result = ends[0]["result"].as_str().unwrap();
+        assert!(
+            result.contains(expected_code),
+            "policy={policy}: expected {expected_code} in {result}"
+        );
+        let requests = server.requests();
+        let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
+        assert!(
+            !system.contains("# Available MCP Servers"),
+            "policy={policy}: hidden server index leaked into prompt: {system}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn l4_sigint_aborts_hung_mcp_call_and_kills_subprocess_tree() {
+    let server = FakeServer::start(|_req, index| match index {
+        0 => ResponseSpec::sse(vec![
+            tool_call_chunk("call_mcp", "mcp", r#"{"server":"mock"}"#, 0),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        1 => ResponseSpec::sse(vec![
+            tool_call_chunk("call_hang", "mcp__mock__hang", r#"{}"#, 0),
+            finish_chunk("tool_calls"),
+            done_line(),
+        ]),
+        _ => ResponseSpec::sse(vec![
+            text_delta("should not reach"),
+            finish_chunk("stop"),
+            done_line(),
+        ]),
+    });
+    let sandbox = Sandbox::new(&server.base_url(), &[]);
+    let marker = sandbox.work.join("mcp.pid");
+    let hang_marker = sandbox.work.join("hang.started");
+    let exe = mock_mcp_executable();
+    write_mcp_config_json(
+        &xlr_dir(&sandbox).join("mcp.json"),
+        "mock",
+        &exe,
+        &sandbox.work,
+        &marker,
+        "Mock stdio server",
+        &[("XLR_MOCK_HANG_FILE", &hang_marker)],
+    );
+    let mut cmd = cli_command(&sandbox);
+    cmd.args([
+        "--config",
+        sandbox.config_str(),
+        "-p",
+        "--json",
+        "--yes",
+        "--no-session",
+        "hang on mcp",
+    ]);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !hang_marker.exists() || !marker.exists() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("hung MCP call never started");
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("xlr exited early: {status:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = read_pid_file(&marker).expect("MCP pid marker");
+    let target = child.id() as i32;
+    let sent = unsafe { libc::kill(target, libc::SIGINT) };
+    assert_eq!(sent, 0, "failed to send SIGINT to xlr");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("xlr did not exit after SIGINT during MCP call");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        use std::io::Read;
+        let _ = out.read_to_string(&mut stdout);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr);
+    }
+    assert_eq!(status.code(), Some(1), "stderr={stderr}");
+    let events = parse_ndjson(&stdout);
+    let result = result_event(&events);
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["exitCode"], 1);
+    let ends: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_end")
+        .collect();
+    assert_eq!(ends.len(), 2, "{events:?}");
+    assert_eq!(ends[0]["error"], false, "{}", ends[0]);
+    assert_eq!(ends[1]["error"], true, "{}", ends[1]);
+    let last = ends[1]["result"].as_str().unwrap();
+    assert!(
+        last.contains("cancelled") || last.contains("aborted"),
+        "{last}"
+    );
+    assert!(
+        wait_pid_dead(pid),
+        "MCP subprocess {pid} leaked after SIGINT exit"
+    );
+    assert_eq!(server.request_count(), 2);
 }
